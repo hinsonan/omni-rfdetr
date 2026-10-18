@@ -1,0 +1,36 @@
+# GPU development and training environment.
+#
+#   conda env create -f environment.yml
+#   conda activate omni-rfdetr
+#   omni doctor
+#   pip freeze > requirements.lock.txt      # full transitive pin for a run
+#
+# PyTorch comes from pip, not conda: the conda `pytorch` channel lags the PyPI wheels by
+# several releases, and torch 2.14 / CUDA 13.2 is current. Conda still owns the interpreter
+# and the system libraries; the `nvidia-*-cu13` wheels that torch depends on ship their own
+# CUDA runtime, so no system CUDA toolkit is needed to run, only a driver.
+name: omni-rfdetr
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip>=24.2
+  - setuptools>=70
+  - wheel
+  - git
+  - numpy>=1.26,<3
+  - pyyaml>=6.0
+  - pillow>=10.0
+  - scipy>=1.11
+  - pycocotools>=2.0.7
+  - pip:
+      # CUDA 13.2 wheels. The `+cu132` local version pins the build on this index, so the
+      # resolver cannot silently fall back to a different CUDA build from PyPI. CUDA 13.x
+      # covers Turing (sm_75, i.e. the T4) through Blackwell, so this env serves the T4 and
+      # newer cards. CUDA 13.x needs an R580-or-newer driver (R595 for the cu132 feature set).
+      - --extra-index-url=https://download.pytorch.org/whl/cu132
+      - torch==2.14.1+cu132
+      - torchvision==0.29.1+cu132
+      # Editable so head code changes take effect without a reinstall. Use a plain
+      # `.[train,eval,depth,export]` for a frozen, non-development machine.
+      - -e .[train,eval,depth,export,dev]
