@@ -1,0 +1,26 @@
+# CPU environment for CI, review machines and laptop inference.
+#
+#   conda env create -f environment-cpu.yml
+#   conda activate omni-rfdetr-cpu
+#
+# Same package set as environment.yml with the CPU PyTorch wheels. The `+cpu` local version
+# stops the resolver from pulling the multi-gigabyte CUDA wheels off PyPI.
+name: omni-rfdetr-cpu
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip>=24.2
+  - setuptools>=70
+  - wheel
+  - git
+  - numpy>=1.26,<3
+  - pyyaml>=6.0
+  - pillow>=10.0
+  - scipy>=1.11
+  - pycocotools>=2.0.7
+  - pip:
+      - --extra-index-url=https://download.pytorch.org/whl/cpu
+      - torch==2.14.1+cpu
+      - torchvision==0.29.1+cpu
+      - -e .[eval,export,dev]

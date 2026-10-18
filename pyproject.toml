@@ -1,0 +1,173 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omni-rfdetr"
+dynamic = ["version"]
+description = "Dense depth, segmentation, keypoints and visual-prompt few-shot detection on frozen RF-DETR checkpoints"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = [
+    "machine-learning",
+    "deep-learning",
+    "object-detection",
+    "depth-estimation",
+    "instance-segmentation",
+    "keypoints",
+    "few-shot",
+    "RF-DETR",
+]
+authors = [
+    { name = "omni-rfdetr contributors" },
+]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+
+# Only what the wrapper imports at runtime. torch/torchvision are declared so `pip install omni-rfdetr`
+# alone is usable, but the CUDA build is chosen with the conda env or the PyTorch index, never here.
+# The tested minor is pinned: torch 2.14.1 / torchvision 0.29.1, CUDA 13.2. Bump the two together.
+dependencies = [
+    "rfdetr>=1.11.2,<1.13",
+    "torch>=2.14,<2.15",
+    "torchvision>=0.29,<0.30",
+    "numpy>=1.26,<3",
+    "Pillow>=10.0",
+    "PyYAML>=6.0",
+    "packaging>=23.2",
+    "huggingface-hub>=0.30",
+    "safetensors>=0.4.3",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+# Training the new heads and running COCO/depth/few-shot evaluation.
+train = [
+    "pycocotools>=2.0.7",
+    "scipy>=1.11",
+    "tensorboard>=2.16",
+]
+# Evaluation-only installs (CI, review machines) skip the training extras.
+eval = [
+    "pycocotools>=2.0.7",
+    "scipy>=1.11",
+    "pandas>=2.1",
+]
+# Pseudo-label generation with Depth Anything V2 Small. transformers is already a core
+# rfdetr dependency; it is repeated here so the teacher pin is explicit.
+depth = [
+    "transformers>=5.1,<6.0",
+]
+# ONNX export reuses rfdetr's own [onnx] extra so the onnx/onnxruntime pins track the detector.
+export = [
+    "rfdetr[onnx]>=1.11.2,<1.13",
+    "onnxconverter-common>=1.14",
+]
+# Stage 4 alternative. nncf is not in rfdetr's openvino extra.
+openvino = [
+    "rfdetr[openvino]>=1.11.2,<1.13",
+    "nncf>=2.10",
+]
+viz = [
+    "matplotlib>=3.8",
+    "pandas>=2.1",
+]
+dev = [
+    "pytest>=8,<10",
+    "pytest-cov>=5,<8",
+    "ruff>=0.9",
+    "mypy>=1.11",
+    "pre-commit>=3.7",
+    "build>=1.2",
+    "twine>=5.1",
+]
+docs = [
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.25",
+]
+
+[project.scripts]
+omni = "omni:main"
+
+[project.urls]
+Homepage = "https://github.com/hinson/omni-rfdetr"
+Repository = "https://github.com/hinson/omni-rfdetr"
+Issues = "https://github.com/hinson/omni-rfdetr/issues"
+Changelog = "https://github.com/hinson/omni-rfdetr/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/hinson/omni-rfdetr/blob/main/docs/model-architecture-plan.md"
+
+[tool.hatch.version]
+path = "src/omni/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/omni"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/configs",
+    "/docs",
+    "/notebooks",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
+    "/environment.yml",
+    "/environment-cpu.yml",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "N",   # pep8-naming
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+]
+ignore = [
+    "E722",  # bare except: present in cleanup paths copied from rfdetr
+]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+mypy_path = "src"
+explicit_package_bases = true
+files = ["src/omni"]
+overrides = [
+    { module = [
+        "onnx", "onnx.*",
+        "onnxruntime", "onnxruntime.*",
+        "onnxconverter_common", "onnxconverter_common.*",
+        "openvino", "openvino.*",
+        "nncf", "nncf.*",
+        "pycocotools", "pycocotools.*",
+        "tensorboard", "tensorboard.*",
+        "matplotlib", "matplotlib.*",
+        "pandas", "pandas.*",
+    ], ignore_missing_imports = true },
+]
