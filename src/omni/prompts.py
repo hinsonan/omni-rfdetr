@@ -1,0 +1,93 @@
+"""Small region encoder and cached prompts; no second deployed image encoder."""
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F  # noqa: N812
+from torchvision.ops import roi_align  # type: ignore[import-untyped]
+
+SIGLIP_MODEL = "google/siglip2-base-patch16-224"
+SIGLIP_DIM = 768
+
+
+def fingerprint(module: nn.Module) -> str:
+    """Identify exact weights/buffers, including changes after adapter optimization."""
+    digest = hashlib.sha256()
+    for name, value in module.state_dict().items():
+        digest.update(name.encode())
+        digest.update(value.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class PromptSupport:
+    """Cached CPU class vectors; labels index the prompt outputs, not COCO IDs.
+
+    ``space='raw'`` is training-free visual matching. ``space='siglip2'`` uses
+    the untrained alignment adapter and is experimental, including text prompts.
+    Re-encode visual supports after changing their base/adapter weights.
+    """
+
+    labels: tuple[str, ...]
+    embeddings: Tensor
+    space: str
+    feature_key: str
+    adapter_key: str | None = None
+    source: str = "visual"
+
+
+class PromptHead(nn.Module):
+    """Pool final raw RF-DETR regions and optionally project to SigLIP 2 space.
+
+    The projection starts randomly: it is not a pretrained zero-shot detector.
+    Train this sibling module without unfreezing any part of the base.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.adapter = nn.Sequential(nn.Linear(384, 512), nn.GELU(), nn.Linear(512, SIGLIP_DIM))
+
+    @staticmethod
+    def pool_regions(feature: Tensor, boxes: list[Tensor]) -> Tensor:
+        """Pool normalized xyxy boxes; return [total_regions,384] in batch order.
+
+        ROIs use the existing feature map, not separately encoded crops. Bounding
+        coordinates must already be clipped to [0,1]; empty candidates are rejected
+        during image-level postprocessing. Float32 pooling also supports CPU use.
+        """
+        height, width = feature.shape[-2:]
+        scale = feature.new_tensor([width, height, width, height], dtype=torch.float32)
+        regions = roi_align(feature.float(), [box.float() * scale for box in boxes], 7, aligned=True)
+        return regions.mean(dim=(-2, -1))  # type: ignore[no-any-return]
+
+    def forward(self, features: Tensor) -> Tensor:
+        """Return normalized region embeddings for distillation or prompt matching."""
+        dtype = next(self.adapter.parameters()).dtype
+        return F.normalize(self.adapter(features.to(dtype)), dim=-1)
+
+
+@torch.no_grad()
+def encode_siglip_text(labels: tuple[str, ...]) -> Tensor:
+    """Load only the frozen text tower, encode once on CPU, then discard it.
+
+    Hugging Face may download a combined checkpoint, but no SigLIP image tower is
+    registered in Omni or executed here. The selected checkpoint's projected text
+    width is checked, rather than silently accepting a different embedding space.
+    """
+    from transformers import AutoConfig, AutoTokenizer, SiglipTextModel
+
+    tokenizer = AutoTokenizer.from_pretrained(SIGLIP_MODEL)
+    # This fixed-resolution SigLIP 2 checkpoint uses the `siglip` architecture.
+    # AutoModel does not register its standalone text config; load that tower
+    # explicitly. Unused vision/logit keys in the combined checkpoint are expected.
+    config = AutoConfig.from_pretrained(SIGLIP_MODEL)
+    encoder: Any = SiglipTextModel.from_pretrained(SIGLIP_MODEL, config=config.text_config)
+    encoder.eval().requires_grad_(False)
+    tokens = tokenizer(list(labels), padding="max_length", max_length=64, truncation=True, return_tensors="pt")
+    vectors: Tensor = encoder(**tokens).pooler_output
+    if vectors.shape[-1] != SIGLIP_DIM:
+        raise ValueError("Unexpected SigLIP 2 text dimension; the region adapter must match its checkpoint.")
+    return F.normalize(vectors.float(), dim=-1).cpu()
