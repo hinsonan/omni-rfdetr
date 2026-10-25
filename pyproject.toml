@@ -56,6 +56,19 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# NYUv2's official MATLAB/HDF5 package and split metadata. KITTI needs only core numpy/Pillow.
+data = [
+    "h5py>=3.10",
+    "scipy>=1.11",
+]
+# Minimal DA3 inference core; install the pinned upstream source separately with --no-deps
+# to avoid its application/export dependencies replacing torch or downgrading numpy.
+pseudo = [
+    "omegaconf>=2.3",
+    "einops>=0.8",
+    "addict>=2.4",
+    "opencv-python-headless>=4.10",
+]
 # Training the new heads and running COCO/depth/few-shot evaluation.
 train = [
     "pycocotools>=2.0.7",
@@ -168,6 +181,9 @@ overrides = [
         "pycocotools", "pycocotools.*",
         "tensorboard", "tensorboard.*",
         "matplotlib", "matplotlib.*",
-        "pandas", "pandas.*",
+         "pandas", "pandas.*",
+         "cv2", "cv2.*",
+         "depth_anything_3", "depth_anything_3.*",
+         "omegaconf", "omegaconf.*",
     ], ignore_missing_imports = true },
 ]
