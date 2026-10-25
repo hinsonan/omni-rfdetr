@@ -1,4 +1,4 @@
-"""Frozen pretrained RF-DETR Seg with optional mask execution."""
+"""Frozen RF-DETR Seg with optional masks and a trainable relative-depth decoder."""
 
 from collections.abc import Iterable
 from pathlib import Path
@@ -6,14 +6,59 @@ from typing import Any
 
 import torch
 from PIL import Image
-from rfdetr import RFDETRSegLarge, RFDETRSegMedium, RFDETRSegNano, RFDETRSegSmall
-from rfdetr.utilities.tensors import nested_tensor_from_tensor_list
+from rfdetr import (
+    RFDETRSeg2XLarge,
+    RFDETRSegLarge,
+    RFDETRSegMedium,
+    RFDETRSegNano,
+    RFDETRSegSmall,
+    RFDETRSegXLarge,
+)
+from rfdetr.utilities.tensors import NestedTensor, nested_tensor_from_tensor_list
 from torch import Tensor, nn
+from torch.nn import functional as F  # noqa: N812
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
 
+class _DepthAnythingHead(nn.Module):
+    """Reuse DA-V2 Small's DPT decoder, not its encoder, on four RF-DETR maps.
+
+    Matching stage/channel shapes permit weight transfer, not out-of-the-box depth
+    quality: the decoder must be adapted to the frozen RF-DETR feature distribution.
+    """
+
+    def __init__(self, *, pretrained: bool) -> None:
+        super().__init__()
+        # Optional depth boundary: ordinary box/mask use needs no depth model download.
+        from transformers import DepthAnythingConfig, DepthAnythingForDepthEstimation
+
+        if pretrained:
+            source = DepthAnythingForDepthEstimation.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+        else:
+            source = DepthAnythingForDepthEstimation(DepthAnythingConfig())  # type: ignore[no-untyped-call]
+        # Register only the decoder. The teacher's ViT is discarded, not run or saved.
+        self.neck = source.neck
+        self.head = source.head
+        # This controls interpolation only (no learned weights). Supply the requested
+        # output dimensions to head.forward rather than DA's original stride-14 size.
+        self.head.patch_size = 1
+
+    def forward(self, features: list[Tensor], output_size: tuple[int, int]) -> Tensor:
+        """Return nonnegative relative inverse depth [B,H/4,W/4], larger = nearer."""
+        if len(features) != 4 or any(feature.ndim != 4 or feature.shape[1] != 384 for feature in features):
+            raise ValueError("Depth Anything V2 Small requires four [B,384,Hf,Wf] encoder maps.")
+        # RF-DETR already returns normalized BCHW maps without CLS tokens. Skip only
+        # HF's token-to-map reshape; keep all pretrained projection/reassembly layers.
+        reassembled = [
+            layer(feature) for layer, feature in zip(self.neck.reassemble_stage.layers, features, strict=True)
+        ]
+        projected = [conv(feature) for conv, feature in zip(self.neck.convs, reassembled, strict=True)]
+        fused = self.neck.fusion_stage(projected)
+        return self.head(fused, *output_size)  # type: ignore[no-any-return]
+
+
 class OmniRFDETR(nn.Module):
-    """Reuse a complete Seg checkpoint; depth, pose and prompts are not implemented yet.
+    """Reuse a complete Seg checkpoint with an optional trainable depth decoder.
 
     ``forward`` accepts already-preprocessed batches and exposes raw model tensors.
     ``predict`` handles one ordinary image and returns filtered, image-sized results.
@@ -25,8 +70,15 @@ class OmniRFDETR(nn.Module):
         *,
         weights: str | Path | None = None,
         device: str | torch.device | None = None,
+        depth: bool = False,
+        depth_pretrained: bool = True,
     ) -> None:
-        """Load official weights, or a compatible local Seg checkpoint, using RF-DETR's loader."""
+        """Load frozen Seg weights; optionally attach a trainable DA-V2 Small decoder.
+
+        ``depth=True`` enables depth for any supported Seg size. ``depth_pretrained=False``
+        initializes its decoder randomly instead of downloading DA-V2 Small.
+        Neither option loads a depth head trained on RF-DETR features.
+        """
         super().__init__()
         # Seg models already contain trained box/class AND mask heads. Use their
         # original architectures instead of attaching mask weights to a Detect model.
@@ -35,6 +87,8 @@ class OmniRFDETR(nn.Module):
             "seg-small": RFDETRSegSmall,
             "seg-medium": RFDETRSegMedium,
             "seg-large": RFDETRSegLarge,
+            "seg-xlarge": RFDETRSegXLarge,
+            "seg-2xlarge": RFDETRSeg2XLarge,
         }
         if variant not in variants:
             raise ValueError(f"Unknown variant {variant!r}; choose from {tuple(variants)}.")
@@ -60,6 +114,9 @@ class OmniRFDETR(nn.Module):
         # Freezing stops parameter gradients; eval() separately disables training-time
         # behavior, including extra query groups and BatchNorm running-stat updates.
         self.base.requires_grad_(False)
+        # All six Seg sizes expose four 384-channel maps. Their spatial grids differ,
+        # but the same DPT decoder accepts each grid without channel adapters.
+        self.depth_head = _DepthAnythingHead(pretrained=depth_pretrained) if depth else None
         # Upstream builds on CPU initially; place our registered modules on the chosen device.
         self.to(loaded.model.device)
         self.eval()
@@ -71,43 +128,67 @@ class OmniRFDETR(nn.Module):
         *,
         weights: str | Path | None = None,
         device: str | torch.device | None = None,
+        depth: bool = False,
+        depth_pretrained: bool = True,
     ) -> "OmniRFDETR":
         """Download/cache an official Seg checkpoint, or load compatible local base weights."""
         # A convenience constructor, not a separate checkpoint-loading implementation.
-        return cls(variant, weights=weights, device=device)
+        return cls(variant, weights=weights, device=device, depth=depth, depth_pretrained=depth_pretrained)
 
     def train(self, mode: bool = True) -> "OmniRFDETR":
-        """Keep the pretrained base in evaluation mode even during future head training."""
+        """Keep the pretrained base in evaluation mode during depth-head training."""
         # nn.Module.train() recursively changes every child. Undo that change for the
         # frozen base; any future trainable sibling heads can still follow `mode`.
         super().train(mode)
         self.base.eval()
         return self
 
-    @torch.no_grad()
     def forward(self, images: Tensor, *, tasks: Iterable[str] = ("det", "seg")) -> dict[str, Tensor]:
-        """Run normalized BCHW images; return raw logits, cxcywh boxes, queries and optional masks.
+        """Run normalized BCHW images; return requested detector/depth tensors.
 
         Inputs must use the checkpoint's normalization and native square resolution.
-        All outputs are frozen features; this method does not train task heads.
+        Detector outputs are frozen. ``pred_depth`` is trainable relative inverse
+        depth [B,H/4,W/4], not meters; a transferred head still requires adaptation.
         B = batch size, Q = object-query count, D = query width, L = decoder layers.
         """
         # Accept either "det" or a collection such as {"det", "seg"}. Do not silently
         # return untrained predictions for capabilities that have not been implemented.
         tasks = {tasks} if isinstance(tasks, str) else set(tasks)
-        if not tasks or not tasks <= {"det", "seg"}:
-            raise ValueError("Only 'det' and 'seg' are available; depth, pose and prompts need trained heads.")
+        if not tasks or not tasks <= {"det", "seg", "depth"}:
+            raise ValueError("Available tasks are 'det', 'seg' and 'depth'; pose and prompts are not implemented.")
+        if "depth" in tasks and self.depth_head is None:
+            raise ValueError("Depth is not enabled; construct the model with depth=True.")
         size = self.config.resolution
         if images.ndim != 4 or images.shape[1:] != (3, size, size):
             raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
+        out, raw_features = self._frozen_forward(images, tasks)
+        if "depth" in tasks:
+            assert self.depth_head is not None
+            # Deliberately outside no_grad(): frozen encoder features are constants,
+            # but decoder parameters must receive gradients during head training.
+            out["pred_depth"] = self.depth_head(raw_features, (size // 4, size // 4))
+        return out
 
+    @torch.no_grad()
+    def _frozen_forward(self, images: Tensor, tasks: set[str]) -> tuple[dict[str, Tensor], list[Tensor]]:
+        """Extract once; skip projector, transformer and masks for depth-only calls."""
+        size = self.config.resolution
         # RF-DETR's NestedTensor bundles images with a padding mask (True = padding).
         # Our equally sized square inputs need no padding, so their masks are all False.
         samples = nested_tensor_from_tensor_list(images)
-        # `base.backbone` includes the encoder, projector and positional encoding.
-        # These are projected spatial maps, NOT the encoder's four raw stage outputs.
-        # Standard Seg variants have no separate keypoint cross-attention features (_).
-        features, positions, _ = self.base.backbone(samples)
+        backbone: Any = self.base.backbone[0]
+        raw_features = list(backbone.encoder(samples.tensors))
+        if not tasks & {"det", "seg"}:
+            return {}, raw_features
+        # Mirror Backbone + Joiner without rerunning the encoder. Depth reads raw
+        # maps; the pretrained detector still receives its original projected maps.
+        features = [
+            NestedTensor(feature, backbone._level_mask(samples, feature), samples.no_padding)
+            for feature in backbone.projector(raw_features)
+        ]
+        positions = [
+            self.base.backbone[1](feature, align_dim_orders=False).to(feature.tensors.dtype) for feature in features
+        ]
         # Each map is [B, D, Hf, Wf]; its padding mask is [B, Hf, Wf]. Positions
         # tell the transformer where each feature lies in the image.
         srcs = [feature.tensors for feature in features]
@@ -156,7 +237,7 @@ class OmniRFDETR(nn.Module):
             out["pred_masks"] = self.base.segmentation_head(srcs[0], queries, (size, size))[-1]
         # For boxes-only calls, the mask head is never executed (rather than merely
         # computing masks and discarding them). `queries` is available for future heads.
-        return out
+        return out, raw_features
 
     @torch.inference_mode()
     def predict(
@@ -169,7 +250,8 @@ class OmniRFDETR(nn.Module):
         """Predict one PIL/local image; return CPU tensors in original-image coordinates.
 
         Keys are boxes (N,4 xyxy), scores, labels (checkpoint class IDs), and optional
-        boolean masks (N,H,W). Download remote images explicitly before calling this method.
+        boolean masks (N,H,W), and/or relative inverse ``depth`` (H,W), larger = nearer.
+        Download remote images explicitly before calling this method.
         """
         if not 0 <= threshold <= 1:
             raise ValueError("threshold must be between 0 and 1.")
@@ -193,15 +275,24 @@ class OmniRFDETR(nn.Module):
         # Upstream expects original sizes in (height,width) order. It selects detections,
         # converts boxes to pixel xyxy, and resizes/thresholds masks to the original image.
         sizes = torch.tensor([[image.height, image.width]], device=device)
-        result = self.postprocess(outputs, sizes, score_threshold=threshold)[0]
+        result = self.postprocess(outputs, sizes, score_threshold=threshold)[0] if "pred_boxes" in outputs else {}
         # Upstream applies score_threshold early only on its mask path. Filter here as
         # well so boxes-only calls obey the same strict score > threshold rule.
-        keep = result["scores"] > threshold
         # Apply the same row selection to boxes/scores/labels/masks, then transfer to CPU
         # for convenient NumPy conversion, visualization and downstream application code.
-        result = {key: value[keep].cpu() for key, value in result.items()}
+        if result:
+            keep = result["scores"] > threshold
+            result = {key: value[keep].cpu() for key, value in result.items()}
         if "masks" in result:
             # Remove only the singleton mask-channel axis: [N,1,H,W] -> [N,H,W].
             # Unlike plain squeeze(), this preserves N even when there is one detection.
             result["masks"] = result["masks"].squeeze(1)
+        if "pred_depth" in outputs:
+            # Depth is a dense map, not a per-detection row; never apply score filtering.
+            result["depth"] = F.interpolate(
+                outputs["pred_depth"].unsqueeze(1),
+                size=(image.height, image.width),
+                mode="bilinear",
+                align_corners=False,
+            )[0, 0].cpu()
         return result
