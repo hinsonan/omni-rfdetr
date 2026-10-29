@@ -89,6 +89,13 @@ KITTI_INDEX = Source(
     35547,
     sha256="e226d4ca16e0e6e9695435014347dcf973588531330536fd8a68d298ef091a6b",
 )
+KITTI_IMPROVED_INDEX = Source(
+    "https://raw.githubusercontent.com/nianticlabs/monodepth2/"
+    "b017a8164fae339b0ce01f3a9e5048104d5abd0e/splits/eigen_benchmark/test_files.txt",
+    "kitti_eigen_benchmark_652_test_files.txt",
+    28471,
+    sha256="d56e5e509e6960a01fb93795f85028ac6e4a82ad40e64b6e968988e4db95b9be",
+)
 
 # Keep the initial registry in code, rather than introducing another config layer.
 DATASETS: dict[str, dict[str, Any]] = {
@@ -136,9 +143,9 @@ DATASETS: dict[str, dict[str, Any]] = {
         "version": "eigen-697-raw-b017a816",
         "terms": "https://www.cvlibs.net/datasets/kitti/",
         "license": "KITTI CC BY-NC-SA 3.0; split metadata from Monodepth2. Evaluation-only project policy.",
-        "sources": {"eigen": KITTI_INDEX},
-        "download_note": "Primary source is the split list only; RGB/LiDAR/calibration use HTTP ZIP ranges. "
-        "Transfer depends on selected drives/frames; no whole-drive fallback.",
+        "sources": {"eigen": KITTI_INDEX, "eigen_benchmark": KITTI_IMPROVED_INDEX},
+        "download_note": "Primary source is the split list only; native RGB/raw or improved GT use HTTP ZIP ranges. "
+        "eigen_benchmark uses official accumulated-LiDAR PNGs, not raw reprojection. No whole-drive fallback.",
     },
 }
 SMOKE = {"coco": 100, "lvis": 200, "da2k": 50, "diode": 40}
@@ -510,6 +517,47 @@ def _fetch_da2k(
             sample["status"] = "complete"
 
 
+def _diode_archive_rows(path: Path, root: Path) -> list[dict[str, Any]]:
+    """Enumerate all native triples; the devkit index omits 159 validation images."""
+    entries: dict[str, set[str]] = {}
+    with tarfile.open(path, "r|gz") as archive:
+        for member in archive:
+            key = str(PurePosixPath(member.name))
+            for suffix, role in (("_depth_mask.npy", "valid_mask"), ("_depth.npy", "depth"), (".png", "rgb")):
+                if not key.endswith(suffix):
+                    continue
+                _path(root, key)
+                if not member.isfile():
+                    raise ValueError(f"DIODE asset is not a regular file: {key}")
+                prefix = key[: -len(suffix)]
+                parts = PurePosixPath(prefix).parts
+                if (
+                    len(parts) != 5
+                    or parts[0] != "val"
+                    or parts[1] not in {"indoors", "outdoor"}
+                    or not re.fullmatch(r"scene_\d+", parts[2])
+                    or not re.fullmatch(r"scan_\d+", parts[3])
+                ):
+                    raise ValueError(f"Unexpected native DIODE asset path: {key}")
+                roles = entries.setdefault(prefix, set())
+                if role in roles:
+                    raise ValueError(f"Duplicate DIODE archive asset: {key}")
+                roles.add(role)
+                break
+    if not entries or any(roles != {"rgb", "depth", "valid_mask"} for roles in entries.values()):
+        raise ValueError("DIODE archive has empty/incomplete RGB/depth/mask triples.")
+    return [
+        {
+            "id": key,
+            "image_key": f"diode:{key}",
+            "domain": PurePosixPath(key).parts[1],
+            "scene": PurePosixPath(key).parts[2],
+            "assets": [],
+        }
+        for key in sorted(entries)
+    ]
+
+
 def _fetch_diode(
     count: int | None,
     seed: int,
@@ -530,6 +578,29 @@ def _fetch_diode(
                     rows.append(
                         {"id": prefix, "image_key": f"diode:{prefix}", "domain": domain, "scene": scene, "assets": []}
                     )
+    indexed_keys = {row["id"] for row in rows}
+    archive_record = None
+    if count is None:
+        archive_record = _download(DIODE, f"downloads/{DIODE.filename}", budget)
+        print("Indexing complete DIODE archive (the devkit index is incomplete).", flush=True)
+        rows = _diode_archive_rows(_path(budget.root, archive_record["path"]), budget.root)
+        if len(rows) != 771 or {d: sum(row["domain"] == d for row in rows) for d in ("indoors", "outdoor")} != {
+            "indoors": 325,
+            "outdoor": 446,
+        }:
+            raise ValueError("Expected the official 771-image DIODE validation archive (325 indoor, 446 outdoor).")
+        if not indexed_keys <= {row["id"] for row in rows}:
+            raise ValueError("DIODE devkit references assets absent from the archive.")
+    manifest["benchmark"] = {
+        "name": "DIODE official validation",
+        "full_count": 771,
+        "units": "meters",
+        "domains": {"indoors": 325, "outdoor": 446},
+        "devkit_index_count": len(indexed_keys),
+        "selection_source": "complete native archive" if count is None else "legacy devkit subset index",
+        "unindexed_archive_images": len({row["id"] for row in rows} - indexed_keys) if count is None else None,
+        "validity": "native depth_mask >0; evaluator applies the chosen range; no depth conversion",
+    }
     # Interleave deterministic per-domain orders so 40 samples means 20+20.
     groups = [_select([r for r in rows if r["domain"] == d], None, seed, excluded) for d in sorted(metadata["val"])]
     ordered = [group[i] for i in range(max(map(len, groups))) for group in groups if i < len(group)]
@@ -541,7 +612,7 @@ def _fetch_diode(
     for sample in manifest["samples"]:
         for suffix, role in ((".png", "rgb"), ("_depth.npy", "depth"), ("_depth_mask.npy", "valid_mask")):
             needed[sample["id"] + suffix] = (sample, role)
-    archive_record = _download(DIODE, f"downloads/{DIODE.filename}", budget)
+    archive_record = archive_record or _download(DIODE, f"downloads/{DIODE.filename}", budget)
     manifest["sources"].append(archive_record)
     with tarfile.open(_path(budget.root, archive_record["path"]), "r|gz") as archive:
         for member in archive:
@@ -598,7 +669,11 @@ def _fetch_one(
         "downloader_version": __version__,
         "downloader_sha256": _hash(Path(__file__)),
         "dataset": name,
-        "version": DATASETS[name]["version"],
+        "version": (
+            "eigen-benchmark-652-improved-b017a816"
+            if name == "kitti" and split == "eigen_benchmark"
+            else DATASETS[name]["version"]
+        ),
         "split": split,
         "role": args.role,
         "seed": args.seed,
@@ -672,6 +747,20 @@ def _status(root: Path, verify: bool) -> int:
                 if not asset.is_file() or asset.stat().st_size != record["bytes"] or _hash(asset) != record["sha256"]:
                     print(f"  FAILED integrity: {record['path']}")
                     failures += 1
+    for path in sorted((root / "collections").glob("*/collection.json")):
+        from omni.collection import collection_records
+
+        collection = json.loads(path.read_text())
+        print(f"{path.parent.name}: collection, {collection['counts']}")
+        if verify:
+            for record in collection_records(root, collection):
+                if record["path"] in checked:
+                    continue
+                checked.add(record["path"])
+                asset = _path(root, record["path"])
+                if not asset.is_file() or asset.stat().st_size != record["bytes"] or _hash(asset) != record["sha256"]:
+                    print(f"  FAILED integrity: {record['path']}")
+                    failures += 1
     if not _manifests(root):
         print(f"No subset manifests in {root}")
     if verify:
@@ -692,7 +781,7 @@ def add_parser(subparsers: Any) -> None:
     fetch.add_argument("dataset", nargs="?", choices=sorted(DATASETS))
     fetch.add_argument("--profile", choices=sorted(PROFILES))
     fetch.add_argument("--root", type=Path, default=Path(default_root))
-    fetch.add_argument("--split", choices=["train", "val", "test", "eigen"])
+    fetch.add_argument("--split", choices=["train", "val", "test", "eigen", "eigen_benchmark"])
     selection = fetch.add_mutually_exclusive_group()
     selection.add_argument("--max-images", type=int, help="Image count for a single dataset (default: 100)")
     selection.add_argument("--full", action="store_true", help="All images in this dataset split")
@@ -725,11 +814,25 @@ def add_parser(subparsers: Any) -> None:
     labels.add_argument(
         "--dry-run", action="store_true", help="Validate inputs/estimate label storage; no model download"
     )
+    prepare = commands.add_parser("prepare", help="Join COCO annotations and DA3 labels into train/val indexes")
+    prepare.add_argument("--root", type=Path, default=Path(default_root))
+    prepare.add_argument("--name", default="omni-pilot-v1", help="New immutable collection name")
+    prepare.add_argument("--train-manifest", type=Path, required=True)
+    prepare.add_argument("--val-manifest", type=Path, required=True, help="Existing COCO dev-role selection")
+    prepare.add_argument("--depth-manifest", type=Path, required=True)
+    prepare.add_argument(
+        "--eval-manifest", type=Path, nargs="+", help="Pin separate held-out benchmarks; never add to train/val"
+    )
+    prepare.add_argument("--dry-run", action="store_true", help="Validate all joins/checksums without writing")
 
 
 def run(args: argparse.Namespace) -> int:
     """Execute a parsed data command, returning a process exit status."""
     try:
+        if args.data_command == "prepare":
+            from omni.collection import prepare_collection
+
+            return prepare_collection(args)
         if args.data_command == "label-depth":
             from omni.depth_labels import run_labels
 

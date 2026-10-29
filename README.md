@@ -122,7 +122,8 @@ self-match example only verifies wiring, not few-shot generalization.
 ## Dataset download CLI
 
 The downloader supports **COCO 2017**, **LVIS v1**, **DA-2K**, **DIODE validation**,
-**NYUv2's official 654-image test split**, and **KITTI's original 697-frame Eigen split**.
+**NYUv2's official 654-image test split**, and **KITTI Eigen** with either original
+697-frame raw LiDAR or improved 652-frame ground truth.
 The CLI lists and accepts only these implemented datasets.
 Download/list/verify commands do not import torch or load model weights. The
 separate `label-depth` command intentionally loads a depth teacher.
@@ -160,6 +161,7 @@ validator-pinned HTTP ranges and retain only selected samples:
 | DIODE | `val` | 40 | ~2.77 GB depth archive + ~0.8 MB enumeration file |
 | NYUv2 | `test` | 20 in `depth-smoke` | Selected arrays from the ~2.97 GB HDF5 container + ~3 KB split file; not the whole container |
 | KITTI | `eigen` | 5 in `depth-smoke` | Selected RGB/LiDAR/calibration ZIP members + ~36 KB split list; not whole drives |
+| KITTI improved | `eigen_benchmark` | Explicit selection | Selected RGB and official accumulated-LiDAR GT PNGs; not the whole 14 GB annotated archive |
 
 The **smoke profile** selects those four subsets. DIODE selection interleaves
 indoor/outdoor samples, so its 40-image smoke subset has 20 of each. It retains
@@ -183,7 +185,10 @@ omni data fetch --profile depth-smoke --accept-terms
 
 # Complete benchmark selections for final evaluation.
 omni data fetch nyuv2 --split test --full --role eval --accept-terms
-omni data fetch kitti --split eigen --full --role eval --accept-terms
+omni data fetch diode --split val --full --role eval --accept-terms
+omni data fetch kitti --split eigen_benchmark --full --role eval --accept-terms
+# Optional legacy comparison, separate targets/manifests:
+# omni data fetch kitti --split eigen --full --role eval --accept-terms
 ```
 
 NYUv2 reads the original **`testNdxs`** indices (654 of 1,449 labeled images), fixes
@@ -201,12 +206,27 @@ at duplicate pixels. Zero depth is invalid. Native inputs are retained alongside
 generated depth/validity arrays so the projection can be audited. Split metadata
 comes from Monodepth2; its code is not imported or vendored.
 
-**This is not the 652-frame `eigen_benchmark` improved/densified-ground-truth
-variant.** KITTI results are comparable only when the split, target-generation
+The separate **652-frame `eigen_benchmark`** implementation pins its own test list
+and retrieves official **accumulated-LiDAR ground-truth PNGs** from the annotated
+KITTI archive by byte ranges. It retains the native uint16 PNG, decodes depth to
+float32 meters using **PNG value / 256**, and marks zero invalid. RGB files are
+shared with the raw implementation where identities match; depth targets live in
+separate directories. No raw LiDAR reprojection or whole-archive download is used
+for improved targets. This is a public evaluation split, **not** the KITTI server's
+hidden test set. Original 50-image subsets are not overwritten.
+
+KITTI results are comparable only when the split, target-generation
 recipe, crop, valid range and alignment match the baseline. Neither new backend
 applies evaluation crops, depth clipping, resizing or per-image alignment; those
 belong in the evaluator. Small subsets are debugging selections, not official
 benchmark scores. Both backends remain evaluation-only under project policy.
+
+**DIODE completeness:** the official validation archive contains **771 complete
+RGB/depth/mask triples (325 indoor, 446 outdoor)**. The pinned devkit JSON enumerates
+only 612. `--full` now inventories the checksum-verified native archive, includes all
+159 previously unindexed images, and requires the official counts. Existing small
+subsets keep their original deterministic devkit selection; full manifests record
+the discrepancy and native-archive provenance.
 
 Ranged reads fail explicitly if the source stops supporting ranges or changes its
 validator; they never silently download a whole drive/container. Manifests record
@@ -400,3 +420,302 @@ before receipts/headers. `--storage-dtype float16` reduces array storage to ~1.1
 with additional quantization. `--max-storage-gb` / `--reserve-gb` protect the data
 root as in downloads. Teacher weights (~1.4 GB) use the separate Hugging Face cache,
 outside that root budget, and are downloaded only when uncached inference is needed.
+
+## Unified train/validation collection
+
+After generating depth labels, `omni data prepare` joins existing COCO images,
+instance annotations, person keypoints and DA3 targets by **image identity**, not
+file order. It writes indexes only: no images/labels are copied, moved, relabeled
+or split again. The existing 3,500-image training selection remains training; the
+300-image development selection becomes validation. Native depth benchmarks stay
+outside both partitions.
+
+From the repository root, for the current pilot:
+
+```bash
+export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
+
+omni data prepare --name omni-pilot-v1 \
+  --train-manifest "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
+  --val-manifest "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
+  --depth-manifest "$OMNI_DATA_HOME"/derived/depth/da3mono-b122a666a414386a/manifest.json \
+  --dry-run
+```
+
+Remove `--dry-run` to publish the collection. Replace the depth recipe directory
+if your run generated another recipe. Choose a **single complete full-selection
+manifest**, not a smoke run; the program never guesses between teacher recipes.
+You can pass `--root ./omni-depth-pilot` instead of setting `OMNI_DATA_HOME`.
+
+```text
+collections/omni-pilot-v1/
+├── collection.json     # Version, conventions, pinned input hashes and teacher recipe
+├── taxonomy.json       # Original COCO categories, contiguous label mapping, pose skeleton
+├── train.jsonl         # One joined record per training image
+├── val.jsonl           # One joined record per validation image
+└── report.json         # Coverage, overlap checks and low-depth-coverage warnings
+```
+
+Paths in these files are relative to the **data root**, not the collection directory.
+You can move the entire root to Kaggle without editing paths. Native COCO JSON
+annotations remain authoritative and usable by official evaluators; image records
+reference their image IDs and annotation sets. Stable annotation IDs also link
+person pose to the corresponding box/mask. Category IDs are kept in the COCO
+namespace; the contiguous model-label mapping is explicitly recorded, not silently
+substituted for upstream RF-DETR's own label convention.
+
+Preparation checks **all selected RGB/depth and annotation SHA256 checksums**, actual
+RGB/label dimensions, validity masks, COCO image/annotation relationships, and
+pose/instance identities. It rejects missing/duplicate depth labels, wrong source
+roles, benchmarks, overlapping image keys, and identical RGB bytes across train/val.
+Extra unused teacher labels are counted in the report. Images with less than 10%
+valid depth are listed but **retained**, not silently filtered or replaced.
+
+Publication is atomic. Repeating an identical preparation verifies and reuses the
+existing files; changed inputs, builder code or existing output contents require
+a different `--name`. No force-overwrite option is provided. `omni data status`
+lists collections and `omni data verify` verifies collection indexes, pinned inputs,
+annotations and referenced assets alongside downloaded data.
+
+### Pin the full held-out suite separately
+
+After the full downloads, create a **new immutable collection** with the same
+training/validation selections and a separate evaluation bundle:
+
+```bash
+export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
+omni data prepare --name omni-pilot-v2 \
+  --train-manifest "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
+  --val-manifest "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
+  --depth-manifest "$OMNI_DATA_HOME"/derived/depth/da3mono-b122a666a414386a/manifest.json \
+  --eval-manifest \
+    "$OMNI_DATA_HOME"/manifests/da2k-test-eval-full-seed42/manifest.json \
+    "$OMNI_DATA_HOME"/manifests/diode-val-eval-full-seed42/manifest.json \
+    "$OMNI_DATA_HOME"/manifests/nyuv2-test-eval-full-seed42/manifest.json \
+    "$OMNI_DATA_HOME"/manifests/kitti-eigen_benchmark-eval-full-seed42/manifest.json
+```
+
+The additional `evaluation.json` pins **1,033 DA-2K + 771 DIODE + 654 NYUv2 + 652
+improved KITTI images** (3,110 benchmark image records), with manifest checksums,
+counts, split names and full-benchmark flags. **None are added to train/val.** The
+builder rejects held-out/train overlap by image key **or identical RGB bytes**.
+The previous `omni-pilot-v1`, its splits and earlier results remain untouched.
+
+Use the pinned bundle rather than discovering manifests again:
+
+```bash
+omni eval depth --root "$OMNI_DATA_HOME" \
+  --collection "$OMNI_DATA_HOME"/collections/omni-pilot-v2 \
+  --allow-untrained --variant seg-nano --precision fp32 --device cuda \
+  --output ./runs/depth-baseline-full-seg-nano-fp32-v2
+```
+
+### Task-aware PyTorch loader
+
+```python
+from torch.utils.data import DataLoader
+from omni import OmniDataset
+
+dataset = OmniDataset(
+    "omni-depth-pilot/collections/omni-pilot-v1",
+    split="train",                 # "val" for the fixed development partition
+    tasks=("depth", "pose"),       # Available: boxes, masks, pose, depth
+    image_size=312,                 # Square; or (height, width); None = native RGB
+    horizontal_flip=0.5,            # Train only; defaults to 0
+    seed=42,
+)
+loader = DataLoader(
+    dataset,
+    batch_size=2,
+    num_workers=4,
+    collate_fn=OmniDataset.collate_fn,
+    persistent_workers=False,
+)
+
+for epoch in range(2):
+    dataset.set_epoch(epoch)        # Before creating this epoch's worker iterator
+    for batch in loader:           # List of per-image dictionaries, not padded targets
+        rgb = batch[0]["image"]    # Float32 RGB [3,H,W], [0,1]; NOT model-normalized
+        depth = batch[0]["targets"]["depth"]
+        inverse_depth = depth["inverse_depth"]  # [H,W], larger=nearer, invalid=0
+        valid_mask = depth["valid_mask"]        # Bool [H,W]; use in the loss
+        pose = batch[0]["targets"]["pose"]
+        break                      # Example only; no training loop/loss implemented here
+```
+
+The loader verifies index/taxonomy/requested annotation checksums at construction;
+run `omni data verify` for full payload integrity. It reads no depth arrays when
+depth is not requested and parses no instance/keypoint annotation files for
+depth-only loading. Masks require `pycocotools` (`pip install -e '.[train]'`);
+boxes, pose and depth do not. Requesting `masks` also returns their instance boxes.
+
+All requested targets share a **full-image resize and horizontal flip**, without
+cropping. Depth is valid-weighted bilinearly resampled to the RGB output grid;
+unsupported boundaries are invalidated. Masks use nearest-neighbor resize.
+Keypoint flipping swaps left/right joints and preserves visibility 0/1/2, with
+unlabeled coordinates kept at zero. Flips are reproducible by seed/epoch/sample,
+independent of worker order. Persistent worker copies do not receive `set_epoch`
+updates; leave `persistent_workers=False` for epoch-dependent augmentation.
+
+Returned targets include:
+
+- `instances`: absolute **xyxy** boxes, original `category_ids`, zero-based contiguous
+  `labels`, stable `annotation_ids`, `area`, `iscrowd` and supervision state; optional
+  boolean `[N,H,W]` masks and per-instance `valid_masks`.
+- `pose`: the same instance metadata plus `[N,17,3]` xyv keypoints and a boolean
+  `valid_keypoints` mask. Rows with no labeled joints are preserved, not interpreted
+  as negative person examples.
+- `depth`: relative inverse depth, validity mask, pseudo-supervision marker and
+  source valid fraction. These targets are **not metric depth**.
+
+Crowd flags and supervision validity are not automatically discarded: the training
+loss must apply the appropriate ignore policy. Model-specific normalization,
+losses, training loops, and visual/text support-query episode sampling are separate
+work. The indexes retain the instance/category references needed for those episodes.
+Teacher-label validation measures teacher agreement; independent accuracy still
+requires the held-out benchmark protocols.
+
+CPU-only collection/loader regression tests (no weights/downloads):
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Held-out depth evaluation
+
+`omni eval depth` evaluates **relative inverse depth**, independently of COCO
+pseudo-label validation. It does not train a model or select a checkpoint. Default
+inputs are completed eval-role manifests for DA-2K, DIODE validation, NYUv2 test
+and **KITTI improved Eigen-652**. Full selections contain **1,033 DA-2K images
+(2,068 pairs), 771 DIODE, 654 NYUv2 and 652 KITTI**. Earlier 50-image subsets are
+preserved. Outputs always record selected/manifest/full counts.
+
+### Commands
+
+```bash
+# Offline preflight: verify selected input SHA256 hashes, native geometry and pairs.
+# No torch/model import, model download or output writes.
+omni eval depth --root ./omni-depth-pilot --model da3 \
+  --output ./runs/depth-eval-preflight --dry-run
+
+# Explicit UNTRAINED baseline: RF-DETR Seg Nano + transferred DA-V2 Small decoder.
+# Start with --max-images 2 for a smoke test; omit it to use every downloaded sample.
+omni eval depth --root ./omni-depth-pilot --variant seg-nano \
+  --allow-untrained --precision fp32 --device cuda \
+  --output ./runs/depth-baseline-full-seg-nano-fp32-v2
+
+# Same evaluation protocol, pinned Apache DA3MONO-LARGE teacher quality reference.
+# Requires the minimal DA3 installation documented above.
+omni eval depth --root ./omni-depth-pilot --model da3 \
+  --precision fp32 --device cuda --output ./runs/depth-teacher-da3-fp32-v1
+
+# Future trained head: use its matching base variant/checkpoint.
+omni eval depth --root ./omni-depth-pilot --variant seg-nano \
+  --checkpoint ./runs/depth-pilot/best.pt \
+  --output ./runs/depth-trained-evaluation-v1
+```
+
+All six Seg variants are accepted. `--random-head --allow-untrained` is an explicit
+random-decoder ablation. Neither random nor transferred initialization is a head
+trained on RF-DETR features. No trained checkpoint or training loop is supplied yet.
+
+`--benchmarks da2k nyuv2` selects tasks; `--manifest path1 path2` disambiguates roots
+with multiple selections of a requested benchmark. Without an explicit selection,
+one complete full-size manifest is preferred over preserved subsets; any remaining
+ambiguity is rejected. `--collection` uses pinned bundle checksums instead of
+discovery and cannot be combined with `--manifest`. `--max-images N` uses a deterministic image-key-sorted limit
+**per benchmark** and marks counts/full-benchmark status accordingly. It never
+modifies source manifests or assets. Each run requires a **new output directory**;
+existing runs are not overwritten or resumed.
+
+### Pinned evaluation protocol
+
+The default saved protocol is **`omni-relative-depth-v2-improved-kitti`**. The
+legacy `--kitti-split eigen` track retains `omni-relative-depth-v1`. These are
+explicit project protocols, not a claim of reproducing every published setting.
+
+- **DA-2K:** zero-based native `[row,column]` point indices; larger inverse depth
+  means closer. Strict ordering is correct; exact ties count as incorrect. Aggregate
+  by total correct pairs / total pairs, not the unweighted average of image accuracies.
+  Coordinate semantics follow the pinned upstream DA-2K documentation.
+- **Dense benchmarks:** resize inverse depth to native RGB/GT geometry, using
+  bilinear interpolation with `align_corners=False`. Compute masks from **GT only**:
+  native validity, finite depth, declared depth range and crop. Never drop pixels
+  because the model considers them sky/low confidence.
+- Fit **per-image affine inverse depth** in float64 using centered least squares:
+  `scale * predicted_inverse + shift` fits `1 / gt_depth`. At least 16 GT-valid
+  pixels and a positive scale are required. Constant/near-constant or reversed-order
+  fits fail explicitly. Clip aligned inverse to `[1/max_depth, 1/min_depth]`, then
+  reciprocate. This uses ground truth for alignment: scores are **not metric-depth
+  performance**.
+- **NYUv2:** native 480×640 inpainted RGB-aligned targets; exclusive depth range
+  `(0.001, 10)` meters; crop `[45:471, 41:601]`. `--nyuv2-crop none` creates a
+  separately recorded setting, not a comparable standard-crop result.
+- **KITTI:** default `--kitti-split eigen_benchmark` uses official improved
+  Eigen-652 **accumulated-LiDAR camera-z PNG/256** targets, with **no crop** by
+  default. `--kitti-split eigen` selects original Eigen-697 **raw forward-x** GT,
+  defaulting to Garg crop. Both use exclusive range `(0.001, 80)` meters.
+  `--kitti-crop` explicitly overrides the crop; constants and rounding are saved.
+  Never pool or directly compare scores across these two GT protocols. This is
+  relative-depth evaluation on public frames, not a KITTI hidden-test submission.
+- **DIODE:** native validity mask `>0`, no crop, exclusive range `(0.001, 150)` meters.
+  Native target convention is retained. Indoor/outdoor results are also broken out.
+- Dense metrics: **AbsRel, SqRel, RMSE, log-RMSE, log10, δ1/δ2/δ3**. Dataset scores
+  are arithmetic means of per-image scores. There is no combined cross-dataset score.
+
+Omni uses its native square input resolution, RF-DETR tensor resize/normalization,
+and only the depth branch. DA3 uses its pinned full-field-of-view processor at
+longest side 504 (change explicitly with `--process-res`). The teacher evaluator
+uses the reciprocal of raw positive monocular depth, **without pseudo-label sky
+masking or high-level batch-global sky filling**. Input resolutions may differ
+between architectures and are recorded. No flip TTA is used.
+
+Default precision is **FP32**, with TF32 disabled. CUDA FP16/BF16/auto are available
+but produce separately recorded runtime settings. Inference is batch size one,
+with configurable `--cpu-threads`; elapsed evaluation time includes CPU metrics,
+I/O and previews and is **not a model latency benchmark**.
+
+### Reports, failures and future checkpoints
+
+```text
+runs/<evaluation>/
+├── protocol.json      # Version, exact masks/crops/ranges/alignment/aggregation
+├── run.json           # Model/base/head/input/source hashes, versions and runtime
+├── per_image.jsonl    # Incremental results, source assets, alignment or pair details
+├── summary.json       # Dataset/domain metrics, coverage and full/subset labels
+├── failures.json      # Explicit sample failure codes/messages
+└── previews/          # A few RGB/prediction/GT visualizations; display-scaled only
+```
+
+NaN/Inf predictions anywhere, invalid shapes, negative inverse depth, degenerate
+alignment and runtime errors do not silently disappear from averages. The command
+returns nonzero on any failure. A dataset's primary `metrics` are **null** unless
+all selected images succeed; `successful_only_metrics` are explicitly conditional,
+alongside failure counts/coverage. `--fail-fast` stops early; reports distinguish
+not-attempted images. Interruptions preserve partial reports with aborted status.
+
+Use `--previews 0` to disable panels. `--save-predictions` additionally saves native
+float32 inverse-depth NPZ files with checksums; this can require **many GB** and is
+off by default. Display normalization never changes evaluation predictions.
+
+The evaluator accepts compact head-only checkpoints constructed by:
+
+```python
+import torch
+from omni.eval_depth import depth_checkpoint
+
+# Only mark trained=True after an actual training run; metadata must be JSON-safe.
+payload = depth_checkpoint(model, trained=True, metadata={"collection": "omni-pilot-v1"})
+torch.save(payload, "best.pt")
+```
+
+The schema records the variant, relative-inverse-depth target, training status,
+head state dict and **full base parameter/buffer fingerprint**. Loading uses
+`torch.load(..., weights_only=True)`, strict head keys/shapes and an exact base
+fingerprint check. Foreign/mismatched checkpoints are rejected, not transplanted.
+`--base-weights` can select matching local official Seg weights. Future training
+checkpoints can additionally carry optimizer/scheduler/RNG fields, but evaluation
+does not apply them or replace the frozen base.
+
+Use COCO pseudo-validation for model selection. Repeatedly adjusting a model based
+on these held-out results would turn the benchmarks into development data.

@@ -8,17 +8,24 @@ __version__ = "0.1.0.dev0"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point; data commands do not import torch or load any models."""
+    """Model-free CLI registration; inference commands import models only when run."""
     import argparse
 
     parser = argparse.ArgumentParser(prog="omni", description="omni-rfdetr")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     from omni.data import add_parser, run
+    from omni.eval_depth import add_parser as add_eval_parser
 
-    add_parser(parser.add_subparsers(dest="command"))
+    commands = parser.add_subparsers(dest="command")
+    add_parser(commands)
+    add_eval_parser(commands)
     args = parser.parse_args(argv)
     if args.command == "data":
         return run(args)
+    if args.command == "eval":
+        from omni.eval_depth import run_evaluation
+
+        return run_evaluation(args)
     parser.print_help()
     return 0
 
@@ -33,7 +40,11 @@ def __getattr__(name: str) -> type:
         from omni.prompts import PromptSupport
 
         return PromptSupport
+    if name == "OmniDataset":
+        from omni.dataset import OmniDataset
+
+        return OmniDataset
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = ["OmniRFDETR", "PromptSupport", "__version__", "main"]
+__all__ = ["OmniRFDETR", "OmniDataset", "PromptSupport", "__version__", "main"]
