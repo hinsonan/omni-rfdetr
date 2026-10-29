@@ -23,6 +23,8 @@ from PIL import Image
 from omni import data
 
 KITTI_HOST = "https://s3.eu-central-1.amazonaws.com/avg-kitti/raw_data"
+KITTI_ANNOTATED_URL = "https://s3.eu-central-1.amazonaws.com/avg-kitti/data_depth_annotated.zip"
+KITTI_ANNOTATED_SIZE = 14241086697
 
 
 def _save_array(array: Any, relative: str, source: str, budget: data.Budget) -> dict[str, Any]:
@@ -202,17 +204,19 @@ def _zip_asset(
     reader: _RangeReader,
     member: str,
     budget: data.Budget,
+    *,
+    prefix: str = "datasets/kitti/raw",
 ) -> dict[str, Any]:
     """Extract one native KITTI asset and bind its receipt to the archive validator."""
     info = archive.getinfo(member)
     if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
         raise ValueError(f"Selected KITTI member is not a regular file: {member}")
     source = f"{reader.url}#{member};validator={reader.validator}"
-    cached = data._cached(data._path(budget.root, f"datasets/kitti/raw/{member}"), source, budget.root)
+    cached = data._cached(data._path(budget.root, f"{prefix}/{member}"), source, budget.root)
     if cached is not None:
         return {**cached, "zip_crc32": f"{info.CRC:08x}"}
     with archive.open(info) as stream:
-        asset = data._extract(stream, info.file_size, f"datasets/kitti/raw/{member}", source, budget)
+        asset = data._extract(stream, info.file_size, f"{prefix}/{member}", source, budget)
     return {**asset, "zip_crc32": f"{info.CRC:08x}"}
 
 
@@ -263,20 +267,10 @@ def _project_lidar(
     return depth
 
 
-def fetch_kitti(
-    count: int | None,
-    seed: int,
-    excluded: set[str],
-    manifest: dict[str, Any],
-    base: str,
-    budget: data.Budget,
-) -> None:
-    """Fetch selected original 697-frame Eigen RGB/LiDAR/calibration and project GT."""
-    index = data._download(data.KITTI_INDEX, f"downloads/{data.KITTI_INDEX.filename}", budget)
-    manifest["sources"].append(index)
-    lines = data._path(budget.root, index["path"]).read_text().splitlines()
-    if len(lines) != 697 or len(set(lines)) != 697:
-        raise ValueError("Expected exactly 697 unique original Eigen test frames.")
+def _kitti_rows(lines: list[str], expected: int) -> list[dict[str, Any]]:
+    """Preserve native test-list order/IDs while validating folder/frame/camera."""
+    if len(lines) != expected or len(set(lines)) != expected:
+        raise ValueError(f"Expected exactly {expected} unique KITTI test frames.")
     rows = []
     for order, line in enumerate(lines):
         folder, frame, side = line.split()
@@ -299,6 +293,122 @@ def fetch_kitti(
                 "assets": [],
             }
         )
+    if len({row["id"] for row in rows}) != expected:
+        raise ValueError("KITTI split contains duplicate canonical frame IDs.")
+    return rows
+
+
+def _improved_member(archive: zipfile.ZipFile, sample: dict[str, Any]) -> str:
+    drive = sample["folder"].split("/")[1]
+    suffix = f"{drive}/proj_depth/groundtruth/{sample['camera']}/{sample['frame']:010d}.png"
+    candidates = [f"{split}/{suffix}" for split in ("train", "val")]
+    matches = [name for name in candidates if name in archive.NameToInfo]
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one official improved GT PNG for {sample['id']}, found {len(matches)}.")
+    return matches[0]
+
+
+def _decode_improved_depth(path: Path, wh: tuple[int, int]) -> Any:
+    """Decode the official uint16 PNG scale exactly, without raw LiDAR reprojection."""
+    with Image.open(path) as image:
+        encoded = np.asarray(image)
+        if (
+            image.format != "PNG"
+            or image.size != wh
+            or encoded.ndim != 2
+            or encoded.dtype.kind not in "ui"
+            or encoded.dtype.itemsize < 2
+            or encoded.min() < 0
+            or encoded.max() > 65535
+            or not (encoded > 0).any()
+        ):
+            raise ValueError(f"Expected a native, nonempty 16-bit KITTI GT PNG matching RGB: {path}")
+        return encoded.astype(np.float32) / 256.0
+
+
+def _fetch_kitti_improved(
+    count: int | None,
+    seed: int,
+    excluded: set[str],
+    manifest: dict[str, Any],
+    base: str,
+    budget: data.Budget,
+) -> None:
+    index = data._download(data.KITTI_IMPROVED_INDEX, f"downloads/{data.KITTI_IMPROVED_INDEX.filename}", budget)
+    manifest["sources"].append(index)
+    rows = _kitti_rows(data._path(budget.root, index["path"]).read_text().splitlines(), 652)
+    if any(row["camera"] != "image_02" for row in rows):
+        raise ValueError("The pinned Eigen benchmark split must use the left camera.")
+    manifest["samples"] = data._select(rows, count, seed, excluded)
+    manifest["benchmark"] = {
+        "name": "KITTI Eigen benchmark 652 improved ground truth",
+        "full_count": 652,
+        "units": "meters",
+        "target": "official accumulated-LiDAR camera-z PNG depth /256; zero is invalid; no raw reprojection",
+        "source": KITTI_ANNOTATED_URL,
+        "crop": "none; evaluator must select crop/range explicitly",
+        "not_equivalent_to": "original Eigen-697 raw LiDAR forward-x targets or the KITTI server hidden test set",
+    }
+    manifest["backend_sha256"] = data._hash(Path(__file__))
+    data._json_write(data._path(budget.root, f"{base}/manifest.json"), manifest, budget)
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for sample in manifest["samples"]:
+        groups[sample["folder"]].append(sample)
+    with _RangeReader(KITTI_ANNOTATED_URL, budget) as targets_reader, zipfile.ZipFile(targets_reader) as targets:
+        if targets_reader.size != KITTI_ANNOTATED_SIZE:
+            raise ValueError("Official KITTI annotated-depth archive size changed; refusing an unreviewed revision.")
+        manifest["remote_archives"] = [
+            {"url": targets_reader.url, "bytes": targets_reader.size, "validator": targets_reader.validator}
+        ]
+        # Validate all requested GT identities before transferring any image payloads.
+        members = {s["id"]: _improved_member(targets, s) for s in manifest["samples"]}
+        completed = 0
+        for folder, samples in groups.items():
+            drive = folder.split("/")[1]
+            url = f"{KITTI_HOST}/{drive.removesuffix('_sync')}/{drive}.zip"
+            with _RangeReader(url, budget) as reader, zipfile.ZipFile(reader) as archive:
+                manifest["remote_archives"].append(
+                    {"url": reader.url, "bytes": reader.size, "validator": reader.validator}
+                )
+                for sample in samples:
+                    rgb = _zip_asset(archive, reader, f"{sample['id']}.png", budget)
+                    png = _zip_asset(
+                        targets, targets_reader, members[sample["id"]], budget, prefix="datasets/kitti/improved"
+                    )
+                    with Image.open(data._path(budget.root, rgb["path"])) as image:
+                        wh = image.size
+                    depth = _decode_improved_depth(data._path(budget.root, png["path"]), wh)
+                    prefix = f"datasets/kitti/eigen_benchmark/{sample['id']}"
+                    source = f"kitti-eigen-improved-camera-z-png256-v1:{rgb['sha256']}:{png['sha256']}"
+                    target = _save_array(depth, f"{prefix}_depth.npy", source, budget)
+                    valid = _save_array(depth > 0, f"{prefix}_valid.npy", source, budget)
+                    sample["assets"] = [
+                        {**asset, "role": role}
+                        for asset, role in ((rgb, "rgb"), (png, "depth_png"), (target, "depth"), (valid, "valid_mask"))
+                    ]
+                    sample["status"] = "complete"
+                    completed += 1
+                    if completed % 25 == 0:
+                        print(f"KITTI improved: {completed}/{len(manifest['samples'])} complete.", flush=True)
+                        data._json_write(data._path(budget.root, f"{base}/manifest.json"), manifest, budget)
+
+
+def fetch_kitti(
+    count: int | None,
+    seed: int,
+    excluded: set[str],
+    manifest: dict[str, Any],
+    base: str,
+    budget: data.Budget,
+) -> None:
+    """Fetch selected original 697-frame Eigen RGB/LiDAR/calibration and project GT."""
+    if manifest["split"] == "eigen_benchmark":
+        _fetch_kitti_improved(count, seed, excluded, manifest, base, budget)
+        return
+    index = data._download(data.KITTI_INDEX, f"downloads/{data.KITTI_INDEX.filename}", budget)
+    manifest["sources"].append(index)
+    lines = data._path(budget.root, index["path"]).read_text().splitlines()
+    rows = _kitti_rows(lines, 697)
     manifest["samples"] = data._select(rows, count, seed, excluded)
     manifest["benchmark"] = {
         "name": "KITTI original Eigen 697 raw LiDAR",
