@@ -7,8 +7,8 @@ import unittest
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from omni.training.losses import adaptation_loss, align_positive_scale
-from omni.training.recipe import DepthRecipe
+from omni.depth_training.losses import adaptation_loss, align_positive_scale
+from omni.depth_training.recipe import DepthRecipe
 
 
 def _pattern(height: int = 32, width: int = 40) -> torch.Tensor:
@@ -41,6 +41,19 @@ class LossTest(unittest.TestCase):
         reversed_loss = adaptation_loss(reversed_map, self.target, self.valid, recipe).total
         self.assertGreater(float(constant), float(reference))
         self.assertGreater(float(reversed_loss), float(reference))
+
+    def test_order_guard_has_gradient_for_reversed_prediction(self) -> None:
+        from omni.depth_training.losses import _align, _alignment_penalty
+
+        prediction = (self.target.max() + self.target.min() - self.target).requires_grad_()
+        _, _, stats = _align(prediction, self.target, self.valid, 0.0, 16)
+        penalty = _alignment_penalty(stats, prediction, self.target, self.valid)
+        gradient = torch.autograd.grad(penalty, prediction)[0]
+        self.assertTrue(bool(torch.isfinite(gradient).all()))
+        self.assertGreater(float(gradient.abs().sum()), 0.0)
+        after = prediction.detach() - 0.01 * gradient
+        _, _, next_stats = _align(after, self.target, self.valid, 0.0, 16)
+        self.assertGreater(float(next_stats["covariance"]), float(stats["covariance"].detach()))
 
     def test_images_below_the_pixel_floor_are_skipped(self) -> None:
         recipe = DepthRecipe()

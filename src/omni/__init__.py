@@ -13,9 +13,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="omni", description="omni-rfdetr")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    from omni.data import add_parser, run
-    from omni.eval_depth import add_parser as add_eval_parser
-    from omni.training.cli import add_parser as add_train_parser
+    from omni.depth_training.cli import add_parser as add_train_parser
+    from omni.depth_training.eval_depth import add_parser as add_eval_parser
+    from omni.depth_training.generate_data.cli import add_parser, run
 
     commands = parser.add_subparsers(dest="command")
     add_parser(commands)
@@ -25,11 +25,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "data":
         return run(args)
     if args.command == "eval":
-        from omni.eval_depth import run_evaluation
+        from omni.depth_training.eval_depth import run_evaluation
 
         return run_evaluation(args)
     if args.command == "train":
-        from omni.training.cli import run as run_training
+        from omni.depth_training.cli import run as run_training
 
         return run_training(args)
     parser.print_help()
@@ -47,7 +47,7 @@ def __getattr__(name: str) -> type:
 
         return PromptSupport
     if name == "OmniDataset":
-        from omni.dataset import OmniDataset
+        from omni.depth_training.multitask_dataset import OmniDataset
 
         return OmniDataset
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

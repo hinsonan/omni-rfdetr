@@ -20,7 +20,7 @@ from typing import Any
 
 from PIL import Image
 
-from omni import data
+from omni.depth_training.generate_data import download
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -28,16 +28,16 @@ def _json_bytes(value: Any) -> bytes:
 
 
 def _file_record(root: Path, path: Path) -> dict[str, Any]:
-    return {"path": path.relative_to(root).as_posix(), "sha256": data._hash(path), "bytes": path.stat().st_size}
+    return {"path": path.relative_to(root).as_posix(), "sha256": download._hash(path), "bytes": path.stat().st_size}
 
 
 def _verified(root: Path, record: dict[str, Any], checked: dict[str, str]) -> Path:
-    path = data._path(root, record["path"])
+    path = download._path(root, record["path"])
     if not path.is_file() or path.stat().st_size != record["bytes"]:
         raise ValueError(f"Missing or wrong-size asset: {path}")
     digest = checked.setdefault(record["path"], "")
     if not digest:
-        digest = checked[record["path"]] = data._hash(path)
+        digest = checked[record["path"]] = download._hash(path)
     if digest != record["sha256"]:
         raise ValueError(f"Checksum mismatch: {path}")
     return path
@@ -87,7 +87,7 @@ def _coco_index(document: dict[str, Any]) -> tuple[dict[int, Any], dict[int, lis
 def _depth_geometry(root: Path, row: dict[str, Any], record: dict[str, Any], wh: list[int]) -> float:
     import numpy as np
 
-    with np.load(data._path(root, record["path"]), allow_pickle=False) as arrays:
+    with np.load(download._path(root, record["path"]), allow_pickle=False) as arrays:
         inverse, mask = arrays["inverse_depth"], arrays["valid_mask"]
         if (
             inverse.ndim != 2
@@ -142,7 +142,7 @@ def prepare_collection(args: argparse.Namespace) -> int:
     root = args.root.expanduser().resolve()
     if args.dry_run:
         return _prepare(args, root)
-    with data._lock(root):
+    with download._lock(root):
         return _prepare(args, root)
 
 
@@ -315,7 +315,7 @@ def _prepare(args: argparse.Namespace, root: Path) -> int:
     report["unused_depth_labels"] = len(set(depth_rows) - used_keys)
     evaluation: dict[str, Any] | None = None
     if args.eval_manifest:
-        from omni.eval_depth import _preflight
+        from omni.depth_training.eval_depth import _preflight
 
         eval_sources = [_manifest(root, p)[0] for p in args.eval_manifest]
         names = [m["dataset"] for m in eval_sources]
@@ -372,7 +372,7 @@ def _prepare(args: argparse.Namespace, root: Path) -> int:
         "schema": 1,
         "kind": "omni-training-collection",
         "name": args.name,
-        "builder_sha256": data._hash(Path(__file__)),
+        "builder_sha256": download._hash(Path(__file__)),
         "counts": {split: len(rows) for split, rows in partitions.items()},
         "inputs": inputs,
         "annotation_sets": annotation_sets,
@@ -402,7 +402,7 @@ def _prepare(args: argparse.Namespace, root: Path) -> int:
     )
     for warning in report["warnings"]:
         print(f"Warning: {warning}")
-    destination = data._path(root, base)
+    destination = download._path(root, base)
     if args.dry_run:
         print(f"Dry run: would write {destination}; no assets copied or outputs written.")
         return 0

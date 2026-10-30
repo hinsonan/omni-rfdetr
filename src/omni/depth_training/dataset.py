@@ -1,0 +1,86 @@
+"""Depth-only view and verification of existing immutable Omni collections.
+
+This module does not download images, generate labels, or create another index.
+Those operations are implemented in sibling modules. The held-out evaluation
+bundle is never a dataset split here.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from omni.depth_training.generate_data.collection import _verified
+from omni.depth_training.multitask_dataset import OmniDataset
+
+
+class DepthDataset(OmniDataset):
+    """Read a collection's train or val RGB and pseudo-inverse-depth only.
+
+    RGB is float32 CHW in [0, 1]; labels are float32 HW, larger means nearer,
+    with a boolean validity mask. Geometry and deterministic flips are shared
+    by image and target. Native-sized images require list collation.
+    """
+
+    def __init__(
+        self,
+        collection: str | Path,
+        split: str = "train",
+        *,
+        image_size: int | tuple[int, int] | None = None,
+        horizontal_flip: float = 0.0,
+        seed: int = 42,
+    ) -> None:
+        super().__init__(
+            collection, split, ("depth",), image_size=image_size, horizontal_flip=horizontal_flip, seed=seed
+        )
+
+
+def build_datasets(
+    collection: str | Path,
+    *,
+    image_size: int | tuple[int, int],
+    horizontal_flip: float = 0.0,
+    seed: int = 42,
+) -> tuple[DepthDataset, DepthDataset]:
+    """Construct paired train/val views; validation is never augmented."""
+    return (
+        DepthDataset(collection, "train", image_size=image_size, horizontal_flip=horizontal_flip, seed=seed),
+        DepthDataset(collection, "val", image_size=image_size, seed=seed),
+    )
+
+
+def verify_datasets(train: DepthDataset, val: DepthDataset) -> dict[str, Any]:
+    """Recheck all training assets and geometry; read-only and potentially slow.
+
+    This verifies train/val indexes and taxonomy on construction, then hashes each
+    RGB and label and loads every sample to check geometry/label validity. It also
+    rejects train/val key and byte overlap. It does not revalidate the held-out
+    evaluation bundle; use ``omni data prepare --dry-run`` for that preflight.
+    """
+    if train.root != val.root or train.collection != val.collection:
+        raise ValueError("Train and val must come from the same collection.")
+    checked: dict[str, str] = {}
+    keys: dict[str, set[str]] = {}
+    hashes: dict[str, set[str]] = {}
+    report: dict[str, Any] = {}
+    for split, dataset in (("train", train), ("val", val)):
+        keys[split], hashes[split] = set(), set()
+        low_coverage = 0
+        for index, row in enumerate(dataset.rows):
+            if row["partition"] != split or row["sample_id"] in keys[split]:
+                raise ValueError(f"Invalid or duplicate {split} sample: {row['sample_id']}")
+            keys[split].add(row["sample_id"])
+            image = row["image"]
+            depth = row["targets"]["depth"]
+            if depth["kind"] != "relative_inverse_depth" or depth["supervision"] != "pseudo":
+                raise ValueError(f"Unexpected depth supervision: {row['sample_id']}")
+            _verified(dataset.root, image, checked)
+            _verified(dataset.root, depth["asset"], checked)
+            hashes[split].add(image["sha256"])
+            dataset[index]  # Also validates RGB dimensions and decoded labels.
+            low_coverage += int(depth["valid_fraction"] < 0.1)
+        report[split] = {"images": len(dataset), "source_valid_fraction_below_0_1": low_coverage}
+    if keys["train"] & keys["val"] or hashes["train"] & hashes["val"]:
+        raise ValueError("Train/val overlap by image key or RGB bytes.")
+    return report

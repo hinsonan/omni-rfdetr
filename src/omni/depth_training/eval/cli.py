@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from omni.eval.compare import compare_runs, format_report, load_run
+from omni.depth_training.eval.compare import compare_runs, format_report, load_run
 
 
 def add_compare_parser(subparsers: Any) -> None:

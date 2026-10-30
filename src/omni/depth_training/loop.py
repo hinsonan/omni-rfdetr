@@ -29,9 +29,9 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import DataLoader, Dataset
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
-from omni.training.losses import adaptation_loss
-from omni.training.optim import ModelEMA, WarmupCosine, adamw, set_adaptation_stage, trainable
-from omni.training.recipe import DepthRecipe
+from omni.depth_training.losses import adaptation_loss
+from omni.depth_training.optim import ModelEMA, WarmupCosine, adamw, set_adaptation_stage, trainable
+from omni.depth_training.recipe import DepthRecipe
 
 
 @dataclass
@@ -274,13 +274,13 @@ def _run_epoch(
                 native=native,
                 generator=ranking_generator,
             )
+        skipped += result.skipped
         if result.supervised == 0:
             continue
         if not torch.isfinite(result.total):
             raise ValueError("Non-finite depth loss; refusing to continue.")
         total_loss += float(result.total.detach()) * result.supervised
         total_images += result.supervised
-        skipped += result.skipped
         for key, value in result.parts.items():
             part_totals[key] = part_totals.get(key, 0.0) + value * result.supervised
         if not train:
@@ -493,7 +493,7 @@ def _diagnostics(samples: list[tuple[Tensor, Tensor, Tensor]]) -> dict[str, floa
         return {}
     import numpy as np
 
-    from omni.depth_metrics import EvaluationError, aligned_metrics
+    from omni.depth_training.depth_metrics import EvaluationError, aligned_metrics
 
     totals: dict[str, float] = {}
     counted = 0
@@ -547,7 +547,7 @@ def _write_checkpoint(
     diagnostics: dict[str, float],
     provenance: dict[str, Any] | None,
 ) -> None:
-    from omni.eval_depth import depth_checkpoint
+    from omni.depth_training.eval_depth import depth_checkpoint
 
     metadata = {
         "recipe": recipe.to_dict(),

@@ -1,6 +1,6 @@
-"""Held-out evaluation helpers. ``omni.eval_depth`` remains the implementation module."""
+"""Held-out depth evaluation and comparison helpers."""
 
-from omni.eval.compare import (
+from omni.depth_training.eval.compare import (
     GATES,
     LITERATURE,
     REPORTED,

@@ -13,9 +13,10 @@ import numpy as np
 import torch
 from PIL import Image
 
-from omni import data, main
-from omni.depth_metrics import EvaluationError, aligned_metrics, native_mask, pairwise_metrics, protocol
-from omni.eval_depth import _aggregate, depth_checkpoint, load_depth_checkpoint
+from omni import main
+from omni.depth_training.depth_metrics import EvaluationError, aligned_metrics, native_mask, pairwise_metrics, protocol
+from omni.depth_training.eval_depth import _aggregate, depth_checkpoint, load_depth_checkpoint
+from omni.depth_training.generate_data import download as dl
 
 
 class MetricTest(unittest.TestCase):
@@ -191,7 +192,7 @@ class EvaluatorTest(unittest.TestCase):
         return {
             "path": path.relative_to(self.root).as_posix(),
             "bytes": path.stat().st_size,
-            "sha256": data._hash(path),
+            "sha256": dl._hash(path),
         }
 
     @staticmethod
@@ -203,11 +204,15 @@ class EvaluatorTest(unittest.TestCase):
         return self.predictions[row["image_key"]]
 
     def run_mock(self, arguments: list[str] | None = None) -> int:
-        with patch("omni.eval_depth._load_predictor", return_value=(self.predictor, {"model": "fixture"})):
+        with patch(
+            "omni.depth_training.eval_depth._load_predictor", return_value=(self.predictor, {"model": "fixture"})
+        ):
             return main(self.command + (arguments or []))
 
     def test_dry_run_and_complete_reporting(self) -> None:
-        with patch("omni.eval_depth._load_predictor", side_effect=AssertionError("No model during dry-run")):
+        with patch(
+            "omni.depth_training.eval_depth._load_predictor", side_effect=AssertionError("No model during dry-run")
+        ):
             self.assertEqual(main([*self.command, "--dry-run"]), 0)
         self.assertFalse(self.output.exists())
         self.assertEqual(self.run_mock(["--previews", "1", "--save-predictions"]), 0)
@@ -252,7 +257,7 @@ class EvaluatorTest(unittest.TestCase):
         def interrupted(path: Path, row: dict[str, Any]) -> Any:
             raise KeyboardInterrupt("fixture interruption")
 
-        with patch("omni.eval_depth._load_predictor", return_value=(interrupted, {"model": "fixture"})):
+        with patch("omni.depth_training.eval_depth._load_predictor", return_value=(interrupted, {"model": "fixture"})):
             with self.assertRaises(KeyboardInterrupt):
                 main(self.command)
         summary = json.loads((self.output / "summary.json").read_text())

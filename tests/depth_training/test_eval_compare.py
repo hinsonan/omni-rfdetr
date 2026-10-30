@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from omni import main
-from omni.depth_metrics import protocol
-from omni.eval.compare import compare_runs, load_run, protocol_identity
+from omni.depth_training.depth_metrics import protocol
+from omni.depth_training.eval.compare import compare_runs, load_run, protocol_identity
 
 SETTINGS = protocol("none", "standard", "eigen_benchmark")
 

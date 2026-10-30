@@ -20,19 +20,19 @@ from urllib.request import Request, urlopen
 import numpy as np
 from PIL import Image
 
-from omni import data
+from omni.depth_training.generate_data import download
 
 KITTI_HOST = "https://s3.eu-central-1.amazonaws.com/avg-kitti/raw_data"
 KITTI_ANNOTATED_URL = "https://s3.eu-central-1.amazonaws.com/avg-kitti/data_depth_annotated.zip"
 KITTI_ANNOTATED_SIZE = 14241086697
 
 
-def _save_array(array: Any, relative: str, source: str, budget: data.Budget) -> dict[str, Any]:
+def _save_array(array: Any, relative: str, source: str, budget: download.Budget) -> dict[str, Any]:
     """Save numerical targets without lossy PNG quantization or pickled objects."""
     stream = io.BytesIO()
     np.save(stream, array, allow_pickle=False)
     stream.seek(0)
-    return data._extract(stream, stream.getbuffer().nbytes, relative, source, budget)
+    return download._extract(stream, stream.getbuffer().nbytes, relative, source, budget)
 
 
 def fetch_nyuv2(
@@ -41,7 +41,7 @@ def fetch_nyuv2(
     excluded: set[str],
     manifest: dict[str, Any],
     base: str,
-    budget: data.Budget,
+    budget: download.Budget,
 ) -> None:
     """Select the official 654 test indices from the original labeled HDF5 file."""
     try:
@@ -50,16 +50,16 @@ def fetch_nyuv2(
     except ImportError as error:
         raise ValueError('NYUv2 requires optional readers: python -m pip install -e ".[data]"') from error
 
-    split = data._download(data.NYUV2_SPLIT, f"downloads/{data.NYUV2_SPLIT.filename}", budget)
+    split = download._download(download.NYUV2_SPLIT, f"downloads/{download.NYUV2_SPLIT.filename}", budget)
     manifest["sources"].append(split)
-    ids = np.asarray(loadmat(data._path(budget.root, split["path"]))["testNdxs"]).reshape(-1)
+    ids = np.asarray(loadmat(download._path(budget.root, split["path"]))["testNdxs"]).reshape(-1)
     if len(ids) != 654 or len(set(ids.tolist())) != 654 or (ids < 1).any() or (ids > 1449).any():
         raise ValueError("NYUv2 split must contain 654 unique one-based indices in [1,1449].")
     rows = [
         {"id": int(index), "image_key": f"nyuv2:labeled:{int(index)}", "benchmark_index": order}
         for order, index in enumerate(ids)
     ]
-    manifest["samples"] = data._select(rows, count, seed, excluded)
+    manifest["samples"] = download._select(rows, count, seed, excluded)
     manifest["benchmark"] = {
         "name": "NYUv2 official labeled test",
         "full_count": 654,
@@ -68,10 +68,10 @@ def fetch_nyuv2(
         "indexing": "id is original one-based MATLAB index; benchmark_index is zero-based test-list order",
         "crop": "none; apply the chosen benchmark crop/mask in the evaluator",
     }
-    manifest["backend_sha256"] = data._hash(Path(__file__))
-    data._json_write(data._path(budget.root, f"{base}/manifest.json"), manifest, budget)
-    with _RangeReader(data.NYUV2.url, budget) as reader, h5py.File(reader, "r") as original:
-        if data.NYUV2.size is not None and reader.size != data.NYUV2.size:
+    manifest["backend_sha256"] = download._hash(Path(__file__))
+    download._json_write(download._path(budget.root, f"{base}/manifest.json"), manifest, budget)
+    with _RangeReader(download.NYUV2.url, budget) as reader, h5py.File(reader, "r") as original:
+        if download.NYUV2.size is not None and reader.size != download.NYUV2.size:
             raise ValueError("Unexpected NYUv2 labeled-package size.")
         manifest.setdefault("remote_archives", []).append(
             {"url": reader.url, "bytes": reader.size, "validator": reader.validator, "format": "HDF5"}
@@ -82,10 +82,11 @@ def fetch_nyuv2(
         for sample in manifest["samples"]:
             index = sample["id"] - 1
             prefix = f"datasets/nyuv2/labeled/{sample['id']:04d}"
-            source = f"{data.NYUV2.url}#validator={reader.validator};matlab-index={sample['id']};transpose-v1"
+            source = f"{download.NYUV2.url}#validator={reader.validator};matlab-index={sample['id']};transpose-v1"
             suffixes = ((".png", "rgb"), ("_depth.npy", "depth"), ("_valid.npy", "valid_mask"))
             cached = [
-                data._cached(data._path(budget.root, prefix + suffix), source, budget.root) for suffix, _ in suffixes
+                download._cached(download._path(budget.root, prefix + suffix), source, budget.root)
+                for suffix, _ in suffixes
             ]
             if all(asset is not None for asset in cached):
                 sample["assets"] = [
@@ -102,7 +103,7 @@ def fetch_nyuv2(
             image_stream = io.BytesIO()
             Image.fromarray(rgb).save(image_stream, format="PNG")
             image_stream.seek(0)
-            image = data._extract(image_stream, image_stream.getbuffer().nbytes, f"{prefix}.png", source, budget)
+            image = download._extract(image_stream, image_stream.getbuffer().nbytes, f"{prefix}.png", source, budget)
             target = _save_array(depth, f"{prefix}_depth.npy", source, budget)
             valid = _save_array(np.isfinite(depth) & (depth > 0), f"{prefix}_valid.npy", source, budget)
             sample["assets"] = [
@@ -119,7 +120,7 @@ class _RangeReader(io.RawIOBase):
     and SHA256 receipts verify the selected extracted members.
     """
 
-    def __init__(self, url: str, budget: data.Budget) -> None:
+    def __init__(self, url: str, budget: download.Budget) -> None:
         super().__init__()
         self.url, self.budget, self.position = url, budget, 0
         with urlopen(Request(url, method="HEAD"), timeout=60) as response:
@@ -157,7 +158,7 @@ class _RangeReader(io.RawIOBase):
             return self.cache[start - self.cache_start : start - self.cache_start + size]
         # Coalesce tiny ZIP header/name reads, without ever reading a whole drive.
         length = min(max(size, 65536), self.size - start)
-        if length > 32 * data.CHUNK:
+        if length > 32 * download.CHUNK:
             raise ValueError("Remote archive requested an unexpectedly large metadata read.")
         if self.budget.transferred + length > self.budget.transfer_limit:
             raise ValueError("Transfer budget exceeded while reading selected ZIP ranges.")
@@ -177,14 +178,14 @@ class _RangeReader(io.RawIOBase):
                     while received < length:
                         if self.budget.transferred + length - received > self.budget.transfer_limit:
                             raise ValueError("Transfer budget exceeded while retrying ZIP ranges.")
-                        chunk = response.read(min(data.CHUNK, length - received))
+                        chunk = response.read(min(download.CHUNK, length - received))
                         if not chunk:
                             raise OSError("Truncated remote ZIP range.")
                         self.budget.transferred += len(chunk)
                         received += len(chunk)
                         chunks.append(chunk)
                 payload = b"".join(chunks)
-                self.cache_start, self.cache = start, payload if len(payload) <= data.CHUNK else b""
+                self.cache_start, self.cache = start, payload if len(payload) <= download.CHUNK else b""
                 self.position += size
                 return payload[:size]
             except (OSError, IncompleteRead):
@@ -203,7 +204,7 @@ def _zip_asset(
     archive: zipfile.ZipFile,
     reader: _RangeReader,
     member: str,
-    budget: data.Budget,
+    budget: download.Budget,
     *,
     prefix: str = "datasets/kitti/raw",
 ) -> dict[str, Any]:
@@ -212,11 +213,11 @@ def _zip_asset(
     if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
         raise ValueError(f"Selected KITTI member is not a regular file: {member}")
     source = f"{reader.url}#{member};validator={reader.validator}"
-    cached = data._cached(data._path(budget.root, f"{prefix}/{member}"), source, budget.root)
+    cached = download._cached(download._path(budget.root, f"{prefix}/{member}"), source, budget.root)
     if cached is not None:
         return {**cached, "zip_crc32": f"{info.CRC:08x}"}
     with archive.open(info) as stream:
-        asset = data._extract(stream, info.file_size, f"{prefix}/{member}", source, budget)
+        asset = download._extract(stream, info.file_size, f"{prefix}/{member}", source, budget)
     return {**asset, "zip_crc32": f"{info.CRC:08x}"}
 
 
@@ -332,14 +333,16 @@ def _fetch_kitti_improved(
     excluded: set[str],
     manifest: dict[str, Any],
     base: str,
-    budget: data.Budget,
+    budget: download.Budget,
 ) -> None:
-    index = data._download(data.KITTI_IMPROVED_INDEX, f"downloads/{data.KITTI_IMPROVED_INDEX.filename}", budget)
+    index = download._download(
+        download.KITTI_IMPROVED_INDEX, f"downloads/{download.KITTI_IMPROVED_INDEX.filename}", budget
+    )
     manifest["sources"].append(index)
-    rows = _kitti_rows(data._path(budget.root, index["path"]).read_text().splitlines(), 652)
+    rows = _kitti_rows(download._path(budget.root, index["path"]).read_text().splitlines(), 652)
     if any(row["camera"] != "image_02" for row in rows):
         raise ValueError("The pinned Eigen benchmark split must use the left camera.")
-    manifest["samples"] = data._select(rows, count, seed, excluded)
+    manifest["samples"] = download._select(rows, count, seed, excluded)
     manifest["benchmark"] = {
         "name": "KITTI Eigen benchmark 652 improved ground truth",
         "full_count": 652,
@@ -349,8 +352,8 @@ def _fetch_kitti_improved(
         "crop": "none; evaluator must select crop/range explicitly",
         "not_equivalent_to": "original Eigen-697 raw LiDAR forward-x targets or the KITTI server hidden test set",
     }
-    manifest["backend_sha256"] = data._hash(Path(__file__))
-    data._json_write(data._path(budget.root, f"{base}/manifest.json"), manifest, budget)
+    manifest["backend_sha256"] = download._hash(Path(__file__))
+    download._json_write(download._path(budget.root, f"{base}/manifest.json"), manifest, budget)
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for sample in manifest["samples"]:
         groups[sample["folder"]].append(sample)
@@ -375,9 +378,9 @@ def _fetch_kitti_improved(
                     png = _zip_asset(
                         targets, targets_reader, members[sample["id"]], budget, prefix="datasets/kitti/improved"
                     )
-                    with Image.open(data._path(budget.root, rgb["path"])) as image:
+                    with Image.open(download._path(budget.root, rgb["path"])) as image:
                         wh = image.size
-                    depth = _decode_improved_depth(data._path(budget.root, png["path"]), wh)
+                    depth = _decode_improved_depth(download._path(budget.root, png["path"]), wh)
                     prefix = f"datasets/kitti/eigen_benchmark/{sample['id']}"
                     source = f"kitti-eigen-improved-camera-z-png256-v1:{rgb['sha256']}:{png['sha256']}"
                     target = _save_array(depth, f"{prefix}_depth.npy", source, budget)
@@ -390,7 +393,7 @@ def _fetch_kitti_improved(
                     completed += 1
                     if completed % 25 == 0:
                         print(f"KITTI improved: {completed}/{len(manifest['samples'])} complete.", flush=True)
-                        data._json_write(data._path(budget.root, f"{base}/manifest.json"), manifest, budget)
+                        download._json_write(download._path(budget.root, f"{base}/manifest.json"), manifest, budget)
 
 
 def fetch_kitti(
@@ -399,17 +402,17 @@ def fetch_kitti(
     excluded: set[str],
     manifest: dict[str, Any],
     base: str,
-    budget: data.Budget,
+    budget: download.Budget,
 ) -> None:
     """Fetch selected original 697-frame Eigen RGB/LiDAR/calibration and project GT."""
     if manifest["split"] == "eigen_benchmark":
         _fetch_kitti_improved(count, seed, excluded, manifest, base, budget)
         return
-    index = data._download(data.KITTI_INDEX, f"downloads/{data.KITTI_INDEX.filename}", budget)
+    index = download._download(download.KITTI_INDEX, f"downloads/{download.KITTI_INDEX.filename}", budget)
     manifest["sources"].append(index)
-    lines = data._path(budget.root, index["path"]).read_text().splitlines()
+    lines = download._path(budget.root, index["path"]).read_text().splitlines()
     rows = _kitti_rows(lines, 697)
-    manifest["samples"] = data._select(rows, count, seed, excluded)
+    manifest["samples"] = download._select(rows, count, seed, excluded)
     manifest["benchmark"] = {
         "name": "KITTI original Eigen 697 raw LiDAR",
         "full_count": 697,
@@ -419,8 +422,8 @@ def fetch_kitti(
         "crop": "none; evaluator must select Eigen/Garg crop and depth range explicitly",
         "not_equivalent_to": "652-frame eigen_benchmark improved/densified ground truth",
     }
-    manifest["backend_sha256"] = data._hash(Path(__file__))
-    data._json_write(data._path(budget.root, f"{base}/manifest.json"), manifest, budget)
+    manifest["backend_sha256"] = download._hash(Path(__file__))
+    download._json_write(download._path(budget.root, f"{base}/manifest.json"), manifest, budget)
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for sample in manifest["samples"]:
         groups[sample["folder"]].append(sample)
@@ -448,12 +451,12 @@ def fetch_kitti(
                         (velo, "lidar_calibration"),
                     )
                 ]
-                with Image.open(data._path(budget.root, rgb["path"])) as image:
+                with Image.open(download._path(budget.root, rgb["path"])) as image:
                     width, height = image.size
                 depth = _project_lidar(
-                    data._path(budget.root, lidar["path"]),
-                    data._path(budget.root, cam["path"]),
-                    data._path(budget.root, velo["path"]),
+                    download._path(budget.root, lidar["path"]),
+                    download._path(budget.root, cam["path"]),
+                    download._path(budget.root, velo["path"]),
                     sample["camera"],
                     width,
                     height,

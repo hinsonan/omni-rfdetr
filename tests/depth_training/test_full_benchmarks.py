@@ -15,8 +15,8 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from omni import data
-from omni.depth_data import (
+from omni.depth_training.generate_data import download as dl
+from omni.depth_training.generate_data.benchmarks import (
     KITTI_ANNOTATED_URL,
     KITTI_HOST,
     _decode_improved_depth,
@@ -27,7 +27,7 @@ from omni.depth_data import (
 
 
 def record(root: Path, path: Path) -> dict[str, Any]:
-    return {"path": path.relative_to(root).as_posix(), "sha256": data._hash(path), "bytes": path.stat().st_size}
+    return {"path": path.relative_to(root).as_posix(), "sha256": dl._hash(path), "bytes": path.stat().st_size}
 
 
 def array_bytes(array: Any) -> bytes:
@@ -70,23 +70,23 @@ class FullBenchmarkTest(unittest.TestCase):
                         names.append(name)
                 metadata["val"][domain] = {"scene_00001": {"scan_00001": names}}
         index.write_text(json.dumps(metadata))
-        self.assertEqual(len(data._diode_archive_rows(archive, self.root)), 771)
+        self.assertEqual(len(dl._diode_archive_rows(archive, self.root)), 771)
         manifest: dict[str, Any] = {"sources": [], "samples": [], "annotations": []}
-        budget = data.Budget(self.root, 0, 100_000_000, 0)
+        budget = dl.Budget(self.root, 0, 100_000_000, 0)
 
-        def download(source: data.Source, relative: str, budget: data.Budget) -> dict[str, Any]:
-            return record(self.root, archive if source == data.DIODE else index)
+        def download(source: dl.Source, relative: str, budget: dl.Budget) -> dict[str, Any]:
+            return record(self.root, archive if source == dl.DIODE else index)
 
-        with patch("omni.data._download", side_effect=download):
-            data._fetch_diode(None, 42, set(), manifest, "manifests/full-diode", budget)
+        with patch("omni.depth_training.generate_data.download._download", side_effect=download):
+            dl._fetch_diode(None, 42, set(), manifest, "manifests/full-diode", budget)
         self.assertEqual(len(manifest["samples"]), 771)
         self.assertTrue(all(s["status"] == "complete" and len(s["assets"]) == 3 for s in manifest["samples"]))
         self.assertEqual(manifest["benchmark"]["devkit_index_count"], 612)
         self.assertEqual(manifest["benchmark"]["unindexed_archive_images"], 159)
         full_keys = {s["image_key"] for s in manifest["samples"]}
         subset: dict[str, Any] = {"sources": [], "samples": [], "annotations": []}
-        with patch("omni.data._download", side_effect=download):
-            data._fetch_diode(50, 42, set(), subset, "manifests/subset-diode", budget)
+        with patch("omni.depth_training.generate_data.download._download", side_effect=download):
+            dl._fetch_diode(50, 42, set(), subset, "manifests/subset-diode", budget)
         self.assertEqual(sum(s["domain"] == "indoors" for s in subset["samples"]), 25)
         self.assertTrue({s["image_key"] for s in subset["samples"]} <= full_keys)
 
@@ -104,7 +104,7 @@ class FullBenchmarkTest(unittest.TestCase):
                     info.size = 1
                     archive.addfile(info, io.BytesIO(b"x"))
             with self.subTest(case=case), self.assertRaises(ValueError):
-                data._diode_archive_rows(path, self.root)
+                dl._diode_archive_rows(path, self.root)
 
     def test_improved_kitti_native_gt_range_fixture_and_resume(self) -> None:
         folder = "2011_09_26/2011_09_26_drive_0002_sync"
@@ -124,20 +124,20 @@ class FullBenchmarkTest(unittest.TestCase):
         bodies = {KITTI_ANNOTATED_URL: target_body, f"{KITTI_HOST}/{drive.removesuffix('_sync')}/{drive}.zip": raw_body}
 
         class FixtureReader(io.BytesIO):
-            def __init__(self, url: str, budget: data.Budget) -> None:
+            def __init__(self, url: str, budget: dl.Budget) -> None:
                 super().__init__(bodies[url])
                 self.url, self.validator, self.size = url, '"fixture-validator"', len(bodies[url])
 
-        def download(source: data.Source, relative: str, budget: data.Budget) -> dict[str, Any]:
+        def download(source: dl.Source, relative: str, budget: dl.Budget) -> dict[str, Any]:
             return record(self.root, index)
 
-        budget = data.Budget(self.root, 0, 100_000_000, 0)
+        budget = dl.Budget(self.root, 0, 100_000_000, 0)
         for _ in range(2):
             manifest: dict[str, Any] = {"split": "eigen_benchmark", "sources": [], "samples": [], "annotations": []}
             with (
-                patch("omni.depth_data._RangeReader", FixtureReader),
-                patch("omni.depth_data.KITTI_ANNOTATED_SIZE", len(target_body)),
-                patch("omni.data._download", side_effect=download),
+                patch("omni.depth_training.generate_data.benchmarks._RangeReader", FixtureReader),
+                patch("omni.depth_training.generate_data.benchmarks.KITTI_ANNOTATED_SIZE", len(target_body)),
+                patch("omni.depth_training.generate_data.download._download", side_effect=download),
             ):
                 _fetch_kitti_improved(2, 42, set(), manifest, "manifests/improved", budget)
             self.assertEqual(manifest["benchmark"]["full_count"], 652)

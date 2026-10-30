@@ -20,7 +20,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F  # noqa: N812
 
-from omni.training.recipe import DepthRecipe
+from omni.depth_training.recipe import DepthRecipe
 
 EPS = 1e-6
 ALIGNMENT_FLOOR = 1e-4
@@ -125,7 +125,7 @@ def align_positive_scale(
     if int(valid.sum()) < min_pixels:
         raise ValueError(f"At least {min_pixels} valid pixels are required for alignment.")
     aligned, kept, stats = _align(prediction, target, valid, trim, min_pixels)
-    return aligned, kept, {key: float(value) for key, value in stats.items()}
+    return aligned, kept, {key: float(value.detach()) for key, value in stats.items()}
 
 
 def _image_terms(
@@ -185,8 +185,8 @@ def _align(
     min_pixels: int,
 ) -> tuple[Tensor, Tensor, dict[str, Tensor]]:
     """Positive-scale centered OLS, optionally refit after dropping large residuals."""
-    scale, variance, covariance, mean_x, mean_y = _ols(prediction, target, valid)
-    scale = scale.clamp_min(ALIGNMENT_FLOOR)
+    raw_scale, variance, covariance, mean_x, mean_y = _ols(prediction, target, valid)
+    scale = raw_scale.clamp_min(ALIGNMENT_FLOOR)
     aligned = scale.detach() * prediction + (mean_y - scale * mean_x).detach()
     kept = valid
     if trim > 0:
@@ -198,16 +198,16 @@ def _align(
             candidate = valid & (residual < threshold)
             if int(candidate.sum()) >= min_pixels:
                 kept = candidate.detach()
-                scale, variance, covariance, mean_x, mean_y = _ols(prediction, target, kept)
-                scale = scale.clamp_min(ALIGNMENT_FLOOR)
+                raw_scale, variance, covariance, mean_x, mean_y = _ols(prediction, target, kept)
+                scale = raw_scale.clamp_min(ALIGNMENT_FLOOR)
                 aligned = scale.detach() * prediction + (mean_y - scale * mean_x).detach()
     return (
         aligned,
         kept,
         {
             "scale": scale.detach(),
-            "variance": variance.detach(),
-            "covariance": covariance.detach(),
+            "variance": variance,
+            "covariance": covariance,
         },
     )
 
@@ -231,10 +231,9 @@ def _alignment_penalty(
 ) -> Tensor:
     """Smooth barrier matching the evaluator's negative-scale/constant-map failures."""
     target_std = target[valid].std(unbiased=False).detach().clamp_min(EPS)
-    order = F.softplus(-stats["scale"] / target_std)
+    order = F.softplus(-stats["covariance"] / (stats["variance"].detach().sqrt() * target_std + EPS))
     degeneracy = F.relu(1e-6 - stats["variance"]) / 1e-6
-    correlation = F.softplus(-stats["covariance"] / (stats["variance"].sqrt().detach() * target_std + EPS))
-    return order + degeneracy + correlation
+    return order + degeneracy
 
 
 def _multiscale_gradient(aligned: Tensor, target: Tensor, mask: Tensor, scales: int) -> Tensor:

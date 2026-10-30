@@ -16,7 +16,7 @@ import torch
 from torch import nn
 from torch.nn import Parameter
 
-from omni.training.recipe import DepthRecipe
+from omni.depth_training.recipe import DepthRecipe
 
 
 def adapter_parameter(name: str) -> bool:

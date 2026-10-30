@@ -133,7 +133,6 @@ packages = ["src/omni"]
 [tool.hatch.build.targets.sdist]
 include = [
     "/src",
-    "/configs",
     "/docs",
     "/notebooks",
     "/README.md",

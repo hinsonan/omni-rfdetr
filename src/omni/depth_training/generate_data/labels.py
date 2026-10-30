@@ -27,7 +27,8 @@ from PIL import Image
 from torch import Tensor
 from torch.nn import functional as F  # noqa: N812
 
-from omni import __version__, data
+from omni import __version__
+from omni.depth_training.generate_data import download
 
 TEACHER = "depth-anything/DA3MONO-LARGE"
 MODEL_REVISION = "f465978e618db8cc79c83b8bbf24964857db1875"
@@ -68,7 +69,7 @@ def _inputs(args: argparse.Namespace, root: Path) -> list[dict[str, Any]]:
             if len(images) != 1:
                 raise ValueError("Each source sample must identify exactly one RGB asset.")
             asset = images[0]
-            if not data._path(root, asset["path"]).is_file() or not asset.get("sha256"):
+            if not download._path(root, asset["path"]).is_file() or not asset.get("sha256"):
                 raise ValueError(f"Missing source image/checksum: {asset['path']}")
             key = sample["image_key"]
             if key in seen:
@@ -97,8 +98,8 @@ def _prepare(row: dict[str, Any], root: Path, resolution: int) -> Prepared:
     """Match DA3 upper-bound resize/patch rounding, without batch-dependent crops."""
     import cv2
 
-    path = data._path(root, row["image"]["path"])
-    if data._hash(path) != row["image"]["sha256"]:
+    path = download._path(root, row["image"]["path"])
+    if download._hash(path) != row["image"]["sha256"]:
         raise ValueError(f"Source image changed: {path}")
     with Image.open(path) as original:
         rgb = np.asarray(original.convert("RGB"))
@@ -166,7 +167,9 @@ class _Teacher:
             "code_revision": CODE_REVISION,
             "license": "Apache-2.0",
             "license_source": f"https://huggingface.co/{TEACHER}/blob/{MODEL_REVISION}/README.md",
-            "files": {name: {"sha256": data._hash(path), "bytes": path.stat().st_size} for name, path in files.items()},
+            "files": {
+                name: {"sha256": download._hash(path), "bytes": path.stat().st_size} for name, path in files.items()
+            },
             "torch": torch.__version__,
             "device": str(device),
             "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
@@ -212,7 +215,7 @@ def _save(
     relative: str,
     source: str,
     dtype: str,
-    budget: data.Budget,
+    budget: download.Budget,
     lock: threading.Lock,
 ) -> dict[str, Any]:
     """Encode in background; serialize the short shared budget/receipt critical section."""
@@ -231,7 +234,7 @@ def _save(
     )
     payload.seek(0)
     with lock:
-        record = data._extract(payload, payload.getbuffer().nbytes, relative, source, budget)
+        record = download._extract(payload, payload.getbuffer().nbytes, relative, source, budget)
     return _label_record(item.row, record, inverse, valid, list(item.original_wh), list(item.tensor.shape[-2:]))
 
 
@@ -321,7 +324,8 @@ def run_labels(args: argparse.Namespace) -> int:
         per_pixel = 5 if args.storage_dtype == "float32" else 3
         print(f"Teacher: {TEACHER}@{MODEL_REVISION}, Apache-2.0; code {CODE_REVISION}")
         print(
-            f"Uncompressed label arrays approximately {len(rows) * args.label_size**2 * per_pixel / data.GB:.3f} GB "
+            "Uncompressed label arrays approximately "
+            f"{len(rows) * args.label_size**2 * per_pixel / download.GB:.3f} GB "
             "plus ZIP headers/receipts/manifests. Teacher weights use the separate Hugging Face cache (~1.4 GB)."
         )
         print("No teacher download, model load, or output writes. Evaluation datasets are never pseudo-labeled.")
@@ -331,7 +335,7 @@ def run_labels(args: argparse.Namespace) -> int:
         "teacher": TEACHER,
         "model_revision": MODEL_REVISION,
         "code_revision": CODE_REVISION,
-        "generator_sha256": data._hash(Path(__file__)),
+        "generator_sha256": download._hash(Path(__file__)),
         "libraries": _library_versions(),
         "process_res": args.process_res,
         "geometry": "upper-bound longest-side resize, nearest 14 (ties up), no crop; full FoV to square label grid",
@@ -347,7 +351,7 @@ def run_labels(args: argparse.Namespace) -> int:
     }
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     base = f"derived/depth/da3mono-{key[:16]}"
-    path = data._path(root, f"{base}/manifest.json")
+    path = download._path(root, f"{base}/manifest.json")
     manifest: dict[str, Any] = {
         "schema": 1,
         "kind": "depth-pseudo-labels",
@@ -368,8 +372,8 @@ def run_labels(args: argparse.Namespace) -> int:
         },
     }
     source = f"omni-depth-labels:{key}"
-    with data._lock(root):
-        budget = data.Budget(root, 0, int(args.max_storage_gb * data.GB), int(args.reserve_gb * data.GB))
+    with download._lock(root):
+        budget = download.Budget(root, 0, int(args.max_storage_gb * download.GB), int(args.reserve_gb * download.GB))
         lock = threading.Lock()
         previous = json.loads(path.read_text()) if path.exists() else None
         if previous is not None and previous.get("recipe") != recipe:
@@ -382,11 +386,11 @@ def run_labels(args: argparse.Namespace) -> int:
         for row in rows:
             uid = hashlib.sha256(row["image_key"].encode()).hexdigest()
             locations[row["image_key"]] = f"{base}/labels/{uid}.npz"
-            cached = data._cached(data._path(root, locations[row["image_key"]]), source, root)
+            cached = download._cached(download._path(root, locations[row["image_key"]]), source, root)
             if cached:
-                if data._hash(data._path(root, row["image"]["path"])) != row["image"]["sha256"]:
+                if download._hash(download._path(root, row["image"]["path"])) != row["image"]["sha256"]:
                     raise ValueError("Source image changed after pseudo-label generation.")
-                with np.load(data._path(root, cached["path"]), allow_pickle=False) as arrays:
+                with np.load(download._path(root, cached["path"]), allow_pickle=False) as arrays:
                     inverse, valid = arrays["inverse_depth"], arrays["valid_mask"]
                     if (
                         inverse.shape != (args.label_size, args.label_size)
@@ -408,7 +412,7 @@ def run_labels(args: argparse.Namespace) -> int:
                 records.get(row["image_key"], {**row, "status": "pending", "assets": []}) for row in rows
             ]
             with lock:
-                data._json_write(path, manifest, budget)
+                download._json_write(path, manifest, budget)
 
         checkpoint()
         initially_cached = len(records)

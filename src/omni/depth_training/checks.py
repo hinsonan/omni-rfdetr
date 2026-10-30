@@ -14,16 +14,16 @@ import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
-from omni.training.loop import fit_depth
-from omni.training.losses import adaptation_loss
-from omni.training.optim import (
+from omni.depth_training.loop import fit_depth
+from omni.depth_training.losses import adaptation_loss
+from omni.depth_training.optim import (
     ModelEMA,
     WarmupCosine,
     adapter_parameter,
     parameter_groups,
     set_adaptation_stage,
 )
-from omni.training.recipe import DepthRecipe
+from omni.depth_training.recipe import DepthRecipe
 
 
 def self_check() -> int:
@@ -81,7 +81,7 @@ def _loss_properties() -> dict[str, float]:
     if not torch.isfinite(prediction.grad).all():
         raise RuntimeError("Depth-space loss produced non-finite gradients.")
 
-    from omni.training.losses import align_positive_scale
+    from omni.depth_training.losses import align_positive_scale
 
     heavy = (2.0 * target).clone()
     heavy.view(-1)[: heavy.numel() // 10] = 0.0
@@ -183,7 +183,7 @@ def _loop_probe() -> dict[str, float]:
             raise RuntimeError("Resume did not append the second epoch.")
         if resumed["history"][-1]["epoch"] != 1:
             raise RuntimeError("Resume did not continue from the next epoch.")
-        from omni.eval_depth import load_depth_checkpoint
+        from omni.depth_training.eval_depth import load_depth_checkpoint
 
         loaded = load_depth_checkpoint(model, output / "depth_head.pt")
         if loaded["training_status"] != "trained":

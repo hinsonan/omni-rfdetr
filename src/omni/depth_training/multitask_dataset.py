@@ -20,8 +20,8 @@ from PIL import Image, ImageOps
 from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import Dataset
 
-from omni import data
-from omni.collection import _coco_index, _verified
+from omni.depth_training.generate_data import download
+from omni.depth_training.generate_data.collection import _coco_index, _verified
 
 
 class OmniDataset(Dataset[dict[str, Any]]):
@@ -178,7 +178,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
         width, height = row["image"]["width"], row["image"]["height"]
         hw = self.image_size or (height, width)
         flip = self._flip(row["sample_id"])
-        with Image.open(data._path(self.root, row["image"]["path"])) as original:
+        with Image.open(download._path(self.root, row["image"]["path"])) as original:
             if original.size != (width, height):
                 raise ValueError("RGB dimensions changed since collection preparation.")
             image = original.convert("RGB").resize((hw[1], hw[0]), Image.Resampling.BILINEAR)
@@ -214,7 +214,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
             targets["pose"] = pose
         if "depth" in self.tasks:
             reference = row["targets"]["depth"]
-            with np.load(data._path(self.root, reference["asset"]["path"]), allow_pickle=False) as arrays:
+            with np.load(download._path(self.root, reference["asset"]["path"]), allow_pickle=False) as arrays:
                 if arrays["valid_mask"].dtype != bool or arrays["inverse_depth"].dtype not in (
                     np.dtype("float16"),
                     np.dtype("float32"),

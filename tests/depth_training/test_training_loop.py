@@ -15,17 +15,17 @@ from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
 from omni import main
-from omni.training.loop import fit_depth
-from omni.training.optim import (
+from omni.depth_training.loop import fit_depth
+from omni.depth_training.optim import (
     ModelEMA,
     WarmupCosine,
     adapter_parameter,
     parameter_groups,
     set_adaptation_stage,
 )
-from omni.training.recipe import DepthRecipe
+from omni.depth_training.recipe import DepthRecipe
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def _pattern(height: int = 16, width: int = 16) -> torch.Tensor:
@@ -137,6 +137,18 @@ class OptimizerTest(unittest.TestCase):
 
 
 class LoopTest(unittest.TestCase):
+    def test_all_invalid_batch_is_counted_as_skipped(self) -> None:
+        from omni.depth_training.loop import _run_epoch
+
+        model = _Probe()
+        sample = _sample(0)
+        sample["targets"]["depth"]["valid_mask"] = torch.zeros((16, 16), dtype=torch.bool)  # type: ignore[index]
+        stats = _run_epoch(
+            model, model.depth_head, [sample], _probe_recipe(), torch.device("cpu"), "fp32", 0, train=False
+        )
+        self.assertEqual(stats.images, 0)
+        self.assertEqual(stats.skipped, 1)
+
     def test_run_and_resume_write_auditable_artifacts(self) -> None:
         model = _Probe()
         recipe = _probe_recipe(epochs=2)
@@ -153,7 +165,7 @@ class LoopTest(unittest.TestCase):
             history = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
             self.assertEqual([row["epoch"] for row in history], [0, 1])
             self.assertTrue(all(row["train_images"] == 6 for row in history))
-            from omni.eval_depth import load_depth_checkpoint
+            from omni.depth_training.eval_depth import load_depth_checkpoint
 
             loaded = load_depth_checkpoint(model, output / "depth_head.pt")
             self.assertEqual(loaded["training_status"], "trained")

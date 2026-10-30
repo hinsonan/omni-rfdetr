@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from omni.training.recipe import NATIVE_RESOLUTION, DepthRecipe
+from omni.depth_training.recipe import NATIVE_RESOLUTION, DepthRecipe
 
 if TYPE_CHECKING:
     import torch
@@ -26,7 +26,7 @@ def add_parser(subparsers: Any) -> None:
     depth.add_argument("--collection", type=Path, help="Prepared Omni collection directory or collection.json")
     depth.add_argument("--output", type=Path, help="New run directory (or the resumed run directory)")
     depth.add_argument("--resume", type=Path, help="Continue a run from training_state.pt")
-    depth.add_argument("--config", type=Path, help="Recipe YAML; defaults match configs/depth/da-adapt.yaml")
+    depth.add_argument("--config", type=Path, help="Recipe YAML; defaults match configs/da-adapt.yaml in this package")
     depth.add_argument("--variant", choices=tuple(NATIVE_RESOLUTION), default="seg-nano")
     depth.add_argument("--base-weights", type=Path, help="Local official RF-DETR Seg weights")
     depth.add_argument("--random-head", action="store_true", help="Random DPT instead of transferred DA-V2 Small")
@@ -51,7 +51,7 @@ def run(args: argparse.Namespace) -> int:
         return 1
     try:
         if args.self_check:
-            from omni.training.checks import self_check
+            from omni.depth_training.checks import self_check
 
             return self_check()
         recipe = _recipe(args)
@@ -60,22 +60,16 @@ def run(args: argparse.Namespace) -> int:
         if args.collection is None:
             raise ValueError("Training requires --collection.")
         output = _output(args)
-        from omni.dataset import OmniDataset
+        from omni.depth_training.dataset import build_datasets
+        from omni.depth_training.loop import fit_depth
         from omni.model import OmniRFDETR
-        from omni.training.loop import fit_depth
 
         device, precision = _device_precision(args)
         collection = _collection_path(args.collection)
         size = NATIVE_RESOLUTION[args.variant]
-        train_data = OmniDataset(
-            collection,
-            "train",
-            ("depth",),
-            image_size=size,
-            horizontal_flip=recipe.horizontal_flip,
-            seed=recipe.seed,
+        train_data, val_data = build_datasets(
+            collection, image_size=size, horizontal_flip=recipe.horizontal_flip, seed=recipe.seed
         )
-        val_data = OmniDataset(collection, "val", ("depth",), image_size=size, horizontal_flip=0.0, seed=recipe.seed)
         model = OmniRFDETR(
             args.variant,
             weights=args.base_weights,

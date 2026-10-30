@@ -17,8 +17,9 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader
 
-from omni import data, main
-from omni.dataset import OmniDataset
+from omni import main
+from omni.depth_training.generate_data import download as dl
+from omni.depth_training.multitask_dataset import OmniDataset
 
 JOINTS = [
     "nose",
@@ -165,7 +166,7 @@ class CollectionTest(unittest.TestCase):
         return {
             "path": path.relative_to(self.root).as_posix(),
             "bytes": path.stat().st_size,
-            "sha256": data._hash(path),
+            "sha256": dl._hash(path),
             "source": "fixture",
         }
 
@@ -176,6 +177,47 @@ class CollectionTest(unittest.TestCase):
 
     def prepare(self) -> None:
         self.assertEqual(main(self.command), 0)
+
+    def test_depth_training_dataset_and_preparation_api(self) -> None:
+        from omni.depth_training.dataset import build_datasets, verify_datasets
+        from omni.depth_training.generate_data.api import generate_depth_labels, prepare_depth_collection
+
+        self.assertEqual(generate_depth_labels(self.root, [self.paths["train"], self.paths["val"]], dry_run=True), 0)
+        with self.assertRaises(ValueError):
+            generate_depth_labels(self.root, [], dry_run=True)
+        arguments = (self.root, "fixture", self.paths["train"], self.paths["val"], self.paths["depth"])
+        self.assertEqual(prepare_depth_collection(*arguments, dry_run=True), 0)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(prepare_depth_collection(*arguments), 0)
+        train, val = build_datasets(self.output, image_size=8, horizontal_flip=1.0, seed=3)
+        self.assertEqual((len(train), len(val)), (2, 1))
+        self.assertEqual(train.tasks, frozenset({"depth"}))
+        self.assertTrue(train[0]["geometry"]["horizontal_flip"])
+        self.assertFalse(val[0]["geometry"]["horizontal_flip"])
+        self.assertEqual(tuple(train[0]["targets"]["depth"]["inverse_depth"].shape), (8, 8))
+        report = verify_datasets(train, val)
+        self.assertEqual(report["train"]["images"], 2)
+        self.assertEqual(report["val"]["images"], 1)
+        asset = train.rows[0]["targets"]["depth"]["asset"]
+        (self.root / asset["path"]).write_bytes(b"corrupt")
+        with self.assertRaises(ValueError):
+            verify_datasets(train, val)
+
+    def test_depth_dataset_rejects_validation_augmentation(self) -> None:
+        from omni.depth_training.dataset import DepthDataset
+
+        self.prepare()
+        with self.assertRaises(ValueError):
+            DepthDataset(self.output, "val", horizontal_flip=0.5)
+
+    def test_depth_verification_rejects_duplicate_rgb_across_splits(self) -> None:
+        from omni.depth_training.dataset import build_datasets, verify_datasets
+
+        self.prepare()
+        train, val = build_datasets(self.output, image_size=8)
+        val.rows[0]["image"] = copy.deepcopy(train.rows[0]["image"])
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            verify_datasets(train, val)
 
     def test_prepare_dry_run_resume_and_verify(self) -> None:
         before = {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
@@ -386,7 +428,9 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(bundle["benchmarks"]["da2k"]["images"], 1)
         self.assertFalse(bundle["benchmarks"]["da2k"]["full_benchmark"])
         self.assertEqual(len(OmniDataset(self.output, tasks=("depth",))), 2)
-        with patch("omni.eval_depth._load_predictor", side_effect=AssertionError("No model during dry-run")):
+        with patch(
+            "omni.depth_training.eval_depth._load_predictor", side_effect=AssertionError("No model during dry-run")
+        ):
             self.assertEqual(
                 main(
                     [

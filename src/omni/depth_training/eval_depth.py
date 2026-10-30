@@ -23,9 +23,16 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw
 
-from omni import data
-from omni.collection import _file_record, _verified
-from omni.depth_metrics import RANGES, EvaluationError, aligned_metrics, native_mask, pairwise_metrics, protocol
+from omni.depth_training.depth_metrics import (
+    RANGES,
+    EvaluationError,
+    aligned_metrics,
+    native_mask,
+    pairwise_metrics,
+    protocol,
+)
+from omni.depth_training.generate_data import download
+from omni.depth_training.generate_data.collection import _file_record, _verified
 
 BENCHMARKS = {"da2k": "test", "diode": "val", "nyuv2": "test", "kitti": "eigen"}
 VARIANTS = ("seg-nano", "seg-small", "seg-medium", "seg-large", "seg-xlarge", "seg-2xlarge")
@@ -83,7 +90,7 @@ def add_parser(subparsers: Any) -> None:
     depth.add_argument(
         "--dry-run", action="store_true", help="Validate selected inputs/checksums; no model or output writes"
     )
-    from omni.eval.cli import add_compare_parser
+    from omni.depth_training.eval.cli import add_compare_parser
 
     add_compare_parser(commands)
 
@@ -109,8 +116,8 @@ def _array(path: Path) -> Any:
 
 def _ground_truth(root: Path, row: dict[str, Any]) -> tuple[Any, Any]:
     return (
-        _array(data._path(root, _asset(row, "depth")["path"])),
-        _array(data._path(root, _asset(row, "valid_mask")["path"])),
+        _array(download._path(root, _asset(row, "depth")["path"])),
+        _array(download._path(root, _asset(row, "valid_mask")["path"])),
     )
 
 
@@ -288,7 +295,7 @@ def load_depth_checkpoint(model: Any, path: Path, *, allow_untrained: bool = Fal
     model.depth_head.load_state_dict(checkpoint["depth_head_state_dict"], strict=True)
     return {
         "checkpoint": str(path.resolve()),
-        "sha256": data._hash(path),
+        "sha256": download._hash(path),
         "training_status": status,
         "base_fingerprint": checkpoint["base_fingerprint"],
         "metadata": checkpoint.get("metadata", {}),
@@ -299,7 +306,7 @@ def _load_predictor(args: argparse.Namespace) -> tuple[Predictor, dict[str, Any]
     import torch
     from torch.nn import functional as functional
 
-    from omni.depth_labels import _device_precision, _library_versions
+    from omni.depth_training.generate_data.labels import _device_precision, _library_versions
 
     device, precision = _device_precision(args)
     torch.manual_seed(args.seed)
@@ -350,7 +357,7 @@ def _load_predictor(args: argparse.Namespace) -> tuple[Predictor, dict[str, Any]
                 "variant": model.variant,
                 "runtime": runtime,
                 "depth_head_fingerprint": fingerprint(model.depth_head),
-                "model_source_sha256": data._hash(Path(__file__).with_name("model.py")),
+                "model_source_sha256": download._hash(Path(__file__).parent.parent / "model.py"),
                 "input_resolution": model.config.resolution,
                 "cudnn_tf32": torch.backends.cudnn.allow_tf32,
                 "preprocessing": "RF-DETR native square tensor resize antialias=False, checkpoint normalization",
@@ -362,7 +369,7 @@ def _load_predictor(args: argparse.Namespace) -> tuple[Predictor, dict[str, Any]
                 return model.predict(image_path, tasks=("depth",))["depth"].float().numpy()
 
         return predict, metadata
-    from omni.depth_labels import _prepare, _Teacher
+    from omni.depth_training.generate_data.labels import _prepare, _Teacher
 
     teacher = _Teacher(device, precision)
     # Evaluation FP32 really disables TF32; mixed precision records the teacher's choice.
@@ -504,7 +511,7 @@ def _preview(path: Path, image_path: Path, inverse: Any, gt: Any, support: Any) 
 def run_evaluation(args: argparse.Namespace) -> int:
     """CLI boundary; source data is read-only and existing outputs are never overwritten."""
     if getattr(args, "eval_command", None) == "compare":
-        from omni.eval.cli import run_compare
+        from omni.depth_training.eval.cli import run_compare
 
         return run_compare(args)
     try:
@@ -587,9 +594,9 @@ def _evaluate(
     _write_json(output / "protocol.json", settings)
     metadata = {
         "model": model_metadata,
-        "protocol_sha256": data._hash(output / "protocol.json"),
-        "evaluator_sha256": data._hash(Path(__file__)),
-        "metrics_sha256": data._hash(Path(__file__).with_name("depth_metrics.py")),
+        "protocol_sha256": download._hash(output / "protocol.json"),
+        "evaluator_sha256": download._hash(Path(__file__)),
+        "metrics_sha256": download._hash(Path(__file__).with_name("depth_metrics.py")),
         "selections": [{k: v for k, v in s.items() if k not in {"rows", "pairs"}} for s in selections],
         "configuration": {
             k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k not in {"manifest"}
@@ -626,7 +633,7 @@ def _evaluate(
                         ],
                     }
                     try:
-                        image_path = data._path(root, _asset(row, "rgb")["path"])
+                        image_path = download._path(root, _asset(row, "rgb")["path"])
                         with Image.open(image_path) as image:
                             shape = (image.height, image.width)
                         inverse = predictor(image_path, row)

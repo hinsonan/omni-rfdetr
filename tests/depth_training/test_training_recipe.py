@@ -8,14 +8,19 @@ from pathlib import Path
 
 import yaml
 
-from omni.training.recipe import NATIVE_RESOLUTION, DepthRecipe
+from omni.depth_training.recipe import NATIVE_RESOLUTION, DepthRecipe
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class RecipeTest(unittest.TestCase):
+    def test_legacy_import_uses_same_recipe(self) -> None:
+        from omni.depth_training.recipe import DepthRecipe as NewRecipe
+
+        self.assertIs(DepthRecipe, NewRecipe)
+
     def test_packaged_yaml_matches_defaults(self) -> None:
-        payload = yaml.safe_load((ROOT / "configs/depth/da-adapt.yaml").read_text())
+        payload = yaml.safe_load((ROOT / "src/omni/depth_training/configs/da-adapt.yaml").read_text())
         self.assertIsInstance(payload, dict)
         recipe = DepthRecipe.from_dict(payload)
         for key, value in payload.items():
