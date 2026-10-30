@@ -64,10 +64,27 @@ architecture does not establish that an adapted decoder transfers across sizes.
 Values are relative inverse depth (**larger = nearer**), not meters; resizing does
 not recover fine detail. No per-image min/max normalization is applied.
 
-For training, call `model.train()` and optimize `model.depth_head.parameters()`.
-Only the depth decoder receives gradients; the entire base stays frozen and in eval
-mode. Losses, datasets and a training loop are not included yet. Decoder weights can
-be saved/loaded with `model.depth_head.state_dict()` / `load_state_dict()`; the base
+For training, use `omni train depth`, which optimizes only `model.depth_head` while the
+entire base stays frozen and in eval mode. The default `da-adapt` recipe combines a
+trimmed scale-shift-invariant loss, multi-scale gradient matching, a sampled ordinal
+term and a positive-scale guard that matches held-out evaluation. Checkpoints are
+selected on collection validation loss and stored as schema-1 eval checkpoints.
+Benchmark images are never training rows, and NYUv2/KITTI/DA-2K/DIODE never select a
+checkpoint.
+
+```bash
+omni train depth --self-check
+omni train depth --dry-run --collection "$OMNI_DATA_HOME/collections/omni-pilot-v2"
+omni train depth --collection "$OMNI_DATA_HOME/collections/omni-pilot-v2" \
+  --output runs/depth-nano --config configs/depth/da-adapt.yaml
+omni eval compare --student runs/depth-nano-eval --teacher runs/da3-teacher-eval \
+  --output runs/teacher-gap.json
+```
+
+Training supports resume, EMA checkpoints, validation diagnostics and coverage-aware
+teacher-gap reports. See [docs/training.md](docs/training.md) for the protocol,
+loss semantics, T4 memory guidance and verification. Decoder weights can also be
+saved/loaded with `model.depth_head.state_dict()` / `load_state_dict()`; the base
 `weights=` argument still loads only an RF-DETR Seg checkpoint.
 
 ## Experimental visual and SigLIP 2 prompts

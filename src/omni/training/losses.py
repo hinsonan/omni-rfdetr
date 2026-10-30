@@ -1,0 +1,341 @@
+"""Depth adaptation losses aligned with Omni's positive-scale evaluator.
+
+The primary term is a trimmed scale-shift-invariant L1 objective, plus multi-scale
+gradient matching inspired by MiDaS / Depth Anything V2. A sampled ordinal term
+uses teacher pseudo-labels only; DA-2K annotations are held out and never enter
+this loss.
+
+Every image is treated as one unit inside a batch, and images with fewer than
+``min_valid_pixels`` valid pixels are skipped explicitly. The positive-scale
+constraint mirrors evaluation: a reversed affine fit is penalized instead of
+being silently accepted.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from torch import Tensor
+from torch.nn import functional as F  # noqa: N812
+
+from omni.training.recipe import DepthRecipe
+
+EPS = 1e-6
+ALIGNMENT_FLOOR = 1e-4
+
+
+@dataclass(frozen=True)
+class LossResult:
+    """Mean loss over supervised images; ``total`` is attached to ``prediction``."""
+
+    total: Tensor
+    supervised: int
+    skipped: int
+    parts: dict[str, float]
+
+
+def adaptation_loss(
+    prediction: Tensor,
+    target: Tensor,
+    valid: Tensor,
+    recipe: DepthRecipe,
+    *,
+    native: Tensor | None = None,
+    generator: torch.Generator | None = None,
+) -> LossResult:
+    """Supervise upsampled maps and, when given, a lighter native-grid prediction.
+
+    ``prediction``/``target`` are ``[B,H,W]`` (``[B,1,H,W]`` and ``[H,W]`` are also
+    accepted). ``valid`` is boolean. ``native`` is the stride-4 prediction when it
+    differs from the upsampled map; its target is area-downsampled and only fully
+    valid cells are supervised.
+    """
+    prediction = _maps(prediction)
+    target = _maps(target)
+    valid = valid.bool()
+    if valid.ndim == 2:
+        valid = valid.unsqueeze(0)
+    if prediction.shape != target.shape or valid.shape != target.shape:
+        raise ValueError("Prediction, target and mask must share [B,H,W] shape.")
+    if native is not None:
+        native = _maps(native)
+        if native.shape[0] != prediction.shape[0]:
+            raise ValueError("Native prediction batch does not match the upsampled batch.")
+
+    totals: list[Tensor] = []
+    parts: dict[str, list[float]] = {}
+    skipped = 0
+    for index in range(prediction.shape[0]):
+        terms = _image_terms(prediction[index], target[index], valid[index], recipe, generator)
+        if terms is None:
+            skipped += 1
+            continue
+        total = terms["total"]
+        native_term = terms.get("native")
+        if native is not None and native.shape[-2:] != prediction.shape[-2:]:
+            native_target, native_valid = _downsample(
+                target[index], valid[index], (int(native.shape[-2]), int(native.shape[-1]))
+            )
+            native_terms = _image_terms(
+                native[index],
+                native_target,
+                native_valid,
+                recipe,
+                generator,
+                include_ranking=False,
+                include_penalty=False,
+            )
+            if native_terms is not None:
+                native_term = native_terms["total"]
+                total = total + recipe.stride_weight * native_term
+                terms["parts"]["native"] = float(native_term.detach())
+        totals.append(total)
+        for key, value in terms["parts"].items():
+            parts.setdefault(key, []).append(value)
+    if not totals:
+        zero = prediction.float().sum() * 0
+        return LossResult(zero, 0, skipped, {})
+    stacked = torch.stack(totals)
+    return LossResult(
+        stacked.mean(),
+        len(totals),
+        skipped,
+        {key: float(sum(values) / len(values)) for key, values in parts.items()},
+    )
+
+
+def align_positive_scale(
+    prediction: Tensor,
+    target: Tensor,
+    valid: Tensor,
+    *,
+    trim: float = 0.0,
+    min_pixels: int = 16,
+) -> tuple[Tensor, Tensor, dict[str, float]]:
+    """Fit ``scale*prediction+shift`` to ``target`` with ``scale > 0``.
+
+    The fit is detached, so it can be used for diagnostics without creating a
+    gradient path. ``trim`` drops the largest residuals once and refits.
+    """
+    prediction = prediction.float()
+    target = target.float()
+    valid = valid.bool()
+    if int(valid.sum()) < min_pixels:
+        raise ValueError(f"At least {min_pixels} valid pixels are required for alignment.")
+    aligned, kept, stats = _align(prediction, target, valid, trim, min_pixels)
+    return aligned, kept, {key: float(value) for key, value in stats.items()}
+
+
+def _image_terms(
+    prediction: Tensor,
+    target: Tensor,
+    valid: Tensor,
+    recipe: DepthRecipe,
+    generator: torch.Generator | None,
+    *,
+    include_ranking: bool = True,
+    include_penalty: bool = True,
+) -> dict[str, Any] | None:
+    if int(valid.sum()) < recipe.min_valid_pixels:
+        return None
+    prediction, target = _space(prediction.float(), target.float(), recipe.space)
+    aligned, kept, stats = _align(prediction, target, valid, recipe.ssi_trim, recipe.min_valid_pixels)
+    ssi = (aligned - target).abs()[kept].mean()
+    gradient = _multiscale_gradient(aligned, target, kept, recipe.gradient_scales)
+    negative = F.relu(-prediction)[valid].mean() if recipe.space == "inverse" else prediction.new_zeros(())
+    terms: dict[str, Tensor] = {"ssi": ssi, "gradient": gradient, "negative": negative}
+    total = ssi + recipe.gradient_weight * gradient + negative
+    if include_penalty:
+        penalty = _alignment_penalty(stats, prediction, target, valid)
+        terms["penalty"] = penalty
+        total = total + recipe.order_penalty * penalty
+    if include_ranking:
+        ranking = _ranking(prediction, target, valid, recipe, generator)
+        terms["ranking"] = ranking
+        total = total + recipe.ranking_weight * ranking
+    return {"total": total, "parts": {key: float(value.detach()) for key, value in terms.items()}}
+
+
+def _space(prediction: Tensor, target: Tensor, space: str) -> tuple[Tensor, Tensor]:
+    """Convert both maps consistently; the depth branch uses a positive floor."""
+    if space == "inverse":
+        return prediction, target
+    if space != "depth":
+        raise ValueError("space must be 'inverse' or 'depth'.")
+    return 1.0 / prediction.clamp_min(EPS), 1.0 / target.clamp_min(EPS)
+
+
+def _maps(value: Tensor) -> Tensor:
+    if value.ndim == 2:
+        return value.unsqueeze(0)
+    if value.ndim == 4 and value.shape[1] == 1:
+        return value[:, 0]
+    if value.ndim == 3:
+        return value
+    raise ValueError(f"Expected [H,W], [B,H,W] or [B,1,H,W], got {tuple(value.shape)}.")
+
+
+def _align(
+    prediction: Tensor,
+    target: Tensor,
+    valid: Tensor,
+    trim: float,
+    min_pixels: int,
+) -> tuple[Tensor, Tensor, dict[str, Tensor]]:
+    """Positive-scale centered OLS, optionally refit after dropping large residuals."""
+    scale, variance, covariance, mean_x, mean_y = _ols(prediction, target, valid)
+    scale = scale.clamp_min(ALIGNMENT_FLOOR)
+    aligned = scale.detach() * prediction + (mean_y - scale * mean_x).detach()
+    kept = valid
+    if trim > 0:
+        residual = (aligned - target).abs()
+        values = residual[valid]
+        drop = int(values.numel() * trim)
+        if drop > 0 and values.numel() - drop >= min_pixels:
+            threshold = torch.topk(values, drop, largest=True).values.min()
+            candidate = valid & (residual < threshold)
+            if int(candidate.sum()) >= min_pixels:
+                kept = candidate.detach()
+                scale, variance, covariance, mean_x, mean_y = _ols(prediction, target, kept)
+                scale = scale.clamp_min(ALIGNMENT_FLOOR)
+                aligned = scale.detach() * prediction + (mean_y - scale * mean_x).detach()
+    return (
+        aligned,
+        kept,
+        {
+            "scale": scale.detach(),
+            "variance": variance.detach(),
+            "covariance": covariance.detach(),
+        },
+    )
+
+
+def _ols(prediction: Tensor, target: Tensor, mask: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    x = prediction[mask]
+    y = target[mask]
+    mean_x, mean_y = x.mean(), y.mean()
+    difference_x, difference_y = x - mean_x, y - mean_y
+    variance = (difference_x * difference_x).mean()
+    covariance = (difference_x * difference_y).mean()
+    scale = covariance / variance.clamp_min(1e-8)
+    return scale, variance, covariance, mean_x, mean_y
+
+
+def _alignment_penalty(
+    stats: dict[str, Tensor],
+    prediction: Tensor,
+    target: Tensor,
+    valid: Tensor,
+) -> Tensor:
+    """Smooth barrier matching the evaluator's negative-scale/constant-map failures."""
+    target_std = target[valid].std(unbiased=False).detach().clamp_min(EPS)
+    order = F.softplus(-stats["scale"] / target_std)
+    degeneracy = F.relu(1e-6 - stats["variance"]) / 1e-6
+    correlation = F.softplus(-stats["covariance"] / (stats["variance"].sqrt().detach() * target_std + EPS))
+    return order + degeneracy + correlation
+
+
+def _multiscale_gradient(aligned: Tensor, target: Tensor, mask: Tensor, scales: int) -> Tensor:
+    total = aligned.new_zeros(())
+    used = 0
+    prediction, reference, valid = aligned, target, mask
+    for _ in range(scales):
+        term = _gradient_l1(prediction, reference, valid)
+        if term is not None:
+            total = total + term
+            used += 1
+        if min(prediction.shape) < 4:
+            break
+        prediction = F.avg_pool2d(prediction[None, None], 2, 2)[0, 0]
+        reference = F.avg_pool2d(reference[None, None], 2, 2)[0, 0]
+        valid = F.avg_pool2d(valid.float()[None, None], 2, 2)[0, 0] > 0.999
+    return total / max(used, 1)
+
+
+def _gradient_l1(prediction: Tensor, target: Tensor, mask: Tensor) -> Tensor | None:
+    terms = []
+    if prediction.shape[1] >= 2:
+        horizontal = mask[:, 1:] & mask[:, :-1]
+        if int(horizontal.sum()) >= 16:
+            difference = (prediction[:, 1:] - prediction[:, :-1]) - (target[:, 1:] - target[:, :-1])
+            terms.append(difference.abs()[horizontal].mean())
+    if prediction.shape[0] >= 2:
+        vertical = mask[1:, :] & mask[:-1, :]
+        if int(vertical.sum()) >= 16:
+            difference = (prediction[1:, :] - prediction[:-1, :]) - (target[1:, :] - target[:-1, :])
+            terms.append(difference.abs()[vertical].mean())
+    if not terms:
+        return None
+    return torch.stack(terms).mean()
+
+
+def _ranking(
+    prediction: Tensor,
+    target: Tensor,
+    valid: Tensor,
+    recipe: DepthRecipe,
+    generator: torch.Generator | None,
+) -> Tensor:
+    """Scale-normalized sampled ordering over pseudo-label pixels, not DA-2K pairs."""
+    index = valid.nonzero(as_tuple=False)
+    count = index.shape[0]
+    if count < 2:
+        return prediction.new_zeros(())
+    pair_count = min(recipe.ranking_pairs, count * (count - 1) // 2)
+    local_count = int(round(pair_count * recipe.ranking_local_fraction))
+    uniform_count = pair_count - local_count
+    left: list[Tensor] = []
+    right: list[Tensor] = []
+    device = index.device
+    if uniform_count:
+        first = torch.randint(0, count, (uniform_count * 2,), device=device, generator=generator)
+        second = torch.randint(0, count - 1, (uniform_count * 2,), device=device, generator=generator)
+        second = second + (second >= first)
+        left.append(first[0::2])
+        right.append(second[0::2])
+    if local_count:
+        base = torch.randint(0, count, (local_count,), device=device, generator=generator)
+        offsets = torch.tensor(
+            [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [-1, 1], [1, -1], [1, 1]],
+            device=device,
+        )
+        choice = torch.randint(0, offsets.shape[0], (local_count,), device=device, generator=generator)
+        candidate = index[base] + offsets[choice]
+        height, width = prediction.shape
+        rows = candidate[:, 0].clamp(0, height - 1)
+        columns = candidate[:, 1].clamp(0, width - 1)
+        lookup = torch.full((height * width,), -1, dtype=torch.long, device=device)
+        lookup[index[:, 0] * width + index[:, 1]] = torch.arange(count, device=device)
+        neighbours = lookup[rows * width + columns]
+        keep = neighbours >= 0
+        left.append(base[keep])
+        right.append(neighbours[keep])
+    if not left:
+        return prediction.new_zeros(())
+    left_index = torch.cat(left)
+    right_index = torch.cat(right)
+    if left_index.numel() == 0:
+        return prediction.new_zeros(())
+    left_points = index[left_index]
+    right_points = index[right_index]
+    prediction_gap = (
+        prediction[left_points[:, 0], left_points[:, 1]] - prediction[right_points[:, 0], right_points[:, 1]]
+    )
+    target_gap = target[left_points[:, 0], left_points[:, 1]] - target[right_points[:, 0], right_points[:, 1]]
+    target_scale = target[valid].std(unbiased=False).detach().clamp_min(EPS)
+    sign = torch.sign(target_gap)
+    keep = (sign != 0) & (target_gap.abs() > 1e-3 * target_scale)
+    if not bool(keep.any()):
+        return prediction.new_zeros(())
+    return F.softplus(-sign[keep] * prediction_gap[keep] / (recipe.ranking_temperature * target_scale)).mean()
+
+
+def _downsample(target: Tensor, valid: Tensor, size: tuple[int, int]) -> tuple[Tensor, Tensor]:
+    """Area-weighted inverse depth; supervise only cells covered entirely by valid pixels."""
+    weights = F.interpolate(valid.float()[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
+    pooled = F.interpolate((target * valid.float())[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
+    inverse = pooled / weights.clamp_min(EPS)
+    mask = (weights > 0.999) & torch.isfinite(inverse) & (inverse > 0)
+    return torch.where(mask, inverse, torch.zeros_like(inverse)), mask
