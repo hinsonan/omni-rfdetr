@@ -64,11 +64,25 @@ architecture does not establish that an adapted decoder transfers across sizes.
 Values are relative inverse depth (**larger = nearer**), not meters; resizing does
 not recover fine detail. No per-image min/max normalization is applied.
 
-For training, call `model.train()` and optimize `model.depth_head.parameters()`.
-Only the depth decoder receives gradients; the entire base stays frozen and in eval
-mode. Losses, datasets and a training loop are not included yet. Decoder weights can
-be saved/loaded with `model.depth_head.state_dict()` / `load_state_dict()`; the base
-`weights=` argument still loads only an RF-DETR Seg checkpoint.
+For training, call `model.train()` and optimize only `model.depth_head`. The base
+stays frozen and in eval mode. `omni.training` implements the `da-adapt` loop:
+trimmed scale-shift invariant loss, multi-scale gradients, a light ordinal term,
+and a positive-scale constraint that matches held-out evaluation. It does not
+fine-tune on NYUv2, KITTI, DA-2K or DIODE. Datasets come from `omni data` and
+`OmniDataset`.
+
+```bash
+omni train depth --self-check
+omni train depth --collection ~/.cache/omni-rfdetr/data/collections/omni-pilot-v1 \
+  --output runs/depth-nano --config configs/depth/da-adapt.yaml
+omni eval compare --student runs/student --teacher runs/da3-teacher
+```
+
+See [docs/modules.md](docs/modules.md) for the data, training and eval modules,
+what "close to Depth Anything V2/V3" means on this protocol, and verification.
+Decoder weights can be saved/loaded with `model.depth_head.state_dict()` /
+`load_state_dict()`; the base `weights=` argument still loads only an RF-DETR Seg
+checkpoint. Evaluation loads the schema-1 file written by `omni train depth`.
 
 ## Experimental visual and SigLIP 2 prompts
 

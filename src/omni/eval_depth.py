@@ -83,6 +83,9 @@ def add_parser(subparsers: Any) -> None:
     depth.add_argument(
         "--dry-run", action="store_true", help="Validate selected inputs/checksums; no model or output writes"
     )
+    from omni.eval.cli import add_compare_parser
+
+    add_compare_parser(commands)
 
 
 def _asset(row: dict[str, Any], role: str) -> dict[str, Any]:
@@ -500,6 +503,10 @@ def _preview(path: Path, image_path: Path, inverse: Any, gt: Any, support: Any) 
 
 def run_evaluation(args: argparse.Namespace) -> int:
     """CLI boundary; source data is read-only and existing outputs are never overwritten."""
+    if getattr(args, "eval_command", None) == "compare":
+        from omni.eval.cli import run_compare
+
+        return run_compare(args)
     try:
         if len(set(args.benchmarks)) != len(args.benchmarks):
             raise ValueError("Duplicate --benchmarks entries.")

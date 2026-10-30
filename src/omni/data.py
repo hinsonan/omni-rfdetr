@@ -1,5 +1,7 @@
 """Small, resumable dataset downloader. No torch or model imports are required.
 
+Training on a prepared collection lives in ``omni.training``; see docs/modules.md.
+
 Dataset annotation semantics are retained; depth backends document numerical
 conversions. Subset manifests describe assets/provenance, not a new universal
 training format. Cached archives are kept; some backends instead use HTTP ranges.

@@ -15,10 +15,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     from omni.data import add_parser, run
     from omni.eval_depth import add_parser as add_eval_parser
+    from omni.training.cli import add_parser as add_train_parser
 
     commands = parser.add_subparsers(dest="command")
     add_parser(commands)
     add_eval_parser(commands)
+    add_train_parser(commands)
     args = parser.parse_args(argv)
     if args.command == "data":
         return run(args)
@@ -26,6 +28,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from omni.eval_depth import run_evaluation
 
         return run_evaluation(args)
+    if args.command == "train":
+        from omni.training.cli import run as run_training
+
+        return run_training(args)
     parser.print_help()
     return 0
 

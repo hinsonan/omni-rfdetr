@@ -29,6 +29,7 @@ class _DepthAnythingHead(nn.Module):
 
     Matching stage/channel shapes permit weight transfer, not out-of-the-box depth
     quality: the decoder must be adapted to the frozen RF-DETR feature distribution.
+    ``omni.training`` is that adaptation loop; see docs/modules.md.
     """
 
     def __init__(self, *, pretrained: bool) -> None:
