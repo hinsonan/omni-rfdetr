@@ -276,7 +276,11 @@ def load_depth_checkpoint(model: Any, path: Path, *, allow_untrained: bool = Fal
 
     from omni.prompts import fingerprint
 
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    # Older training checkpoints may preserve torch.__version__ as a TorchVersion
+    # subclass in JSON-safe provenance. Allow that metadata type while retaining
+    # weights-only loading for all other checkpoint contents.
+    with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if (
         not isinstance(checkpoint, dict)
         or checkpoint.get("schema") != 1

@@ -349,7 +349,7 @@ class CheckpointTest(unittest.TestCase):
                 self.variant = "seg-nano"
 
         model = Tiny()
-        checkpoint = depth_checkpoint(model, trained=False, metadata={"test": "fixture"})
+        checkpoint = depth_checkpoint(model, trained=False, metadata={"torch": torch.__version__})
         with tempfile.TemporaryDirectory(prefix="omni-checkpoint-") as temporary:
             path = Path(temporary) / "head.pt"
             torch.save(checkpoint, path)

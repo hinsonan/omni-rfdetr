@@ -108,7 +108,12 @@ class OmniRFDETR(nn.Module):
             options["pretrain_weights"] = str(Path(weights).resolve())
         if device is not None:
             options["device"] = str(device)
-        loaded = variants[variant](**options)
+        # RF-DETR checkpoints may include TorchVersion as harmless version
+        # metadata. PyTorch 2.6's weights-only loader rejects it unless explicitly
+        # allowlisted; keep the rest of the checkpoint under weights-only loading
+        # rather than opting into unrestricted pickle deserialization.
+        with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+            loaded = variants[variant](**options)
         # Upstream has two wrappers: RFDETR.model is a context; context.model is the
         # actual nn.Module. Register that module once so .to() and state_dict() work.
         assert loaded.model.model is not None

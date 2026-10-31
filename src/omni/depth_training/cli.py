@@ -88,7 +88,7 @@ def run(args: argparse.Namespace) -> int:
             resume=args.resume,
             provenance=_provenance(collection, args.variant),
         )
-        print(f"Best collection-val loss {result['best_loss']:.5f} at epoch {result['best_epoch']}.")
+        print(f"Best collection-val loss {result['best_loss']:.5f} at epoch {result['best_epoch'] + 1}.")
         print(f"Checkpoint: {output / 'depth_head.pt'}")
         return 0
     except (ValueError, OSError, KeyError, RuntimeError, FileNotFoundError) as error:
@@ -173,7 +173,7 @@ def _provenance(collection: Path, variant: str) -> dict[str, Any]:
         },
         "variant": variant,
         "python": platform.python_version(),
-        "torch": torch.__version__,
+        "torch": str(torch.__version__),
     }
 
 

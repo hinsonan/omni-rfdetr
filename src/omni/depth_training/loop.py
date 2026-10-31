@@ -28,6 +28,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import DataLoader, Dataset
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
+from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from omni.depth_training.losses import adaptation_loss
 from omni.depth_training.optim import ModelEMA, WarmupCosine, adamw, set_adaptation_stage, trainable
@@ -115,6 +116,16 @@ def fit_depth(
         random.setstate(state["python_random"])
         torch.set_rng_state(state["torch_rng"])
 
+    variant = provenance.get("variant", "unknown") if provenance else "unknown"
+    tqdm.write(
+        f"Depth training | variant={variant} device={device} precision={precision} "
+        f"train={_data_length(train_data)} val={_data_length(val_data)} "
+        f"epochs={start_epoch + 1}-{recipe.epochs} "
+        f"batch={recipe.batch_size}x{recipe.accumulation} (effective={recipe.effective_batch_size}) "
+        f"seed={recipe.seed}"
+    )
+    tqdm.write(f"Output: {output}")
+
     for epoch in range(start_epoch, recipe.epochs):
         stage = set_adaptation_stage(head, epoch, recipe)
         started = time.perf_counter()
@@ -165,6 +176,9 @@ def fit_depth(
                 diagnostics,
                 provenance,
             )
+        lr_adapter = _group_learning_rate(optimizer, "adapter")
+        lr_preserve = _group_learning_rate(optimizer, "preserve")
+        elapsed = time.perf_counter() - started
         row = {
             "epoch": epoch,
             "stage": stage,
@@ -178,24 +192,34 @@ def fit_depth(
             "best_loss": best,
             "best_epoch": best_epoch,
             "improved": improved,
-            "lr": float(optimizer.param_groups[0]["lr"]),
+            "lr": lr_adapter,
+            "lr_preserve": lr_preserve,
             "diagnostics": diagnostics,
             "parts": train_stats.parts,
-            "elapsed_seconds": time.perf_counter() - started,
+            "val_parts": validation.parts,
+            "elapsed_seconds": elapsed,
         }
         history.append(row)
         with (output / "history.jsonl").open("a") as stream:
             stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
-        print(
-            f"epoch {epoch} stage={stage} train={train_stats.loss:.5f} val={validation.loss:.5f} "
-            f"best={best:.5f} images={train_stats.images}/{validation.images} "
-            f"skipped={train_stats.skipped}/{validation.skipped} lr={row['lr']:.3e}"
+        tqdm.write(
+            f"Epoch {epoch + 1}/{recipe.epochs} stage={stage} "
+            f"train_loss={train_stats.loss:.5f} val_loss={validation.loss:.5f} "
+            f"best_val_loss={best:.5f}@{best_epoch + 1} improved={improved} "
+            f"train_images={train_stats.images} val_images={validation.images} "
+            f"train_skipped={train_stats.skipped} val_skipped={validation.skipped} "
+            f"lr_adapter={lr_adapter:.3e} lr_preserve={lr_preserve:.3e} elapsed={elapsed:.1f}s"
         )
+        tqdm.write(f"  train loss parts: {_format_parts(train_stats.parts)}")
+        tqdm.write(f"  val loss parts:   {_format_parts(validation.parts)}")
         if diagnostics:
-            print(f"  collection-val pseudo-label diagnostics: {diagnostics}")
+            tqdm.write(f"  collection-val teacher-label diagnostics: {_format_parts(diagnostics)}")
         _write_state(head, ema, optimizer, scheduler, output / "training_state.pt", epoch, best, best_epoch, recipe)
         if epoch - best_epoch >= recipe.patience:
-            print(f"Early stop at epoch {epoch}; best collection-val epoch is {best_epoch}.")
+            tqdm.write(
+                f"Early stopping after epoch {epoch + 1}; best collection-validation loss "
+                f"was at epoch {best_epoch + 1}."
+            )
             break
     if not (output / "depth_head.pt").is_file():
         raise ValueError("Training produced no supervised images and no checkpoint.")
@@ -251,7 +275,15 @@ def _run_epoch(
     )
     pending_batches = 0
     pending_images = 0
-    for batch_index, batch in enumerate(loader):
+    progress = tqdm(
+        loader,
+        total=_epoch_batch_count(data, recipe),
+        desc=f"{'train' if train else 'valid'} {epoch + 1}/{recipe.epochs}",
+        unit="batch",
+        dynamic_ncols=True,
+        leave=False,
+    )
+    for batch_index, batch in enumerate(progress):
         if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
             break
         images, target, valid = _stack(batch, device)
@@ -275,34 +307,39 @@ def _run_epoch(
                 generator=ranking_generator,
             )
         skipped += result.skipped
-        if result.supervised == 0:
-            continue
-        if not torch.isfinite(result.total):
-            raise ValueError("Non-finite depth loss; refusing to continue.")
-        total_loss += float(result.total.detach()) * result.supervised
-        total_images += result.supervised
-        for key, value in result.parts.items():
-            part_totals[key] = part_totals.get(key, 0.0) + value * result.supervised
-        if not train:
-            if diagnostics and len(samples) < diagnostics:
-                remaining = diagnostics - len(samples)
-                for index in range(min(remaining, upsampled.shape[0])):
-                    samples.append(
-                        (
-                            upsampled[index].detach().float().cpu(),
-                            target[index].detach().float().cpu(),
-                            valid[index].detach().bool().cpu(),
+        if result.supervised:
+            if not torch.isfinite(result.total):
+                raise ValueError("Non-finite depth loss; refusing to continue.")
+            total_loss += float(result.total.detach()) * result.supervised
+            total_images += result.supervised
+            for key, value in result.parts.items():
+                part_totals[key] = part_totals.get(key, 0.0) + value * result.supervised
+            if not train:
+                if diagnostics and len(samples) < diagnostics:
+                    remaining = diagnostics - len(samples)
+                    for index in range(min(remaining, upsampled.shape[0])):
+                        samples.append(
+                            (
+                                upsampled[index].detach().float().cpu(),
+                                target[index].detach().float().cpu(),
+                                valid[index].detach().bool().cpu(),
+                            )
                         )
-                    )
-            continue
-        assert optimizer is not None and scheduler is not None and ema is not None and scaler is not None
-        scaler.scale(result.total * result.supervised).backward()  # type: ignore[no-untyped-call]
-        pending_batches += 1
-        pending_images += result.supervised
-        if pending_batches == recipe.accumulation:
-            _opt_step(head, optimizer, scheduler, ema, recipe, pending_images, scaler)
-            pending_batches = 0
-            pending_images = 0
+            else:
+                assert optimizer is not None and scheduler is not None and ema is not None and scaler is not None
+                scaler.scale(result.total * result.supervised).backward()  # type: ignore[no-untyped-call]
+                pending_batches += 1
+                pending_images += result.supervised
+                if pending_batches == recipe.accumulation:
+                    _opt_step(head, optimizer, scheduler, ema, recipe, pending_images, scaler)
+                    pending_batches = 0
+                    pending_images = 0
+        progress.set_postfix(
+            loss=f"{total_loss / total_images:.4f}" if total_images else "n/a",
+            supervised=total_images,
+            skipped=skipped,
+            refresh=False,
+        )
     if train and pending_batches:
         assert optimizer is not None and scheduler is not None and ema is not None and scaler is not None
         _opt_step(head, optimizer, scheduler, ema, recipe, pending_images, scaler)
@@ -446,13 +483,37 @@ def _estimated_steps(
     recipe: DepthRecipe,
     epochs: int,
 ) -> int:
-    count = len(data)  # type: ignore[arg-type]
+    batches = max(1, _epoch_batch_count(data, recipe))
+    return max(1, math.ceil(batches / recipe.accumulation) * max(epochs, 1))
+
+
+def _epoch_batch_count(
+    data: Dataset[dict[str, Any]] | Sequence[dict[str, Any]], recipe: DepthRecipe
+) -> int:
+    count = _data_length(data)
     if recipe.limit_samples is not None:
         count = min(count, recipe.limit_samples)
-    batches = max(1, math.ceil(count / recipe.batch_size))
+    batches = math.ceil(count / recipe.batch_size)
     if recipe.limit_batches is not None:
         batches = min(batches, recipe.limit_batches)
-    return max(1, math.ceil(batches / recipe.accumulation) * max(epochs, 1))
+    return batches
+
+
+def _data_length(data: Dataset[dict[str, Any]] | Sequence[dict[str, Any]]) -> int:
+    return len(data)  # type: ignore[arg-type]
+
+
+def _group_learning_rate(optimizer: torch.optim.Optimizer, name: str) -> float:
+    for group in optimizer.param_groups:
+        if str(group.get("name", "")).startswith(name):
+            return float(group["lr"])
+    return float(optimizer.param_groups[0]["lr"])
+
+
+def _format_parts(parts: dict[str, float]) -> str:
+    if not parts:
+        return "none"
+    return " ".join(f"{name}={value:.4f}" for name, value in sorted(parts.items()))
 
 
 def _state_path(resume: Path) -> Path:

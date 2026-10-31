@@ -165,6 +165,7 @@ class LoopTest(unittest.TestCase):
             history = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
             self.assertEqual([row["epoch"] for row in history], [0, 1])
             self.assertTrue(all(row["train_images"] == 6 for row in history))
+            self.assertTrue(all("val_parts" in row and "lr_preserve" in row for row in history))
             from omni.depth_training.eval_depth import load_depth_checkpoint
 
             loaded = load_depth_checkpoint(model, output / "depth_head.pt")
