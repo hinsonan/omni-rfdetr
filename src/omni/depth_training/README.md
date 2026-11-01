@@ -1,64 +1,161 @@
-# Depth training and dataset preparation
+# Depth training
 
-All depth data, label, collection, training and evaluation code lives here. It
-reuses one immutable multitask collection format, including the existing train/val
-selections; nothing is copied or resplit. The command-line entry points remain
-`omni data`, `omni train depth`, and `omni eval`. Import from `omni.depth_training`.
+Depth data preparation, frozen-encoder depth adaptation and held-out relative-depth
+evaluation for `omni-rfdetr`.
+
+The package root is the command surface. Domain code lives in four subpackages:
 
 | Path | Responsibility |
 |---|---|
-| `generate_data/` | Download, DA3 pseudo-labels, collection indexes, `omni data` CLI, Python API and [its README](generate_data/README.md) |
-| `multitask_dataset.py`, `dataset.py` | Shared loader, depth-only view and full verification |
-| `recipe.py`, `losses.py`, `optim.py`, `loop.py`, `cli.py` | Experimental adaptation and `omni train depth` |
-| `configs/da-adapt.yaml` | Default experimental depth-training recipe |
-| `depth_metrics.py`, `eval_depth.py`, `eval/` | Held-out depth protocol and comparison |
-| `notebooks/depth-inference.ipynb` | Inference walkthrough |
+| `cli.py`, `data_cli.py`, `train_cli.py`, `eval_cli.py` | `omni` command registration and dispatch |
+| `core/` | Shared storage, runtime, provenance, metrics, checkpoints and array contracts |
+| `data/` | Source registry, transfer, subset fetching, DA3 pseudo-labels and collections |
+| `training/` | Recipe, losses, optimizer, datasets, epochs and the training run |
+| `eval/` | Preflight, predictors, evaluation run, reports, previews, gates and teacher-gap comparison |
 
-**Status:** dataset construction is supported, but the trainer, resume and
-teacher-gap comparison need further validation. Read the
-[review limitations](TRAINING.md#review-limitations) before training
-or interpreting scores. No T4 memory or trained quality guarantee is implied.
+Detailed workflows live in [`data/README.md`](data/README.md) and
+[`training/README.md`](training/README.md).
 
-## Prepare a dataset
+Within a subpackage, the first module in a group is the entry point; the rest are
+internal collaborators. Read `core/storage.py` first if you are new: every module
+that touches tool-owned data goes through it.
 
-Download, pseudo-label and publish collections with `omni data` as described in
-[generate_data/README.md](generate_data/README.md). Those commands write the
-immutable collection that `omni train depth --collection ...` reads.
+## Install
 
-## Load and verify
-
-```python
-from omni.depth_training.dataset import build_datasets, verify_datasets
-
-train, val = build_datasets("/data/omni/collections/my-depth-collection", image_size=312, horizontal_flip=0.5, seed=42)
-report = verify_datasets(train, val)  # Reads/hashes every RGB and label; can be slow.
-train.set_epoch(0)  # Set before each non-persistent worker iterator.
-sample = train[0]
-rgb = sample["image"]  # float32 [3,H,W], [0,1], not normalized
-inverse = sample["targets"]["depth"]["inverse_depth"]  # float32 [H,W]
-valid = sample["targets"]["depth"]["valid_mask"]  # bool [H,W]
+```bash
+python -m pip install -e ".[data]"      # NYUv2 readers (h5py, scipy)
+python -m pip install -e ".[pseudo]"    # DA3 preprocessing (opencv, omegaconf)
+python -m pip install -e ".[train]"     # pycocotools, tensorboard
 ```
 
-`DepthDataset(collection, "train" or "val", image_size=...)` is also available.
-The collection must remain in `root/collections/<name>` because asset paths are
-relative to the data root. Index and taxonomy checksums are verified on dataset
-construction; full asset hashes are verified by `verify_datasets`, not every
-`__getitem__`. Verification checks train/val identity and RGB byte overlap, loads
-all target arrays, checks geometry and reports low source-mask coverage. It does
-not revalidate held-out assets: use `omni data prepare --dry-run` with the original
-evaluation manifests for that. Do not mutate data after verification.
+DA3 itself is installed separately from the pinned source revision:
 
-Images and targets use full-image resize and synchronized deterministic horizontal
-flips; validation flips are forbidden. Invalid label pixels are zero, and valid
-pixels are positive and finite. Augmentation changes deterministically with epoch,
-seed and sample ID, not worker order. `DepthDataset.collate_fn` returns a list;
-this supports varying image sizes, although training requires a common size per
-batch. Validation is never included in the train view and evaluation is not a split.
+```bash
+python -m pip install --no-deps \
+  "git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
+```
 
-## Train
+## Quick start
 
-See [TRAINING.md](TRAINING.md) for the objective, configuration,
-outputs, known issues and verification commands. `omni train depth --dry-run` only
-checks metadata; it is not the full collection preflight above. The default 312px
-Seg Nano recipe is a starting hypothesis, not a measured resource budget. Held-out
-benchmarks are not used for checkpoint selection; never tune on them.
+```bash
+export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
+
+# 1. Fetch source images and annotations.
+omni data fetch coco --split train --role train --max-images 5000 --accept-terms
+omni data fetch coco --split train --role dev --max-images 500 --accept-terms
+
+# 2. Generate DA3 relative-inverse-depth pseudo-labels.
+omni data label-depth --manifest "$OMNI_DATA_HOME/manifests/coco-train-train-5000-seed42/manifest.json" \
+  --manifest "$OMNI_DATA_HOME/manifests/coco-train-dev-500-seed42/manifest.json" \
+  --max-images 5000 --dry-run
+omni data label-depth --manifest ... --max-images 5000
+
+# 3. Join COCO annotations and pseudo-labels into an immutable collection.
+omni data prepare --name pilot \
+  --train-manifest ... --val-manifest ... --depth-manifest ...
+
+# 4. Validate the recipe, then train.
+omni train depth --collection "$OMNI_DATA_HOME/collections/pilot" --output runs/pilot --dry-run
+omni train depth --collection "$OMNI_DATA_HOME/collections/pilot" --output runs/pilot
+
+# 5. Evaluate held-out benchmarks and compare with the teacher.
+omni eval depth --collection "$OMNI_DATA_HOME/collections/pilot" \
+  --checkpoint runs/pilot/depth_head.pt --output evals/pilot
+omni eval compare --student evals/pilot --teacher evals/da3
+```
+
+Every command that can download, load a model or write files supports `--dry-run`.
+A dry run validates inputs and prints the plan without network access or writes.
+
+## CLI reference
+
+### `omni data`
+
+| Command | Purpose |
+|---|---|
+| `list` | Show supported datasets, versions, licences and source terms |
+| `fetch` | Download one dataset or a named profile into a data root |
+| `label-depth` | Generate resumable DA3 inverse-depth pseudo-labels |
+| `prepare` | Validate joins/checksums and publish an immutable collection |
+| `status` | Report incomplete subsets and collections |
+| `verify` | Rehash every recorded artifact |
+
+`fetch` supports `--max-images`, `--full`, `--profile smoke|depth-smoke`,
+`--role smoke|train|dev|eval`, `--exclude-manifest`, transfer/storage budgets and
+`--accept-terms`. Cached archives are reused only when their receipt, size and
+SHA256 still match.
+
+### `omni train depth`
+
+| Flag | Meaning |
+|---|---|
+| `--collection` | Prepared collection directory or `collection.json` |
+| `--output` | Fresh run directory, or the resumed run directory |
+| `--resume` | Continue from `training_state.pt` |
+| `--config` | Recipe YAML; defaults to `training/configs/da-adapt.yaml` |
+| `--variant` | RF-DETR Seg variant; selects the native square size |
+| `--space` | `inverse` (default) or `depth` objective |
+| `--limit-samples`, `--limit-batches` | Deterministic smoke limits |
+| `--self-check` | Synthetic loss/optimizer/loop probe; no model or dataset |
+| `--dry-run` | Validate the collection metadata and recipe only |
+
+Outputs: `recipe.json`, `history.jsonl`, `depth_head.pt` (EMA-selected) and
+`training_state.pt` (resume state).
+
+### `omni eval depth`
+
+| Flag | Meaning |
+|---|---|
+| `--benchmarks` | Any of `da2k`, `diode`, `nyuv2`, `kitti` |
+| `--manifest` | Explicit manifests when a benchmark has multiple selections |
+| `--collection` | Use the pinned held-out bundle from a collection |
+| `--checkpoint` | Schema-1 Omni depth-head checkpoint |
+| `--model` | `omni` or `da3` teacher |
+| `--kitti-split` | `eigen_benchmark` (improved 652) or `eigen` (raw 697) |
+| `--max-images` | Deterministic smoke limit, marked partial in reports |
+| `--previews`, `--save-predictions` | Optional visual/array artifacts |
+| `--fail-fast`, `--dry-run` | Stop on first failure, or validate only |
+
+Outputs: `protocol.json`, `run.json`, `summary.json`, `failures.json`,
+`per_image.jsonl`, and optional `predictions/` and `previews/`.
+
+### `omni eval compare`
+
+Compares a student run with a same-protocol teacher run. Gates use the paired
+subset; `publication_ready` also requires complete full-benchmark coverage.
+
+## Python API
+
+```python
+from omni.depth_training.training.dataset import OmniDataset
+from omni.depth_training.training.depth_dataset import DepthDataset, build_datasets
+from omni.depth_training.training.recipe import DepthRecipe
+from omni.depth_training.training.train import train_depth
+
+train, val = build_datasets("/data/collections/pilot", image_size=312, horizontal_flip=0.5)
+sample = train[0]
+rgb = sample["image"]                       # float32 [3,H,W] in [0,1]
+inverse = sample["targets"]["depth"]["inverse_depth"]  # float32 [H,W], larger = nearer
+valid = sample["targets"]["depth"]["valid_mask"]       # bool [H,W]
+```
+
+`OmniDataset` reads any requested subset of boxes, masks, pose and depth.
+`DepthDataset` is the depth-only view used by the trainer. Collections are
+immutable; the held-out evaluation bundle is never a training split.
+
+## Invariants
+
+- Held-out NYUv2, KITTI, DA-2K and DIODE images never train or select a checkpoint.
+- Collections and manifests are immutable; existing outputs are never overwritten.
+- Checkpoint selection uses EMA collection-validation loss only.
+- Evaluation failures are explicit; primary metrics are `null` unless every selected
+  image succeeds.
+- Every run records protocol, code and runtime provenance.
+- `omni --help` and every subcommand help stay model-free.
+
+## Known limitations
+
+The trainer, resume and teacher-gap comparison are experimental. Read
+[`training/README.md`](training/README.md) before training or interpreting scores.
+`omni train depth --dry-run` checks collection metadata only; use
+`omni data prepare --dry-run` or `omni data verify` for full asset preflight.

@@ -8,8 +8,10 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from factories import write_json
+
 from omni import main
-from omni.depth_training.depth_metrics import protocol
+from omni.depth_training.core.metrics import protocol
 from omni.depth_training.eval.compare import compare_runs, load_run, protocol_identity
 
 SETTINGS = protocol("none", "standard", "eigen_benchmark")
@@ -80,8 +82,8 @@ def _write_run(
         "all_selected_succeeded": all(item["all_selected_succeeded"] for item in datasets.values()),
         "status": "complete" if complete else "completed_with_failures",
     }
-    (path / "summary.json").write_text(json.dumps(summary))
-    (path / "protocol.json").write_text(json.dumps(protocol_payload or SETTINGS))
+    write_json(path / "summary.json", summary)
+    write_json(path / "protocol.json", protocol_payload or SETTINGS)
     if per_image:
         (path / "per_image.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     return path

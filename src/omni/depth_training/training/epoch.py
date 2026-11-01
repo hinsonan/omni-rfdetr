@@ -1,0 +1,346 @@
+"""One training or validation epoch over a depth dataset."""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F  # noqa: N812
+from torch.utils.data import DataLoader, Dataset
+from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
+
+from omni.depth_training.core.diagnostics import DiagnosticSample
+from omni.depth_training.training.epoch_utils import (
+    EpochSummary,
+    _progress,
+    _require_finite,
+    _set_postfix,
+    _summarize,
+    set_base_eval,
+)
+from omni.depth_training.training.losses import LossResult, adaptation_loss
+from omni.depth_training.training.optim import ModelEMA, WarmupCosine, trainable
+from omni.depth_training.training.recipe import DepthRecipe
+
+Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
+
+
+
+
+@dataclass
+class BatchOutput:
+    target: Tensor
+    valid: Tensor
+    upsampled: Tensor
+    result: LossResult
+
+
+
+
+def train_epoch(
+    model: nn.Module,
+    head: nn.Module,
+    data: Data,
+    recipe: DepthRecipe,
+    device: torch.device,
+    precision: str,
+    epoch: int,
+    *,
+    optimizer: torch.optim.Optimizer,
+    scheduler: WarmupCosine,
+    ema: ModelEMA,
+    scaler: torch.amp.GradScaler,
+) -> EpochSummary:
+    model.train(True)
+    set_base_eval(model)
+    loader = _iter_batches(data, recipe, epoch, train=True)
+    optimizer.zero_grad(set_to_none=True)
+    photometric_generator = torch.Generator().manual_seed(recipe.seed + epoch)
+    ranking_generator = torch.Generator(device=device).manual_seed(recipe.seed + epoch)
+    accumulator = _TrainAccumulator(head, optimizer, scheduler, ema, scaler, recipe)
+    progress = _progress(loader, data, recipe, epoch, train=True)
+    for batch_index, batch in enumerate(progress):
+        if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
+            break
+        output = _forward_batch(
+            model,
+            batch,
+            recipe,
+            device,
+            precision,
+            train=True,
+            photometric_generator=photometric_generator,
+            ranking_generator=ranking_generator,
+        )
+        accumulator.add(output)
+        _set_postfix(progress, accumulator.total_loss, accumulator.total_images, accumulator.skipped)
+    accumulator.flush()
+    return accumulator.summary()
+
+
+@dataclass
+class _TrainAccumulator:
+    head: nn.Module
+    optimizer: torch.optim.Optimizer
+    scheduler: WarmupCosine
+    ema: ModelEMA
+    scaler: torch.amp.GradScaler
+    recipe: DepthRecipe
+    total_loss: float = 0.0
+    total_images: int = 0
+    skipped: int = 0
+    part_totals: dict[str, float] = field(default_factory=dict)
+    pending_batches: int = 0
+    pending_images: int = 0
+
+    def add(self, output: BatchOutput) -> None:
+        self.skipped += output.result.skipped
+        if not output.result.supervised:
+            return
+        _require_finite(output.result.total, "depth loss")
+        supervised = output.result.supervised
+        self.total_loss += float(output.result.total.detach()) * supervised
+        self.total_images += supervised
+        for key, value in output.result.parts.items():
+            self.part_totals[key] = self.part_totals.get(key, 0.0) + value * supervised
+        self.scaler.scale(output.result.total * supervised).backward()  # type: ignore[no-untyped-call]
+        self.pending_batches += 1
+        self.pending_images += supervised
+        if self.pending_batches == self.recipe.accumulation:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.pending_batches:
+            return
+        _opt_step(
+            self.head,
+            self.optimizer,
+            self.scheduler,
+            self.ema,
+            self.recipe,
+            self.pending_images,
+            self.scaler,
+        )
+        self.pending_batches = 0
+        self.pending_images = 0
+
+    def summary(self) -> EpochSummary:
+        return _summarize(self.total_loss, self.total_images, self.skipped, self.part_totals, [])
+
+
+def validate_epoch(
+    model: nn.Module,
+    head: nn.Module,
+    data: Data,
+    recipe: DepthRecipe,
+    device: torch.device,
+    precision: str,
+    epoch: int,
+    *,
+    diagnostics: int = 0,
+) -> EpochSummary:
+    del head  # Validation runs the EMA shadow installed by the caller.
+    model.train(False)
+    set_base_eval(model)
+    loader = _iter_batches(data, recipe, epoch, train=False)
+    ranking_generator = torch.Generator(device=device).manual_seed(recipe.seed + 10_000)
+    total_loss = 0.0
+    total_images = 0
+    skipped = 0
+    part_totals: dict[str, float] = {}
+    samples: list[DiagnosticSample] = []
+    progress = _progress(loader, data, recipe, epoch, train=False)
+    for batch_index, batch in enumerate(progress):
+        if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
+            break
+        output = _forward_batch(
+            model, batch, recipe, device, precision, train=False, photometric_generator=None,
+            ranking_generator=ranking_generator,
+        )
+        skipped += output.result.skipped
+        if output.result.supervised:
+            _require_finite(output.result.total, "validation loss")
+            total_loss += float(output.result.total.detach()) * output.result.supervised
+            total_images += output.result.supervised
+            for key, value in output.result.parts.items():
+                part_totals[key] = part_totals.get(key, 0.0) + value * output.result.supervised
+            if diagnostics and len(samples) < diagnostics:
+                remaining = diagnostics - len(samples)
+                for index in range(min(remaining, output.upsampled.shape[0])):
+                    samples.append(
+                        DiagnosticSample(
+                            output.upsampled[index].detach().float().cpu().numpy(),
+                            output.target[index].detach().float().cpu().numpy(),
+                            output.valid[index].detach().bool().cpu().numpy(),
+                        )
+                    )
+        _set_postfix(progress, total_loss, total_images, skipped)
+    return _summarize(total_loss, total_images, skipped, part_totals, samples)
+
+
+def _forward_batch(
+    model: nn.Module,
+    batch: list[dict[str, Any]],
+    recipe: DepthRecipe,
+    device: torch.device,
+    precision: str,
+    *,
+    train: bool,
+    photometric_generator: torch.Generator | None,
+    ranking_generator: torch.Generator,
+) -> BatchOutput:
+    images, target, valid = _stack(batch, device)
+    if train and recipe.photometric and photometric_generator is not None:
+        images = _photometric(images, recipe, photometric_generator)
+    normalized = _normalize(images, model.means, model.stds)
+    autocast = device.type == "cuda" and precision != "fp32"
+    dtype = torch.bfloat16 if precision == "bf16" else torch.float16
+    with torch.autocast(device_type=device.type, dtype=dtype, enabled=autocast):
+        output = model(normalized, tasks={"depth"})
+        native = as_batch_maps(output["pred_depth"])
+        upsampled = F.interpolate(native.unsqueeze(1), size=target.shape[-2:], mode="bilinear", align_corners=False)[
+            :, 0
+        ]
+        result = adaptation_loss(upsampled, target, valid, recipe, native=native, generator=ranking_generator)
+    return BatchOutput(target=target, valid=valid, upsampled=upsampled, result=result)
+
+
+def _opt_step(
+    head: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: WarmupCosine,
+    ema: ModelEMA,
+    recipe: DepthRecipe,
+    images: int,
+    scaler: torch.amp.GradScaler,
+) -> None:
+    if images < 1:
+        raise ValueError("Optimizer step needs supervised images.")
+    if scaler.is_enabled():
+        scaler.unscale_(optimizer)
+    for parameter in trainable(head):
+        if parameter.grad is not None:
+            parameter.grad.div_(images)
+    torch.nn.utils.clip_grad_norm_(tuple(trainable(head)), recipe.grad_clip)
+    if scaler.is_enabled():
+        previous_scale = scaler.get_scale()
+        scaler.step(optimizer)
+        scaler.update()
+        if scaler.get_scale() < previous_scale:
+            optimizer.zero_grad(set_to_none=True)
+            return
+    else:
+        optimizer.step()
+    scheduler.step()
+    ema.update(head)
+    optimizer.zero_grad(set_to_none=True)
+
+
+def _iter_batches(data: Data, recipe: DepthRecipe, epoch: int, train: bool) -> Iterable[list[dict[str, Any]]]:
+    if isinstance(data, Dataset):
+        source: Dataset[dict[str, Any]] = data
+        if recipe.limit_samples is not None:
+            source = LimitedDataset(data, recipe.limit_samples)
+        if hasattr(source, "set_epoch"):
+            source.set_epoch(epoch)
+        return DataLoader(
+            source,
+            batch_size=recipe.batch_size,
+            shuffle=train,
+            num_workers=recipe.workers,
+            collate_fn=getattr(source, "collate_fn", _identity),
+            persistent_workers=False,
+            worker_init_fn=partial(_seed_worker, seed=recipe.seed + epoch) if recipe.workers else None,
+            generator=torch.Generator().manual_seed(recipe.seed + epoch),
+        )
+    rows = list(data)
+    if recipe.limit_samples is not None:
+        rows = rows[: recipe.limit_samples]
+    if train:
+        order = list(range(len(rows)))
+        random.Random(recipe.seed + epoch).shuffle(order)
+        rows = [rows[index] for index in order]
+    return (rows[start : start + recipe.batch_size] for start in range(0, len(rows), recipe.batch_size))
+
+
+
+def _seed_worker(worker_id: int, *, seed: int) -> None:
+    import numpy as np
+
+    worker_seed = seed + worker_id
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+    torch.manual_seed(worker_seed)
+
+
+def _stack(batch: list[dict[str, Any]], device: torch.device) -> tuple[Tensor, Tensor, Tensor]:
+    images = torch.stack([sample["image"] for sample in batch])
+    target = torch.stack([sample["targets"]["depth"]["inverse_depth"] for sample in batch])
+    valid = torch.stack([sample["targets"]["depth"]["valid_mask"] for sample in batch])
+    if images.ndim != 4 or target.ndim != 3 or valid.shape != target.shape:
+        raise ValueError("Expected image [B,3,H,W] and depth/mask [B,H,W] from the collate list.")
+    return images.to(device), target.to(device), valid.to(device)
+
+
+def _normalize(images: Tensor, means: Any, stds: Any) -> Tensor:
+    mean = images.new_tensor(means).view(1, -1, 1, 1)
+    std = images.new_tensor(stds).view(1, -1, 1, 1)
+    return (images - mean) / std
+
+
+def _photometric(images: Tensor, recipe: DepthRecipe, generator: torch.Generator) -> Tensor:
+    adjusted = []
+    for image in images:
+        brightness = 1.0 + _uniform(generator, recipe.brightness)
+        contrast = 1.0 + _uniform(generator, recipe.contrast)
+        saturation = 1.0 + _uniform(generator, recipe.saturation)
+        hue = _uniform(generator, min(recipe.hue, 0.5))
+        image = tvf.adjust_brightness(image, brightness)
+        image = tvf.adjust_contrast(image, max(contrast, 0.0))
+        image = tvf.adjust_saturation(image, max(saturation, 0.0))
+        image = tvf.adjust_hue(image, hue)
+        adjusted.append(image.clamp(0, 1))
+    return torch.stack(adjusted)
+
+
+def _uniform(generator: torch.Generator, span: float) -> float:
+    if span == 0:
+        return 0.0
+    return (torch.rand(1, generator=generator).item() * 2.0 - 1.0) * span
+
+
+def as_batch_maps(value: Tensor) -> Tensor:
+    if value.ndim == 4 and value.shape[1] == 1:
+        return value[:, 0]
+    if value.ndim == 3:
+        return value
+    raise ValueError(f"Depth head must return [B,H,W] or [B,1,H,W], got {tuple(value.shape)}.")
+
+
+def _identity(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return batch
+
+
+class LimitedDataset(Dataset[dict[str, Any]]):
+    def __init__(self, base: Dataset[dict[str, Any]], limit: int) -> None:
+        self.base = base
+        self.limit = min(limit, len(base))  # type: ignore[arg-type]
+
+    def __len__(self) -> int:
+        return self.limit
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        return self.base[index]
+
+    def set_epoch(self, epoch: int) -> None:
+        if hasattr(self.base, "set_epoch"):
+            self.base.set_epoch(epoch)
+
+    @staticmethod
+    def collate_fn(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return batch

@@ -1,0 +1,33 @@
+"""Frozen configuration for DA3 pseudo-label generation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class LabelConfig:
+    """Fully resolved ``omni data label-depth`` flags.
+
+    ``process_res`` is the teacher's longest side (a multiple of the 14-pixel
+    patch size); ``label_size`` is the square grid written to disk and need not
+    be a multiple of 14. ``prefetch`` bounds both read-ahead and shape buckets.
+    """
+
+    root: Path
+    manifests: tuple[Path, ...]
+    max_images: int | None = None
+    batch_size: int = 2
+    workers: int = 4
+    write_workers: int = 2
+    prefetch: int = 16
+    process_res: int = 504
+    label_size: int = 312
+    precision: str = "auto"
+    storage_dtype: str = "float32"
+    device: str = "auto"
+    sky_threshold: float = 0.3
+    max_storage_gb: float = 30
+    reserve_gb: float = 1
+    dry_run: bool = False

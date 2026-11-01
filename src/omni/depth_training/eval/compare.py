@@ -14,48 +14,12 @@ the pinned DA3MONO-LARGE teacher run under the same protocol file.
 from __future__ import annotations
 
 import json
-import random
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-GATES = {
-    "abs_rel": {"direction": "lower", "allowance": 0.15},
-    "delta1": {"direction": "higher", "allowance": 0.02},
-    "pair_accuracy": {"direction": "higher", "allowance": 0.02},
-}
-REPORTED = {
-    "sq_rel": {"direction": "lower", "allowance": 0.20},
-    "rmse": {"direction": "lower", "allowance": 0.15},
-    "rmse_log": {"direction": "lower", "allowance": 0.15},
-    "log10": {"direction": "lower", "allowance": 0.15},
-    "delta2": {"direction": "higher", "allowance": 0.01},
-    "delta3": {"direction": "higher", "allowance": 0.005},
-}
-DENSE_METRICS = ("abs_rel", "sq_rel", "rmse", "rmse_log", "log10", "delta1", "delta2", "delta3")
-
-LITERATURE = {
-    "depth_anything_v2": {
-        "citation": "Yang et al., Depth Anything V2, arXiv:2406.09414",
-        "note": "Author-protocol DA-2K accuracy is in the mid-to-high 90s; it is not an Omni number.",
-    },
-    "depth_anything_v3": {
-        "citation": "Lin et al., Depth Anything 3, arXiv:2511.10647",
-        "teacher": "depth-anything/DA3MONO-LARGE",
-        "note": "DA3 predicts depth; Omni stores the reciprocal and evaluates inverse depth.",
-    },
-    "comparable": False,
-}
-
-
-@dataclass(frozen=True)
-class Run:
-    """One evaluation artifact directory."""
-
-    path: Path
-    summary: dict[str, Any]
-    protocol: dict[str, Any]
-    rows: list[dict[str, Any]]
+from omni.depth_training.eval.bootstrap import bootstrap_dense, bootstrap_pairs
+from omni.depth_training.eval.gates import DENSE_METRICS, GATES, LITERATURE, MIN_TEACHER_MAGNITUDE, REPORTED
+from omni.depth_training.eval.types import Run
 
 
 def load_run(path: str | Path) -> Run:
@@ -110,15 +74,15 @@ def compare_runs(
             "reason": "Protocols differ; refusing to score a cross-protocol gap.",
             "student_protocol": left,
             "teacher_protocol": right,
-            "student": _run_record(student),
-            "teacher": _run_record(teacher),
+            "student": run_record(student),
+            "teacher": run_record(teacher),
             "datasets": {},
             "allowances": {**GATES, **REPORTED},
             "literature": LITERATURE,
         }
     names = sorted(set(student.summary.get("datasets", {})) & set(teacher.summary.get("datasets", {})))
     if not names:
-        return _report(False, "No overlapping datasets.", left, {}, _run_record(student), _run_record(teacher))
+        return _report(False, "No overlapping datasets.", left, {}, run_record(student), run_record(teacher))
     datasets: dict[str, Any] = {}
     passed = True
     publication = True
@@ -128,37 +92,8 @@ def compare_runs(
         passed = passed and bool(row["passed"])
         publication = publication and bool(row["passed"]) and bool(row["publication_ready_dataset"])
     reason = None if passed else "One or more gates miss the paired teacher allowance or lack paired images."
-    return _report(passed, reason, left, datasets, _run_record(student), _run_record(teacher), publication)
+    return _report(passed, reason, left, datasets, run_record(student), run_record(teacher), publication)
 
-
-def format_report(report: dict[str, Any]) -> str:
-    lines = [
-        f"comparable={report['comparable']} passed={report['passed']} publication_ready={report['publication_ready']}"
-    ]
-    if report.get("reason"):
-        lines.append(str(report["reason"]))
-    for name, dataset in report.get("datasets", {}).items():
-        coverage = dataset["coverage"]
-        lines.append(
-            f"{name}: passed={dataset['passed']} paired={dataset['paired_images']} "
-            f"student_ok={coverage['student_successful']}/{coverage['student_selected']} "
-            f"teacher_ok={coverage['teacher_successful']}/{coverage['teacher_selected']} "
-            f"full={dataset['full_benchmark']} complete={dataset['complete_both']}"
-        )
-        for key, row in {**dataset["gates"], **dataset["reported"]}.items():
-            mark = "PASS" if row.get("passed") else "FAIL"
-            detail = (
-                f"relative_gap={row['relative_gap']:.4f}"
-                if "relative_gap" in row
-                else f"absolute_drop={row['absolute_drop']:.4f}"
-            )
-            lines.append(
-                f"  {key:16} {mark:4} student={row['student']:.4f} teacher={row['teacher']:.4f} "
-                f"{detail} allowance={row['allowance']}"
-            )
-    lines.append("Paired gates are computed on images both runs scored; see coverage above.")
-    lines.append("Literature tables are orientation only and are not comparable to this protocol.")
-    return "\n".join(lines)
 
 
 def _compare_dataset(student: Run, teacher: Run, name: str, *, bootstrap: int, seed: int) -> dict[str, Any]:
@@ -168,27 +103,8 @@ def _compare_dataset(student: Run, teacher: Run, name: str, *, bootstrap: int, s
     teacher_rows = _successful(teacher.rows, name)
     paired = sorted(set(student_rows) & set(teacher_rows))
     has_rows = bool(student.rows) and bool(teacher.rows)
-    coverage = {
-        "student_selected": int(student_info.get("selected_images", 0)),
-        "teacher_selected": int(teacher_info.get("selected_images", 0)),
-        "student_successful": len(student_rows) if has_rows else int(student_info.get("successful_images", 0)),
-        "teacher_successful": len(teacher_rows) if has_rows else int(teacher_info.get("successful_images", 0)),
-        "paired_images": len(paired),
-    }
-    complete_both = bool(student_info.get("all_selected_succeeded")) and bool(
-        teacher_info.get("all_selected_succeeded")
-    )
-    full_both = bool(student_info.get("full_benchmark")) and bool(teacher_info.get("full_benchmark"))
-    base = {
-        "coverage": coverage,
-        "complete_both": complete_both,
-        "full_benchmark": full_both,
-        "publication_ready_dataset": complete_both and full_both,
-        "student_metrics": student_info.get("metrics"),
-        "teacher_metrics": teacher_info.get("metrics"),
-        "paired_images": len(paired),
-        "source": "paired" if has_rows else "primary",
-    }
+    coverage = _coverage(student_info, teacher_info, student_rows, teacher_rows, paired, has_rows)
+    base = _base_dataset(student_info, teacher_info, coverage, paired, has_rows)
     if not has_rows:
         return _from_primary(base, student_info, teacher_info)
     if not paired:
@@ -202,31 +118,108 @@ def _compare_dataset(student: Run, teacher: Run, name: str, *, bootstrap: int, s
             "bootstrap": {},
         }
     if name == "da2k":
-        student_pairs = _pair_totals([student_rows[key] for key in paired])
-        teacher_pairs = _pair_totals([teacher_rows[key] for key in paired])
-        metrics = {
-            "student": {"pair_accuracy": student_pairs["pair_accuracy"], "pairs": student_pairs["pairs"]},
-            "teacher": {"pair_accuracy": teacher_pairs["pair_accuracy"], "pairs": teacher_pairs["pairs"]},
-        }
-        keys = ["pair_accuracy"]
-        bootstrap_report = _bootstrap_pairs(
-            [student_rows[key] for key in paired],
-            [teacher_rows[key] for key in paired],
-            samples=bootstrap,
-            seed=seed,
-        )
+        metrics, keys, bootstrap_report = _paired_da2k(student_rows, teacher_rows, paired, bootstrap, seed)
     else:
-        metrics = {
-            "student": {key: _mean_metric([student_rows[item] for item in paired], key) for key in DENSE_METRICS},
-            "teacher": {key: _mean_metric([teacher_rows[item] for item in paired], key) for key in DENSE_METRICS},
-        }
-        keys = [key for key in (*GATES, *REPORTED) if key in DENSE_METRICS]
-        bootstrap_report = _bootstrap_dense(
-            [student_rows[item] for item in paired],
-            [teacher_rows[item] for item in paired],
-            samples=bootstrap,
-            seed=seed,
-        )
+        metrics, keys, bootstrap_report = _paired_dense(student_rows, teacher_rows, paired, bootstrap, seed)
+    gates, reported, passed = _gate_rows(metrics, keys)
+    return {
+        **base,
+        "passed": passed,
+        "reason": None if passed else "Gate missed on the paired subset.",
+        "paired_metrics": metrics,
+        "gates": gates,
+        "reported": reported,
+        "bootstrap": bootstrap_report,
+        "pairs": coverage.get("paired_images"),
+    }
+
+
+def _coverage(
+    student_info: dict[str, Any],
+    teacher_info: dict[str, Any],
+    student_rows: dict[str, Any],
+    teacher_rows: dict[str, Any],
+    paired: list[str],
+    has_rows: bool,
+) -> dict[str, Any]:
+    return {
+        "student_selected": int(student_info.get("selected_images", 0)),
+        "teacher_selected": int(teacher_info.get("selected_images", 0)),
+        "student_successful": len(student_rows) if has_rows else int(student_info.get("successful_images", 0)),
+        "teacher_successful": len(teacher_rows) if has_rows else int(teacher_info.get("successful_images", 0)),
+        "paired_images": len(paired),
+    }
+
+
+def _base_dataset(
+    student_info: dict[str, Any],
+    teacher_info: dict[str, Any],
+    coverage: dict[str, Any],
+    paired: list[str],
+    has_rows: bool,
+) -> dict[str, Any]:
+    complete_both = bool(student_info.get("all_selected_succeeded")) and bool(
+        teacher_info.get("all_selected_succeeded")
+    )
+    full_both = bool(student_info.get("full_benchmark")) and bool(teacher_info.get("full_benchmark"))
+    return {
+        "coverage": coverage,
+        "complete_both": complete_both,
+        "full_benchmark": full_both,
+        "publication_ready_dataset": complete_both and full_both,
+        "student_metrics": student_info.get("metrics"),
+        "teacher_metrics": teacher_info.get("metrics"),
+        "paired_images": len(paired),
+        "source": "paired" if has_rows else "primary",
+    }
+
+
+def _paired_dense(
+    student_rows: dict[str, Any],
+    teacher_rows: dict[str, Any],
+    paired: list[str],
+    bootstrap: int,
+    seed: int,
+) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+    metrics = {
+        "student": {key: _mean_metric([student_rows[item] for item in paired], key) for key in DENSE_METRICS},
+        "teacher": {key: _mean_metric([teacher_rows[item] for item in paired], key) for key in DENSE_METRICS},
+    }
+    keys = [key for key in (*GATES, *REPORTED) if key in DENSE_METRICS]
+    report = bootstrap_dense(
+        [student_rows[item] for item in paired],
+        [teacher_rows[item] for item in paired],
+        samples=bootstrap,
+        seed=seed,
+    )
+    return metrics, keys, report
+
+
+def _paired_da2k(
+    student_rows: dict[str, Any],
+    teacher_rows: dict[str, Any],
+    paired: list[str],
+    bootstrap: int,
+    seed: int,
+) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+    student_pairs = _pair_totals([student_rows[key] for key in paired])
+    teacher_pairs = _pair_totals([teacher_rows[key] for key in paired])
+    metrics = {
+        "student": {"pair_accuracy": student_pairs["pair_accuracy"], "pairs": student_pairs["pairs"]},
+        "teacher": {"pair_accuracy": teacher_pairs["pair_accuracy"], "pairs": teacher_pairs["pairs"]},
+    }
+    report = bootstrap_pairs(
+        [student_rows[key] for key in paired],
+        [teacher_rows[key] for key in paired],
+        samples=bootstrap,
+        seed=seed,
+    )
+    return metrics, ["pair_accuracy"], report
+
+
+def _gate_rows(
+    metrics: dict[str, Any], keys: list[str]
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
     gates: dict[str, Any] = {}
     reported: dict[str, Any] = {}
     passed = True
@@ -238,7 +231,7 @@ def _compare_dataset(student: Run, teacher: Run, name: str, *, bootstrap: int, s
         spec = GATES.get(key, REPORTED.get(key))
         if spec is None:
             continue
-        row = _gap(float(value_student), float(value_teacher), spec)
+        row = metric_gap(float(value_student), float(value_teacher), spec)
         if key in GATES:
             gates[key] = row
             passed = passed and bool(row["passed"])
@@ -246,16 +239,7 @@ def _compare_dataset(student: Run, teacher: Run, name: str, *, bootstrap: int, s
             reported[key] = row
     if not gates:
         passed = False
-    return {
-        **base,
-        "passed": passed,
-        "reason": None if passed else "Gate missed on the paired subset.",
-        "paired_metrics": metrics,
-        "gates": gates,
-        "reported": reported,
-        "bootstrap": bootstrap_report,
-        "pairs": coverage.get("paired_images"),
-    }
+    return gates, reported, passed
 
 
 def _from_primary(
@@ -282,7 +266,7 @@ def _from_primary(
         if key not in student_metrics or key not in teacher_metrics:
             continue
         spec = GATES.get(key) or REPORTED[key]
-        row = _gap(float(student_metrics[key]), float(teacher_metrics[key]), spec)
+        row = metric_gap(float(student_metrics[key]), float(teacher_metrics[key]), spec)
         (gates if key in GATES else reported)[key] = row
     passed = bool(gates) and all(bool(row["passed"]) for row in gates.values())
     return {
@@ -312,79 +296,6 @@ def _pair_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {"correct_pairs": correct, "pairs": pairs, "ties": ties, "pair_accuracy": correct / pairs if pairs else 0.0}
 
 
-def _bootstrap_dense(
-    student_rows: list[dict[str, Any]],
-    teacher_rows: list[dict[str, Any]],
-    *,
-    samples: int,
-    seed: int,
-) -> dict[str, Any]:
-    report: dict[str, Any] = {}
-    for key in ("abs_rel", "delta1"):
-        differences = [
-            float(student["result"][key]) - float(teacher["result"][key])
-            for student, teacher in zip(student_rows, teacher_rows, strict=True)
-            if key in student.get("result", {}) and key in teacher.get("result", {})
-        ]
-        report[key] = _bootstrap(differences, samples=samples, seed=seed)
-        if key == "abs_rel" and differences:
-            report[key]["student_better_share"] = sum(value < 0 for value in differences) / len(differences)
-    return report
-
-
-def _bootstrap_pairs(
-    student_rows: list[dict[str, Any]],
-    teacher_rows: list[dict[str, Any]],
-    *,
-    samples: int,
-    seed: int,
-) -> dict[str, Any]:
-    differences: list[float] = []
-    for student, teacher in zip(student_rows, teacher_rows, strict=True):
-        student_pairs = student["result"].get("pair_details", [])
-        teacher_pairs = teacher["result"].get("pair_details", [])
-        if len(student_pairs) != len(teacher_pairs):
-            raise ValueError("Paired DA-2K images disagree on pair count.")
-        for left, right in zip(student_pairs, teacher_pairs, strict=True):
-            differences.append(float(bool(left["correct"])) - float(bool(right["correct"])))
-    return {"pair_accuracy": _bootstrap(differences, samples=samples, seed=seed)}
-
-
-def _bootstrap(differences: list[float], *, samples: int, seed: int) -> dict[str, Any]:
-    if not differences or samples <= 0:
-        return {}
-    mean = sum(differences) / len(differences)
-    generator = random.Random(seed)
-    count = len(differences)
-    means = sorted(sum(generator.choices(differences, k=count)) / count for _ in range(samples))
-    return {
-        "mean_difference": mean,
-        "ci95_low": means[int(0.025 * samples)],
-        "ci95_high": means[int(0.975 * samples) - 1],
-    }
-
-
-def _gap(student: float, teacher: float, spec: dict[str, Any]) -> dict[str, Any]:
-    allowance = float(spec["allowance"])
-    if spec["direction"] == "lower":
-        gap = (student - teacher) / max(abs(teacher), 1e-8)
-        return {
-            "student": student,
-            "teacher": teacher,
-            "direction": "lower",
-            "relative_gap": gap,
-            "allowance": allowance,
-            "passed": gap <= allowance,
-        }
-    drop = teacher - student
-    return {
-        "student": student,
-        "teacher": teacher,
-        "direction": "higher",
-        "absolute_drop": drop,
-        "allowance": allowance,
-        "passed": drop <= allowance,
-    }
 
 
 def _report(
@@ -413,14 +324,6 @@ def _report(
     }
 
 
-def _run_record(run: Run) -> dict[str, Any]:
-    return {
-        "path": str(run.path),
-        "status": run.summary.get("status"),
-        "all_selected_succeeded": run.summary.get("all_selected_succeeded"),
-        "per_image_records": len(run.rows),
-    }
-
 
 def _run_directory(path: Path) -> Path:
     path = path.expanduser().resolve()
@@ -436,3 +339,41 @@ def _load_json(path: Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"Expected a JSON object: {path}")
     return payload
+
+
+def run_record(run: Run) -> dict[str, Any]:
+    """Provenance summary for one side of a teacher-gap report."""
+    return {
+        "path": str(run.path),
+        "status": run.summary.get("status"),
+        "all_selected_succeeded": run.summary.get("all_selected_succeeded"),
+        "per_image_records": len(run.rows),
+    }
+
+
+def metric_gap(student: float, teacher: float, spec: dict[str, Any]) -> dict[str, Any]:
+    """Score one student/teacher metric pair against a gate spec.
+
+    ``lower`` gates use a relative gap (``abs_rel`` and friends); ``higher``
+    gates use an absolute drop because a relative one explodes near zero.
+    """
+    allowance = float(spec["allowance"])
+    if spec["direction"] == "lower":
+        gap = (student - teacher) / max(abs(teacher), MIN_TEACHER_MAGNITUDE)
+        return {
+            "student": student,
+            "teacher": teacher,
+            "direction": "lower",
+            "relative_gap": gap,
+            "allowance": allowance,
+            "passed": gap <= allowance,
+        }
+    drop = teacher - student
+    return {
+        "student": student,
+        "teacher": teacher,
+        "direction": "higher",
+        "absolute_drop": drop,
+        "allowance": allowance,
+        "passed": drop <= allowance,
+    }

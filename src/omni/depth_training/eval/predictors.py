@@ -1,0 +1,142 @@
+"""Model and teacher predictor loading for held-out depth evaluation."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from omni.depth_training.core.checkpoint import load_depth_head
+from omni.depth_training.core.metrics import EvaluationError
+from omni.depth_training.core.runtime import resolve_device_precision, runtime_metadata
+from omni.depth_training.core.storage import sha256
+from omni.depth_training.data.teacher import Teacher, prepare_image
+from omni.depth_training.eval.assets import asset_for_role
+from omni.depth_training.eval.config import EvalConfig
+
+#: ``predict(image_path, row)`` returns an HxW float inverse-depth array.
+Predictor = Callable[[Path, dict[str, Any]], Any]
+
+
+def _autocast_dtype(precision: str) -> Any:
+    """Autocast dtype for a resolved precision; ``None`` means full fp32."""
+    import torch
+
+    if precision == "bf16":
+        return torch.bfloat16
+    if precision == "fp16":
+        return torch.float16
+    return None
+
+
+def load_predictor(config: EvalConfig) -> tuple[Predictor, dict[str, Any]]:
+    import torch
+
+    device, precision = resolve_device_precision(config.device, config.precision, purpose="depth evaluation")
+    torch.manual_seed(config.seed)
+    torch.set_num_threads(config.cpu_threads)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    runtime = runtime_metadata(device, precision, config.seed, config.cpu_threads)
+    if config.model == "omni":
+        return _load_omni(config, device, precision, runtime)
+    return _load_da3(config, device, precision, runtime)
+
+
+def _load_omni(
+    config: EvalConfig, device: Any, precision: str, runtime: dict[str, Any]
+) -> tuple[Predictor, dict[str, Any]]:
+    import torch
+
+    from omni.model import OmniRFDETR
+    from omni.prompts import fingerprint
+
+    dtype = _autocast_dtype(precision)
+    model = OmniRFDETR(
+        config.variant,
+        weights=config.base_weights,
+        device=device,
+        depth=True,
+        depth_pretrained=not (config.random_head or config.checkpoint),
+    )
+    metadata: dict[str, Any] = (
+        load_depth_head(model, config.checkpoint, allow_untrained=config.allow_untrained)
+        if config.checkpoint
+        else {
+            "training_status": "untrained",
+            "initialization": "random" if config.random_head else "transferred DA-V2 Small",
+            "base_fingerprint": fingerprint(model.base),
+        }
+    )
+    model.eval().requires_grad_(False)
+    if model.depth_head is None:
+        raise ValueError("Model has no depth head.")
+    metadata.update(
+        {
+            "model": "omni",
+            "variant": model.variant,
+            "runtime": runtime,
+            "depth_head_fingerprint": fingerprint(model.depth_head),
+            # ``eval/predictors.py`` -> ``eval`` -> ``depth_training`` -> ``omni``.
+            "model_source_sha256": sha256(Path(__file__).parents[2] / "model.py"),
+            "input_resolution": model.config.resolution,
+            "cudnn_tf32": torch.backends.cudnn.allow_tf32,
+            "preprocessing": "RF-DETR native square tensor resize antialias=False, checkpoint normalization",
+        }
+    )
+
+    def predict(image_path: Path, row: dict[str, Any]) -> Any:
+        with torch.inference_mode(), torch.autocast(device.type, dtype=dtype, enabled=precision != "fp32"):
+            return model.predict(image_path, tasks=("depth",))["depth"].float().numpy()
+
+    return predict, metadata
+
+
+def _load_da3(
+    config: EvalConfig, device: Any, precision: str, runtime: dict[str, Any]
+) -> tuple[Predictor, dict[str, Any]]:
+    import torch
+    from torch.nn import functional as functional
+
+    dtype = _autocast_dtype(precision)
+    teacher = Teacher(device, precision)
+    # Evaluation FP32 really disables TF32; mixed precision records the teacher's choice.
+    metadata = {
+        "model": "da3",
+        "teacher": teacher.provenance,
+        "runtime": runtime,
+        "process_res": config.process_res,
+        "preprocessing": "pinned DA3 full-FoV upper-bound resize, no crop",
+        "prediction": "raw monocular depth reciprocal; NO sky masking/filling; resize inverse to native",
+    }
+    root = config.root.expanduser().resolve()
+
+    def predict(image_path: Path, row: dict[str, Any]) -> Any:
+        prepared = prepare_image(asset_for_role(row, "rgb"), root, config.process_res)
+        images = prepared.tensor[None].to(device)
+        with torch.inference_mode():
+            with torch.autocast(device.type, dtype=dtype, enabled=precision != "fp32"):
+                features, _ = teacher.model.backbone(images[:, None], export_feat_layers=[], ref_view_strategy="first")
+            raw = teacher.model.head(
+                [(feature[0].float(),) for feature in features],
+                images.shape[-2],
+                images.shape[-1],
+                patch_start_idx=0,
+            )["depth"][0, 0].float()
+            if not bool(torch.isfinite(raw).all()) or bool((raw <= 0).any()):
+                raise EvaluationError(
+                    "invalid_teacher_prediction", "DA3 raw depth must be finite and positive everywhere."
+                )
+            return (
+                functional.interpolate(
+                    raw.reciprocal()[None, None],
+                    size=(prepared.original_wh[1], prepared.original_wh[0]),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0, 0]
+                .cpu()
+                .numpy()
+            )
+
+    return predict, metadata

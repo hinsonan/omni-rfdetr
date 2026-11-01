@@ -9,186 +9,54 @@ import pickle
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import numpy as np
 import torch
+from factories import make_collection_root, manifest_asset_record, write_json
 from PIL import Image
 from torch.utils.data import DataLoader
 
 from omni import main
-from omni.depth_training.generate_data import download as dl
-from omni.depth_training.multitask_dataset import OmniDataset
-
-JOINTS = [
-    "nose",
-    "left_eye",
-    "right_eye",
-    "left_ear",
-    "right_ear",
-    "left_shoulder",
-    "right_shoulder",
-    "left_elbow",
-    "right_elbow",
-    "left_wrist",
-    "right_wrist",
-    "left_hip",
-    "right_hip",
-    "left_knee",
-    "right_knee",
-    "left_ankle",
-    "right_ankle",
-]
+from omni.depth_training.training.dataset import OmniDataset
 
 
 class CollectionTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="omni-collection-")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.manifests: dict[str, Any] = {}
-        self.paths: dict[str, Path] = {}
-        self.depth: dict[str, Any] = {
-            "schema": 1,
-            "kind": "depth-pseudo-labels",
-            "status": "complete",
-            "samples": [],
-            "sources": [],
-            "annotations": [],
-            "recipe": {"teacher": "depth-anything/DA3MONO-LARGE", "label_size": 4},
-            "teacher": {"license": "Apache-2.0"},
-        }
-        for split, ids, role in (("train", [1, 2], "train"), ("val", [3], "dev")):
-            manifest_path = self.root / f"manifests/{split}/manifest.json"
-            self.paths[split] = manifest_path
-            manifest: dict[str, Any] = {
-                "schema": 1,
-                "status": "complete",
-                "dataset": "coco",
-                "version": "2017",
-                "split": "train",
-                "role": role,
-                "samples": [],
-                "annotations": [],
-                "sources": [],
-            }
-            images, annotations, poses = [], [], []
-            for image_id in ids:
-                image_path = self.root / f"images/coco2017/train2017/{image_id:012}.png"
-                image_path.parent.mkdir(parents=True, exist_ok=True)
-                rgb = np.zeros((6, 8, 3), dtype=np.uint8)
-                rgb[..., 0] = np.arange(8)[None] * 20
-                rgb[..., 1] = image_id * 20
-                rgb[1:5, 1:4, 2] = 255
-                Image.fromarray(rgb).save(image_path)
-                image = {"id": image_id, "file_name": image_path.name, "width": 8, "height": 6, "license": 4}
-                asset = self.asset(image_path)
-                key = f"coco2017:train2017/{image_path.name}"
-                images.append(image)
-                manifest["samples"].append(
-                    {"id": image_id, "image_key": key, "status": "complete", "image": image, "assets": [asset]}
-                )
-                if image_id != 2:
-                    annotation = {
-                        "id": image_id * 10,
-                        "image_id": image_id,
-                        "category_id": 1,
-                        "bbox": [1, 1, 3, 4],
-                        "area": 12,
-                        "iscrowd": 0,
-                        "segmentation": [[1, 1, 4, 1, 4, 5, 1, 5]],
-                    }
-                    annotations.append(annotation)
-                    points = [0, 0, 0] * 17
-                    points[3:9] = [2, 2, 2, 3, 2, 1]
-                    poses.append({**annotation, "keypoints": points, "num_keypoints": 2})
-                label_path = self.root / f"derived/depth/fixture/labels/{image_id}.npz"
-                label_path.parent.mkdir(parents=True, exist_ok=True)
-                inverse = np.tile(np.arange(1, 5, dtype=np.float32), (4, 1))
-                valid = np.ones((4, 4), dtype=bool)
-                valid[0, 0] = False
-                inverse[~valid] = 0
-                np.savez(
-                    label_path,
-                    inverse_depth=inverse,
-                    valid_mask=valid,
-                    original_wh=np.array([8, 6]),
-                    teacher_hw=np.array([28, 42]),
-                )
-                self.depth["samples"].append(
-                    {
-                        "id": image_id,
-                        "image_key": key,
-                        "status": "complete",
-                        "role": role,
-                        "input_manifest": manifest_path.relative_to(self.root).as_posix(),
-                        "image": asset,
-                        "original_wh": [8, 6],
-                        "teacher_hw": [28, 42],
-                        "label_hw": [4, 4],
-                        "valid_fraction": float(valid.mean()),
-                        "assets": [
-                            {**asset, "role": "rgb"},
-                            {**self.asset(label_path), "role": "pseudo_inverse_depth"},
-                        ],
-                    }
-                )
-            category = {"id": 1, "name": "person", "supercategory": "person"}
-            for filename, anns, categories in (
-                ("annotations.json", annotations, [category]),
-                ("person_keypoints.json", poses, [{**category, "keypoints": JOINTS, "skeleton": [[2, 3]]}]),
-            ):
-                path = manifest_path.parent / filename
-                self.write_json(path, {"images": images, "annotations": anns, "categories": categories})
-                manifest["annotations"].append(self.asset(path))
-            self.manifests[split] = manifest
-            self.write_json(manifest_path, manifest)
-        self.paths["depth"] = self.root / "derived/depth/fixture/manifest.json"
-        self.write_json(self.paths["depth"], self.depth)
-        self.command = [
-            "data",
-            "prepare",
-            "--root",
-            str(self.root),
-            "--name",
-            "fixture",
-            "--train-manifest",
-            str(self.paths["train"]),
-            "--val-manifest",
-            str(self.paths["val"]),
-            "--depth-manifest",
-            str(self.paths["depth"]),
-        ]
-        self.output = self.root / "collections/fixture"
-
-    def asset(self, path: Path) -> dict[str, Any]:
-        return {
-            "path": path.relative_to(self.root).as_posix(),
-            "bytes": path.stat().st_size,
-            "sha256": dl._hash(path),
-            "source": "fixture",
-        }
-
-    @staticmethod
-    def write_json(path: Path, value: Any) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(value))
+        fixture = make_collection_root(Path(self.temporary.name))
+        self.root = fixture.root
+        self.manifests = fixture.manifests
+        self.paths = fixture.paths
+        self.depth = fixture.depth
+        self.command = fixture.command
+        self.output = fixture.output
 
     def prepare(self) -> None:
         self.assertEqual(main(self.command), 0)
 
     def test_depth_training_dataset_and_preparation_api(self) -> None:
-        from omni.depth_training.dataset import build_datasets, verify_datasets
-        from omni.depth_training.generate_data.api import generate_depth_labels, prepare_depth_collection
+        from dataclasses import replace
 
-        self.assertEqual(generate_depth_labels(self.root, [self.paths["train"], self.paths["val"]], dry_run=True), 0)
+        from omni.depth_training.data.collection import CollectionConfig, prepare_collection
+        from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
+        from omni.depth_training.training.depth_dataset import build_datasets, verify_datasets
+
+        labels = LabelConfig(root=self.root, manifests=(self.paths["train"], self.paths["val"]), dry_run=True)
+        self.assertEqual(generate_labels(labels), 0)
         with self.assertRaises(ValueError):
-            generate_depth_labels(self.root, [], dry_run=True)
-        arguments = (self.root, "fixture", self.paths["train"], self.paths["val"], self.paths["depth"])
-        self.assertEqual(prepare_depth_collection(*arguments, dry_run=True), 0)
+            generate_labels(LabelConfig(root=self.root, manifests=(), dry_run=True))
+        config = CollectionConfig(
+            root=self.root,
+            name="fixture",
+            train_manifest=self.paths["train"],
+            val_manifest=self.paths["val"],
+            depth_manifest=self.paths["depth"],
+        )
+        self.assertEqual(prepare_collection(replace(config, dry_run=True)), 0)
         self.assertFalse(self.output.exists())
-        self.assertEqual(prepare_depth_collection(*arguments), 0)
+        self.assertEqual(prepare_collection(config), 0)
         train, val = build_datasets(self.output, image_size=8, horizontal_flip=1.0, seed=3)
         self.assertEqual((len(train), len(val)), (2, 1))
         self.assertEqual(train.tasks, frozenset({"depth"}))
@@ -204,14 +72,14 @@ class CollectionTest(unittest.TestCase):
             verify_datasets(train, val)
 
     def test_depth_dataset_rejects_validation_augmentation(self) -> None:
-        from omni.depth_training.dataset import DepthDataset
+        from omni.depth_training.training.depth_dataset import DepthDataset
 
         self.prepare()
         with self.assertRaises(ValueError):
             DepthDataset(self.output, "val", horizontal_flip=0.5)
 
     def test_depth_verification_rejects_duplicate_rgb_across_splits(self) -> None:
-        from omni.depth_training.dataset import build_datasets, verify_datasets
+        from omni.depth_training.training.depth_dataset import build_datasets, verify_datasets
 
         self.prepare()
         train, val = build_datasets(self.output, image_size=8)
@@ -305,9 +173,9 @@ class CollectionTest(unittest.TestCase):
             path = self.root / self.manifests["train"]["annotations"][0]["path"]
             document = json.loads(path.read_text())
             document["annotations"][0]["segmentation"] = segmentation
-            self.write_json(path, document)
-            self.manifests["train"]["annotations"][0] = self.asset(path)
-            self.write_json(self.paths["train"], self.manifests["train"])
+            write_json(path, document)
+            self.manifests["train"]["annotations"][0] = manifest_asset_record(self.root, path)
+            write_json(self.paths["train"], self.manifests["train"])
             self.assertEqual(main([*self.command, "--name", name]), 0)
             dataset = OmniDataset(self.root / f"collections/{name}", tasks=("masks",))
             sample = dataset[0]
@@ -324,45 +192,45 @@ class CollectionTest(unittest.TestCase):
         contents["inverse_depth"][~contents["valid_mask"]] = 0
         np.savez(path, **contents)
         row["valid_fraction"] = 1 / 16
-        row["assets"][1] = {**self.asset(path), "role": "pseudo_inverse_depth"}
-        self.write_json(self.paths["depth"], self.depth)
+        row["assets"][1] = {**manifest_asset_record(self.root, path), "role": "pseudo_inverse_depth"}
+        write_json(self.paths["depth"], self.depth)
         self.prepare()
         report = json.loads((self.output / "report.json").read_text())
         self.assertEqual(report["partitions"]["train"]["images"], 2)
         self.assertEqual(len(report["partitions"]["train"]["depth_valid_fraction_below_0_1"]), 1)
         row["assets"][1]["path"] = "../outside.npz"
-        self.write_json(self.paths["depth"], self.depth)
+        write_json(self.paths["depth"], self.depth)
         self.assertEqual(main([*self.command, "--name", "unsafe"]), 1)
 
     def test_reject_benchmark_and_missing_label(self) -> None:
         manifest = self.manifests["val"]
         manifest["role"] = "eval"
-        self.write_json(self.paths["val"], manifest)
+        write_json(self.paths["val"], manifest)
         self.assertEqual(main(self.command), 1)
         manifest["role"] = "dev"
-        self.write_json(self.paths["val"], manifest)
+        write_json(self.paths["val"], manifest)
         self.depth["samples"].pop()
-        self.write_json(self.paths["depth"], self.depth)
+        write_json(self.paths["depth"], self.depth)
         self.assertEqual(main(self.command), 1)
         self.assertFalse(self.output.exists())
 
     def test_reject_duplicate_depth_and_wrong_geometry(self) -> None:
         self.depth["samples"].append(copy.deepcopy(self.depth["samples"][0]))
-        self.write_json(self.paths["depth"], self.depth)
+        write_json(self.paths["depth"], self.depth)
         self.assertEqual(main(self.command), 1)
         self.depth["samples"].pop()
         self.depth["samples"][0]["original_wh"] = [7, 6]
-        self.write_json(self.paths["depth"], self.depth)
+        write_json(self.paths["depth"], self.depth)
         self.assertEqual(main(self.command), 1)
 
     def test_reject_changed_assets_and_pose_identity(self) -> None:
         path = self.root / self.manifests["train"]["annotations"][1]["path"]
         document = json.loads(path.read_text())
         document["annotations"][0]["bbox"][0] += 1
-        self.write_json(path, document)
+        write_json(path, document)
         self.assertEqual(main(self.command), 1)  # Checksum mismatch.
-        self.manifests["train"]["annotations"][1] = self.asset(path)
-        self.write_json(self.paths["train"], self.manifests["train"])
+        self.manifests["train"]["annotations"][1] = manifest_asset_record(self.root, path)
+        write_json(self.paths["train"], self.manifests["train"])
         self.assertEqual(main(self.command), 1)  # Checksum now valid, identity is not.
 
     def test_reject_image_byte_leakage(self) -> None:
@@ -370,11 +238,11 @@ class CollectionTest(unittest.TestCase):
         sample = self.manifests["val"]["samples"][0]
         target = self.root / sample["assets"][0]["path"]
         target.write_bytes(source.read_bytes())
-        asset = self.asset(target)
-        sample["assets"] = [asset]
-        self.write_json(self.paths["val"], self.manifests["val"])
-        self.depth["samples"][-1]["image"] = asset
-        self.write_json(self.paths["depth"], self.depth)
+        leaked = manifest_asset_record(self.root, target)
+        sample["assets"] = [leaked]
+        write_json(self.paths["val"], self.manifests["val"])
+        self.depth["samples"][-1]["image"] = leaked
+        write_json(self.paths["depth"], self.depth)
         self.assertEqual(main(self.command), 1)
         self.assertFalse(self.output.exists())
 
@@ -402,7 +270,7 @@ class CollectionTest(unittest.TestCase):
         path = self.root / "manifests/da2k/manifest.json"
         annotations = path.with_name("annotations.json")
         image_id = "images/outdoor/image.png"
-        self.write_json(annotations, {image_id: [{"point1": [0, 0], "point2": [5, 7], "closer_point": "point1"}]})
+        write_json(annotations, {image_id: [{"point1": [0, 0], "point2": [5, 7], "closer_point": "point1"}]})
         benchmark = {
             "schema": 1,
             "dataset": "da2k",
@@ -415,13 +283,13 @@ class CollectionTest(unittest.TestCase):
                     "id": image_id,
                     "image_key": f"da2k:{image_id}",
                     "status": "complete",
-                    "assets": [{**self.asset(image_path), "role": "rgb"}],
+                    "assets": [{**manifest_asset_record(self.root, image_path), "role": "rgb"}],
                 }
             ],
             "sources": [],
-            "annotations": [self.asset(annotations)],
+            "annotations": [manifest_asset_record(self.root, annotations)],
         }
-        self.write_json(path, benchmark)
+        write_json(path, benchmark)
         self.assertEqual(main([*self.command, "--eval-manifest", str(path)]), 0)
         bundle = json.loads((self.output / "evaluation.json").read_text())
         self.assertEqual(bundle["role"], "eval")
@@ -429,7 +297,7 @@ class CollectionTest(unittest.TestCase):
         self.assertFalse(bundle["benchmarks"]["da2k"]["full_benchmark"])
         self.assertEqual(len(OmniDataset(self.output, tasks=("depth",))), 2)
         with patch(
-            "omni.depth_training.eval_depth._load_predictor", side_effect=AssertionError("No model during dry-run")
+            "omni.depth_training.eval.predictors.load_predictor", side_effect=AssertionError("No model during dry-run")
         ):
             self.assertEqual(
                 main(
@@ -454,8 +322,8 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(main(["data", "verify", "--root", str(self.root)]), 0)
         # A renamed copy of a training image must not become a hidden held-out example.
         image_path.write_bytes((self.root / self.manifests["train"]["samples"][0]["assets"][0]["path"]).read_bytes())
-        benchmark["samples"][0]["assets"] = [{**self.asset(image_path), "role": "rgb"}]
-        self.write_json(path, benchmark)
+        benchmark["samples"][0]["assets"] = [{**manifest_asset_record(self.root, image_path), "role": "rgb"}]
+        write_json(path, benchmark)
         self.assertEqual(main([*self.command, "--name", "leaked", "--eval-manifest", str(path)]), 1)
 
 

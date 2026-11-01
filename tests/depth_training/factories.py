@@ -1,0 +1,358 @@
+"""Shared synthetic fixtures for depth-training tests.
+
+Only CPU fixtures live here: no downloads, model weights or benchmark data.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import nn
+from torch.nn import functional as F  # noqa: N812
+
+from omni.depth_training.training.recipe import DepthRecipe
+
+
+def pattern(height: int = 16, width: int = 16) -> torch.Tensor:
+    """Monotonic inverse-depth ramp; unique values, so any ordering loss has signal."""
+    y = torch.linspace(0.25, 1.8, height)
+    x = torch.linspace(0.4, 1.4, width)
+    return y[:, None] * x[None, :] + 0.2
+
+
+def sample(index: int, *, offset: float = 0.0, size: int = 16) -> dict[str, Any]:
+    """One trainer sample; ``index``/``offset`` keep rows distinguishable."""
+    target = pattern(size, size) + index * 0.01 + offset
+    image = (target / target.max()).unsqueeze(0).repeat(3, 1, 1)
+    return {
+        "image": image.float().clamp(0, 1),
+        "targets": {
+            "depth": {
+                "inverse_depth": target.float(),
+                "valid_mask": torch.ones_like(target, dtype=torch.bool),
+            }
+        },
+    }
+
+
+def probe_recipe(**changes: Any) -> DepthRecipe:
+    """Tiny CPU recipe: one short epoch, no augmentation, no ranking weight."""
+    payload: dict[str, Any] = {
+        **DepthRecipe().to_dict(),
+        "batch_size": 2,
+        "accumulation": 1,
+        "workers": 0,
+        "photometric": False,
+        "horizontal_flip": 0.0,
+        "adapt_only_epochs": 0,
+        "gradient_scales": 2,
+        "ranking_pairs": 32,
+        "ranking_weight": 0.0,
+        "lr": 1e-2,
+        "lr_preserve": 1e-2,
+        "val_diagnostics": 2,
+        "patience": 5,
+    }
+    payload.update(changes)
+    return DepthRecipe.from_dict(payload)
+
+
+class NamedHead(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.neck = nn.Module()
+        self.neck.reassemble_stage = nn.Conv2d(1, 1, 1)
+        self.neck.convs = nn.Conv2d(1, 1, 1)
+        self.neck.fusion_stage = nn.Conv2d(1, 1, 1)
+        self.head = nn.Conv2d(1, 1, 1)
+        self.norm = nn.BatchNorm2d(1)
+
+
+class ProbeModel(nn.Module):
+    """Stand-in with the attributes the schema-1 checkpoint requires."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.variant = "seg-nano"
+        self.base = nn.Linear(1, 1)
+        self.depth_head = nn.Conv2d(3, 1, 1)
+        self.means = (0.485, 0.456, 0.406)
+        self.stds = (0.229, 0.224, 0.225)
+        for parameter in self.base.parameters():
+            parameter.requires_grad_(False)
+
+    def forward(self, images: torch.Tensor, *, tasks: object = ("depth",)) -> dict[str, torch.Tensor]:
+        del tasks
+        return {"pred_depth": F.softplus(self.depth_head(images))}
+
+
+#: Repository root, for tests that shell out or read packaged files.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def write_json(path: Path, value: Any) -> None:
+    """Write compact JSON, creating parent directories."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+
+
+def manifest_asset_record(root: Path, path: Path, source: str = "fixture") -> dict[str, Any]:
+    """Build the ``{path, bytes, sha256, source}`` record manifests store."""
+    return {
+        "path": path.relative_to(root).as_posix(),
+        "bytes": path.stat().st_size,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "source": source,
+    }
+
+
+JOINTS = [
+    "nose", "left_eye", "right_eye", "left_ear", "right_ear",
+    "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
+    "left_wrist", "right_wrist", "left_hip", "right_hip",
+    "left_knee", "right_knee", "left_ankle", "right_ankle",
+]
+
+
+@dataclass(frozen=True)
+class CollectionFixture:
+    """Synthetic COCO train/dev root joined with pseudo-depth labels."""
+
+    root: Path
+    #: Parsed manifest documents keyed by partition ("train"/"val").
+    manifests: dict[str, Any]
+    #: Manifest file paths keyed by partition, plus "depth".
+    paths: dict[str, Path]
+    #: The pseudo-depth manifest document.
+    depth: dict[str, Any]
+    command: list[str]
+    output: Path
+
+
+def make_collection_root(root: Path) -> CollectionFixture:
+    """Build the synthetic COCO + pseudo-depth manifests used by collection tests."""
+    import numpy as np
+    from PIL import Image
+
+    manifests: dict[str, Any] = {}
+    paths: dict[str, Path] = {}
+    depth: dict[str, Any] = {
+        "schema": 1,
+        "kind": "depth-pseudo-labels",
+        "status": "complete",
+        "samples": [],
+        "sources": [],
+        "annotations": [],
+        "recipe": {"teacher": "depth-anything/DA3MONO-LARGE", "label_size": 4},
+        "teacher": {"license": "Apache-2.0"},
+    }
+    for split, ids, role in (("train", [1, 2], "train"), ("val", [3], "dev")):
+        manifest_path = root / f"manifests/{split}/manifest.json"
+        paths[split] = manifest_path
+        manifest: dict[str, Any] = {
+            "schema": 1,
+            "status": "complete",
+            "dataset": "coco",
+            "version": "2017",
+            "split": "train",
+            "role": role,
+            "samples": [],
+            "annotations": [],
+            "sources": [],
+        }
+        images, annotations, poses = [], [], []
+        for image_id in ids:
+            image_path = root / f"images/coco2017/train2017/{image_id:012}.png"
+            image_path.parent.mkdir(parents=True, exist_ok=True)
+            rgb = np.zeros((6, 8, 3), dtype=np.uint8)
+            rgb[..., 0] = np.arange(8)[None] * 20
+            rgb[..., 1] = image_id * 20
+            rgb[1:5, 1:4, 2] = 255
+            Image.fromarray(rgb).save(image_path)
+            image = {"id": image_id, "file_name": image_path.name, "width": 8, "height": 6, "license": 4}
+            rgb_asset = manifest_asset_record(root, image_path)
+            key = f"coco2017:train2017/{image_path.name}"
+            images.append(image)
+            manifest["samples"].append(
+                {"id": image_id, "image_key": key, "status": "complete", "image": image, "assets": [rgb_asset]}
+            )
+            if image_id != 2:
+                annotation = {
+                    "id": image_id * 10,
+                    "image_id": image_id,
+                    "category_id": 1,
+                    "bbox": [1, 1, 3, 4],
+                    "area": 12,
+                    "iscrowd": 0,
+                    "segmentation": [[1, 1, 4, 1, 4, 5, 1, 5]],
+                }
+                annotations.append(annotation)
+                points = [0, 0, 0] * 17
+                points[3:9] = [2, 2, 2, 3, 2, 1]
+                poses.append({**annotation, "keypoints": points, "num_keypoints": 2})
+            label_path = root / f"derived/depth/fixture/labels/{image_id}.npz"
+            label_path.parent.mkdir(parents=True, exist_ok=True)
+            inverse = np.tile(np.arange(1, 5, dtype=np.float32), (4, 1))
+            valid = np.ones((4, 4), dtype=bool)
+            valid[0, 0] = False
+            inverse[~valid] = 0
+            np.savez(
+                label_path,
+                inverse_depth=inverse,
+                valid_mask=valid,
+                original_wh=np.array([8, 6]),
+                teacher_hw=np.array([28, 42]),
+            )
+            depth["samples"].append(
+                {
+                    "id": image_id,
+                    "image_key": key,
+                    "status": "complete",
+                    "role": role,
+                    "input_manifest": manifest_path.relative_to(root).as_posix(),
+                    "image": rgb_asset,
+                    "original_wh": [8, 6],
+                    "teacher_hw": [28, 42],
+                    "label_hw": [4, 4],
+                    "valid_fraction": float(valid.mean()),
+                    "assets": [
+                        {**rgb_asset, "role": "rgb"},
+                        {**manifest_asset_record(root, label_path), "role": "pseudo_inverse_depth"},
+                    ],
+                }
+            )
+        category = {"id": 1, "name": "person", "supercategory": "person"}
+        for filename, anns, categories in (
+            ("annotations.json", annotations, [category]),
+            ("person_keypoints.json", poses, [{**category, "keypoints": JOINTS, "skeleton": [[2, 3]]}]),
+        ):
+            path = manifest_path.parent / filename
+            write_json(path, {"images": images, "annotations": anns, "categories": categories})
+            manifest["annotations"].append(manifest_asset_record(root, path))
+        manifests[split] = manifest
+        write_json(manifest_path, manifest)
+    paths["depth"] = root / "derived/depth/fixture/manifest.json"
+    write_json(paths["depth"], depth)
+    command = [
+        "data", "prepare", "--root", str(root), "--name", "fixture",
+        "--train-manifest", str(paths["train"]),
+        "--val-manifest", str(paths["val"]),
+        "--depth-manifest", str(paths["depth"]),
+    ]
+    return CollectionFixture(root, manifests, paths, depth, command, root / "collections/fixture")
+
+
+@dataclass(frozen=True)
+class EvalFixture:
+    """Synthetic held-out root: one manifest per benchmark plus its predictions."""
+
+    root: Path
+    predictions: dict[str, Any]
+    manifests: dict[str, Path]
+    output: Path
+    command: list[str]
+
+
+def make_eval_root(root: Path) -> EvalFixture:
+    """Build the synthetic held-out manifests used by evaluator tests."""
+    import numpy as np
+    from PIL import Image
+
+    predictions: dict[str, Any] = {}
+    manifests: dict[str, Path] = {}
+    for dataset, split, shape in (
+        ("da2k", "test", (8, 12)),
+        ("diode", "val", (8, 12)),
+        ("nyuv2", "test", (480, 640)),
+        ("kitti", "eigen", (40, 100)),
+    ):
+        samples = []
+        pairs = {}
+        for index in range(2):
+            image_id = f"images/outdoor/{index}.png" if dataset == "da2k" else str(index)
+            key = f"{dataset}:{image_id}"
+            image_path = root / f"datasets/{dataset}/{index}.png"
+            image_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (shape[1], shape[0]), (index * 50, 90, 150)).save(image_path)
+            gt = np.linspace(1, 6, shape[0] * shape[1], dtype=np.float32).reshape(shape)
+            assets = [{**manifest_asset_record(root, image_path), "role": "rgb"}]
+            predictions[key] = 1 / gt
+            if dataset == "da2k":
+                pairs[image_id] = [{"point1": [0, 1], "point2": [4, 8], "closer_point": "point1"}]
+            else:
+                depth_path = image_path.with_name(f"{index}-depth.npy")
+                mask_path = image_path.with_name(f"{index}-mask.npy")
+                np.save(depth_path, gt[..., None] if dataset == "diode" else gt)
+                np.save(mask_path, np.ones(shape, dtype=np.float32))
+                depth_asset = {**manifest_asset_record(root, depth_path), "role": "depth"}
+                mask_asset = {**manifest_asset_record(root, mask_path), "role": "valid_mask"}
+                assets.extend([depth_asset, mask_asset])
+            samples.append(
+                {
+                    "id": image_id,
+                    "image_key": key,
+                    "status": "complete",
+                    "assets": assets,
+                    "domain": "indoors" if index == 0 else "outdoor",
+                    "benchmark_index": index,
+                }
+            )
+        path = root / f"manifests/{dataset}/manifest.json"
+        annotations = []
+        if dataset == "da2k":
+            annotation_path = path.with_name("annotations.json")
+            write_json(annotation_path, pairs)
+            annotations.append(manifest_asset_record(root, annotation_path))
+        write_json(
+            path,
+            {
+                "schema": 1,
+                "dataset": dataset,
+                "split": split,
+                "role": "eval",
+                "status": "complete",
+                "version": "eigen-697-raw-fixture" if dataset == "kitti" else "fixture",
+                "samples": samples,
+                "sources": [],
+                "annotations": annotations,
+                "benchmark": {"full_count": 697 if dataset == "kitti" else 654},
+            },
+        )
+        manifests[dataset] = path
+    output = root / "results"
+    command = [
+        "eval", "depth", "--root", str(root), "--model", "da3",
+        "--output", str(output), "--previews", "0", "--kitti-split", "eigen",
+    ]
+    return EvalFixture(root, predictions, manifests, output, command)
+
+
+def run_stub_fetch(root: Path) -> int:
+    """Run ``fetch()`` with a stub DA-2K fetcher that publishes one sample."""
+    import omni.depth_training.data.fetch as fetch_module
+    from omni.depth_training.data.fetch import FetchConfig
+    from omni.depth_training.data.subset import FetchJob
+
+    def fake_fetcher(_job: FetchJob, writer: Any) -> None:
+        writer.manifest["samples"] = [{"id": "x", "image_key": "da2k:x", "status": "complete"}]
+
+    original = fetch_module.FETCHERS["da2k"]
+    fetch_module.FETCHERS["da2k"] = fake_fetcher  # type: ignore[assignment]
+    try:
+        return fetch_module.fetch(
+            FetchConfig(
+                root=root,
+                jobs=(FetchJob("da2k", "test", 1, 42, "smoke", frozenset()),),
+                transfer_limit=1_000,
+                storage_limit=10_000,
+                reserve=0,
+                accept_terms=True,
+            )
+        )
+    finally:
+        fetch_module.FETCHERS["da2k"] = original

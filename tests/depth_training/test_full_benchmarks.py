@@ -13,21 +13,21 @@ from typing import Any
 from unittest.mock import patch
 
 import numpy as np
+from factories import manifest_asset_record
 from PIL import Image
 
-from omni.depth_training.generate_data import download as dl
-from omni.depth_training.generate_data.benchmarks import (
+from omni.depth_training.core.storage import Budget
+from omni.depth_training.data.diode import diode_archive_rows, fetch_diode
+from omni.depth_training.data.kitti import (
     KITTI_ANNOTATED_URL,
-    KITTI_HOST,
-    _decode_improved_depth,
-    _fetch_kitti_improved,
-    _improved_member,
-    _kitti_rows,
+    KITTI_RAW_BASE_URL,
+    decode_improved_depth,
+    fetch_kitti_improved,
+    improved_member,
+    kitti_rows,
 )
-
-
-def record(root: Path, path: Path) -> dict[str, Any]:
-    return {"path": path.relative_to(root).as_posix(), "sha256": dl._hash(path), "bytes": path.stat().st_size}
+from omni.depth_training.data.sources import DIODE, Source
+from omni.depth_training.data.subset import FetchJob, SubsetWriter
 
 
 def array_bytes(array: Any) -> bytes:
@@ -70,23 +70,29 @@ class FullBenchmarkTest(unittest.TestCase):
                         names.append(name)
                 metadata["val"][domain] = {"scene_00001": {"scan_00001": names}}
         index.write_text(json.dumps(metadata))
-        self.assertEqual(len(dl._diode_archive_rows(archive, self.root)), 771)
+        self.assertEqual(len(diode_archive_rows(archive, self.root)), 771)
         manifest: dict[str, Any] = {"sources": [], "samples": [], "annotations": []}
-        budget = dl.Budget(self.root, 0, 100_000_000, 0)
+        budget = Budget(self.root, 0, 100_000_000, 0)
 
-        def download(source: dl.Source, relative: str, budget: dl.Budget) -> dict[str, Any]:
-            return record(self.root, archive if source == dl.DIODE else index)
+        def download(source: Source, relative: str, budget: Budget) -> dict[str, Any]:
+            return manifest_asset_record(self.root, archive if source == DIODE else index)
 
-        with patch("omni.depth_training.generate_data.download._download", side_effect=download):
-            dl._fetch_diode(None, 42, set(), manifest, "manifests/full-diode", budget)
+        with patch("omni.depth_training.data.fetch.download", side_effect=download), patch(
+            "omni.depth_training.data.diode.download", side_effect=download
+        ):
+            job = FetchJob("diode", "val", None, 42, "smoke", frozenset())
+            fetch_diode(job, SubsetWriter(self.root, "manifests/full-diode", manifest, budget))
         self.assertEqual(len(manifest["samples"]), 771)
         self.assertTrue(all(s["status"] == "complete" and len(s["assets"]) == 3 for s in manifest["samples"]))
         self.assertEqual(manifest["benchmark"]["devkit_index_count"], 612)
         self.assertEqual(manifest["benchmark"]["unindexed_archive_images"], 159)
         full_keys = {s["image_key"] for s in manifest["samples"]}
         subset: dict[str, Any] = {"sources": [], "samples": [], "annotations": []}
-        with patch("omni.depth_training.generate_data.download._download", side_effect=download):
-            dl._fetch_diode(50, 42, set(), subset, "manifests/subset-diode", budget)
+        with patch("omni.depth_training.data.fetch.download", side_effect=download), patch(
+            "omni.depth_training.data.diode.download", side_effect=download
+        ):
+            job = FetchJob("diode", "val", 50, 42, "smoke", frozenset())
+            fetch_diode(job, SubsetWriter(self.root, "manifests/subset-diode", subset, budget))
         self.assertEqual(sum(s["domain"] == "indoors" for s in subset["samples"]), 25)
         self.assertTrue({s["image_key"] for s in subset["samples"]} <= full_keys)
 
@@ -104,7 +110,7 @@ class FullBenchmarkTest(unittest.TestCase):
                     info.size = 1
                     archive.addfile(info, io.BytesIO(b"x"))
             with self.subTest(case=case), self.assertRaises(ValueError):
-                dl._diode_archive_rows(path, self.root)
+                diode_archive_rows(path, self.root)
 
     def test_improved_kitti_native_gt_range_fixture_and_resume(self) -> None:
         folder = "2011_09_26/2011_09_26_drive_0002_sync"
@@ -121,25 +127,28 @@ class FullBenchmarkTest(unittest.TestCase):
                 archive.writestr(f"{split}/{drive}/proj_depth/groundtruth/image_02/{i:010d}.png", png)
                 raw.writestr(f"{folder}/image_02/data/{i:010d}.png", rgb)
         target_body, raw_body = target_stream.getvalue(), raw_stream.getvalue()
-        bodies = {KITTI_ANNOTATED_URL: target_body, f"{KITTI_HOST}/{drive.removesuffix('_sync')}/{drive}.zip": raw_body}
+        drive_url = f"{KITTI_RAW_BASE_URL}/{drive.removesuffix('_sync')}/{drive}.zip"
+        bodies = {KITTI_ANNOTATED_URL: target_body, drive_url: raw_body}
 
         class FixtureReader(io.BytesIO):
-            def __init__(self, url: str, budget: dl.Budget) -> None:
+            def __init__(self, url: str, budget: Budget) -> None:
                 super().__init__(bodies[url])
                 self.url, self.validator, self.size = url, '"fixture-validator"', len(bodies[url])
 
-        def download(source: dl.Source, relative: str, budget: dl.Budget) -> dict[str, Any]:
-            return record(self.root, index)
+        def download(source: Source, relative: str, budget: Budget) -> dict[str, Any]:
+            return manifest_asset_record(self.root, index)
 
-        budget = dl.Budget(self.root, 0, 100_000_000, 0)
+        budget = Budget(self.root, 0, 100_000_000, 0)
         for _ in range(2):
             manifest: dict[str, Any] = {"split": "eigen_benchmark", "sources": [], "samples": [], "annotations": []}
             with (
-                patch("omni.depth_training.generate_data.benchmarks._RangeReader", FixtureReader),
-                patch("omni.depth_training.generate_data.benchmarks.KITTI_ANNOTATED_SIZE", len(target_body)),
-                patch("omni.depth_training.generate_data.download._download", side_effect=download),
+                patch("omni.depth_training.data.kitti.RangeReader", FixtureReader),
+                patch("omni.depth_training.data.kitti.KITTI_ANNOTATED_SIZE", len(target_body)),
+                patch("omni.depth_training.data.fetch.download", side_effect=download),
+                patch("omni.depth_training.data.kitti.download", side_effect=download),
             ):
-                _fetch_kitti_improved(2, 42, set(), manifest, "manifests/improved", budget)
+                job = FetchJob("kitti", "eigen_benchmark", 2, 42, "smoke", frozenset())
+                fetch_kitti_improved(job, SubsetWriter(self.root, "manifests/improved", manifest, budget))
             self.assertEqual(manifest["benchmark"]["full_count"], 652)
             self.assertEqual(len(manifest["samples"]), 2)
             for sample in manifest["samples"]:
@@ -156,24 +165,24 @@ class FullBenchmarkTest(unittest.TestCase):
         path = self.root / "depth.png"
         Image.fromarray(np.ones((2, 3), dtype=np.uint8)).save(path)
         with self.assertRaises(ValueError):
-            _decode_improved_depth(path, (3, 2))
+            decode_improved_depth(path, (3, 2))
         Image.fromarray(np.array([[0, 256, 512], [2560, 128, 65535]], dtype=np.uint16)).save(path)
-        np.testing.assert_array_equal(_decode_improved_depth(path, (3, 2)), [[0, 1, 2], [10, 0.5, 65535 / 256]])
+        np.testing.assert_array_equal(decode_improved_depth(path, (3, 2)), [[0, 1, 2], [10, 0.5, 65535 / 256]])
         with self.assertRaises(ValueError):
-            _decode_improved_depth(path, (2, 3))
+            decode_improved_depth(path, (2, 3))
         folder = "2011_09_26/2011_09_26_drive_0002_sync"
-        rows = _kitti_rows([f"{folder} 1 l", f"{folder} 2 l"], 2)
+        rows = kitti_rows([f"{folder} 1 l", f"{folder} 2 l"], 2)
         self.assertEqual(rows[1]["benchmark_index"], 1)
         self.assertTrue(rows[0]["id"].endswith("0000000001"))
         with self.assertRaises(ValueError):
-            _kitti_rows([f"{folder} 1 l", f"{folder} 01 l"], 2)
+            kitti_rows([f"{folder} 1 l", f"{folder} 01 l"], 2)
         stream = io.BytesIO()
         suffix = "2011_09_26_drive_0002_sync/proj_depth/groundtruth/image_02/0000000001.png"
         with zipfile.ZipFile(stream, "w") as archive:
             archive.writestr("train/" + suffix, b"a")
             archive.writestr("val/" + suffix, b"b")
         with zipfile.ZipFile(stream) as archive, self.assertRaises(ValueError):
-            _improved_member(archive, rows[0])
+            improved_member(archive, rows[0])
 
 
 if __name__ == "__main__":

@@ -4,27 +4,21 @@ from __future__ import annotations
 
 import math
 import unittest
-from pathlib import Path
 
 import yaml
+from factories import REPO_ROOT
 
-from omni.depth_training.recipe import NATIVE_RESOLUTION, DepthRecipe
-
-ROOT = Path(__file__).resolve().parents[2]
+from omni.depth_training.training.recipe import NATIVE_RESOLUTION, DepthRecipe
 
 
 class RecipeTest(unittest.TestCase):
-    def test_legacy_import_uses_same_recipe(self) -> None:
-        from omni.depth_training.recipe import DepthRecipe as NewRecipe
-
-        self.assertIs(DepthRecipe, NewRecipe)
-
     def test_packaged_yaml_matches_defaults(self) -> None:
-        payload = yaml.safe_load((ROOT / "src/omni/depth_training/configs/da-adapt.yaml").read_text())
+        payload = yaml.safe_load((REPO_ROOT / "src/omni/depth_training/training/configs/da-adapt.yaml").read_text())
         self.assertIsInstance(payload, dict)
+        # Optional smoke limits default to None and are intentionally left out.
+        defaults = {key: value for key, value in DepthRecipe().to_dict().items() if value is not None}
+        self.assertEqual(payload, defaults)
         recipe = DepthRecipe.from_dict(payload)
-        for key, value in payload.items():
-            self.assertEqual(getattr(recipe, key), value, key)
         self.assertEqual(recipe.effective_batch_size, recipe.batch_size * recipe.accumulation)
 
     def test_roundtrip_and_replace(self) -> None:

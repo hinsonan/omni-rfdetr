@@ -144,7 +144,7 @@ self-match example only verifies wiring, not few-shot generalization.
 ## Dataset generation
 
 Download, pseudo-label and collection generation live in
-[`src/omni/depth_training/generate_data`](src/omni/depth_training/generate_data/README.md),
+[`src/omni/depth_training/data`](src/omni/depth_training/data/README.md),
 including the `omni data` commands, the DA3 teacher and the Python API. Start there.
 
 ## Held-out depth evaluation
@@ -268,10 +268,10 @@ The evaluator accepts compact head-only checkpoints constructed by:
 
 ```python
 import torch
-from omni.depth_training.eval_depth import depth_checkpoint
+from omni.depth_training.core.checkpoint import save_depth_head
 
 # Only mark trained=True after an actual training run; metadata must be JSON-safe.
-payload = depth_checkpoint(model, trained=True, metadata={"collection": "omni-pilot-v1"})
+payload = save_depth_head(model, trained=True, metadata={"collection": "omni-pilot-v1"})
 torch.save(payload, "best.pt")
 ```
 

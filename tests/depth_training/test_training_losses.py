@@ -5,22 +5,17 @@ from __future__ import annotations
 import unittest
 
 import torch
+from factories import pattern
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.losses import adaptation_loss, align_positive_scale
-from omni.depth_training.recipe import DepthRecipe
-
-
-def _pattern(height: int = 32, width: int = 40) -> torch.Tensor:
-    y = torch.linspace(0.25, 1.8, height)
-    x = torch.linspace(0.4, 1.4, width)
-    return y[:, None] * x[None, :] + 0.2
+from omni.depth_training.training.losses import adaptation_loss, align_positive_scale
+from omni.depth_training.training.recipe import DepthRecipe
 
 
 class LossTest(unittest.TestCase):
     def setUp(self) -> None:
         torch.manual_seed(0)
-        self.target = _pattern()
+        self.target = pattern()
         self.valid = torch.ones_like(self.target, dtype=torch.bool)
 
     def test_positive_affine_invariance_and_exact_fit(self) -> None:
@@ -43,7 +38,7 @@ class LossTest(unittest.TestCase):
         self.assertGreater(float(reversed_loss), float(reference))
 
     def test_order_guard_has_gradient_for_reversed_prediction(self) -> None:
-        from omni.depth_training.losses import _align, _alignment_penalty
+        from omni.depth_training.training.losses import _align, _alignment_penalty
 
         prediction = (self.target.max() + self.target.min() - self.target).requires_grad_()
         _, _, stats = _align(prediction, self.target, self.valid, 0.0, 16)

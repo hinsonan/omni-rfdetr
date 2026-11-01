@@ -11,12 +11,12 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from PIL import Image
+from factories import make_eval_root, write_json
 
 from omni import main
-from omni.depth_training.depth_metrics import EvaluationError, aligned_metrics, native_mask, pairwise_metrics, protocol
-from omni.depth_training.eval_depth import _aggregate, depth_checkpoint, load_depth_checkpoint
-from omni.depth_training.generate_data import download as dl
+from omni.depth_training.core.checkpoint import load_depth_head, save_depth_head
+from omni.depth_training.core.metrics import EvaluationError, aligned_metrics, native_mask, pairwise_metrics, protocol
+from omni.depth_training.eval.report import aggregate_dataset
 
 
 class MetricTest(unittest.TestCase):
@@ -103,115 +103,32 @@ class MetricTest(unittest.TestCase):
             {"status": "ok", "result": {"pairs": 1, "correct_pairs": 1, "ties": 0}},
             {"status": "ok", "result": {"pairs": 3, "correct_pairs": 0, "ties": 1}},
         ]
-        self.assertEqual(_aggregate(records, "da2k")["pair_accuracy"], 0.25)
+        self.assertEqual(aggregate_dataset(records, "da2k")["pair_accuracy"], 0.25)
 
 
 class EvaluatorTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="omni-eval-")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.predictions = {}
-        self.manifests = []
-        for dataset, split, shape in (
-            ("da2k", "test", (8, 12)),
-            ("diode", "val", (8, 12)),
-            ("nyuv2", "test", (480, 640)),
-            ("kitti", "eigen", (40, 100)),
-        ):
-            samples = []
-            pairs = {}
-            for index in range(2):
-                image_id = f"images/outdoor/{index}.png" if dataset == "da2k" else str(index)
-                key = f"{dataset}:{image_id}"
-                image_path = self.root / f"datasets/{dataset}/{index}.png"
-                image_path.parent.mkdir(parents=True, exist_ok=True)
-                Image.new("RGB", (shape[1], shape[0]), (index * 50, 90, 150)).save(image_path)
-                gt = np.linspace(1, 6, shape[0] * shape[1], dtype=np.float32).reshape(shape)
-                assets = [{**self.asset(image_path), "role": "rgb"}]
-                self.predictions[key] = 1 / gt
-                if dataset == "da2k":
-                    pairs[image_id] = [{"point1": [0, 1], "point2": [4, 8], "closer_point": "point1"}]
-                else:
-                    depth_path = image_path.with_name(f"{index}-depth.npy")
-                    mask_path = image_path.with_name(f"{index}-mask.npy")
-                    np.save(depth_path, gt[..., None] if dataset == "diode" else gt)
-                    np.save(mask_path, np.ones(shape, dtype=np.float32))
-                    assets.extend(
-                        [{**self.asset(depth_path), "role": "depth"}, {**self.asset(mask_path), "role": "valid_mask"}]
-                    )
-                samples.append(
-                    {
-                        "id": image_id,
-                        "image_key": key,
-                        "status": "complete",
-                        "assets": assets,
-                        "domain": "indoors" if index == 0 else "outdoor",
-                        "benchmark_index": index,
-                    }
-                )
-            path = self.root / f"manifests/{dataset}/manifest.json"
-            annotations = []
-            if dataset == "da2k":
-                annotation_path = path.with_name("annotations.json")
-                self.write_json(annotation_path, pairs)
-                annotations.append(self.asset(annotation_path))
-            self.write_json(
-                path,
-                {
-                    "schema": 1,
-                    "dataset": dataset,
-                    "split": split,
-                    "role": "eval",
-                    "status": "complete",
-                    "version": "eigen-697-raw-fixture" if dataset == "kitti" else "fixture",
-                    "samples": samples,
-                    "sources": [],
-                    "annotations": annotations,
-                    "benchmark": {"full_count": 697 if dataset == "kitti" else 654},
-                },
-            )
-            self.manifests.append(path)
-        self.output = self.root / "results"
-        self.command = [
-            "eval",
-            "depth",
-            "--root",
-            str(self.root),
-            "--model",
-            "da3",
-            "--output",
-            str(self.output),
-            "--previews",
-            "0",
-            "--kitti-split",
-            "eigen",
-        ]
-
-    def asset(self, path: Path) -> dict[str, Any]:
-        return {
-            "path": path.relative_to(self.root).as_posix(),
-            "bytes": path.stat().st_size,
-            "sha256": dl._hash(path),
-        }
-
-    @staticmethod
-    def write_json(path: Path, value: Any) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(value))
+        fixture = make_eval_root(Path(self.temporary.name))
+        self.root = fixture.root
+        self.predictions = fixture.predictions
+        self.manifests = fixture.manifests
+        self.output = fixture.output
+        self.command = fixture.command
 
     def predictor(self, path: Path, row: dict[str, Any]) -> Any:
         return self.predictions[row["image_key"]]
 
     def run_mock(self, arguments: list[str] | None = None) -> int:
         with patch(
-            "omni.depth_training.eval_depth._load_predictor", return_value=(self.predictor, {"model": "fixture"})
+            "omni.depth_training.eval.predictors.load_predictor", return_value=(self.predictor, {"model": "fixture"})
         ):
             return main(self.command + (arguments or []))
 
     def test_dry_run_and_complete_reporting(self) -> None:
         with patch(
-            "omni.depth_training.eval_depth._load_predictor", side_effect=AssertionError("No model during dry-run")
+            "omni.depth_training.eval.predictors.load_predictor", side_effect=AssertionError("No model during dry-run")
         ):
             self.assertEqual(main([*self.command, "--dry-run"]), 0)
         self.assertFalse(self.output.exists())
@@ -257,7 +174,8 @@ class EvaluatorTest(unittest.TestCase):
         def interrupted(path: Path, row: dict[str, Any]) -> Any:
             raise KeyboardInterrupt("fixture interruption")
 
-        with patch("omni.depth_training.eval_depth._load_predictor", return_value=(interrupted, {"model": "fixture"})):
+        target = "omni.depth_training.eval.predictors.load_predictor"
+        with patch(target, return_value=(interrupted, {"model": "fixture"})):
             with self.assertRaises(KeyboardInterrupt):
                 main(self.command)
         summary = json.loads((self.output / "summary.json").read_text())
@@ -272,21 +190,21 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(result["manifest_images"], 2)
         self.assertFalse(result["full_benchmark"])
         duplicate = self.root / "manifests/da2k-extra/manifest.json"
-        self.write_json(duplicate, json.loads(self.manifests[0].read_text()))
+        write_json(duplicate, json.loads(self.manifests["da2k"].read_text()))
         self.output = self.root / "ambiguous"
         self.command[self.command.index("--output") + 1] = str(self.output)
         self.assertEqual(self.run_mock(), 1)
         self.assertFalse(self.output.exists())
-        self.assertEqual(self.run_mock(["--manifest", *map(str, self.manifests)]), 0)
+        self.assertEqual(self.run_mock(["--manifest", *map(str, self.manifests.values())]), 0)
 
     def test_improved_protocol_is_separate_from_legacy(self) -> None:
         self.command[self.command.index("--kitti-split") + 1] = "eigen_benchmark"
         self.assertEqual(self.run_mock(), 1)
-        manifest_path = self.manifests[-1]
+        manifest_path = self.manifests["kitti"]
         manifest = json.loads(manifest_path.read_text())
         manifest.update(split="eigen_benchmark", version="eigen-benchmark-652-improved-fixture")
         manifest["benchmark"]["full_count"] = 652
-        self.write_json(manifest_path, manifest)
+        write_json(manifest_path, manifest)
         self.assertEqual(self.run_mock(), 0)
         settings = json.loads((self.output / "protocol.json").read_text())
         self.assertEqual(settings["version"], "omni-relative-depth-v2-improved-kitti")
@@ -296,27 +214,27 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(summary["datasets"]["kitti"]["benchmark_full_count"], 652)
 
     def test_auto_selection_prefers_one_complete_full_manifest(self) -> None:
-        original = json.loads(self.manifests[2].read_text())
+        original = json.loads(self.manifests["nyuv2"].read_text())
         original["requested_images"] = None
         template = original["samples"][0]
         original["samples"] = [
             {**template, "id": str(i), "image_key": f"nyuv2:{i}", "benchmark_index": i} for i in range(654)
         ]
         full = self.root / "manifests/nyuv2-full/manifest.json"
-        self.write_json(full, original)
+        write_json(full, original)
         self.assertEqual(self.run_mock(["--benchmarks", "nyuv2", "--max-images", "1"]), 0)
         run = json.loads((self.output / "run.json").read_text())
         self.assertEqual(run["selections"][0]["manifest"]["path"], full.relative_to(self.root).as_posix())
         self.assertEqual(run["selections"][0]["manifest_images"], 654)
 
     def test_preflight_integrity_and_role_guards(self) -> None:
-        manifest_path = self.manifests[1]
+        manifest_path = self.manifests["diode"]
         manifest = json.loads(manifest_path.read_text())
         manifest["role"] = "train"
-        self.write_json(manifest_path, manifest)
+        write_json(manifest_path, manifest)
         self.assertEqual(self.run_mock(), 1)
         manifest["role"] = "eval"
-        self.write_json(manifest_path, manifest)
+        write_json(manifest_path, manifest)
         asset = manifest["samples"][0]["assets"][0]
         (self.root / asset["path"]).write_bytes(b"corrupt")
         self.assertEqual(self.run_mock(), 1)
@@ -349,27 +267,27 @@ class CheckpointTest(unittest.TestCase):
                 self.variant = "seg-nano"
 
         model = Tiny()
-        checkpoint = depth_checkpoint(model, trained=False, metadata={"torch": torch.__version__})
+        checkpoint = save_depth_head(model, trained=False, metadata={"torch": torch.__version__})
         with tempfile.TemporaryDirectory(prefix="omni-checkpoint-") as temporary:
             path = Path(temporary) / "head.pt"
             torch.save(checkpoint, path)
             with self.assertRaises(ValueError):
-                load_depth_checkpoint(model, path)
+                load_depth_head(model, path)
             with torch.no_grad():
                 model.depth_head.weight.add_(3)
-            metadata = load_depth_checkpoint(model, path, allow_untrained=True)
+            metadata = load_depth_head(model, path, allow_untrained=True)
             self.assertEqual(metadata["training_status"], "untrained")
             torch.testing.assert_close(model.depth_head.weight, checkpoint["depth_head_state_dict"]["weight"])
             with torch.no_grad():
                 model.base.marker.add_(1)
             with self.assertRaises(ValueError):
-                load_depth_checkpoint(model, path, allow_untrained=True)
+                load_depth_head(model, path, allow_untrained=True)
             with torch.no_grad():
                 model.base.marker.sub_(1)
             checkpoint["target"] = "metric_depth"
             torch.save(checkpoint, path)
             with self.assertRaises(ValueError):
-                load_depth_checkpoint(model, path, allow_untrained=True)
+                load_depth_head(model, path, allow_untrained=True)
 
 
 if __name__ == "__main__":
