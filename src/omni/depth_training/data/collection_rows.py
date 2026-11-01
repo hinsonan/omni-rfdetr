@@ -2,7 +2,7 @@
 
 Joins a COCO train-source manifest with its pseudo-depth labels, validates every
 asset and geometry, and returns the index rows written to ``train.jsonl`` /
-``val.jsonl``. Publication lives in ``collection_io``.
+``val.jsonl``. Publication lives in ``collection``.
 """
 
 from __future__ import annotations

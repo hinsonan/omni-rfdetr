@@ -18,17 +18,6 @@ from omni.depth_training.eval.config import EvalConfig
 Predictor = Callable[[Path, dict[str, Any]], Any]
 
 
-def _autocast_dtype(precision: str) -> Any:
-    """Autocast dtype for a resolved precision; ``None`` means full fp32."""
-    import torch
-
-    if precision == "bf16":
-        return torch.bfloat16
-    if precision == "fp16":
-        return torch.float16
-    return None
-
-
 def load_predictor(config: EvalConfig) -> tuple[Predictor, dict[str, Any]]:
     import torch
 
@@ -42,6 +31,17 @@ def load_predictor(config: EvalConfig) -> tuple[Predictor, dict[str, Any]]:
     if config.model == "omni":
         return _load_omni(config, device, precision, runtime)
     return _load_da3(config, device, precision, runtime)
+
+
+def _autocast_dtype(precision: str) -> Any:
+    """Autocast dtype for a resolved precision; ``None`` means full fp32."""
+    import torch
+
+    if precision == "bf16":
+        return torch.bfloat16
+    if precision == "fp16":
+        return torch.float16
+    return None
 
 
 def _load_omni(

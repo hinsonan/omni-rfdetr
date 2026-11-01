@@ -136,7 +136,7 @@ def _label_record(
     }
 
 
-class _LabelSession:
+class LabelSession:
     """One resumable label-generation run over a fixed recipe and selection."""
 
     def __init__(

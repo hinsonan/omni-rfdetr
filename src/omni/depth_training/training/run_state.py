@@ -62,7 +62,7 @@ class RunWriter:
             "diagnostics": diagnostics,
             "provenance": self.provenance or {},
         }
-        with _using_state(head, ema.state_dict()):
+        with using_state(head, ema.state_dict()):
             payload = save_depth_head(model, trained=True, metadata=metadata)
         atomic_torch(self.state.output / "depth_head.pt", payload)
 
@@ -96,7 +96,7 @@ class RunWriter:
 
 
 @contextmanager
-def _using_state(module: nn.Module, state: dict[str, Tensor]) -> Iterator[None]:
+def using_state(module: nn.Module, state: dict[str, Tensor]) -> Iterator[None]:
     """Temporarily install a shadow state (for example EMA) and always restore it.
 
     Args:

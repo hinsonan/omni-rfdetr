@@ -7,7 +7,7 @@ omni.depth_training.data.sources / transfer / fetch     sources, transfer and fe
 omni.depth_training.data.pseudo_labels                  DA3 pseudo-label generation
 omni.depth_training.data.collection                     immutable collection indexes
 omni.depth_training.training.depth_dataset              depth-only RGB and inverse-depth view
-omni.depth_training.training.train / epoch / run_setup   depth adaptation
+omni.depth_training.training.train / epoch           depth adaptation
 omni.depth_training.eval.run / preflight / report       held-out protocol, checkpoints, failures
 omni.depth_training.eval.compare / gates                 coverage-aware teacher-gap report
 ```

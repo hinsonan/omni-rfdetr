@@ -17,12 +17,54 @@ from omni.depth_training.core.storage import (
     write_lock,
 )
 from omni.depth_training.data.label_config import LabelConfig
-from omni.depth_training.data.label_session import _LabelSession, bytes_per_pixel
+from omni.depth_training.data.label_session import LabelSession, bytes_per_pixel
 from omni.depth_training.data.sources import GB
 from omni.depth_training.data.teacher import CODE_REVISION, MODEL_REVISION, TEACHER
 
 #: Hex characters of the recipe hash used in the output directory name.
 RECIPE_HASH_PREFIX = 16
+
+
+def generate_labels(config: LabelConfig) -> int:
+    """Generate bounded, resumable labels without modifying original dataset manifests."""
+    _validate_label_config(config)
+    root = config.root.expanduser().resolve()
+    rows = _select_source_rows(config, root)
+    print(f"Selected {len(rows)} images: {dict(Counter(row['role'] for row in rows))}")
+    if config.dry_run:
+        _report_dry_run(rows, config)
+        return 0
+    device, precision = resolve_device_precision(config.device, config.precision, purpose="label generation")
+    recipe = _label_recipe(config, rows, precision)
+    key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+    # A 16-hex prefix keeps paths short; collisions are implausible at this scale.
+    base = f"derived/depth/da3mono-{key[:RECIPE_HASH_PREFIX]}"
+    path = safe_path(root, f"{base}/manifest.json")
+    manifest = _label_manifest(recipe)
+    source = f"omni-depth-labels:{key}"
+    with write_lock(root):
+        # Labelling is local-only: no transfer budget, only the storage cap applies.
+        budget = Budget(
+            root,
+            transfer_limit=0,
+            storage_limit=int(config.max_storage_gb * GB),
+            reserve=int(config.reserve_gb * GB),
+        )
+        LabelSession(
+            root,
+            config,
+            rows,
+            device,
+            precision,
+            recipe,
+            manifest,
+            path,
+            base,
+            source,
+            budget,
+            threading.Lock(),
+        ).run()
+    return 0
 
 
 def _select_source_rows(config: LabelConfig, root: Path) -> list[dict[str, Any]]:
@@ -182,46 +224,3 @@ def _label_manifest(recipe: dict[str, Any]) -> dict[str, Any]:
             "license": "Apache-2.0",
         },
     }
-
-
-
-def generate_labels(config: LabelConfig) -> int:
-    """Generate bounded, resumable labels without modifying original dataset manifests."""
-    _validate_label_config(config)
-    root = config.root.expanduser().resolve()
-    rows = _select_source_rows(config, root)
-    print(f"Selected {len(rows)} images: {dict(Counter(row['role'] for row in rows))}")
-    if config.dry_run:
-        _report_dry_run(rows, config)
-        return 0
-    device, precision = resolve_device_precision(config.device, config.precision, purpose="label generation")
-    recipe = _label_recipe(config, rows, precision)
-    key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
-    # A 16-hex prefix keeps paths short; collisions are implausible at this scale.
-    base = f"derived/depth/da3mono-{key[:RECIPE_HASH_PREFIX]}"
-    path = safe_path(root, f"{base}/manifest.json")
-    manifest = _label_manifest(recipe)
-    source = f"omni-depth-labels:{key}"
-    with write_lock(root):
-        # Labelling is local-only: no transfer budget, only the storage cap applies.
-        budget = Budget(
-            root,
-            transfer_limit=0,
-            storage_limit=int(config.max_storage_gb * GB),
-            reserve=int(config.reserve_gb * GB),
-        )
-        _LabelSession(
-            root,
-            config,
-            rows,
-            device,
-            precision,
-            recipe,
-            manifest,
-            path,
-            base,
-            source,
-            budget,
-            threading.Lock(),
-        ).run()
-    return 0

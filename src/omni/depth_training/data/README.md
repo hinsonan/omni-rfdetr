@@ -10,7 +10,7 @@ omni data fetch / label-depth / prepare        (CLI: ../data_cli.py)
         |                    |                         |
    fetch.py             pseudo_labels.py          collection.py
    subset.py            label_session.py          collection_rows.py
-   transfer.py          teacher.py                collection_io.py
+   transfer.py          teacher.py
         |                    |                         |
  $OMNI_DATA_HOME/     derived/depth/<recipe>/     collections/<name>/
  manifests/           per-image .npz              train.jsonl, val.jsonl, ...
@@ -31,9 +31,8 @@ imports torch, OpenCV, h5py or scipy.
 | `teacher.py` | Pinned DA3MONO-LARGE preprocessing, inference and provenance |
 | `pseudo_labels.py` | Label recipe, manifest and `generate_labels` entry point |
 | `label_session.py` | Resumable label cache scan, batching and checkpointing |
-| `collection.py` | Joins COCO annotations, labels and optional held-out manifests |
+| `collection.py` | Joins COCO annotations, labels and held-out manifests; publishes the collection |
 | `collection_rows.py` | Per-row join of COCO annotations with pseudo-depth labels |
-| `collection_io.py` | Held-out bundle pinning and atomic collection publication |
 
 Loading and verifying a collection for training is in
 [`../training/depth_dataset.py`](../training/depth_dataset.py) (`build_datasets`, `verify_datasets`); see

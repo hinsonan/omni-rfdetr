@@ -24,6 +24,44 @@ from omni.depth_training.data import sources
 DEFAULT_MAX_IMAGES = 100
 
 
+def add_parser(subparsers: Any) -> None:
+    """Register data commands without importing model/deep-learning dependencies."""
+    parser = subparsers.add_parser("data", help="Download deterministic dataset subsets")
+    commands = parser.add_subparsers(dest="data_command", required=True)
+    commands.add_parser("list", help="List supported datasets")
+    default_root = os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")
+    for command in ("status", "verify"):
+        sub = commands.add_parser(command, help=f"{command.title()} recorded subsets")
+        sub.add_argument("--root", type=Path, default=Path(default_root))
+    _add_fetch_parser(commands, default_root)
+    _add_label_parser(commands, default_root)
+    _add_prepare_parser(commands, default_root)
+
+
+def run(args: argparse.Namespace) -> int:
+    """Execute a parsed data command, returning a process exit status."""
+    try:
+        if args.data_command == "prepare":
+            from omni.depth_training.data.collection import prepare_collection
+
+            return prepare_collection(_collection_config(args))
+        if args.data_command == "label-depth":
+            from omni.depth_training.data.pseudo_labels import generate_labels
+
+            return generate_labels(_label_config(args))
+        if args.data_command == "list":
+            return _list_datasets()
+        if args.data_command in {"status", "verify"}:
+            return _status(args.root.expanduser().resolve(), args.data_command == "verify")
+        if args.data_command == "fetch":
+            return _run_fetch(args, args.root.expanduser().resolve())
+        raise ValueError(f"Unknown data command: {args.data_command!r}")
+
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile, tarfile.TarError) as error:
+        print(f"Data error: {error}", file=sys.stderr)
+        return 1
+
+
 def _manifests(root: Path) -> list[Path]:
     """List every subset and derived-depth manifest under ``root``.
 
@@ -99,7 +137,7 @@ def _report_collection(root: Path, path: Path, verify: bool, checked: dict[str, 
     Returns:
         Number of integrity failures, or zero when ``verify`` is false.
     """
-    from omni.depth_training.data.collection_io import collection_records
+    from omni.depth_training.data.collection import collection_records
 
     collection = json.loads(path.read_text())
     print(f"{path.parent.name}: collection, {collection['counts']}")
@@ -134,18 +172,16 @@ def _verify_records(root: Path, records: Iterable[dict[str, Any]], checked: dict
     return failures
 
 
-def add_parser(subparsers: Any) -> None:
-    """Register data commands without importing model/deep-learning dependencies."""
-    parser = subparsers.add_parser("data", help="Download deterministic dataset subsets")
-    commands = parser.add_subparsers(dest="data_command", required=True)
-    commands.add_parser("list", help="List supported datasets")
-    default_root = os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")
-    for command in ("status", "verify"):
-        sub = commands.add_parser(command, help=f"{command.title()} recorded subsets")
-        sub.add_argument("--root", type=Path, default=Path(default_root))
-    _add_fetch_parser(commands, default_root)
-    _add_label_parser(commands, default_root)
-    _add_prepare_parser(commands, default_root)
+def _list_datasets() -> int:
+    """Print each supported dataset with its version, splits and source terms.
+
+    Returns:
+        Zero, the process exit status for a successful listing.
+    """
+    for name, dataset in sources.DATASETS.items():
+        print(f"{name:12} SUPPORTED  {dataset.version}  splits={','.join(dataset.sources)}")
+        print(f"  {dataset.license_note} {dataset.terms}")
+    return 0
 
 
 def _add_fetch_parser(commands: Any, default_root: str) -> None:
@@ -173,189 +209,6 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
     fetch.add_argument("--max-transfer-gb", type=float, default=10)
     fetch.add_argument("--max-storage-gb", type=float, default=30)
     fetch.add_argument("--reserve-gb", type=float, default=1)
-
-
-def _add_label_parser(commands: Any, default_root: str) -> None:
-    """Register the ``label-depth`` subcommand with its teacher and label flags.
-
-    Args:
-        commands: Subparser group owning the ``data`` subcommands.
-        default_root: Data root used when ``--root`` is omitted.
-    """
-    labels = commands.add_parser("label-depth", help="Generate relative inverse-depth labels with Apache DA3MONO-LARGE")
-    labels.add_argument("--root", type=Path, default=Path(default_root))
-    labels.add_argument(
-        "--manifest", type=Path, nargs="+", required=True, help="Completed COCO/LVIS train/dev manifests"
-    )
-    labels.add_argument("--max-images", type=int, help="Limit this pilot run across all supplied manifests")
-    labels.add_argument("--batch-size", type=int, default=2)
-    labels.add_argument("--workers", type=int, default=4, help="CPU image loading/preprocessing threads")
-    labels.add_argument("--write-workers", type=int, default=2, help="Background array encoding/writing threads")
-    labels.add_argument("--prefetch", type=int, default=16, help="Bounded lookahead and shape-bucketing capacity")
-    labels.add_argument("--process-res", type=int, default=504, help="Teacher longest-side resolution, multiple of 14")
-    labels.add_argument("--label-size", type=int, default=312, help="Saved square grid; maps the entire original image")
-    labels.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
-    labels.add_argument("--storage-dtype", choices=["float32", "float16"], default="float32")
-    labels.add_argument("--device", default="auto")
-    labels.add_argument("--sky-threshold", type=float, default=0.3, help="Invalidate sky >= threshold (not confidence)")
-    labels.add_argument("--max-storage-gb", type=float, default=30)
-    labels.add_argument("--reserve-gb", type=float, default=1)
-    labels.add_argument(
-        "--dry-run", action="store_true", help="Validate inputs/estimate label storage; no model download"
-    )
-
-
-def _add_prepare_parser(commands: Any, default_root: str) -> None:
-    """Register the ``prepare`` subcommand that joins annotations with depth labels.
-
-    Args:
-        commands: Subparser group owning the ``data`` subcommands.
-        default_root: Data root used when ``--root`` is omitted.
-    """
-    prepare = commands.add_parser("prepare", help="Join COCO annotations and DA3 labels into train/val indexes")
-    prepare.add_argument("--root", type=Path, default=Path(default_root))
-    prepare.add_argument("--name", default="omni-pilot-v1", help="New immutable collection name")
-    prepare.add_argument("--train-manifest", type=Path, required=True)
-    prepare.add_argument("--val-manifest", type=Path, required=True, help="Existing COCO dev-role selection")
-    prepare.add_argument("--depth-manifest", type=Path, required=True)
-    prepare.add_argument(
-        "--eval-manifest", type=Path, nargs="+", help="Pin separate held-out benchmarks; never add to train/val"
-    )
-    prepare.add_argument("--dry-run", action="store_true", help="Validate all joins/checksums without writing")
-
-
-def _collection_config(args: argparse.Namespace) -> Any:
-    """Build the frozen collection recipe from parsed ``prepare`` arguments.
-
-    Args:
-        args: Namespace produced by ``_add_prepare_parser``.
-
-    Returns:
-        The immutable config handed to ``prepare_collection``.
-    """
-    from omni.depth_training.data.collection import CollectionConfig
-
-    return CollectionConfig(
-        root=args.root,
-        name=args.name,
-        train_manifest=args.train_manifest,
-        val_manifest=args.val_manifest,
-        depth_manifest=args.depth_manifest,
-        eval_manifests=tuple(args.eval_manifest or ()),
-        dry_run=args.dry_run,
-    )
-
-
-def _label_config(args: argparse.Namespace) -> Any:
-    """Build the frozen labeling recipe from parsed ``label-depth`` arguments.
-
-    Args:
-        args: Namespace produced by ``_add_label_parser``.
-
-    Returns:
-        The immutable config handed to ``generate_labels``.
-    """
-    from omni.depth_training.data.label_config import LabelConfig
-
-    return LabelConfig(
-        root=args.root,
-        manifests=tuple(args.manifest),
-        max_images=args.max_images,
-        batch_size=args.batch_size,
-        workers=args.workers,
-        write_workers=args.write_workers,
-        prefetch=args.prefetch,
-        process_res=args.process_res,
-        label_size=args.label_size,
-        precision=args.precision,
-        storage_dtype=args.storage_dtype,
-        device=args.device,
-        sky_threshold=args.sky_threshold,
-        max_storage_gb=args.max_storage_gb,
-        reserve_gb=args.reserve_gb,
-        dry_run=args.dry_run,
-    )
-
-
-def run(args: argparse.Namespace) -> int:
-    """Execute a parsed data command, returning a process exit status."""
-    try:
-        if args.data_command == "prepare":
-            from omni.depth_training.data.collection import prepare_collection
-
-            return prepare_collection(_collection_config(args))
-        if args.data_command == "label-depth":
-            from omni.depth_training.data.pseudo_labels import generate_labels
-
-            return generate_labels(_label_config(args))
-        if args.data_command == "list":
-            return _list_datasets()
-        if args.data_command in {"status", "verify"}:
-            return _status(args.root.expanduser().resolve(), args.data_command == "verify")
-        if args.data_command == "fetch":
-            return _run_fetch(args, args.root.expanduser().resolve())
-        raise ValueError(f"Unknown data command: {args.data_command!r}")
-
-    except (ValueError, OSError, KeyError, zipfile.BadZipFile, tarfile.TarError) as error:
-        print(f"Data error: {error}", file=sys.stderr)
-        return 1
-
-
-def _list_datasets() -> int:
-    """Print each supported dataset with its version, splits and source terms.
-
-    Returns:
-        Zero, the process exit status for a successful listing.
-    """
-    for name, dataset in sources.DATASETS.items():
-        print(f"{name:12} SUPPORTED  {dataset.version}  splits={','.join(dataset.sources)}")
-        print(f"  {dataset.license_note} {dataset.terms}")
-    return 0
-
-
-def _run_fetch(args: argparse.Namespace, root: Path) -> int:
-    """Run a validated fetch request, or print the offline plan for a dry run.
-
-    Args:
-        args: Namespace produced by ``_add_fetch_parser``.
-        root: Resolved data root; a dry run writes nothing under it.
-
-    Returns:
-        The exit status from ``fetch``, or the plan's status for a dry run.
-
-    Raises:
-        ValueError: If terms are not accepted, NYUv2 readers are missing, or the selection is invalid.
-    """
-    jobs = _fetch_jobs(args)
-    if args.dry_run:
-        return _print_fetch_plan(root, jobs)
-    if not args.accept_terms:
-        raise ValueError(
-            "Review `omni data list` source terms, then pass --accept-terms. This does not clear image rights."
-        )
-    if any(name == "nyuv2" for name, _, _ in jobs) and any(
-        find_spec(module) is None for module in ("h5py", "scipy")
-    ):
-        raise ValueError('NYUv2 requires optional readers: python -m pip install -e ".[data]"')
-    excluded: set[str] = set()
-    for manifest_path in args.exclude_manifest:
-        excluded.update(row["image_key"] for row in json.loads(manifest_path.read_text())["samples"])
-    from omni.depth_training.data.fetch import FetchConfig, fetch
-    from omni.depth_training.data.subset import FetchJob
-
-    fetch_jobs = tuple(
-        FetchJob(name, split, count, args.seed, args.role, frozenset(excluded)) for name, split, count in jobs
-    )
-    return fetch(
-        FetchConfig(
-            root=root,
-            jobs=fetch_jobs,
-            transfer_limit=int(args.max_transfer_gb * sources.GB),
-            storage_limit=int(args.max_storage_gb * sources.GB),
-            reserve=int(args.reserve_gb * sources.GB),
-            accept_terms=args.accept_terms,
-        )
-    )
 
 
 def _fetch_jobs(args: argparse.Namespace) -> list[tuple[str, str, int | None]]:
@@ -428,3 +281,150 @@ def _print_fetch_plan(root: Path, jobs: list[tuple[str, str, int | None]]) -> in
         "Fetch enforces transfer/storage/free-space caps."
     )
     return 0
+
+
+def _run_fetch(args: argparse.Namespace, root: Path) -> int:
+    """Run a validated fetch request, or print the offline plan for a dry run.
+
+    Args:
+        args: Namespace produced by ``_add_fetch_parser``.
+        root: Resolved data root; a dry run writes nothing under it.
+
+    Returns:
+        The exit status from ``fetch``, or the plan's status for a dry run.
+
+    Raises:
+        ValueError: If terms are not accepted, NYUv2 readers are missing, or the selection is invalid.
+    """
+    jobs = _fetch_jobs(args)
+    if args.dry_run:
+        return _print_fetch_plan(root, jobs)
+    if not args.accept_terms:
+        raise ValueError(
+            "Review `omni data list` source terms, then pass --accept-terms. This does not clear image rights."
+        )
+    if any(name == "nyuv2" for name, _, _ in jobs) and any(
+        find_spec(module) is None for module in ("h5py", "scipy")
+    ):
+        raise ValueError('NYUv2 requires optional readers: python -m pip install -e ".[data]"')
+    excluded: set[str] = set()
+    for manifest_path in args.exclude_manifest:
+        excluded.update(row["image_key"] for row in json.loads(manifest_path.read_text())["samples"])
+    from omni.depth_training.data.fetch import FetchConfig, fetch
+    from omni.depth_training.data.subset import FetchJob
+
+    fetch_jobs = tuple(
+        FetchJob(name, split, count, args.seed, args.role, frozenset(excluded)) for name, split, count in jobs
+    )
+    return fetch(
+        FetchConfig(
+            root=root,
+            jobs=fetch_jobs,
+            transfer_limit=int(args.max_transfer_gb * sources.GB),
+            storage_limit=int(args.max_storage_gb * sources.GB),
+            reserve=int(args.reserve_gb * sources.GB),
+            accept_terms=args.accept_terms,
+        )
+    )
+
+
+def _add_label_parser(commands: Any, default_root: str) -> None:
+    """Register the ``label-depth`` subcommand with its teacher and label flags.
+
+    Args:
+        commands: Subparser group owning the ``data`` subcommands.
+        default_root: Data root used when ``--root`` is omitted.
+    """
+    labels = commands.add_parser("label-depth", help="Generate relative inverse-depth labels with Apache DA3MONO-LARGE")
+    labels.add_argument("--root", type=Path, default=Path(default_root))
+    labels.add_argument(
+        "--manifest", type=Path, nargs="+", required=True, help="Completed COCO/LVIS train/dev manifests"
+    )
+    labels.add_argument("--max-images", type=int, help="Limit this pilot run across all supplied manifests")
+    labels.add_argument("--batch-size", type=int, default=2)
+    labels.add_argument("--workers", type=int, default=4, help="CPU image loading/preprocessing threads")
+    labels.add_argument("--write-workers", type=int, default=2, help="Background array encoding/writing threads")
+    labels.add_argument("--prefetch", type=int, default=16, help="Bounded lookahead and shape-bucketing capacity")
+    labels.add_argument("--process-res", type=int, default=504, help="Teacher longest-side resolution, multiple of 14")
+    labels.add_argument("--label-size", type=int, default=312, help="Saved square grid; maps the entire original image")
+    labels.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
+    labels.add_argument("--storage-dtype", choices=["float32", "float16"], default="float32")
+    labels.add_argument("--device", default="auto")
+    labels.add_argument("--sky-threshold", type=float, default=0.3, help="Invalidate sky >= threshold (not confidence)")
+    labels.add_argument("--max-storage-gb", type=float, default=30)
+    labels.add_argument("--reserve-gb", type=float, default=1)
+    labels.add_argument(
+        "--dry-run", action="store_true", help="Validate inputs/estimate label storage; no model download"
+    )
+
+
+def _label_config(args: argparse.Namespace) -> Any:
+    """Build the frozen labeling recipe from parsed ``label-depth`` arguments.
+
+    Args:
+        args: Namespace produced by ``_add_label_parser``.
+
+    Returns:
+        The immutable config handed to ``generate_labels``.
+    """
+    from omni.depth_training.data.label_config import LabelConfig
+
+    return LabelConfig(
+        root=args.root,
+        manifests=tuple(args.manifest),
+        max_images=args.max_images,
+        batch_size=args.batch_size,
+        workers=args.workers,
+        write_workers=args.write_workers,
+        prefetch=args.prefetch,
+        process_res=args.process_res,
+        label_size=args.label_size,
+        precision=args.precision,
+        storage_dtype=args.storage_dtype,
+        device=args.device,
+        sky_threshold=args.sky_threshold,
+        max_storage_gb=args.max_storage_gb,
+        reserve_gb=args.reserve_gb,
+        dry_run=args.dry_run,
+    )
+
+
+def _add_prepare_parser(commands: Any, default_root: str) -> None:
+    """Register the ``prepare`` subcommand that joins annotations with depth labels.
+
+    Args:
+        commands: Subparser group owning the ``data`` subcommands.
+        default_root: Data root used when ``--root`` is omitted.
+    """
+    prepare = commands.add_parser("prepare", help="Join COCO annotations and DA3 labels into train/val indexes")
+    prepare.add_argument("--root", type=Path, default=Path(default_root))
+    prepare.add_argument("--name", default="omni-pilot-v1", help="New immutable collection name")
+    prepare.add_argument("--train-manifest", type=Path, required=True)
+    prepare.add_argument("--val-manifest", type=Path, required=True, help="Existing COCO dev-role selection")
+    prepare.add_argument("--depth-manifest", type=Path, required=True)
+    prepare.add_argument(
+        "--eval-manifest", type=Path, nargs="+", help="Pin separate held-out benchmarks; never add to train/val"
+    )
+    prepare.add_argument("--dry-run", action="store_true", help="Validate all joins/checksums without writing")
+
+
+def _collection_config(args: argparse.Namespace) -> Any:
+    """Build the frozen collection recipe from parsed ``prepare`` arguments.
+
+    Args:
+        args: Namespace produced by ``_add_prepare_parser``.
+
+    Returns:
+        The immutable config handed to ``prepare_collection``.
+    """
+    from omni.depth_training.data.collection import CollectionConfig
+
+    return CollectionConfig(
+        root=args.root,
+        name=args.name,
+        train_manifest=args.train_manifest,
+        val_manifest=args.val_manifest,
+        depth_manifest=args.depth_manifest,
+        eval_manifests=tuple(args.eval_manifest or ()),
+        dry_run=args.dry_run,
+    )

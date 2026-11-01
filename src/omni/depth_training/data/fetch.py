@@ -29,6 +29,149 @@ from omni.depth_training.data.subset import FetchJob, SubsetWriter, sample_rows
 from omni.depth_training.data.transfer import download
 
 
+def fetch(config: FetchConfig) -> int:
+    """Fetch every selected job under one write lock and one shared budget."""
+    root = config.root.expanduser().resolve()
+    if not config.accept_terms:
+        raise ValueError("Review `omni data list` source terms, then pass --accept-terms.")
+    root.mkdir(parents=True, exist_ok=True)
+    with write_lock(root):
+        budget = Budget(root, config.transfer_limit, config.storage_limit, config.reserve)
+        for job in config.jobs:
+            fetch_one(job, budget)
+        print(
+            f"Transferred this command: {budget.transferred / GB:.3f} GB; "
+            f"root storage: {budget.stored / GB:.3f} GB"
+        )
+    return 0
+
+
+@dataclass(frozen=True)
+class FetchConfig:
+    root: Path
+    jobs: tuple[FetchJob, ...]
+    transfer_limit: int
+    storage_limit: int
+    reserve: int
+    accept_terms: bool
+
+
+def fetch_one(job: FetchJob, budget: Budget) -> None:
+    """Fetch one job into ``manifests/<tag>``, reusing an identical existing recipe."""
+    tag = f"{job.dataset}-{job.split}-{job.role}-{'full' if job.count is None else job.count}-seed{job.seed}"
+    if job.excluded:
+        tag += f"-exclude{_exclusion_digest(job.excluded)[:12]}"
+    base = f"manifests/{tag}"
+    manifest = _manifest_template(job)
+    writer = SubsetWriter(budget.root, base, manifest, budget)
+    if writer.path.exists():
+        previous = json.loads(writer.path.read_text())
+        if previous.get("schema") != 1 or any(
+            previous.get(k) != manifest[k]
+            for k in ("dataset", "version", "split", "role", "seed", "requested_images", "exclusion_sha256")
+        ):
+            raise ValueError(f"Existing manifest has another recipe; choose a different root: {writer.path}")
+    writer.write()
+    try:
+        FETCHERS[job.dataset](job, writer)
+        writer.complete()
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile, tarfile.TarError) as error:
+        writer.fail(error)
+        raise
+    finally:
+        writer.write()
+    print(f"Complete: {len(manifest['samples'])} images → {writer.path}")
+
+
+def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
+    source: Source = DATASETS[job.dataset].sources[job.split]
+    record = download(source, f"downloads/{source.filename}", writer.budget)
+    writer.manifest["sources"].append(record)
+    archive = safe_path(writer.budget.root, record["path"])
+    member = (
+        f"annotations/instances_{job.split}2017.json"
+        if job.dataset == "coco"
+        else f"lvis_v1_{job.split}.json"
+    )
+    with zipfile.ZipFile(archive) as bundle, bundle.open(member) as stream:
+        metadata: dict[str, Any] = json.load(stream)
+    writer.manifest["samples"] = sample_rows(_coco_rows(metadata), job.count, job.seed, job.excluded)
+    writer.write()
+    ids = {row["id"] for row in writer.manifest["samples"]}
+    writer.manifest["annotations"].append(
+        _generated(f"{writer.base}/annotations.json", _subset_annotations(metadata, ids), writer.budget)
+    )
+    if job.dataset == "coco":
+        with zipfile.ZipFile(archive) as bundle, bundle.open(
+            f"annotations/person_keypoints_{job.split}2017.json"
+        ) as stream:
+            keypoints: dict[str, Any] = json.load(stream)
+        writer.manifest["annotations"].append(
+            _generated(f"{writer.base}/person_keypoints.json", _subset_annotations(keypoints, ids), writer.budget)
+        )
+    _fetch_images(writer.manifest, writer.budget)
+
+
+def fetch_da2k(job: FetchJob, writer: SubsetWriter) -> None:
+    record = download(DA2K, f"downloads/{DA2K.filename}", writer.budget)
+    writer.manifest["sources"].append(record)
+    with zipfile.ZipFile(safe_path(writer.budget.root, record["path"])) as archive:
+        names = archive.namelist()
+        annotations = [name for name in names if PurePosixPath(name).name == "annotations.json"]
+        if len(annotations) != 1:
+            raise ValueError("Expected exactly one DA-2K annotations.json.")
+        with archive.open(annotations[0]) as stream:
+            metadata = json.load(stream)
+        prefix = PurePosixPath(annotations[0]).parent
+        rows = [{"id": key, "image_key": f"da2k:{key}"} for key in metadata]
+        writer.manifest["samples"] = sample_rows(rows, job.count, job.seed, job.excluded)
+        writer.write()
+        subset = {row["id"]: metadata[row["id"]] for row in writer.manifest["samples"]}
+        writer.manifest["annotations"].append(
+            _generated(f"{writer.base}/annotations.json", subset, writer.budget)
+        )
+        for sample in writer.manifest["samples"]:
+            member = str(prefix / sample["id"])
+            safe_path(writer.budget.root, member)  # Validate untrusted annotation/archive paths.
+            info = _zip_member(archive, member)
+            sample["archive_member"] = info.filename
+            if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError("DA-2K image is not a regular archive member.")
+            with archive.open(info) as stream:
+                sample["assets"] = [
+                    extract_stream(
+                        stream,
+                        info.file_size,
+                        f"datasets/da2k/{sample['id']}",
+                        f"{DA2K.url}#{member}",
+                        writer.budget,
+                    )
+                ]
+            sample["status"] = "complete"
+
+
+def fetch_nyuv2(job: FetchJob, writer: SubsetWriter) -> None:
+    from omni.depth_training.data.nyuv2 import fetch_nyuv2 as _fetch
+
+    _fetch(job, writer)
+
+
+def fetch_kitti(job: FetchJob, writer: SubsetWriter) -> None:
+    from omni.depth_training.data.kitti import fetch_kitti as _fetch
+
+    _fetch(job, writer)
+
+
+FETCHERS: dict[str, Callable[[FetchJob, SubsetWriter], None]] = {
+    "coco": fetch_coco,
+    "lvis": fetch_coco,
+    "da2k": fetch_da2k,
+    "diode": fetch_diode,
+    "nyuv2": fetch_nyuv2,
+    "kitti": fetch_kitti,
+}
+
+
 def _coco_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
     """Resolve actual source paths, not annotation IDs, for COCO/LVIS sharing."""
     from urllib.parse import urlparse
@@ -127,35 +270,6 @@ def _fetch_images(manifest: dict[str, Any], budget: Budget) -> None:
             raise  # Keep the exact selected IDs; do not silently replace failures.
 
 
-def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
-    source: Source = DATASETS[job.dataset].sources[job.split]
-    record = download(source, f"downloads/{source.filename}", writer.budget)
-    writer.manifest["sources"].append(record)
-    archive = safe_path(writer.budget.root, record["path"])
-    member = (
-        f"annotations/instances_{job.split}2017.json"
-        if job.dataset == "coco"
-        else f"lvis_v1_{job.split}.json"
-    )
-    with zipfile.ZipFile(archive) as bundle, bundle.open(member) as stream:
-        metadata: dict[str, Any] = json.load(stream)
-    writer.manifest["samples"] = sample_rows(_coco_rows(metadata), job.count, job.seed, job.excluded)
-    writer.write()
-    ids = {row["id"] for row in writer.manifest["samples"]}
-    writer.manifest["annotations"].append(
-        _generated(f"{writer.base}/annotations.json", _subset_annotations(metadata, ids), writer.budget)
-    )
-    if job.dataset == "coco":
-        with zipfile.ZipFile(archive) as bundle, bundle.open(
-            f"annotations/person_keypoints_{job.split}2017.json"
-        ) as stream:
-            keypoints: dict[str, Any] = json.load(stream)
-        writer.manifest["annotations"].append(
-            _generated(f"{writer.base}/person_keypoints.json", _subset_annotations(keypoints, ids), writer.budget)
-        )
-    _fetch_images(writer.manifest, writer.budget)
-
-
 def _zip_member(archive: zipfile.ZipFile, name: str) -> zipfile.ZipInfo:
     """Resolve exact names first, then unambiguously recover unflagged UTF-8 bytes.
 
@@ -186,67 +300,6 @@ def _zip_member(archive: zipfile.ZipFile, name: str) -> zipfile.ZipInfo:
         if len(matches) != 1:
             raise ValueError(f"ZIP member {name!r} is missing or has ambiguous filename encoding.") from None
         return matches[0]
-
-
-def fetch_da2k(job: FetchJob, writer: SubsetWriter) -> None:
-    record = download(DA2K, f"downloads/{DA2K.filename}", writer.budget)
-    writer.manifest["sources"].append(record)
-    with zipfile.ZipFile(safe_path(writer.budget.root, record["path"])) as archive:
-        names = archive.namelist()
-        annotations = [name for name in names if PurePosixPath(name).name == "annotations.json"]
-        if len(annotations) != 1:
-            raise ValueError("Expected exactly one DA-2K annotations.json.")
-        with archive.open(annotations[0]) as stream:
-            metadata = json.load(stream)
-        prefix = PurePosixPath(annotations[0]).parent
-        rows = [{"id": key, "image_key": f"da2k:{key}"} for key in metadata]
-        writer.manifest["samples"] = sample_rows(rows, job.count, job.seed, job.excluded)
-        writer.write()
-        subset = {row["id"]: metadata[row["id"]] for row in writer.manifest["samples"]}
-        writer.manifest["annotations"].append(
-            _generated(f"{writer.base}/annotations.json", subset, writer.budget)
-        )
-        for sample in writer.manifest["samples"]:
-            member = str(prefix / sample["id"])
-            safe_path(writer.budget.root, member)  # Validate untrusted annotation/archive paths.
-            info = _zip_member(archive, member)
-            sample["archive_member"] = info.filename
-            if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
-                raise ValueError("DA-2K image is not a regular archive member.")
-            with archive.open(info) as stream:
-                sample["assets"] = [
-                    extract_stream(
-                        stream,
-                        info.file_size,
-                        f"datasets/da2k/{sample['id']}",
-                        f"{DA2K.url}#{member}",
-                        writer.budget,
-                    )
-                ]
-            sample["status"] = "complete"
-
-
-
-def fetch_nyuv2(job: FetchJob, writer: SubsetWriter) -> None:
-    from omni.depth_training.data.nyuv2 import fetch_nyuv2 as _fetch
-
-    _fetch(job, writer)
-
-
-def fetch_kitti(job: FetchJob, writer: SubsetWriter) -> None:
-    from omni.depth_training.data.kitti import fetch_kitti as _fetch
-
-    _fetch(job, writer)
-
-
-FETCHERS: dict[str, Callable[[FetchJob, SubsetWriter], None]] = {
-    "coco": fetch_coco,
-    "lvis": fetch_coco,
-    "da2k": fetch_da2k,
-    "diode": fetch_diode,
-    "nyuv2": fetch_nyuv2,
-    "kitti": fetch_kitti,
-}
 
 
 def _exclusion_digest(excluded: frozenset[str]) -> str:
@@ -300,57 +353,3 @@ def _manifest_template(job: FetchJob) -> dict[str, Any]:
         "annotations": [],
         "created_utc": datetime.now(timezone.utc).isoformat(),
     }
-
-
-def fetch_one(job: FetchJob, budget: Budget) -> None:
-    """Fetch one job into ``manifests/<tag>``, reusing an identical existing recipe."""
-    tag = f"{job.dataset}-{job.split}-{job.role}-{'full' if job.count is None else job.count}-seed{job.seed}"
-    if job.excluded:
-        tag += f"-exclude{_exclusion_digest(job.excluded)[:12]}"
-    base = f"manifests/{tag}"
-    manifest = _manifest_template(job)
-    writer = SubsetWriter(budget.root, base, manifest, budget)
-    if writer.path.exists():
-        previous = json.loads(writer.path.read_text())
-        if previous.get("schema") != 1 or any(
-            previous.get(k) != manifest[k]
-            for k in ("dataset", "version", "split", "role", "seed", "requested_images", "exclusion_sha256")
-        ):
-            raise ValueError(f"Existing manifest has another recipe; choose a different root: {writer.path}")
-    writer.write()
-    try:
-        FETCHERS[job.dataset](job, writer)
-        writer.complete()
-    except (ValueError, OSError, KeyError, zipfile.BadZipFile, tarfile.TarError) as error:
-        writer.fail(error)
-        raise
-    finally:
-        writer.write()
-    print(f"Complete: {len(manifest['samples'])} images → {writer.path}")
-
-
-@dataclass(frozen=True)
-class FetchConfig:
-    root: Path
-    jobs: tuple[FetchJob, ...]
-    transfer_limit: int
-    storage_limit: int
-    reserve: int
-    accept_terms: bool
-
-
-def fetch(config: FetchConfig) -> int:
-    """Fetch every selected job under one write lock and one shared budget."""
-    root = config.root.expanduser().resolve()
-    if not config.accept_terms:
-        raise ValueError("Review `omni data list` source terms, then pass --accept-terms.")
-    root.mkdir(parents=True, exist_ok=True)
-    with write_lock(root):
-        budget = Budget(root, config.transfer_limit, config.storage_limit, config.reserve)
-        for job in config.jobs:
-            fetch_one(job, budget)
-        print(
-            f"Transferred this command: {budget.transferred / GB:.3f} GB; "
-            f"root storage: {budget.stored / GB:.3f} GB"
-        )
-    return 0
