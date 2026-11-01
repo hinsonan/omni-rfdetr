@@ -26,6 +26,8 @@ from omni.depth_training.core.provenance import code_fingerprint
 from omni.depth_training.core.storage import json_bytes, safe_path, verify_record, write_lock
 from omni.depth_training.data.collection_rows import (
     LOW_COVERAGE_FRACTION,
+    extra_report,
+    extra_rows,
     load_split,
     read_manifest,
     split_report,
@@ -41,6 +43,7 @@ FILENAMES = {
     "report": "report.json",
     "train": "train.jsonl",
     "val": "val.jsonl",
+    "extra": "extra.jsonl",
     "evaluation": "evaluation.json",
 }
 
@@ -55,6 +58,7 @@ class CollectionConfig:
     val_manifest: Path
     depth_manifest: Path
     eval_manifests: tuple[Path, ...] = ()
+    extra_manifests: tuple[Path, ...] = ()
     dry_run: bool = False
 
 
@@ -125,11 +129,48 @@ class CollectionBuilder:
             report=self.report,
         )
 
+    def add_extra(self, manifest_path: Path) -> None:
+        """Add one depth-only RGB corpus as the ``extra`` training partition.
+
+        The corpus carries no annotations in this collection's taxonomy, so only
+        depth targets are indexed. Its image keys and RGB bytes join the overlap
+        checks, so a held-out or training duplicate still fails.
+
+        Args:
+            manifest_path: Completed source manifest of the extra corpus.
+
+        Raises:
+            ValueError: If the manifest is not an upright Open Images train selection,
+                or an image key or RGB digest already belongs to another partition.
+        """
+        source, source_input = read_manifest(self.root, manifest_path)
+        if (
+            source.get("dataset") != "openimages"
+            or source.get("split") != "train"
+            or source.get("role") not in {"train", "dev"}
+        ):
+            raise ValueError("extra requires a completed Open Images train-source manifest; no benchmark inputs.")
+        self.inputs.append(source_input)
+        rows, hashes, low_coverage = extra_rows(
+            self.root, source, source_input, self.depth_rows, self.depth, self.checked, self.used_keys
+        )
+        self.partitions["extra"] = rows
+        self.split_hashes["extra"] = hashes
+        self.report["partitions"]["extra"] = extra_report(rows, low_coverage)
+        if low_coverage:
+            self.report["warnings"].append(
+                f"extra: {len(low_coverage)} images have <{LOW_COVERAGE_FRACTION:.0%} "
+                "valid depth; retained, not filtered."
+            )
+
     def build(self) -> int:
         self.add_split("train", self.config.train_manifest, "train")
         self.add_split("val", self.config.val_manifest, "dev")
-        if self.split_hashes["train"] & self.split_hashes["val"]:
-            raise ValueError("Train/val contain identical image bytes under different keys.")
+        for manifest_path in self.config.extra_manifests:
+            self.add_extra(manifest_path)
+        training = self.split_hashes["train"] | self.split_hashes.get("extra", set())
+        if training & self.split_hashes["val"]:
+            raise ValueError("Train/extra and val contain identical image bytes under different keys.")
         self.report["train_val_overlap"] = 0
         self.report["unused_depth_labels"] = len(set(self.depth_rows) - self.used_keys)
         contents = CollectionContents(
@@ -196,7 +237,9 @@ def publish_collection(config: CollectionConfig, root: Path, contents: Collectio
     status = _write_destination(config, root, base, outputs)
     print(
         f"Validated train={len(contents.partitions['train'])}, "
-        f"val={len(contents.partitions['val'])}; no overlap; all assets SHA256 checked."
+        f"val={len(contents.partitions['val'])}"
+        + (f", extra={len(contents.partitions['extra'])}" if "extra" in contents.partitions else "")
+        + "; no overlap; all assets SHA256 checked."
     )
     for warning in contents.report["warnings"]:
         print(f"Warning: {warning}")
@@ -402,7 +445,9 @@ def collection_records(root: Path, collection: dict[str, Any]) -> Iterator[dict[
     yield from collection["inputs"]
     yield from collection["files"].values()
     yield from collection["annotation_sets"].values()
-    for split in ("train", "val"):
+    for split in ("train", "val", "extra"):
+        if split not in collection["files"]:
+            continue
         path = verify_record(root, collection["files"][split], {})
         with path.open() as stream:
             for line in stream:

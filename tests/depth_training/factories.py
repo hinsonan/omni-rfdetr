@@ -247,6 +247,93 @@ def make_collection_root(root: Path) -> CollectionFixture:
     return CollectionFixture(root, manifests, paths, depth, command, root / "collections/fixture")
 
 
+def add_openimages(root: Path, depth_path: Path, ids: tuple[str, ...] = ("oi-a", "oi-b")) -> Path:
+    """Add a depth-only Open Images selection to an existing collection fixture.
+
+    Writes RGB, pseudo-depth labels and a source manifest, and appends the label
+    rows to the shared depth manifest so one collection can join both corpora.
+
+    Args:
+        root: Data root already populated by ``make_collection_root``.
+        depth_path: Pseudo-depth manifest to extend.
+        ids: Open Images ids to fabricate.
+
+    Returns:
+        The source manifest path of the new corpus.
+    """
+    import numpy as np
+    from PIL import Image
+
+    manifest_path = root / "manifests/openimages/manifest.json"
+    manifest: dict[str, Any] = {
+        "schema": 1,
+        "status": "complete",
+        "dataset": "openimages",
+        "version": "v7",
+        "split": "train",
+        "role": "train",
+        "terms": "https://storage.googleapis.com/openimages/web/factsfigures_v7.html",
+        "license_note": "Fixture licences.",
+        "licenses": {"https://creativecommons.org/licenses/by/4.0/": len(ids)},
+        "samples": [],
+        "annotations": [],
+        "sources": [],
+    }
+    depth = json.loads(depth_path.read_text())
+    for index, image_id in enumerate(ids):
+        image_path = root / f"images/openimages-v7/train/{image_id}.png"
+        image_path.parent.mkdir(parents=True, exist_ok=True)
+        rgb = np.zeros((6, 8, 3), dtype=np.uint8)
+        rgb[..., 2] = np.arange(8)[None] * 20
+        rgb[..., 1] = (index + 7) * 20
+        Image.fromarray(rgb).save(image_path)
+        rgb_asset = manifest_asset_record(root, image_path)
+        key = f"openimages-v7:{image_id}"
+        manifest["samples"].append(
+            {
+                "id": image_id,
+                "image_key": key,
+                "status": "complete",
+                "image": {"id": image_id, "license": "https://creativecommons.org/licenses/by/4.0/"},
+                "assets": [rgb_asset],
+            }
+        )
+        label_path = root / f"derived/depth/fixture/labels/{image_id}.npz"
+        label_path.parent.mkdir(parents=True, exist_ok=True)
+        inverse = np.tile(np.arange(1, 5, dtype=np.float32), (4, 1))
+        valid = np.ones((4, 4), dtype=bool)
+        valid[3, 3] = False
+        inverse[~valid] = 0
+        np.savez(
+            label_path,
+            inverse_depth=inverse,
+            valid_mask=valid,
+            original_wh=np.array([8, 6]),
+            teacher_hw=np.array([28, 42]),
+        )
+        depth["samples"].append(
+            {
+                "id": image_id,
+                "image_key": key,
+                "status": "complete",
+                "role": "train",
+                "input_manifest": manifest_path.relative_to(root).as_posix(),
+                "image": rgb_asset,
+                "original_wh": [8, 6],
+                "teacher_hw": [28, 42],
+                "label_hw": [4, 4],
+                "valid_fraction": float(valid.mean()),
+                "assets": [
+                    {**rgb_asset, "role": "rgb"},
+                    {**manifest_asset_record(root, label_path), "role": "pseudo_inverse_depth"},
+                ],
+            }
+        )
+    write_json(manifest_path, manifest)
+    write_json(depth_path, depth)
+    return manifest_path
+
+
 @dataclass(frozen=True)
 class EvalFixture:
     """Synthetic held-out root: one manifest per benchmark plus its predictions."""

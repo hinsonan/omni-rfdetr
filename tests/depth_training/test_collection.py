@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from factories import make_collection_root, manifest_asset_record, write_json
+from factories import add_openimages, make_collection_root, manifest_asset_record, write_json
 from PIL import Image
 from torch.utils.data import DataLoader
 
@@ -35,6 +35,23 @@ class CollectionTest(unittest.TestCase):
 
     def prepare(self) -> None:
         self.assertEqual(main(self.command), 0)
+
+    def test_extra_partition_trains_beyond_coco(self) -> None:
+        from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
+        from omni.depth_training.training.depth_dataset import build_datasets, verify_datasets
+
+        extra = add_openimages(self.root, self.paths["depth"])
+        self.assertEqual(generate_labels(LabelConfig(root=self.root, manifests=(extra,), dry_run=True)), 0)
+        self.assertEqual(main([*self.command, "--extra-manifest", str(extra)]), 0)
+        collection = json.loads((self.output / "collection.json").read_text())
+        self.assertEqual(collection["counts"]["extra"], 2)
+        self.assertIn("extra", collection["files"])
+        rows = [json.loads(line) for line in (self.output / "extra.jsonl").read_text().splitlines()]
+        self.assertTrue(all(row["partition"] == "extra" for row in rows))
+        self.assertTrue(all(set(row["targets"]) == {"depth"} for row in rows))
+        train, val = build_datasets(self.output, image_size=8, horizontal_flip=1.0, seed=3)
+        self.assertEqual((len(train), len(val)), (4, 1))
+        self.assertEqual(verify_datasets(train, val)["train"]["images"], 4)
 
     def test_depth_training_dataset_and_preparation_api(self) -> None:
         from dataclasses import replace

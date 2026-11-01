@@ -403,6 +403,12 @@ def _add_prepare_parser(commands: Any, default_root: str) -> None:
     prepare.add_argument("--val-manifest", type=Path, required=True, help="Existing COCO dev-role selection")
     prepare.add_argument("--depth-manifest", type=Path, required=True)
     prepare.add_argument(
+        "--extra-manifest",
+        type=Path,
+        nargs="+",
+        help="Depth-only Open Images train selection added as the extra training partition",
+    )
+    prepare.add_argument(
         "--eval-manifest", type=Path, nargs="+", help="Pin separate held-out benchmarks; never add to train/val"
     )
     prepare.add_argument("--dry-run", action="store_true", help="Validate all joins/checksums without writing")
@@ -426,5 +432,6 @@ def _collection_config(args: argparse.Namespace) -> Any:
         val_manifest=args.val_manifest,
         depth_manifest=args.depth_manifest,
         eval_manifests=tuple(args.eval_manifest or ()),
+        extra_manifests=tuple(args.extra_manifest or ()),
         dry_run=args.dry_run,
     )

@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from omni.depth_training.core.storage import safe_path
 from omni.depth_training.training.recipe import NATIVE_RESOLUTION, DepthRecipe
 
 if TYPE_CHECKING:
@@ -182,7 +183,8 @@ def _provenance(collection: Path, variant: str) -> dict[str, Any]:
         variant: Native-resolution variant being trained.
 
     Returns:
-        Collection path, counts and index names, plus variant and runtime versions.
+        Collection path, counts and index names, the corpora and terms the labels
+        came from, plus variant and runtime versions.
     """
     import torch
 
@@ -194,13 +196,46 @@ def _provenance(collection: Path, variant: str) -> dict[str, Any]:
             "counts": payload.get("counts"),
             "train_index": files.get("train"),
             "val_index": files.get("val"),
+            "extra_index": files.get("extra"),
             "taxonomy": files.get("taxonomy"),
             "held_out_bundle_pinned": "evaluation" in files,
         },
+        "data": _data_provenance(collection.parent.parent.parent, payload.get("inputs", [])),
         "variant": variant,
         "python": platform.python_version(),
         "torch": str(torch.__version__),
     }
+
+
+def _data_provenance(root: Path, inputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Record every corpus a run's labels came from, with its terms and licence mix.
+
+    Args:
+        root: Data root that resolves the recorded manifest paths.
+        inputs: Collection ``inputs`` receipts, one per manifest.
+
+    Returns:
+        One record per manifest, sorted by dataset then version, carrying the terms,
+        the image count, the per-licence counts when recorded, and the teacher when
+        the manifest is a pseudo-label run.
+    """
+    records: list[dict[str, Any]] = []
+    for record in inputs:
+        manifest = json.loads(safe_path(root, record["path"]).read_text())
+        entry = {
+            "dataset": manifest.get("dataset"),
+            "kind": manifest.get("kind"),
+            "version": manifest.get("version"),
+            "terms": manifest.get("terms"),
+            "license_note": manifest.get("license_note"),
+            "images": len(manifest.get("samples", [])),
+        }
+        if manifest.get("licenses"):
+            entry["licenses"] = manifest["licenses"]
+        if manifest.get("teacher"):
+            entry["teacher"] = manifest["teacher"]
+        records.append(entry)
+    return sorted(records, key=lambda entry: (str(entry["dataset"]), str(entry["version"])))
 
 
 def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:
@@ -229,8 +264,12 @@ def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     if not {"train", "val", "taxonomy"} <= set(files):
         raise ValueError("Collection is missing train/val/taxonomy indexes.")
     evaluation = "evaluation" in files
+    extra = counts.get("extra") or 0
     print(f"recipe={recipe.name} variant={args.variant} native={NATIVE_RESOLUTION[args.variant]}")
-    print(f"collection={path} train={counts.get('train')} val={counts.get('val')}")
+    print(
+        f"collection={path} train={(counts.get('train') or 0) + extra} "
+        f"val={counts.get('val')} extra={extra}"
+    )
     print(
         f"space={recipe.space} effective_batch={recipe.effective_batch_size} "
         f"epochs={recipe.epochs} selection=collection-val-loss"

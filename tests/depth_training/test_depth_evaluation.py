@@ -35,6 +35,15 @@ class MetricTest(unittest.TestCase):
         for key in ("delta1", "delta2", "delta3"):
             self.assertEqual(metrics[key], 1)
 
+    def test_robust_fit_ignores_a_corrupt_ground_truth_patch(self) -> None:
+        inverse = (1 / self.gt + 0.1) / 3
+        corrupt = self.gt.copy()
+        corrupt[2:4, 2:5] = 0.05
+        _, alignment, depth = aligned_metrics(inverse, corrupt, self.mask, (0.001, 10))
+        self.assertAlmostEqual(alignment["scale"], 3)
+        self.assertAlmostEqual(alignment["shift"], -0.1)
+        np.testing.assert_allclose(depth, self.gt, rtol=1e-12)
+
     def test_affine_invariance_and_clipped_metric_math(self) -> None:
         prediction = 1 / self.gt + np.sin(self.gt) * 0.12
         metrics, diagnostics, depth = aligned_metrics(prediction, self.gt, self.mask, (0.5, 6))
@@ -207,7 +216,7 @@ class EvaluatorTest(unittest.TestCase):
         write_json(manifest_path, manifest)
         self.assertEqual(self.run_mock(), 0)
         settings = json.loads((self.output / "protocol.json").read_text())
-        self.assertEqual(settings["version"], "omni-relative-depth-v2-improved-kitti")
+        self.assertEqual(settings["version"], "omni-relative-depth-v3-improved-kitti")
         self.assertEqual(settings["kitti"]["crop"], "none")
         self.assertEqual(settings["kitti"]["split"], "eigen_benchmark")
         summary = json.loads((self.output / "summary.json").read_text())

@@ -11,9 +11,11 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-PROTOCOL_VERSION = "omni-relative-depth-v1"
+PROTOCOL_VERSION = "omni-relative-depth-v3"
 #: Fewer GT-valid pixels than this cannot support a stable affine fit.
 MIN_VALID_PIXELS = 16
+#: Refits allowed while dropping residuals beyond one MAD from the residual median.
+ROBUST_REFITS = 3
 DEPTH_RANGES_M = {"nyuv2": (0.001, 10.0), "kitti": (0.001, 80.0), "diode": (0.001, 150.0)}
 DA2K_REFERENCE = (
     "https://github.com/DepthAnything/Depth-Anything-V2/blob/a561b849ebae10a6f5ef49e26c83cbbcd36c71bf/DA-2K.md"
@@ -37,9 +39,14 @@ def protocol(kitti_crop: str = "garg", nyuv2_crop: str = "standard", kitti_split
     ):
         raise ValueError("Unsupported benchmark crop.")
     return {
-        "version": "omni-relative-depth-v2-improved-kitti" if kitti_split == "eigen_benchmark" else PROTOCOL_VERSION,
+        "version": f"{PROTOCOL_VERSION}-improved-kitti" if kitti_split == "eigen_benchmark" else PROTOCOL_VERSION,
         "claim": "relative depth; ground-truth-assisted per-image alignment, not metric depth",
-        "alignment": "float64 centered OLS: scale*prediction_inverse+shift fits 1/ground_truth; scale must be >0",
+        "alignment": (
+            "float64 centered OLS, then up to "
+            f"{ROBUST_REFITS} refits dropping pixels beyond one mean absolute "
+            "deviation from the residual median: scale*prediction_inverse+shift fits 1/ground_truth; "
+            "scale must be >0"
+        ),
         "degeneracy": f"std(prediction) <= 1e-8*max(abs(prediction)) fails; minimum {MIN_VALID_PIXELS} GT-valid pixels",
         "prediction": "finite nonnegative dense inverse depth, larger=nearer; no model-specific validity masks",
         "resize": "inverse depth to native RGB/GT size; torch bilinear align_corners=False; no TTA",
@@ -199,6 +206,10 @@ def _affine_fit(
 
     The fit is centered OLS in float64 so the normal equations stay well
     conditioned; constant predictions fail instead of yielding a zero residual.
+    Benchmark ground truth is noisy in exactly the places that matter (mirrors,
+    thin structures), so the fit is then re-thresholded: pixels further than one
+    mean absolute deviation from the residual median are dropped and the fit is
+    repeated, which keeps a handful of bad annotations from flipping the scale.
 
     Args:
         inverse: Dense predicted inverse depth, larger=nearer.
@@ -215,20 +226,70 @@ def _affine_fit(
         ValueError: If ``depth_range`` is not finite, positive and increasing.
     """
     x, y = inverse[support], 1.0 / target
-    center_x, center_y = float(x.mean()), float(y.mean())
-    centered_x = x - center_x
-    variance = float(np.mean(centered_x**2))
     threshold = 1e-8 * max(float(np.max(np.abs(x))), np.finfo(np.float64).tiny)
+    variance = float(np.mean((x - x.mean()) ** 2))
     if variance <= threshold**2:
         raise EvaluationError("degenerate_alignment", "Prediction is constant/nearly constant on GT support.")
-    scale = float(np.mean(centered_x * (y - center_y)) / variance)
-    shift = center_y - scale * center_x
+    scale, shift = _robust_affine(x, y)
     if not np.isfinite([scale, shift]).all() or scale <= 0:
         raise EvaluationError("nonpositive_alignment", "Affine inverse-depth fit has nonpositive scale.")
     low, high = depth_range
     if not 0 < low < high < float("inf"):
         raise ValueError("Depth range must be finite, positive and increasing.")
     return scale, shift, low, high
+
+
+def _robust_affine(x: NDArray[np.float64], y: NDArray[np.float64]) -> tuple[float, float]:
+    """Refit on the pixels within one MAD of the residual median.
+
+    Re-thresholding is deterministic, unlike randomized RANSAC, so a benchmark
+    score stays reproducible from its seedless inputs. The first fit uses every
+    supported pixel; each refit keeps the pixels whose residual is within one mean
+    absolute deviation of the residual median, and stops early when the fit is
+    exact, the inlier set gets too small, or a refit stops being finite.
+
+    Args:
+        x: Predicted inverse depth under the support mask.
+        y: ``1/ground_truth`` for the same pixels.
+
+    Returns:
+        The ``(scale, shift)`` of the last fit that had enough inliers.
+    """
+    scale, shift = _ols(x, y)
+    for _ in range(ROBUST_REFITS):
+        residual = y - (scale * x + shift)
+        center = float(np.median(residual))
+        spread = float(np.mean(np.abs(residual - center)))
+        if spread == 0.0:
+            break
+        keep = np.abs(residual - center) <= spread
+        if int(keep.sum()) < MIN_VALID_PIXELS:
+            break
+        refit = _ols(x[keep], y[keep])
+        if not np.isfinite(refit).all():
+            break
+        scale, shift = refit
+    return scale, shift
+
+
+def _ols(x: NDArray[np.float64], y: NDArray[np.float64]) -> tuple[float, float]:
+    """Fit ``y ~ scale*x + shift`` by centered least squares in float64.
+
+    Args:
+        x: Independent values; a constant ``x`` yields ``NaN`` instead of dividing by zero.
+        y: Dependent values aligned with ``x``.
+
+    Returns:
+        The ``(scale, shift)`` pair, which may be ``NaN`` when ``x`` is constant;
+        the caller validates it before use.
+    """
+    center_x, center_y = float(x.mean()), float(y.mean())
+    centered_x = x - center_x
+    variance = float(np.mean(centered_x**2))
+    if variance <= 0:
+        return float("nan"), float("nan")
+    scale = float(np.mean(centered_x * (y - center_y)) / variance)
+    return scale, center_y - scale * center_x
 
 
 def _dense_metrics(predicted: NDArray[np.float64], target: NDArray[np.float64]) -> dict[str, float]:

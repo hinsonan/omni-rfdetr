@@ -7,7 +7,7 @@ batch_size: 4
 accumulation: 4
 workers: 2
 lr: 0.0001
-lr_preserve: 0.00005
+lr_preserve: 0.000005
 weight_decay: 0.01
 warmup_fraction: 0.05
 min_lr: 0.000001
@@ -22,7 +22,7 @@ saturation: 0.2
 hue: 0.02
 space: inverse
 ssi_trim: 0.2
-gradient_weight: 0.5
+gradient_weight: 2.0
 gradient_scales: 4
 ranking_weight: 0.1
 ranking_pairs: 2048

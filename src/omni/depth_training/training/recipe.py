@@ -43,7 +43,7 @@ class DepthRecipe:
     workers: int = 2
     # Optimizer: adapter rate, preserved-decoder rate, schedule and EMA.
     lr: float = 1e-4
-    lr_preserve: float = 5e-5
+    lr_preserve: float = 5e-6
     weight_decay: float = 0.01
     warmup_fraction: float = 0.05
     min_lr: float = 1e-6
@@ -58,9 +58,10 @@ class DepthRecipe:
     saturation: float = 0.2
     hue: float = 0.02
     # Loss terms. `ssi_trim` drops the largest residuals once before refitting.
+    # `gradient_weight` follows the Depth Anything V2 ratio of 1:2 against SSI.
     space: Literal["inverse", "depth"] = "inverse"
     ssi_trim: float = 0.2
-    gradient_weight: float = 0.5
+    gradient_weight: float = 2.0
     gradient_scales: int = 4
     ranking_weight: float = 0.1
     ranking_pairs: int = 2048

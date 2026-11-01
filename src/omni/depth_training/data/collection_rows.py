@@ -145,11 +145,160 @@ def collection_row(
     key, image_id = sample["image_key"], sample["id"]
     rgb, wh = require_rgb(root, sample, data, checked, key, image_id)
     label, depth_asset, fraction = require_depth(
-        root, depth_rows, depth, checked, key, image_id, role, rgb, data, wh
+        root, depth_rows, depth, checked, key, image_id, role, rgb, data.source_input["path"], wh
     )
     require_pose_identity(data, image_id, key)
     pose_count = sum(a["num_keypoints"] > 0 for a in data.poses[image_id])
     return row_payload(split, key, image_id, sample, data, rgb, wh, label, depth_asset, fraction, pose_count)
+
+
+def extra_rows(
+    root: Path,
+    source: dict[str, Any],
+    source_input: dict[str, Any],
+    depth_rows: dict[str, Any],
+    depth: dict[str, Any],
+    checked: dict[str, str],
+    used_keys: set[str],
+) -> tuple[list[dict[str, Any]], set[str], list[dict[str, Any]]]:
+    """Build depth-only rows for a non-COCO RGB corpus.
+
+    These rows carry no instance or pose targets: the corpus has no annotations in
+    the collection's taxonomy, so joining one would fabricate a class namespace.
+
+    Args:
+        root: Collection data root.
+        source: Source manifest of the extra corpus.
+        source_input: Integrity record of that manifest.
+        depth_rows: Pseudo-depth samples indexed by image key.
+        depth: Full pseudo-depth manifest, supplying the teacher recipe.
+        checked: Digest cache of already verified files, updated in place.
+        used_keys: Image keys already claimed by other partitions; updated in place.
+
+    Returns:
+        A tuple of:
+            rows: Depth-only index rows for the extra partition.
+            hashes: SHA256 of every RGB asset, for overlap checks.
+            low_coverage: Samples below the low-coverage reporting threshold.
+
+    Raises:
+        ValueError: If a key repeats, an asset is missing, or a depth label disagrees.
+    """
+    rows: list[dict[str, Any]] = []
+    hashes: set[str] = set()
+    low_coverage: list[dict[str, Any]] = []
+    for sample in sorted(source["samples"], key=lambda s: s["image_key"]):
+        key = sample["image_key"]
+        if key in used_keys:
+            raise ValueError(f"Duplicate/overlapping extra image key: {key}")
+        used_keys.add(key)
+        rgb, wh = _extra_rgb(root, sample, checked, key)
+        label, depth_asset, fraction = require_depth(
+            root, depth_rows, depth, checked, key, sample["id"], source["role"], rgb, source_input["path"], wh
+        )
+        rows.append(_extra_row(key, source, source_input, sample, rgb, wh, label, depth_asset, fraction))
+        hashes.add(rgb["sha256"])
+        if fraction < LOW_COVERAGE_FRACTION:
+            low_coverage.append({"sample_id": key, "valid_fraction": fraction})
+    return rows, hashes, low_coverage
+
+
+def _extra_rgb(
+    root: Path, sample: dict[str, Any], checked: dict[str, str], key: str
+) -> tuple[dict[str, Any], list[int]]:
+    """Verify a depth-only sample's single RGB asset and read its geometry.
+
+    Args:
+        root: Collection data root.
+        sample: Source sample naming its assets.
+        checked: Digest cache of already verified files, updated in place.
+        key: Image key quoted in error messages.
+
+    Returns:
+        The RGB receipt and its ``[width, height]``.
+
+    Raises:
+        ValueError: If the sample has no single usable RGB asset.
+    """
+    assets = [a for a in sample["assets"] if a.get("role", "image") in {"rgb", "image"}]
+    if len(assets) != 1:
+        raise ValueError(f"Expected one RGB asset: {key}")
+    rgb = assets[0]
+    with Image.open(verify_record(root, rgb, checked)) as image:
+        wh = [image.size[0], image.size[1]]
+    if min(wh) <= 0:
+        raise ValueError(f"RGB image has no usable geometry: {key}")
+    return rgb, wh
+
+
+def _extra_row(
+    key: str,
+    source: dict[str, Any],
+    source_input: dict[str, Any],
+    sample: dict[str, Any],
+    rgb: dict[str, Any],
+    wh: list[int],
+    label: dict[str, Any],
+    depth_asset: dict[str, Any],
+    fraction: float,
+) -> dict[str, Any]:
+    """Assemble one depth-only index row for the extra partition.
+
+    Args:
+        key: Image key of the sample.
+        source: Source manifest of the extra corpus.
+        source_input: Integrity record of that manifest.
+        sample: Source sample being indexed.
+        rgb: Verified RGB receipt.
+        wh: Source image ``[width, height]``.
+        label: Pseudo-depth sample record.
+        depth_asset: Verified pseudo-depth asset receipt.
+        fraction: Share of the label grid carrying valid supervision.
+
+    Returns:
+        The row written to ``extra.jsonl``.
+    """
+    return {
+        "sample_id": key,
+        "partition": "extra",
+        "source": {
+            "dataset": source["dataset"],
+            "version": source["version"],
+            "split": source["split"],
+            "image_id": sample["id"],
+            "manifest": source_input["path"],
+            "license": sample["image"].get("license"),
+        },
+        "image": {**rgb, "width": wh[0], "height": wh[1]},
+        "targets": {
+            "depth": {
+                "asset": depth_asset,
+                "kind": "relative_inverse_depth",
+                "supervision": "pseudo",
+                "valid_fraction": fraction,
+                "label_hw": label["label_hw"],
+                "teacher_hw": label["teacher_hw"],
+            },
+        },
+    }
+
+
+def extra_report(rows: list[dict[str, Any]], low_coverage: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize a depth-only partition for the collection report.
+
+    Args:
+        rows: Extra-partition index rows.
+        low_coverage: Samples below the low-coverage reporting threshold.
+
+    Returns:
+        Image and depth-label counts plus the low-coverage sample list.
+    """
+    return {
+        "images": len(rows),
+        "depth_labels": len(rows),
+        # Key name is a frozen on-disk contract; it embeds the 0.1 threshold.
+        "depth_valid_fraction_below_0_1": low_coverage,
+    }
 
 
 def require_rgb(
@@ -183,12 +332,36 @@ def require_depth(
     depth: dict[str, Any],
     checked: dict[str, str],
     key: str,
-    image_id: int,
+    image_id: int | str,
     role: str,
     rgb: dict[str, Any],
-    data: SplitData,
+    source_manifest: str,
     wh: list[int],
 ) -> tuple[dict[str, Any], dict[str, Any], float]:
+    """Join one sample to its pseudo-depth label and validate the agreement.
+
+    Args:
+        root: Collection data root.
+        depth_rows: Pseudo-depth samples indexed by image key.
+        depth: Full pseudo-depth manifest, supplying the teacher recipe.
+        checked: Digest cache of already verified files, updated in place.
+        key: Image key of the sample.
+        image_id: Source dataset id; compared opaquely, so int or string both work.
+        role: Source role the label must have been generated for.
+        rgb: Verified RGB receipt of the same image.
+        source_manifest: Relative path of the source manifest the label must name.
+        wh: Source image ``[width, height]``.
+
+    Returns:
+        A tuple of:
+            label: The pseudo-depth sample record.
+            depth_asset: Verified pseudo-depth asset receipt.
+            fraction: Share of the label grid carrying valid supervision.
+
+    Raises:
+        ValueError: If the label is missing, names another selection, or disagrees
+            with the recorded image or teacher geometry.
+    """
     if key not in depth_rows:
         raise ValueError(f"Missing depth label: {key}")
     label = depth_rows[key]
@@ -199,7 +372,7 @@ def require_depth(
         or label["image"]["path"] != rgb["path"]
     ):
         raise ValueError(f"Depth source image/role disagrees: {key}")
-    if label["input_manifest"] != data.source_input["path"]:
+    if label["input_manifest"] != source_manifest:
         raise ValueError(f"Depth label references another source selection: {key}")
     assets = [a for a in label["assets"] if a.get("role") == "pseudo_inverse_depth"]
     if len(assets) != 1:

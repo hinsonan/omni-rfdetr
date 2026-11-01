@@ -10,10 +10,10 @@ omni data fetch / label-depth / prepare        (CLI: ../data_cli.py)
         |                    |                         |
    fetch.py             pseudo_labels.py          collection.py
    subset.py            label_session.py          collection_rows.py
-   transfer.py          teacher.py
+   transfer.py          teacher.py                openimages.py
         |                    |                         |
  $OMNI_DATA_HOME/     derived/depth/<recipe>/     collections/<name>/
- manifests/           per-image .npz              train.jsonl, val.jsonl, ...
+ manifests/           per-image .npz              train.jsonl, val.jsonl, extra.jsonl, ...
 ```
 
 `data/__init__.py` exports the Python API lazily; importing the package never
@@ -25,6 +25,7 @@ imports torch, OpenCV, h5py or scipy.
 | `transfer.py` | Resumable HTTP downloads, byte ranges, receipts and budgets |
 | `subset.py` | `FetchJob`, `SubsetWriter` and deterministic row sampling |
 | `fetch.py` | Per-dataset fetchers for COCO/LVIS/DA-2K and dispatch |
+| `openimages.py` | Open Images V7 RGB images plus the subset boxable annotations |
 | `diode.py` | DIODE validation inventory, selection and extraction |
 | `nyuv2.py` | NYUv2 official test preparation via HDF5 byte ranges |
 | `kitti.py` | KITTI Eigen raw and improved ground-truth preparation |
@@ -85,6 +86,9 @@ omni data list
      --train-manifest "$TRAIN" --val-manifest "$DEV" --depth-manifest "$LABELS"
    omni data verify
    ```
+
+   Add `--extra-manifest "$OPENIMAGES"` to fold a depth-only Open Images
+   selection into the training set as the `extra` partition.
 
 4. **Train** with `omni train depth --collection "$OMNI_DATA_HOME/collections/my-depth-collection"`
    (see the [training guide](../training/README.md)).
@@ -478,6 +482,7 @@ collections/omni-pilot-v1/
 ├── taxonomy.json       # Original COCO categories, contiguous label mapping, pose skeleton
 ├── train.jsonl         # One joined record per training image
 ├── val.jsonl           # One joined record per validation image
+├── extra.jsonl         # Present only with --extra-manifest: depth-only rows
 └── report.json         # Coverage, overlap checks and low-depth-coverage warnings
 ```
 
@@ -488,6 +493,30 @@ reference their image IDs and annotation sets. Stable annotation IDs also link
 person pose to the corresponding box/mask. Category IDs are kept in the COCO
 namespace; the contiguous model-label mapping is explicitly recorded, not silently
 substituted for upstream RF-DETR's own label convention.
+
+### Open Images as an extra corpus
+
+```bash
+omni data fetch openimages --split train --max-images 25000 \
+  --role train --accept-terms --max-transfer-gb 40
+omni data label-depth --manifests "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42 \
+  --process-res 504 --label-size 504 --storage-dtype float16 --accept-terms --max-storage-gb 60
+omni data prepare --name omni-pilot-v3 ... \
+  --extra-manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42
+```
+
+- The fetch pulls the image list, the boxable box CSV and the class names in one
+  job. Boxes are **subset** to the selected images into `boxes.jsonl`, and
+  `classes.json` keeps only the MIDs that subset uses. Nothing is joined into a
+  collection: Open Images has 600 MID classes and no keypoints, so its rows carry
+  depth targets only and never enter the COCO taxonomy.
+- The per-image CC licence is recorded on every sample and aggregated in
+  `manifest["licenses"]`. This project does **not** filter on it.
+- Rows with a recorded `Rotation` other than `0`/`nan` are skipped, because the
+  stored pixels and the box coordinates would otherwise disagree.
+- Selection is hash-ordered by seed, so raising `--max-images` keeps every
+  previously chosen image and reuses its downloaded bytes.
+
 
 Preparation checks **all selected RGB/depth and annotation SHA256 checksums**, actual
 RGB/label dimensions, validity masks, COCO image/annotation relationships, and

@@ -73,6 +73,19 @@ KITTI_IMPROVED_INDEX = Source(
     28471,
     sha256="d56e5e509e6960a01fb93795f85028ac6e4a82ad40e64b6e968988e4db95b9be",
 )
+OPENIMAGES_HOST = "https://open-images-dataset.s3.amazonaws.com"
+OPENIMAGES_IMAGES = Source(
+    "https://storage.googleapis.com/openimages/2018_04/train/train-images-boxable-with-rotation.csv",
+    "openimages-v7-train-images.csv",
+)
+OPENIMAGES_BOXES = Source(
+    "https://storage.googleapis.com/openimages/v6/oidv6-train-annotations-bbox.csv",
+    "oidv6-train-annotations-bbox.csv",
+)
+OPENIMAGES_CLASSES = Source(
+    "https://storage.googleapis.com/openimages/v7/oidv7-class-descriptions-boxable.csv",
+    "oidv7-class-descriptions-boxable.csv",
+)
 
 
 @dataclass(frozen=True)
@@ -142,9 +155,19 @@ DATASETS: dict[str, DatasetSpec] = {
         download_note="Primary source is the split list only; native RGB/raw or improved GT use HTTP ZIP ranges. "
         "eigen_benchmark uses official accumulated-LiDAR PNGs, not raw reprojection. No whole-drive fallback.",
     ),
+    "openimages": DatasetSpec(
+        version="v7",
+        terms="https://storage.googleapis.com/openimages/web/factsfigures_v7.html",
+        license_note="Per-image CC licences are recorded on every sample and aggregated in the manifest; "
+        "this project does not filter on them. Boxable annotations are fetched alongside the RGB images.",
+        sources={"train": OPENIMAGES_IMAGES},
+        download_note="The image list, box and class-name CSVs are whole-file downloads; RGB images are "
+        "per-image requests. Boxes are subset to the selected images, never stored whole.",
+    ),
 }
 #: Named image-count presets, in images per dataset.
 PROFILES: dict[str, dict[str, int]] = {
     "smoke": {"coco": 100, "lvis": 200, "da2k": 50, "diode": 40},
     "depth-smoke": {"da2k": 50, "diode": 40, "nyuv2": 20, "kitti": 5},
+    "depth-real": {"openimages": 25000},
 }

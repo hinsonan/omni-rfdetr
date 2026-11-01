@@ -79,11 +79,14 @@ def _select_source_rows(config: LabelConfig, root: Path) -> list[dict[str, Any]]
         if (
             source.get("schema") != 1
             or source.get("status") != "complete"
-            or source.get("dataset") not in {"coco", "lvis"}
+            or source.get("dataset") not in {"coco", "lvis", "openimages"}
             or source.get("split") != "train"
             or source.get("role") not in {"train", "dev"}
         ):
-            raise ValueError(f"Use completed COCO/LVIS train/dev manifests, not evaluation/benchmark data: {path}")
+            raise ValueError(
+                f"Use completed COCO/LVIS/Open Images train/dev manifests, "
+                f"not evaluation/benchmark data: {path}"
+            )
         for sample in source["samples"]:
             if sample.get("status") != "complete":
                 raise ValueError(f"Incomplete source sample: {sample['image_key']}")

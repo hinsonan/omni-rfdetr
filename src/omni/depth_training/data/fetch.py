@@ -16,16 +16,20 @@ from omni import __version__
 from omni.depth_training.core.provenance import code_fingerprint
 from omni.depth_training.core.storage import (
     Budget,
-    atomic_json,
-    cached_file,
     extract_stream,
     safe_path,
     write_lock,
-    write_receipt,
 )
 from omni.depth_training.data.diode import fetch_diode
+from omni.depth_training.data.openimages import fetch_openimages
 from omni.depth_training.data.sources import DA2K, DATASETS, GB, Source
-from omni.depth_training.data.subset import FetchJob, SubsetWriter, sample_rows
+from omni.depth_training.data.subset import (
+    FetchJob,
+    SubsetWriter,
+    fetch_images,
+    generated_json,
+    sample_rows,
+)
 from omni.depth_training.data.transfer import download
 
 
@@ -99,7 +103,7 @@ def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
     writer.write()
     ids = {row["id"] for row in writer.manifest["samples"]}
     writer.manifest["annotations"].append(
-        _generated(f"{writer.base}/annotations.json", _subset_annotations(metadata, ids), writer.budget)
+        generated_json(f"{writer.base}/annotations.json", _subset_annotations(metadata, ids), writer.budget)
     )
     if job.dataset == "coco":
         with zipfile.ZipFile(archive) as bundle, bundle.open(
@@ -107,9 +111,9 @@ def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
         ) as stream:
             keypoints: dict[str, Any] = json.load(stream)
         writer.manifest["annotations"].append(
-            _generated(f"{writer.base}/person_keypoints.json", _subset_annotations(keypoints, ids), writer.budget)
+            generated_json(f"{writer.base}/person_keypoints.json", _subset_annotations(keypoints, ids), writer.budget)
         )
-    _fetch_images(writer.manifest, writer.budget)
+    fetch_images(writer.manifest, writer.budget)
 
 
 def fetch_da2k(job: FetchJob, writer: SubsetWriter) -> None:
@@ -128,7 +132,7 @@ def fetch_da2k(job: FetchJob, writer: SubsetWriter) -> None:
         writer.write()
         subset = {row["id"]: metadata[row["id"]] for row in writer.manifest["samples"]}
         writer.manifest["annotations"].append(
-            _generated(f"{writer.base}/annotations.json", subset, writer.budget)
+            generated_json(f"{writer.base}/annotations.json", subset, writer.budget)
         )
         for sample in writer.manifest["samples"]:
             member = str(prefix / sample["id"])
@@ -169,6 +173,7 @@ FETCHERS: dict[str, Callable[[FetchJob, SubsetWriter], None]] = {
     "diode": fetch_diode,
     "nyuv2": fetch_nyuv2,
     "kitti": fetch_kitti,
+    "openimages": fetch_openimages,
 }
 
 
@@ -218,56 +223,6 @@ def _subset_annotations(metadata: dict[str, Any], ids: set[int]) -> dict[str, An
         "images": [row for row in metadata["images"] if row["id"] in ids],
         "annotations": [row for row in metadata["annotations"] if row["image_id"] in ids],
     }
-
-
-def _generated(relative: str, value: Any, budget: Budget) -> dict[str, Any]:
-    """Write generated annotations, or verify an identical earlier copy.
-
-    Args:
-        relative: Target path relative to the data root.
-        value: JSON-serializable annotations to publish.
-        budget: Shared storage budget.
-
-    Returns:
-        The receipt record for the generated file.
-
-    Raises:
-        ValueError: If an existing file differs or has no valid receipt.
-    """
-    target = safe_path(budget.root, relative)
-    if target.exists():
-        if json.loads(target.read_text()) != value:
-            raise ValueError(f"Existing generated annotations differ; not overwriting: {target}")
-        cached = cached_file(target, "generated-subset", budget.root)
-        if cached is None:
-            raise ValueError(f"Generated annotation has no valid receipt: {target}")
-        return cached
-    atomic_json(target, value, budget=budget)
-    return write_receipt(target, "generated-subset", budget)
-
-
-def _fetch_images(manifest: dict[str, Any], budget: Budget) -> None:
-    """Download the RGB asset of every sample, updating the manifest in place.
-
-    A failing sample is marked ``missing`` with its error before the exception is
-    re-raised, so the selected ids stay exactly as requested.
-
-    Args:
-        manifest: Manifest whose ``samples`` receive ``assets`` and ``status``.
-        budget: Shared transfer and storage budget.
-
-    Raises:
-        ValueError: If a download is rejected by the source or budget.
-        OSError: If a download fails in transport or on disk.
-    """
-    for sample in manifest["samples"]:
-        try:
-            sample["assets"] = [download(Source(sample["url"], ""), sample["path"], budget)]
-            sample["status"] = "complete"
-        except (ValueError, OSError) as error:
-            sample["status"] = "missing"
-            sample["error"] = str(error)
-            raise  # Keep the exact selected IDs; do not silently replace failures.
 
 
 def _zip_member(archive: zipfile.ZipFile, name: str) -> zipfile.ZipInfo:
@@ -334,6 +289,7 @@ def _manifest_template(job: FetchJob) -> dict[str, Any]:
                 Path(__file__).with_name("diode.py"),
                 Path(__file__).with_name("nyuv2.py"),
                 Path(__file__).with_name("kitti.py"),
+                Path(__file__).with_name("openimages.py"),
             ]
         ),
         "dataset": job.dataset,

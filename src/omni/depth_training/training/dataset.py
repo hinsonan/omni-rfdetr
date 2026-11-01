@@ -36,28 +36,31 @@ class OmniDataset(Dataset[dict[str, Any]]):
     def __init__(
         self,
         collection: str | Path,
-        split: str = "train",
+        split: str | Sequence[str] = "train",
         tasks: Sequence[str] = ("depth",),
         *,
         image_size: int | tuple[int, int] | None = None,
         horizontal_flip: float = 0.0,
         seed: int = 42,
     ) -> None:
-        path = Path(collection).expanduser().resolve()
-        if path.is_dir():
-            path = path / "collection.json"
+        path = _collection_path(collection)
         self.root = _data_root(path)
         self.collection: dict[str, Any] = json.loads(path.read_text())
         if self.collection.get("schema") != 1 or self.collection.get("kind") != "omni-training-collection":
             raise ValueError("Expected an Omni schema-1 training collection.")
+        self.splits = (split,) if isinstance(split, str) else tuple(split)
         self.tasks, self.image_size, self.horizontal_flip = _validate_options(
-            split, tasks, horizontal_flip, image_size
+            self.splits, tasks, horizontal_flip, image_size
         )
         self.seed, self.epoch = seed, 0
         checked: dict[str, str] = {}
-        self.rows = _load_index(self.root, self.collection, split, checked)
+        self.rows = [
+            row for name in self.splits for row in _load_index(self.root, self.collection, name, checked)
+        ]
         self.taxonomy, self.category_map = _load_taxonomy(self.root, self.collection, checked)
-        self.annotations = _load_annotations(self.root, self.collection, split, self.tasks, checked)
+        self.annotations: dict[str, dict[int, list[Any]]] = {}
+        for name in self.splits:
+            self.annotations.update(_load_annotations(self.root, self.collection, name, self.tasks, checked))
         self.pose_flip = _pose_flip(self.taxonomy) if "pose" in self.tasks else []
         if "masks" in self.tasks:
             _require_masks()
@@ -335,7 +338,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
 
 
 def _validate_options(
-    split: str,
+    splits: Sequence[str],
     tasks: Sequence[str],
     horizontal_flip: float,
     image_size: int | tuple[int, int] | None,
@@ -343,7 +346,7 @@ def _validate_options(
     """Validate and normalise the dataset options shared by every split.
 
     Args:
-        split: ``train`` or ``val``; validation forbids horizontal flipping.
+        splits: Partitions to read; ``train`` and ``extra`` may flip, ``val`` may not.
         tasks: Requested tasks, a non-empty subset of boxes, masks, pose and depth.
         horizontal_flip: Probability of mirroring a training image.
         image_size: Square side, ``(height,width)``, or ``None`` for native RGB.
@@ -354,16 +357,16 @@ def _validate_options(
         The validated flip probability.
 
     Raises:
-        ValueError: If any option is out of range or inconsistent with ``split``.
+        ValueError: If any option is out of range or inconsistent with the splits.
     """
-    if split not in {"train", "val"}:
-        raise ValueError("split must be train or val.")
+    if not splits or set(splits) - {"train", "val", "extra"}:
+        raise ValueError("split must be train, val, extra or a combination of them.")
     selected = frozenset(tasks)
     if not selected or selected - {"boxes", "masks", "pose", "depth"}:
         raise ValueError("Choose one or more tasks from boxes, masks, pose, depth.")
     if not math.isfinite(horizontal_flip) or not 0 <= horizontal_flip <= 1:
         raise ValueError("horizontal_flip must be a probability in [0,1].")
-    if split != "train" and horizontal_flip:
+    if "val" in splits and horizontal_flip:
         raise ValueError("Validation augmentation is disabled; use horizontal_flip=0.")
     if isinstance(image_size, int):
         image_size = (image_size, image_size)
@@ -455,6 +458,32 @@ def _data_root(collection_path: Path) -> Path:
     if collection_path.parent.parent.name != "collections":
         raise ValueError(f"Expected <root>/collections/<name>/collection.json, got {collection_path}.")
     return collection_path.parent.parent.parent
+
+
+def _collection_path(collection: str | Path) -> Path:
+    """Resolve a collection argument to its ``collection.json``.
+
+    Args:
+        collection: Directory holding the collection, or the document itself.
+
+    Returns:
+        The resolved ``collection.json`` path.
+    """
+    path = Path(collection).expanduser().resolve()
+    return path / "collection.json" if path.is_dir() else path
+
+
+def collection_partitions(collection: str | Path) -> tuple[str, ...]:
+    """Partition names a collection records, in reading order.
+
+    Args:
+        collection: Directory holding the collection, or the document itself.
+
+    Returns:
+        The subset of ``train``, ``val`` and ``extra`` present in the collection.
+    """
+    files = json.loads(_collection_path(collection).read_text()).get("files", {})
+    return tuple(name for name in ("train", "val", "extra") if name in files)
 
 
 def _pose_flip(taxonomy: dict[str, Any]) -> list[int]:

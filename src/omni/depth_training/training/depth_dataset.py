@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.depth_training.core.storage import verify_record
-from omni.depth_training.training.dataset import OmniDataset
+from omni.depth_training.training.dataset import OmniDataset, collection_partitions
 
 
 class DepthDataset(OmniDataset):
@@ -20,6 +20,9 @@ class DepthDataset(OmniDataset):
     RGB is float32 CHW in [0, 1]; labels are float32 HW, larger means nearer,
     with a boolean validity mask. Geometry and deterministic flips are shared
     by image and target. Native-sized images require list collation.
+
+    ``include_extra`` folds the collection's depth-only ``extra`` partition into
+    the training split, so a second RGB corpus trains without a CLI flag.
     """
 
     def __init__(
@@ -30,9 +33,13 @@ class DepthDataset(OmniDataset):
         image_size: int | tuple[int, int] | None = None,
         horizontal_flip: float = 0.0,
         seed: int = 42,
+        include_extra: bool = True,
     ) -> None:
+        partitions: str | tuple[str, ...] = split
+        if include_extra and split == "train" and "extra" in collection_partitions(collection):
+            partitions = ("train", "extra")
         super().__init__(
-            collection, split, ("depth",), image_size=image_size, horizontal_flip=horizontal_flip, seed=seed
+            collection, partitions, ("depth",), image_size=image_size, horizontal_flip=horizontal_flip, seed=seed
         )
 
 
@@ -68,7 +75,7 @@ def verify_datasets(train: DepthDataset, val: DepthDataset) -> dict[str, Any]:
         keys[split], hashes[split] = set(), set()
         low_coverage = 0
         for index, row in enumerate(dataset.rows):
-            if row["partition"] != split or row["sample_id"] in keys[split]:
+            if row["partition"] not in dataset.splits or row["sample_id"] in keys[split]:
                 raise ValueError(f"Invalid or duplicate {split} sample: {row['sample_id']}")
             keys[split].add(row["sample_id"])
             image = row["image"]

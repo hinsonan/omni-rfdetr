@@ -45,6 +45,12 @@ normalizes. Training resizes to the variant's native square size (`seg-nano` 312
 `seg-small` 384, `seg-medium` 432, `seg-large` 504, `seg-xlarge` 624,
 `seg-2xlarge` 768). Each size needs its own head.
 
+When a collection carries a depth-only `extra` partition (from
+`omni data prepare --extra-manifest`), the training split is `train` + `extra`
+concatenated, and validation stays the COCO dev partition. `val_loss` will look
+worse than `train_loss` by construction once the corpora differ; selection is
+still made on the COCO dev partition because that is the deployment-like domain.
+
 ## Loss
 
 Defaults follow [configs/da-adapt.yaml](configs/da-adapt.yaml):
@@ -55,7 +61,9 @@ Defaults follow [configs/da-adapt.yaml](configs/da-adapt.yaml):
   reach the prediction, not the fit.
 - **Multi-scale gradient matching** at four scales, masked at both endpoints.
   It is computed on the aligned prediction and only where the trimmed mask is
-  valid.
+  valid. The default weight is `2.0`, i.e. the 1:2 SSI:gradient ratio of Depth
+  Anything V2, which found sharpness rising monotonically from 0.5 to 4.0 on
+  precise labels. Teacher pseudo-labels are precise, so that finding applies here.
 - **Sampled ordinal term** over teacher-label pixels. Half the pairs are local
   neighbours, half are uniform; near-ties are ignored. This is a regularizer,
   not DA-2K supervision.
@@ -73,7 +81,10 @@ separate ablations.
 ## Optimizer and schedule
 
 - Adapter projections (`reassemble`, `neck.convs`) use `lr`; the transferred
-  fusion/head use `lr_preserve` (default half).
+  fusion/head use `lr_preserve` (default `5e-6`, the rate Depth Anything V2 and V3
+  give pretrained weights, versus `5e-5` for their new decoder). The frozen encoder
+  cannot be fine-tuned here, so the transferred decoder is the only pretrained
+  path left and is trained far below the new projections.
 - No weight decay on bias or normalization parameters.
 - Epoch 0 trains adapter projections only; later epochs train the full decoder.
 - `batch_size * accumulation` is the effective batch (default 16).
@@ -104,7 +115,7 @@ variant, device and precision are selected separately on the CLI.
 | `accumulation` | `4` | Microbatches accumulated per optimizer step; effective batch is `batch_size × accumulation` (16 by default), subject to skipped images. The final partial accumulation window is still stepped. |
 | `workers` | `2` | DataLoader worker processes; use `0` to load in the main process. |
 | `lr` | `0.0001` | Peak AdamW learning rate for adapter projections (`reassemble` and `neck.convs`). |
-| `lr_preserve` | `0.00005` | Peak learning rate for the remaining transferred DPT fusion/head weights. |
+| `lr_preserve` | `0.000005` | Peak learning rate for the remaining transferred DPT fusion/head weights. |
 | `weight_decay` | `0.01` | AdamW weight decay for eligible weight parameters; biases and normalization parameters receive none. |
 | `warmup_fraction` | `0.05` | Fraction of optimizer steps used for linear warmup before cosine decay. |
 | `min_lr` | `0.000001` | Absolute learning-rate floor for both parameter groups during cosine decay. |
@@ -129,7 +140,7 @@ variant, device and precision are selected separately on the CLI.
 |---|---:|---|
 | `space` | `inverse` | Apply alignment/losses to relative inverse depth, matching stored labels and evaluation. `depth` reciprocates predictions and targets (with a positive floor) and is a different objective. |
 | `ssi_trim` | `0.2` | In the scale-shift-invariant term, discard the largest 20% of per-pixel fit residuals, then refit. |
-| `gradient_weight` | `0.5` | Weight of multi-scale gradient matching, added to the aligned SSI loss. |
+| `gradient_weight` | `2.0` | Weight of multi-scale gradient matching, added to the aligned SSI loss. Depth Anything V2 found sharpness improves monotonically from 0.5 to 4.0 on precise labels and settled on a 1:2 SSI:gradient ratio. |
 | `gradient_scales` | `4` | Number of gradient-loss levels, starting at full resolution and repeatedly downsampling by 2 where dimensions permit. |
 | `ranking_weight` | `0.1` | Weight of the sampled ordinal/pairwise ordering loss. It uses teacher-label pixels, not DA-2K evaluation pairs. |
 | `ranking_pairs` | `2048` | Maximum number of sampled ordering pairs per image; fewer may be usable when valid pixels or valid neighbors are scarce. |
@@ -261,6 +272,15 @@ omni eval depth --root "$OMNI_DATA_HOME" \
 Dense benchmarks can legitimately finish with `nonpositive_alignment` failures.
 Complete-set primary metrics are then `null`; `successful_only_metrics` remain
 diagnostics. The comparison command handles this explicitly.
+
+Per-image alignment is centered OLS followed by up to three refits that drop
+pixels beyond one mean absolute deviation from the residual median (protocol
+`omni-relative-depth-v3`). This follows the robust scale-shift fit in Depth
+Anything V3: benchmark ground truth is noisy at mirrors and thin structures, and
+a handful of bad annotations should not flip the fitted scale. The re-thresholding
+is deterministic, so scores stay reproducible. It changes reported numbers, so
+runs from `omni-relative-depth-v1` are not comparable and `omni eval compare`
+will refuse the cross-protocol gap.
 
 ## Teacher-gap comparison
 
