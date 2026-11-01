@@ -19,10 +19,10 @@ BY_NC = "https://creativecommons.org/licenses/by-nc/4.0/"
 IMAGE_LIST = (
     "ImageID,Subset,OriginalURL,OriginalLandingURL,License,AuthorProfileURL,Author,Title,"
     "OriginalSize,OriginalMD5,Thumbnail300KURL,Rotation\n"
-    f"aaa,train,http://x/a.jpg,http://x,{BY},http://x,A,T,11,ma,http://x/t.jpg,0\n"
-    f"bbb,train,http://x/b.jpg,http://x,{BY_NC},http://x,B,T,12,mb,http://x/t.jpg,nan\n"
-    f"ccc,train,http://x/c.jpg,http://x,{BY},http://x,C,T,13,mc,http://x/t.jpg,90\n"
-    f"ddd,validation,http://x/d.jpg,http://x,{BY},http://x,D,T,14,md,http://x/t.jpg,0\n"
+    f"aaa,train,http://x/a.jpg,http://x,{BY},http://x,A,T,11,ma,http://x/t.jpg,0.0\n"
+    f"bbb,train,http://x/b.jpg,http://x,{BY_NC},http://x,B,T,12,mb,http://x/t.jpg,\n"
+    f"ccc,train,http://x/c.jpg,http://x,{BY},http://x,C,T,13,mc,http://x/t.jpg,90.0\n"
+    f"ddd,validation,http://x/d.jpg,http://x,{BY},http://x,D,T,14,md,http://x/t.jpg,0.0\n"
 )
 BOXES = (
     "ImageID,Source,LabelName,Confidence,XMin,XMax,YMin,YMax,IsOccluded,IsTruncated,"
@@ -60,6 +60,28 @@ class OpenImagesRowsTest(unittest.TestCase):
         self.assertEqual(rows[0]["image_key"], "openimages-v7:aaa")
         self.assertEqual(rows[0]["image"]["original_bytes"], 11)
 
+    def test_rotation_filter_accepts_unrotated_and_unknown_angles(self) -> None:
+        import csv
+        import io
+
+        header = (
+            "ImageID,Subset,OriginalURL,OriginalLandingURL,License,AuthorProfileURL,Author,Title,"
+            "OriginalSize,OriginalMD5,Thumbnail300KURL,Rotation\n"
+        )
+        body = "".join(
+            f"{image_id},train,http://x,http://x,{BY},http://x,A,T,1,m,http://x,{rotation}\n"
+            for image_id, rotation in (
+                ("upright", "0.0"),
+                ("unknown", ""),
+                ("nan", "nan"),
+                ("quarter", "90.0"),
+                ("half", "180.0"),
+                ("three-quarter", "270.0"),
+            )
+        )
+        rows = openimages_rows(csv.DictReader(io.StringIO(header + body)), "train")
+        self.assertEqual([row["id"] for row in rows], ["upright", "unknown", "nan"])
+
 
 class OpenImagesFetchTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -87,8 +109,8 @@ class OpenImagesFetchTest(unittest.TestCase):
         self.assertIn(selected["id"], {"aaa", "bbb"})
         self.assertTrue(selected["url"].startswith("https://open-images-dataset.s3.amazonaws.com/train/"))
         self.assertTrue(selected["path"].startswith("images/openimages-v7/train/"))
-        self.assertEqual(sum(manifest["licenses"].values()), 2)
-        self.assertIn(BY_NC, manifest["licenses"])
+        self.assertEqual(sum(manifest["licenses"].values()), 1)
+        self.assertEqual(set(manifest["licenses"]), {selected["image"]["license"]})
         self.assertEqual(
             sorted(Path(record["path"]).name for record in manifest["annotations"]),
             ["boxes.jsonl", "classes.json"],

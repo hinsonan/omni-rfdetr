@@ -34,8 +34,8 @@ from omni.depth_training.data.subset import (
 )
 from omni.depth_training.data.transfer import download
 
-#: Box coordinates and the stored pixels agree only at these recorded rotations.
-UPRIGHT_ROTATIONS = frozenset({"0", "nan"})
+#: Rotations, in degrees, that leave stored pixels and box coordinates in one frame.
+UPRIGHT_DEGREES = 0.0
 
 
 def fetch_openimages(job: FetchJob, writer: SubsetWriter) -> None:
@@ -53,14 +53,37 @@ def fetch_openimages(job: FetchJob, writer: SubsetWriter) -> None:
     images = _download(DATASETS[job.dataset].sources[job.split], writer)
     with safe_path(writer.budget.root, images["path"]).open(newline="") as stream:
         rows = openimages_rows(csv.DictReader(stream), job.split)
-    writer.manifest["licenses"] = _license_counts(rows)
     writer.manifest["samples"] = sample_rows(rows, job.count, job.seed, job.excluded)
+    writer.manifest["licenses"] = _license_counts(writer.manifest["samples"])
     writer.write()
     for sample in writer.manifest["samples"]:
         sample["url"] = f"{OPENIMAGES_HOST}/{job.split}/{sample['id']}.jpg"
         sample["path"] = f"images/openimages-v7/{job.split}/{sample['id']}.jpg"
     _subset_annotations(writer)
     fetch_images(writer, workers=job.download_workers, checkpoint_every=job.checkpoint_every)
+
+
+def _is_upright(rotation: str) -> bool:
+    """Decide whether stored pixels and box coordinates share one orientation.
+
+    The image list spells rotation as a float string (``0.0``, ``90.0``) and
+    leaves it blank when the source carried no EXIF orientation tag. Blank and
+    ``nan`` mean "unrotated"; any other angle means the stored JPEG and the
+    recorded boxes disagree.
+
+    Args:
+        rotation: Raw ``Rotation`` field from the image list.
+
+    Returns:
+        True when the row can be used without rotating the pixels.
+    """
+    value = rotation.strip()
+    if not value or value.lower() == "nan":
+        return True
+    try:
+        return float(value) == UPRIGHT_DEGREES
+    except ValueError:
+        return False
 
 
 def openimages_rows(records: Iterable[dict[str, str]], split: str) -> list[dict[str, Any]]:
@@ -87,7 +110,7 @@ def openimages_rows(records: Iterable[dict[str, str]], split: str) -> list[dict[
             },
         }
         for record in records
-        if record["Subset"] == split and record["Rotation"] in UPRIGHT_ROTATIONS
+        if record["Subset"] == split and _is_upright(record["Rotation"])
     ]
 
 
@@ -106,18 +129,18 @@ def _download(source: Source, writer: SubsetWriter) -> dict[str, Any]:
     return record
 
 
-def _license_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
-    """Count selected images per recorded licence URL.
+def _license_counts(samples: list[dict[str, Any]]) -> dict[str, int]:
+    """Count the selected images per recorded licence URL.
 
     Args:
-        rows: Eligible samples produced by ``openimages_rows``.
+        samples: Selected samples produced by ``sample_rows``.
 
     Returns:
         Licence URL to image count, sorted by licence for a stable manifest.
     """
     counts: dict[str, int] = {}
-    for row in rows:
-        license_url = row["image"]["license"]
+    for sample in samples:
+        license_url = sample["image"]["license"]
         counts[license_url] = counts.get(license_url, 0) + 1
     return dict(sorted(counts.items()))
 
