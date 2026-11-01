@@ -67,7 +67,7 @@ class Teacher:
         torch.backends.cudnn.allow_tf32 = device.type == "cuda" and precision != "fp32"
         torch.backends.cuda.matmul.allow_tf32 = False
         create_object, omegaconf = _import_da3()
-        files = _download_teacher_files()
+        files = download_teacher_files()
         self.model = _load_teacher_model(files, create_object, omegaconf, device)
         self.device, self.precision = device, precision
         self.provenance = _teacher_provenance(files, device)
@@ -129,7 +129,7 @@ def _import_da3() -> tuple[Any, Any]:
     return create_object, OmegaConf
 
 
-def _download_teacher_files() -> dict[str, Path]:
+def download_teacher_files() -> dict[str, Path]:
     """Fetch the pinned teacher files and confirm the checkpoint is Apache-2.0.
 
     Returns:

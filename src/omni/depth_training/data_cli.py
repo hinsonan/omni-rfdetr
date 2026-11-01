@@ -206,6 +206,10 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
     fetch.add_argument("--exclude-manifest", type=Path, action="append", default=[], help="Exclude these image keys")
     fetch.add_argument("--accept-terms", action="store_true", help="Acknowledge source terms; not a rights guarantee")
     fetch.add_argument("--dry-run", action="store_true", help="Offline estimate only; no network or writes")
+    fetch.add_argument("--download-workers", type=int, default=8, help="Concurrent image download threads")
+    fetch.add_argument(
+        "--checkpoint-every", type=int, default=500, help="Completed images between manifest checkpoints"
+    )
     fetch.add_argument("--max-transfer-gb", type=float, default=10)
     fetch.add_argument("--max-storage-gb", type=float, default=30)
     fetch.add_argument("--reserve-gb", type=float, default=1)
@@ -233,6 +237,8 @@ def _fetch_jobs(args: argparse.Namespace) -> list[tuple[str, str, int | None]]:
         raise ValueError("Transfer/storage budgets must be positive finite GB values.")
     if not 0 <= args.reserve_gb < float("inf"):
         raise ValueError("--reserve-gb must be nonnegative and finite.")
+    if args.download_workers <= 0 or args.checkpoint_every <= 0:
+        raise ValueError("--download-workers and --checkpoint-every must be positive.")
     jobs = []
     for name, count in (
         sources.PROFILES[args.profile].items()
@@ -314,7 +320,17 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
     from omni.depth_training.data.subset import FetchJob
 
     fetch_jobs = tuple(
-        FetchJob(name, split, count, args.seed, args.role, frozenset(excluded)) for name, split, count in jobs
+        FetchJob(
+            name,
+            split,
+            count,
+            args.seed,
+            args.role,
+            frozenset(excluded),
+            download_workers=args.download_workers,
+            checkpoint_every=args.checkpoint_every,
+        )
+        for name, split, count in jobs
     )
     return fetch(
         FetchConfig(
@@ -326,6 +342,27 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
             accept_terms=args.accept_terms,
         )
     )
+
+
+def _device_list(value: str) -> tuple[int, ...]:
+    """Parse a comma-separated CUDA device list such as ``0,1,2,3``.
+
+    Args:
+        value: Raw ``--devices`` argument.
+
+    Returns:
+        The device indices in the order given.
+
+    Raises:
+        argparse.ArgumentTypeError: If the list is empty or a field is not an integer.
+    """
+    try:
+        devices = tuple(int(field) for field in value.split(",") if field.strip())
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"Expected comma-separated integers, got {value!r}.") from error
+    if not devices:
+        raise argparse.ArgumentTypeError("At least one device index is required.")
+    return devices
 
 
 def _add_label_parser(commands: Any, default_root: str) -> None:
@@ -349,7 +386,19 @@ def _add_label_parser(commands: Any, default_root: str) -> None:
     labels.add_argument("--label-size", type=int, default=312, help="Saved square grid; maps the entire original image")
     labels.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
     labels.add_argument("--storage-dtype", choices=["float32", "float16"], default="float32")
-    labels.add_argument("--device", default="auto")
+    placement = labels.add_mutually_exclusive_group()
+    placement.add_argument("--device", default="auto")
+    placement.add_argument(
+        "--devices",
+        type=_device_list,
+        help="Comma-separated CUDA indices; fans out one child process per device",
+    )
+    labels.add_argument("--shards", type=int, default=1, help="Deterministic rank count; pair with --shard-rank")
+    labels.add_argument("--shard-rank", type=int, default=0, help="This process's rank in [0, shards)")
+    labels.add_argument(
+        "--checkpoint-every", type=int, default=50, help="Completed images between manifest checkpoints"
+    )
+    labels.add_argument("--no-lock", action="store_true", help=argparse.SUPPRESS)
     labels.add_argument("--sky-threshold", type=float, default=0.3, help="Invalidate sky >= threshold (not confidence)")
     labels.add_argument("--max-storage-gb", type=float, default=30)
     labels.add_argument("--reserve-gb", type=float, default=1)
@@ -386,6 +435,11 @@ def _label_config(args: argparse.Namespace) -> Any:
         max_storage_gb=args.max_storage_gb,
         reserve_gb=args.reserve_gb,
         dry_run=args.dry_run,
+        checkpoint_every=args.checkpoint_every,
+        shards=args.shards,
+        shard_rank=args.shard_rank,
+        devices=args.devices or (),
+        take_lock=not args.no_lock,
     )
 
 

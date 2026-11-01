@@ -113,7 +113,7 @@ def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
         writer.manifest["annotations"].append(
             generated_json(f"{writer.base}/person_keypoints.json", _subset_annotations(keypoints, ids), writer.budget)
         )
-    fetch_images(writer.manifest, writer.budget)
+    fetch_images(writer, workers=job.download_workers, checkpoint_every=job.checkpoint_every)
 
 
 def fetch_da2k(job: FetchJob, writer: SubsetWriter) -> None:

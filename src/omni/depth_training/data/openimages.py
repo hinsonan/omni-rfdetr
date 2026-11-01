@@ -60,7 +60,7 @@ def fetch_openimages(job: FetchJob, writer: SubsetWriter) -> None:
         sample["url"] = f"{OPENIMAGES_HOST}/{job.split}/{sample['id']}.jpg"
         sample["path"] = f"images/openimages-v7/{job.split}/{sample['id']}.jpg"
     _subset_annotations(writer)
-    fetch_images(writer.manifest, writer.budget)
+    fetch_images(writer, workers=job.download_workers, checkpoint_every=job.checkpoint_every)
 
 
 def openimages_rows(records: Iterable[dict[str, str]], split: str) -> list[dict[str, Any]]:

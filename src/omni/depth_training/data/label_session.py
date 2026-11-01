@@ -36,6 +36,30 @@ def bytes_per_pixel(storage_dtype: str) -> int:
     raise ValueError(f"Unsupported storage dtype {storage_dtype!r}; use 'float32' or 'float16'.")
 
 
+def shard_of(image_key: str, shards: int) -> int:
+    """Stable rank for an image key, uniform regardless of selection order.
+
+    Args:
+        image_key: Source image key hashed into the rank.
+        shards: Number of ranks; must be at least 1.
+
+    Returns:
+        The rank in ``[0, shards)`` that owns the key.
+
+    Raises:
+        ValueError: If ``shards`` is less than 1.
+    """
+    if shards < 1:
+        raise ValueError("shards must be at least 1.")
+    return int(hashlib.sha256(image_key.encode()).hexdigest(), 16) % shards
+
+
+def _prepare_row(row: dict[str, Any], root: Path, resolution: int) -> PreparedImage:
+    """Prepare a source row's RGB asset, keeping the row for the label record."""
+    prepared = prepare_image(row["image"], root, resolution)
+    return PreparedImage(row=row, tensor=prepared.tensor, original_wh=prepared.original_wh)
+
+
 def _save(
     item: PreparedImage,
     inverse: Any,
@@ -160,6 +184,7 @@ class LabelSession:
         self.budget, self.lock = budget, lock
         self.records: dict[str, dict[str, Any]] = {}
         self.locations: dict[str, str] = {}
+        self.assigned: list[dict[str, Any]] = []
         self.pending: list[dict[str, Any]] = []
         self.writes: deque[Future[dict[str, Any]]] = deque()
         self.buckets: dict[tuple[int, ...], list[PreparedImage]] = defaultdict(list)
@@ -174,8 +199,13 @@ class LabelSession:
         with self.lock:
             atomic_json(self.path, self.manifest, budget=self.budget)
 
+    def _assigned(self, image_key: str) -> bool:
+        """Whether this rank owns the key under the configured shard count."""
+        return shard_of(image_key, self.config.shards) == self.config.shard_rank
+
     def scan_cache(self) -> None:
-        for row in self.rows:
+        self.assigned = [row for row in self.rows if self._assigned(row["image_key"])]
+        for row in self.assigned:
             uid = hashlib.sha256(row["image_key"].encode()).hexdigest()
             self.locations[row["image_key"]] = f"{self.base}/labels/{uid}.npz"
             cached = cached_file(safe_path(self.root, self.locations[row["image_key"]]), self.source, self.root)
@@ -203,13 +233,13 @@ class LabelSession:
         record = self.writes.popleft().result()
         self.records[record["image_key"]] = record
         self.completed_since_checkpoint += 1
-        if self.completed_since_checkpoint < 50:
+        if self.completed_since_checkpoint < self.config.checkpoint_every:
             return
         self.checkpoint()
         elapsed = time.perf_counter() - self.start
         rate = (len(self.records) - self.initially_cached) / max(elapsed, 1e-9)
         print(
-            f"{len(self.records)}/{len(self.rows)} complete; {rate:.2f} new images/s; {elapsed:.1f}s elapsed",
+            f"{len(self.records)}/{len(self.assigned)} complete; {rate:.2f} new images/s; {elapsed:.1f}s elapsed",
             flush=True,
         )
         self.completed_since_checkpoint = 0
@@ -257,14 +287,14 @@ class LabelSession:
             iterator = iter(self.pending)
             reads: deque[Future[PreparedImage]] = deque()
             for row in iterator:
-                reads.append(loaders.submit(prepare_image, row, self.root, self.config.process_res))
+                reads.append(loaders.submit(_prepare_row, row, self.root, self.config.process_res))
                 if len(reads) >= self.config.prefetch:
                     break
             while reads:
                 item = reads.popleft().result()
                 next_row = next(iterator, None)
                 if next_row is not None:
-                    reads.append(loaders.submit(prepare_image, next_row, self.root, self.config.process_res))
+                    reads.append(loaders.submit(_prepare_row, next_row, self.root, self.config.process_res))
                 shape = tuple(item.tensor.shape)
                 self.buckets[shape].append(item)
                 if len(self.buckets[shape]) >= self.config.batch_size:
@@ -318,8 +348,40 @@ class LabelSession:
                 "workers": self.config.workers,
                 "write_workers": self.config.write_workers,
                 "prefetch": self.config.prefetch,
+                "shards": self.config.shards,
+                "shard_rank": self.config.shard_rank,
             }
             self.checkpoint()
-        print(f"Complete: {len(self.records)} pseudo-labels → {self.path}")
+        if self.config.shards > 1:
+            print(
+                f"Complete: {len(self.records)} pseudo-labels "
+                f"(shard {self.config.shard_rank}/{self.config.shards}) → {self.path}"
+            )
+        else:
+            print(f"Complete: {len(self.records)} pseudo-labels → {self.path}")
         print(f"Elapsed {time.perf_counter() - self.start:.1f}s; source data and held-out benchmarks unchanged.")
+
+    def merge(self, record: dict[str, Any] | None = None) -> None:
+        """Publish the final manifest, refusing while any image still lacks a label.
+
+        Args:
+            record: Extra ``last_run`` fields describing the fan-out that wrote the parts.
+
+        Raises:
+            ValueError: If any selected row has no cached pseudo-label.
+        """
+        self.scan_cache()
+        if self.pending:
+            raise ValueError(
+                f"{len(self.pending)} of {len(self.assigned)} images still lack labels; "
+                "rerun the incomplete rank(s)."
+            )
+        self.manifest["status"] = "complete"
+        self.manifest["last_run"] = {
+            "elapsed_seconds": 0.0,
+            "reused_images": len(self.records),
+            "new_images": 0,
+            **(record or {}),
+        }
+        self.checkpoint()
 

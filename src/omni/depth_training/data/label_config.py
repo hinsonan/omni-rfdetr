@@ -13,6 +13,10 @@ class LabelConfig:
     ``process_res`` is the teacher's longest side (a multiple of the 14-pixel
     patch size); ``label_size`` is the square grid written to disk and need not
     be a multiple of 14. ``prefetch`` bounds both read-ahead and shape buckets.
+    ``shards``/``shard_rank`` select one deterministic slice of the rows and are
+    excluded from the recipe hash; ``devices`` makes the parent fan out one
+    child process per CUDA device; ``take_lock`` is false in those children
+    because the parent owns the root write lock for the whole fan-out.
     """
 
     root: Path
@@ -31,3 +35,8 @@ class LabelConfig:
     max_storage_gb: float = 30
     reserve_gb: float = 1
     dry_run: bool = False
+    checkpoint_every: int = 50
+    shards: int = 1
+    shard_rank: int = 0
+    devices: tuple[int, ...] = ()
+    take_lock: bool = True

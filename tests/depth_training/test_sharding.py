@@ -1,0 +1,286 @@
+"""Sharded label generation: stable ranks, merge gating and fan-out commands."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+from omni.depth_training.core.storage import Budget, extract_stream, sha256
+from omni.depth_training.data.label_config import LabelConfig
+from omni.depth_training.data.label_session import LabelSession, shard_of
+from omni.depth_training.data.pseudo_labels import _child_command, generate_labels
+from omni.depth_training.data.teacher import PreparedImage
+
+BASE = "derived/depth/test"
+SOURCE = "omni-depth-labels:test"
+
+
+def _rows(root: Path, keys: list[str]) -> list[dict[str, Any]]:
+    """Write one tiny RGB file per key and return label-shaped source rows."""
+    rows: list[dict[str, Any]] = []
+    for index, key in enumerate(keys):
+        relative = f"images/{index}.png"
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"image-{key}".encode())
+        rows.append(
+            {
+                "id": index,
+                "image_key": key,
+                "role": "train",
+                "input_manifest": "manifests/coco/manifest.json",
+                "image": {"path": relative, "sha256": sha256(path), "bytes": path.stat().st_size},
+            }
+        )
+    return rows
+
+
+def _source_manifest(root: Path, keys: list[str]) -> Path:
+    """Write RGB files and a completed COCO train manifest for row selection."""
+    rows = _rows(root, keys)
+    manifest = {
+        "schema": 1,
+        "status": "complete",
+        "dataset": "coco",
+        "split": "train",
+        "role": "train",
+        "samples": [
+            {"id": row["id"], "image_key": row["image_key"], "status": "complete", "assets": [row["image"]]}
+            for row in rows
+        ],
+        "sources": [],
+        "annotations": [],
+    }
+    path = root / "manifests/coco/manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(manifest))
+    return path
+
+
+def _session(
+    root: Path,
+    config: LabelConfig,
+    rows: list[dict[str, Any]],
+    budget: Budget,
+    base: str = BASE,
+    source: str = SOURCE,
+) -> LabelSession:
+    """Build a CPU label session over a fixed test directory."""
+    return LabelSession(
+        root,
+        config,
+        rows,
+        torch.device("cpu"),
+        "fp32",
+        {"test": True},
+        {"schema": 1, "kind": "depth-pseudo-labels", "status": "incomplete", "samples": []},
+        root / f"{base}/manifest.json",
+        base,
+        source,
+        budget,
+        threading.Lock(),
+    )
+
+
+def _write_label(root: Path, key: str, budget: Budget, base: str = BASE, source: str = SOURCE) -> None:
+    """Write one pseudo-label npz and receipt the same way a label session does."""
+    relative = f"{base}/labels/{hashlib.sha256(key.encode()).hexdigest()}.npz"
+    inverse = np.tile(np.arange(1, 5, dtype=np.float32), (4, 1))
+    valid = np.ones((4, 4), dtype=bool)
+    inverse[~valid] = 0
+    payload = io.BytesIO()
+    np.savez(
+        payload,
+        inverse_depth=inverse,
+        valid_mask=valid,
+        original_wh=np.array([8, 6]),
+        teacher_hw=np.array([28, 42]),
+    )
+    payload.seek(0)
+    extract_stream(payload, payload.getbuffer().nbytes, relative, source, budget)
+
+
+class _FakeTeacher:
+    """Stand in for DA3 with a constant fully-valid inverse-depth prediction."""
+
+    def __init__(self, device: Any, precision: str) -> None:
+        self.provenance = {"model": "fixture", "license": "Apache-2.0"}
+
+    def predict(self, batch: list[Any], label_size: int, sky_threshold: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ones for inverse depth and an all-true validity mask."""
+        shape = (len(batch), label_size, label_size)
+        return torch.ones(shape), torch.ones(shape, dtype=torch.bool)
+
+
+def _fake_prepare(row: dict[str, Any], root: Path, resolution: int) -> PreparedImage:
+    """Prepare a label row without decoding a real image."""
+    del root, resolution
+    return PreparedImage(row=row, tensor=torch.zeros(3, 28, 28), original_wh=(8, 6))
+
+
+class PrepareRowTest(unittest.TestCase):
+    def test_prepare_row_keeps_the_label_row_and_reads_the_image(self) -> None:
+        from PIL import Image
+
+        from omni.depth_training.data.label_session import _prepare_row
+
+        with tempfile.TemporaryDirectory(prefix="omni-prepare-row-") as temporary:
+            root = Path(temporary)
+            path = root / "images/a.png"
+            path.parent.mkdir(parents=True)
+            Image.fromarray(np.zeros((6, 8, 3), dtype=np.uint8)).save(path)
+            row = {
+                "image_key": "k",
+                "image": {"path": "images/a.png", "sha256": sha256(path), "bytes": path.stat().st_size},
+            }
+            prepared = _prepare_row(row, root, 28)
+        self.assertIs(prepared.row, row)
+        self.assertEqual(prepared.original_wh, (8, 6))
+        self.assertEqual(tuple(prepared.tensor.shape[:1]), (3,))
+
+
+class ShardOfTest(unittest.TestCase):
+    def test_ranks_partition_keys_stably_and_order_independently(self) -> None:
+        keys = [f"coco2017:train2017/{index:012}.jpg" for index in range(200)]
+        shards = 4
+        ranks = [shard_of(key, shards) for key in keys]
+        buckets = [set() for _ in range(shards)]
+        for key, rank in zip(keys, ranks, strict=True):
+            buckets[rank].add(key)
+        self.assertEqual(set().union(*buckets), set(keys))
+        self.assertEqual(sum(map(len, buckets)), len(keys))
+        self.assertEqual([shard_of(key, shards) for key in reversed(keys)], list(reversed(ranks)))
+        self.assertEqual(shard_of(keys[0], shards), ranks[0])
+        self.assertEqual(shard_of(keys[0], 1), 0)
+        with self.assertRaises(ValueError):
+            shard_of(keys[0], 0)
+
+
+class MergeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="omni-sharding-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_merge_refuses_while_labels_are_missing(self) -> None:
+        config = LabelConfig(root=self.root, manifests=(), label_size=4)
+        rows = _rows(self.root, ["k1", "k2"])
+        session = _session(self.root, config, rows, Budget(self.root, 0, 10_000_000_000, 0))
+        with self.assertRaises(ValueError) as caught:
+            session.merge()
+        self.assertIn("2 of 2 images still lack labels", str(caught.exception))
+
+    def test_merge_publishes_complete_manifest_when_every_row_is_cached(self) -> None:
+        config = LabelConfig(root=self.root, manifests=(), label_size=4)
+        rows = _rows(self.root, ["k1", "k2"])
+        budget = Budget(self.root, 0, 10_000_000_000, 0)
+        session = _session(self.root, config, rows, budget)
+        for row in rows:
+            _write_label(self.root, row["image_key"], budget)
+        session.merge(record={"shards": 2})
+        self.assertEqual(session.manifest["status"], "complete")
+        self.assertTrue(all(sample["status"] == "complete" for sample in session.manifest["samples"]))
+        self.assertEqual(session.manifest["last_run"]["reused_images"], 2)
+        self.assertEqual(session.manifest["last_run"]["new_images"], 0)
+        self.assertEqual(session.manifest["last_run"]["shards"], 2)
+
+
+class ChildCommandTest(unittest.TestCase):
+    def test_command_forwards_sharding_and_label_settings(self) -> None:
+        root = Path("/tmp/omni-child-command")
+        config = LabelConfig(
+            root=root,
+            manifests=(root / "a.json", root / "b.json"),
+            max_images=100,
+            devices=(0, 1),
+            checkpoint_every=25,
+        )
+        command = _child_command(config, rank=1, device=1, precision="bf16", storage_gb=12.5)
+        self.assertEqual(command[:5], [sys.executable, "-m", "omni", "data", "label-depth"])
+        self.assertEqual(command[command.index("--root") + 1], str(root))
+        self.assertEqual(command[command.index("--shards") + 1], "2")
+        self.assertEqual(command[command.index("--shard-rank") + 1], "1")
+        self.assertIn("--no-lock", command)
+        self.assertEqual(command[command.index("--device") + 1], "cuda")
+        self.assertEqual(command[command.index("--precision") + 1], "bf16")
+        self.assertEqual(command[command.index("--max-images") + 1], "100")
+        self.assertEqual(command[command.index("--max-storage-gb") + 1], "12.5")
+        self.assertEqual(command[command.index("--checkpoint-every") + 1], "25")
+        self.assertEqual(
+            command[command.index("--manifest") + 1 : command.index("--shards")],
+            [str(root / "a.json"), str(root / "b.json")],
+        )
+
+
+class ShardedRunTest(unittest.TestCase):
+    def test_two_ranks_write_parts_then_merge_publishes_one_manifest(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="omni-sharded-run-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        manifest = _source_manifest(root, ["k1", "k2", "k3", "k4"])
+        config = LabelConfig(
+            root=root, manifests=(manifest,), label_size=4, batch_size=2, shards=2, device="cpu", precision="fp32"
+        )
+        with (
+            patch("omni.depth_training.data.label_session.Teacher", _FakeTeacher),
+            patch("omni.depth_training.data.label_session._prepare_row", _fake_prepare),
+        ):
+            for rank in range(2):
+                self.assertEqual(generate_labels(replace(config, shard_rank=rank)), 0)
+            self.assertEqual(generate_labels(replace(config, shards=1, shard_rank=0)), 0)
+
+        directory = next(root.glob("derived/depth/da3mono-*"))
+        self.assertTrue((directory / "manifest.part0.json").is_file())
+        self.assertTrue((directory / "manifest.part1.json").is_file())
+        merged = json.loads((directory / "manifest.json").read_text())
+        self.assertEqual(merged["status"], "complete")
+        self.assertEqual([sample["status"] for sample in merged["samples"]], ["complete"] * 4)
+        self.assertEqual(sorted(sample["image_key"] for sample in merged["samples"]), ["k1", "k2", "k3", "k4"])
+        self.assertEqual(merged["last_run"]["reused_images"], 4)
+        self.assertEqual(merged["last_run"]["new_images"], 0)
+
+
+class FanOutTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="omni-fanout-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_children_run_before_the_merge_gate(self) -> None:
+        manifest = _source_manifest(self.root, ["k1", "k2", "k3"])
+        config = LabelConfig(root=self.root, manifests=(manifest,), devices=(0, 1))
+        launched: list[list[list[str]]] = []
+
+        def fake_launch(commands: list[list[str]], devices: tuple[int, ...]) -> None:
+            launched.append(commands)
+            self.assertEqual(devices, (0, 1))
+
+        with (
+            patch(
+                "omni.depth_training.data.pseudo_labels.resolve_device_precision",
+                return_value=(torch.device("cuda"), "fp32"),
+            ),
+            patch("omni.depth_training.data.pseudo_labels._launch", new=fake_launch),
+            patch("omni.depth_training.data.pseudo_labels.download_teacher_files"),
+        ):
+            with self.assertRaises(ValueError) as caught:
+                generate_labels(config)
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(len(launched[0]), 2)
+        self.assertIn("images still lack labels", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

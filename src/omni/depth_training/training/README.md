@@ -51,6 +51,11 @@ concatenated, and validation stays the COCO dev partition. `val_loss` will look
 worse than `train_loss` by construction once the corpora differ; selection is
 still made on the COCO dev partition because that is the deployment-like domain.
 
+When that `extra` selection was labeled by a multi-GPU `omni data label-depth`
+run, pass the merged `derived/depth/da3mono-<hash>/manifest.json` to
+`--extra-manifest`. The per-rank `manifest.part<rank>.json` files are transient
+and must not be passed to `prepare`.
+
 ## Loss
 
 Defaults follow [configs/da-adapt.yaml](configs/da-adapt.yaml):

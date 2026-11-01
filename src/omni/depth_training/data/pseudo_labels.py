@@ -3,8 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import subprocess
+import sys
 import threading
 from collections import Counter
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +19,18 @@ from omni.depth_training.core.runtime import library_versions, resolve_device_pr
 from omni.depth_training.core.storage import (
     Budget,
     safe_path,
+    used_bytes,
     write_lock,
 )
 from omni.depth_training.data.label_config import LabelConfig
-from omni.depth_training.data.label_session import LabelSession, bytes_per_pixel
+from omni.depth_training.data.label_session import LabelSession, bytes_per_pixel, shard_of
 from omni.depth_training.data.sources import GB
-from omni.depth_training.data.teacher import CODE_REVISION, MODEL_REVISION, TEACHER
+from omni.depth_training.data.teacher import (
+    CODE_REVISION,
+    MODEL_REVISION,
+    TEACHER,
+    download_teacher_files,
+)
 
 #: Hex characters of the recipe hash used in the output directory name.
 RECIPE_HASH_PREFIX = 16
@@ -34,37 +45,203 @@ def generate_labels(config: LabelConfig) -> int:
     if config.dry_run:
         _report_dry_run(rows, config)
         return 0
+    if config.devices:
+        _run_devices(config, root, rows)
+        return 0
+    _run_local(config, root, rows)
+    return 0
+
+
+def _run_local(config: LabelConfig, root: Path, rows: list[dict[str, Any]]) -> None:
+    """Generate every row this rank owns in the current process."""
     device, precision = resolve_device_precision(config.device, config.precision, purpose="label generation")
+    session = _session(config, root, rows, device, precision, _budget(config, root))
+    with write_lock(root) if config.take_lock else nullcontext():
+        session.run()
+
+
+def _run_devices(config: LabelConfig, root: Path, rows: list[dict[str, Any]]) -> None:
+    """Fan out one label process per CUDA device, then publish the merged manifest."""
+    device, precision = resolve_device_precision(config.device, config.precision, purpose="label generation")
+    if device.type != "cuda":
+        raise ValueError("--devices fans out over CUDA devices; use --device for a single-device run.")
+    per_rank_gb = _per_rank_storage(config, root, len(config.devices))
+    commands = [
+        _child_command(config, rank, device_index, precision, per_rank_gb)
+        for rank, device_index in enumerate(config.devices)
+    ]
+    for rank, device_index in enumerate(config.devices):
+        print(f"Rank {rank}/{len(config.devices)} → CUDA device {device_index}; {per_rank_gb:.3f} GB storage")
+    with write_lock(root):
+        download_teacher_files()
+        _launch(commands, config.devices)
+        merged = replace(config, shards=1, shard_rank=0, devices=(), take_lock=False)
+        _session(merged, root, rows, device, precision, _budget(merged, root)).merge(
+            record={
+                "shards": len(config.devices),
+                "devices": list(config.devices),
+                "per_rank_storage_gb": per_rank_gb,
+            }
+        )
+
+
+def _budget(config: LabelConfig, root: Path) -> Budget:
+    """Build the local-only storage budget for one label run."""
+    return Budget(
+        root,
+        transfer_limit=0,
+        storage_limit=int(config.max_storage_gb * GB),
+        reserve=int(config.reserve_gb * GB),
+    )
+
+
+def _session(
+    config: LabelConfig,
+    root: Path,
+    rows: list[dict[str, Any]],
+    device: Any,
+    precision: str,
+    budget: Budget,
+) -> LabelSession:
+    """Build a label session sharing the recipe-derived directory and manifest path."""
     recipe = _label_recipe(config, rows, precision)
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     # A 16-hex prefix keeps paths short; collisions are implausible at this scale.
     base = f"derived/depth/da3mono-{key[:RECIPE_HASH_PREFIX]}"
-    path = safe_path(root, f"{base}/manifest.json")
-    manifest = _label_manifest(recipe)
-    source = f"omni-depth-labels:{key}"
-    with write_lock(root):
-        # Labelling is local-only: no transfer budget, only the storage cap applies.
-        budget = Budget(
-            root,
-            transfer_limit=0,
-            storage_limit=int(config.max_storage_gb * GB),
-            reserve=int(config.reserve_gb * GB),
+    name = "manifest.json" if config.shards == 1 else f"manifest.part{config.shard_rank}.json"
+    path = safe_path(root, f"{base}/{name}")
+    return LabelSession(
+        root,
+        config,
+        rows,
+        device,
+        precision,
+        recipe,
+        _label_manifest(recipe),
+        path,
+        base,
+        f"omni-depth-labels:{key}",
+        budget,
+        threading.Lock(),
+    )
+
+
+def _per_rank_storage(config: LabelConfig, root: Path, shards: int) -> float:
+    """Split only the remaining storage headroom evenly across label ranks.
+
+    Args:
+        config: Label settings supplying the total storage cap.
+        root: Data root whose existing files form the baseline.
+        shards: Number of child ranks writing concurrently.
+
+    Returns:
+        Each rank's effective ``--max-storage-gb`` cap.
+
+    Raises:
+        ValueError: If existing files already consume the whole storage cap.
+    """
+    baseline = used_bytes(root)
+    headroom = max(0, int(config.max_storage_gb * GB) - baseline)
+    if headroom <= 0:
+        raise ValueError(
+            f"--max-storage-gb is already consumed by existing files under {root}; "
+            "increase it or choose a smaller root."
         )
-        LabelSession(
-            root,
-            config,
-            rows,
-            device,
-            precision,
-            recipe,
-            manifest,
-            path,
-            base,
-            source,
-            budget,
-            threading.Lock(),
-        ).run()
-    return 0
+    return (baseline + headroom // shards) / GB
+
+
+def _child_command(
+    config: LabelConfig,
+    rank: int,
+    device: int,
+    precision: str,
+    storage_gb: float,
+) -> list[str]:
+    """Build the label command for one fan-out rank on one CUDA device.
+
+    Args:
+        config: Parent label settings forwarded to the child.
+        rank: This child's shard rank.
+        device: Local CUDA device index exposed through ``CUDA_VISIBLE_DEVICES``.
+        precision: Resolved precision shared by every child so the recipe matches.
+        storage_gb: Per-rank storage cap after dividing the remaining headroom.
+
+    Returns:
+        The argument list for ``python -m omni data label-depth``.
+    """
+    command = [
+        sys.executable,
+        "-m",
+        "omni",
+        "data",
+        "label-depth",
+        "--root",
+        str(config.root),
+        "--manifest",
+        *(str(path) for path in config.manifests),
+        "--shards",
+        str(len(config.devices)),
+        "--shard-rank",
+        str(rank),
+        "--no-lock",
+        "--device",
+        "cuda",
+        "--precision",
+        precision,
+        "--batch-size",
+        str(config.batch_size),
+        "--workers",
+        str(config.workers),
+        "--write-workers",
+        str(config.write_workers),
+        "--prefetch",
+        str(config.prefetch),
+        "--process-res",
+        str(config.process_res),
+        "--label-size",
+        str(config.label_size),
+        "--storage-dtype",
+        config.storage_dtype,
+        "--sky-threshold",
+        str(config.sky_threshold),
+        "--max-storage-gb",
+        str(storage_gb),
+        "--reserve-gb",
+        str(config.reserve_gb),
+        "--checkpoint-every",
+        str(config.checkpoint_every),
+    ]
+    if config.max_images is not None:
+        command.extend(["--max-images", str(config.max_images)])
+    return command
+
+
+def _launch(commands: list[list[str]], devices: tuple[int, ...]) -> None:
+    """Run one label child per device and fail naming any rank that exits non-zero.
+
+    Children are subprocesses rather than ``multiprocessing`` workers because
+    CUDA cannot be initialised before ``fork()`` and Linux defaults to the fork
+    start method, so a child would inherit an already-initialised CUDA context.
+
+    Args:
+        commands: One argument list per rank, in rank order.
+        devices: Local CUDA device index per rank, exposed through the child environment.
+
+    Raises:
+        ValueError: If any child exits non-zero.
+    """
+    processes = [
+        (rank, subprocess.Popen(command, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(device)}))
+        for rank, (command, device) in enumerate(zip(commands, devices, strict=True))
+    ]
+    failures: list[tuple[int, int]] = []
+    for rank, process in processes:
+        code = process.wait()
+        if code != 0:
+            failures.append((rank, code))
+    if failures:
+        detail = ", ".join(f"rank {rank} exited {code}" for rank, code in failures)
+        raise ValueError(f"Label fan-out failed: {detail}.")
 
 
 def _select_source_rows(config: LabelConfig, root: Path) -> list[dict[str, Any]]:
@@ -127,11 +304,12 @@ def _validate_label_config(config: LabelConfig) -> None:
 
     Raises:
         ValueError: If a count is not positive, ``process_res`` breaks the 14-pixel
-            patch grid, or the storage budget is not finite and positive.
+            patch grid, the storage budget is not finite and positive, or the
+            shard/fan-out settings conflict.
     """
     sizes = (config.batch_size, config.workers, config.write_workers, config.prefetch, config.label_size)
-    if any(n <= 0 for n in sizes):
-        raise ValueError("Batch size, worker counts, prefetch and label size must be positive.")
+    if any(n <= 0 for n in sizes) or config.checkpoint_every <= 0:
+        raise ValueError("Batch size, worker counts, prefetch, label size and checkpoint interval must be positive.")
     if config.process_res < 28 or config.process_res % 14:
         raise ValueError("--process-res must be a multiple of 14, at least 28.")
     if not math.isfinite(config.sky_threshold) or config.sky_threshold <= 0:
@@ -143,6 +321,15 @@ def _validate_label_config(config: LabelConfig) -> None:
         or config.reserve_gb < 0
     ):
         raise ValueError("Storage budget must be positive and reserve nonnegative, both finite.")
+    if config.shards < 1 or not 0 <= config.shard_rank < config.shards:
+        raise ValueError("--shards must be at least 1 and --shard-rank must be in [0, shards).")
+    if config.devices:
+        if config.shards != 1 or config.shard_rank != 0:
+            raise ValueError("--devices fans out from one parent; do not combine it with --shards/--shard-rank.")
+        if any(device < 0 for device in config.devices):
+            raise ValueError("--devices must contain non-negative CUDA device indices.")
+        if len(set(config.devices)) != len(config.devices):
+            raise ValueError("--devices must not repeat a device index; one rank per GPU.")
 
 
 def _report_dry_run(rows: list[dict[str, Any]], config: LabelConfig) -> None:
@@ -162,6 +349,10 @@ def _report_dry_run(rows: list[dict[str, Any]], config: LabelConfig) -> None:
         f"{len(rows) * config.label_size**2 * per_pixel / GB:.3f} GB "
         "plus ZIP headers/receipts/manifests. Teacher weights use the separate Hugging Face cache (~1.4 GB)."
     )
+    if config.devices or config.shards > 1:
+        shards = len(config.devices) if config.devices else config.shards
+        counts = Counter(shard_of(row["image_key"], shards) for row in rows)
+        print("Per-rank images: " + ", ".join(f"{rank}:{counts.get(rank, 0)}" for rank in range(shards)))
     print("No teacher download, model load, or output writes. Evaluation datasets are never pseudo-labeled.")
 
 

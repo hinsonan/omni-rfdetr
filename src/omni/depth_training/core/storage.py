@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -46,6 +47,11 @@ def sha256(path: Path) -> str:
 
 def file_record(root: Path, path: Path) -> dict[str, Any]:
     return {"path": path.relative_to(root).as_posix(), "sha256": sha256(path), "bytes": path.stat().st_size}
+
+
+def used_bytes(root: Path) -> int:
+    """Total bytes of every file under a data root, for storage-cap baselines."""
+    return sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
 
 
 def verify_record(root: Path, record: dict[str, Any], checked: dict[str, str]) -> Path:
@@ -103,7 +109,7 @@ def atomic_json(
     with temporary.open("xb") as stream:
         stream.write(payload)
     temporary.replace(path)
-    budget.stored += len(payload) - previous_size
+    budget.spend(stored=len(payload) - previous_size)
 
 
 def atomic_torch(path: Path, value: Any) -> None:
@@ -124,18 +130,32 @@ class Budget:
     reserve: int
     transferred: int = 0
     stored: int = field(init=False)
+    _lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self.stored = sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
+        self.stored = used_bytes(self.root)
 
     def check(self, size: int, *, network: bool = False) -> None:
         """Check both actual bytes and known remaining lengths before writing."""
-        if self.stored + size > self.storage_limit:
+        with self._lock:
+            stored, transferred = self.stored, self.transferred
+        if stored + size > self.storage_limit:
             raise ValueError("Storage budget exceeded; increase --max-storage-gb or choose a smaller subset.")
-        if network and self.transferred + size > self.transfer_limit:
+        if network and transferred + size > self.transfer_limit:
             raise ValueError("Transfer budget exceeded; increase --max-transfer-gb (archives may be required in full).")
         if shutil.disk_usage(self.root).free < size + self.reserve:
             raise ValueError("Insufficient free disk space including --reserve-gb.")
+
+    def spend(self, *, transferred: int = 0, stored: int = 0) -> None:
+        """Record consumed bytes, keeping concurrent readers consistent."""
+        with self._lock:
+            self.transferred += transferred
+            self.stored += stored
+
+    def transfer_allowance(self) -> int:
+        """Bytes still available under the transfer cap."""
+        with self._lock:
+            return self.transfer_limit - self.transferred
 
 
 def receipt_path(path: Path, root: Path) -> Path:
@@ -186,13 +206,13 @@ def extract_stream(stream: IO[bytes], size: int, relative: str, source: str, bud
                 budget.check(len(chunk))
                 output.write(chunk)
                 copied += len(chunk)
-                budget.stored += len(chunk)
+                budget.spend(stored=len(chunk))
         if copied != size:
             raise ValueError("Truncated archive member.")
         temporary.replace(target)
     except BaseException:
         if temporary.exists():
-            budget.stored -= temporary.stat().st_size
+            budget.spend(stored=-temporary.stat().st_size)
             temporary.unlink()  # Only our just-created incomplete member.
         raise
     return write_receipt(target, source, budget)

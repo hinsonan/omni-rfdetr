@@ -499,10 +499,14 @@ substituted for upstream RF-DETR's own label convention.
 ```bash
 omni data fetch openimages --split train --max-images 25000 \
   --role train --accept-terms --max-transfer-gb 40
-omni data label-depth --manifests "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42 \
-  --process-res 504 --label-size 504 --storage-dtype float16 --accept-terms --max-storage-gb 60
-omni data prepare --name omni-pilot-v3 ... \
-  --extra-manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42
+omni data label-depth \
+  --manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json \
+  --process-res 504 --label-size 504 --storage-dtype float16 --max-storage-gb 60
+omni data prepare --name omni-pilot-v3 \
+  --train-manifest "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
+  --val-manifest "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
+  --depth-manifest "$OMNI_DATA_HOME"/derived/depth/da3mono-<exact-full-recipe>/manifest.json \
+  --extra-manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json
 ```
 
 - The fetch pulls the image list, the boxable box CSV and the class names in one
@@ -517,6 +521,121 @@ omni data prepare --name omni-pilot-v3 ... \
 - Selection is hash-ordered by seed, so raising `--max-images` keeps every
   previously chosen image and reuses its downloaded bytes.
 
+### Scaling out
+
+A 25,000-image corpus is dominated by per-image latency on both sides, so fetch
+and labeling scale out independently. Selection, recipe identity and manifest
+format are unchanged; only wall time is.
+
+**Parallel downloads**
+
+```bash
+omni data fetch openimages --split train --max-images 25000 --role train \
+  --accept-terms --download-workers 32 --checkpoint-every 500 --max-transfer-gb 40
+```
+
+- `--download-workers N` (default `8`) downloads per-image RGB assets with a
+  thread pool. This is concurrency, not request batching: each image is still one
+  HTTP request, so a larger pool does not reduce the request count.
+- `--checkpoint-every N` (default `500`) writes the manifest every N completed
+  images, so a long fetch shows progress and survives a crash. Cached receipts
+  mean a rerun re-downloads nothing.
+- Per-image requests retry 5 times; whole-file downloads still retry 3 times.
+- The three Open Images metadata CSVs (image list, boxes, class names) are single
+  whole-file downloads and stay sequential.
+- `Budget` accounting is thread-safe, so `--max-transfer-gb` and
+  `--max-storage-gb` remain exact under concurrency.
+- Transfer is latency-bound (~150-300 ms per image to S3), so wall time is
+  roughly `images × 0.2 s / workers`. Measure the first 200 images before
+  committing to 25,000. If the per-image cost is dominated by the TLS handshake
+  rather than the body, connection reuse (keep-alive / HTTP-2) is the next lever,
+  not more threads.
+
+**Multiple DA3 instances**
+
+```bash
+omni data label-depth \
+  --manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json \
+  --devices 0,1,2,3 --batch-size 2 --process-res 504 --label-size 504 \
+  --storage-dtype float16 --max-storage-gb 60
+```
+
+- `--devices 0,1,2,3` runs one child process per CUDA device; `--devices` and
+  `--device` are mutually exclusive. Each child gets its own
+  `CUDA_VISIBLE_DEVICES`. This is a subprocess fan-out, not `multiprocessing`,
+  because CUDA cannot be initialised before `fork()`.
+- Work is sharded deterministically by `sha256(image_key) % N`. The shard count
+  and rank are **excluded from the recipe hash**, so every rank computes the same
+  `derived/depth/da3mono-<hash>/` directory. Sharding the row list instead would
+  produce N incompatible directories.
+- The parent holds the root write lock for the whole run and pre-downloads the
+  teacher weights once, so N children do not race the same 1.4 GB Hugging Face
+  download.
+- Each rank writes `manifest.part<rank>.json`; the parent then scans the cache
+  over all rows and publishes the final `manifest.json`. If any row is still
+  unlabelled the parent fails loudly and publishes nothing — rerun the
+  incomplete rank(s) and the cached labels are reused.
+- The storage cap is divided by dividing only the *headroom* above files already
+  in the root, not the whole `--max-storage-gb`. N ranks each enforcing the full
+  cap would otherwise allow N× the limit.
+- `--shards N --shard-rank i` (plus the hidden `--no-lock`) are available for
+  schedulers that launch one job per GPU themselves (SLURM, Ray, Kubernetes)
+  instead of the local `--devices` fan-out.
+- `--checkpoint-every N` (default `50`) bounds how often the manifest is
+  rewritten; every checkpoint serializes the full row list, so a 25,000-image run
+  should raise it (for example to `500`).
+- `--dry-run` with `--devices` prints the per-rank image counts before any GPU
+  time is spent.
+- Deterministic shards mean a crashed rank leaves a hole until that rank is
+  rerun. There is no work queue and no mid-run GPU addition; stragglers are
+  accepted.
+
+**Freeze the code first**
+
+The recipe hash covers `pseudo_labels.py` and `teacher.py` (see
+[Recipe identity](#recipe-identity-and-existing-pilot)). Editing either file
+mid-run starts a new directory and relabels everything — at 25,000 images that is
+expensive. Freeze the code for the whole run, on every rank.
+
+**Runbook**
+
+```bash
+export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
+
+# 0. Measure, do not assume: 200 images, one GPU, note images/s.
+omni data fetch openimages --split train --max-images 200 --role train \
+  --accept-terms --download-workers 16
+omni data label-depth \
+  --manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-200-seed42/manifest.json \
+  --process-res 504 --label-size 504 --storage-dtype float16 --max-images 200
+
+# 1. Full fetch: parallel, resumable, selection-preserving.
+omni data fetch openimages --split train --max-images 25000 --role train \
+  --accept-terms --download-workers 32 --max-transfer-gb 40
+
+# 2. Label across all GPUs: one recipe, four ranks, one merged manifest.
+omni data label-depth \
+  --manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json \
+  --devices 0,1,2,3 --batch-size 2 --process-res 504 --label-size 504 \
+  --storage-dtype float16 --max-storage-gb 60
+
+# 3. Collection, then train. LABELS is the full-recipe manifest printed above.
+LABELS="$OMNI_DATA_HOME/derived/depth/da3mono-<exact-full-recipe>/manifest.json"
+omni data prepare --name omni-pilot-v3 \
+  --train-manifest "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
+  --val-manifest "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
+  --depth-manifest "$LABELS" \
+  --extra-manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json
+```
+
+Labeling wall time is `ceil(images / GPUs) / rate + merge`, where `rate` is the
+measured images/s per GPU from step 0 — do not guess it.
+
+**Disk**
+
+- 25,000 images need ≈ 6 GB of RGB plus ≈ 19 GB of labels at 504²/float16. Four
+  ranks writing concurrently is ~15 MB/s at 20 img/s, so storage throughput is
+  not the bottleneck.
 
 Preparation checks **all selected RGB/depth and annotation SHA256 checksums**, actual
 RGB/label dimensions, validity masks, COCO image/annotation relationships, and

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,8 @@ class FetchJob:
     seed: int
     role: str
     excluded: frozenset[str]
+    download_workers: int = 8
+    checkpoint_every: int = 500
 
 
 @dataclass
@@ -54,28 +58,65 @@ class SubsetWriter:
         self.write()
 
 
-def fetch_images(manifest: dict[str, Any], budget: Budget) -> None:
-    """Download the RGB asset of every sample, updating the manifest in place.
+def fetch_images(writer: SubsetWriter, *, workers: int = 8, checkpoint_every: int = 500) -> None:
+    """Download every sample's RGB asset with a bounded worker pool.
+
+    Downloads are I/O-bound: a worker spends almost all of its time waiting on the
+    network. One sample owns one target path, so no two workers write the same
+    file, and ``Budget`` is thread-safe, so they can share it. Results are applied
+    on the calling thread in submission order, which keeps the manifest identical
+    to a sequential run.
 
     A failing sample is marked ``missing`` with its error before the exception is
     re-raised, so the selected ids stay exactly as requested.
 
     Args:
-        manifest: Manifest whose ``samples`` receive ``assets`` and ``status``.
-        budget: Shared transfer and storage budget.
+        writer: Manifest writer whose samples receive ``assets`` and ``status``.
+        workers: Number of concurrent download threads.
+        checkpoint_every: Completed samples between manifest checkpoints.
 
     Raises:
-        ValueError: If a download is rejected by the source or budget.
+        ValueError: If a setting is not positive, or a download is rejected.
         OSError: If a download fails in transport or on disk.
     """
-    for sample in manifest["samples"]:
-        try:
-            sample["assets"] = [download(Source(sample["url"], ""), sample["path"], budget)]
+    if workers <= 0 or checkpoint_every <= 0:
+        raise ValueError("workers and checkpoint_every must be positive.")
+    samples = writer.manifest["samples"]
+    remaining = iter(samples)
+    pending: deque[tuple[dict[str, Any], Future[dict[str, Any]]]] = deque()
+    completed = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            while len(pending) < workers * 2:
+                sample = next(remaining, None)
+                if sample is None:
+                    break
+                future = pool.submit(
+                    download,
+                    Source(sample["url"], ""),
+                    sample["path"],
+                    writer.budget,
+                    attempts=5,
+                    verbose=False,
+                )
+                pending.append((sample, future))
+            if not pending:
+                break
+            sample, future = pending.popleft()
+            try:
+                result = future.result()
+            except BaseException as error:
+                sample["status"] = "missing"
+                sample["error"] = str(error)
+                for _, in_flight in pending:
+                    in_flight.cancel()
+                raise  # Keep the exact selected IDs; do not silently replace failures.
+            sample["assets"] = [result]
             sample["status"] = "complete"
-        except (ValueError, OSError) as error:
-            sample["status"] = "missing"
-            sample["error"] = str(error)
-            raise  # Keep the exact selected IDs; do not silently replace failures.
+            completed += 1
+            if completed % checkpoint_every == 0:
+                writer.write()
+                print(f"Downloaded {completed}/{len(samples)} images", flush=True)
 
 
 def generated_json(relative: str, value: Any, budget: Budget) -> dict[str, Any]:
@@ -138,7 +179,7 @@ def _publish_generated(relative: str, payload: bytes, budget: Budget) -> dict[st
     budget.check(len(payload))
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(target, payload)
-    budget.stored += len(payload)
+    budget.spend(stored=len(payload))
     return write_receipt(target, "generated-subset", budget)
 
 

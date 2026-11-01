@@ -24,8 +24,27 @@ from omni.depth_training.core.storage import (
 from omni.depth_training.data.sources import Source
 
 
-def download(source: Source, relative: str, budget: Budget) -> dict[str, Any]:
-    """Download with bounded retries, validator-aware resume and atomic completion."""
+def download(
+    source: Source, relative: str, budget: Budget, *, attempts: int = 3, verbose: bool = True
+) -> dict[str, Any]:
+    """Download with bounded retries, validator-aware resume and atomic completion.
+
+    Args:
+        source: URL and published integrity values to fetch.
+        relative: Target path relative to the data root.
+        budget: Shared transfer and storage budget.
+        attempts: Total attempts before a transport failure is re-raised.
+        verbose: Whether to print the per-file progress line; workers disable it.
+
+    Returns:
+        The stored-file receipt.
+
+    Raises:
+        ValueError: If a cached file fails integrity/source checks.
+        OSError: If every attempt fails in transport.
+    """
+    if attempts < 1:
+        raise ValueError("attempts must be at least 1.")
     target = safe_path(budget.root, relative)
     cached = cached_file(target, source.url, budget.root)
     if cached is not None:
@@ -33,8 +52,9 @@ def download(source: Source, relative: str, budget: Budget) -> dict[str, Any]:
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = safe_path(budget.root, relative + ".part")
     resume = safe_path(budget.root, relative + ".part.json")
-    print(f"Downloading {relative}", flush=True)
-    for attempt in range(3):
+    if verbose:
+        print(f"Downloading {relative}", flush=True)
+    for attempt in range(attempts):
         state = json.loads(resume.read_text()) if resume.exists() else {}
         offset, validator = _resume_state(partial, state, source)
         headers = _request_headers(offset, validator)
@@ -45,12 +65,12 @@ def download(source: Source, relative: str, budget: Budget) -> dict[str, Any]:
             partial.replace(target)
             record = write_receipt(target, source.url, budget)
             if resume.exists():
-                budget.stored -= resume.stat().st_size
+                budget.spend(stored=-resume.stat().st_size)
                 resume.unlink()
             return record
         except (HTTPError, URLError, OSError, IncompleteRead) as error:
-            if attempt == 2:
-                raise OSError(f"Download failed after 3 attempts: {source.url}: {error}") from error
+            if attempt == attempts - 1:
+                raise OSError(f"Download failed after {attempts} attempts: {source.url}: {error}") from error
             time.sleep(2**attempt)
     raise AssertionError("Unreachable download retry state")
 
@@ -122,7 +142,7 @@ def _consume_response(
     length = response.headers.get("Content-Length")
     remaining = int(length) if length is not None else None
     if not append:
-        budget.stored -= offset
+        budget.spend(stored=-offset)
         if partial.exists():
             partial.write_bytes(b"")
     if remaining is not None:
@@ -139,18 +159,17 @@ def _consume_response(
     received = 0
     with partial.open("ab" if append else "wb") as stream:
         while remaining is None or received < remaining:
-            allowance = budget.transfer_limit - budget.transferred
+            allowance = budget.transfer_allowance()
             if allowance <= 0:
                 raise ValueError("Transfer budget reached before response completion.")
             read_size = min(CHUNK, allowance, remaining - received if remaining is not None else CHUNK)
             chunk = response.read(read_size)
             if not chunk:
                 break
-            budget.transferred += len(chunk)
             budget.check(len(chunk))
+            budget.spend(transferred=len(chunk), stored=len(chunk))
             stream.write(chunk)
             received += len(chunk)
-            budget.stored += len(chunk)
     if remaining is not None and received != remaining:
         raise OSError("Incomplete HTTP response; the partial download can be resumed.")
     if total is not None and partial.stat().st_size != total:
@@ -244,7 +263,7 @@ class RangeReader(io.RawIOBase):
         length = min(max(size, 65536), self.size - start)
         if length > 32 * CHUNK:
             raise ValueError("Remote archive requested an unexpectedly large metadata read.")
-        if self.budget.transferred + length > self.budget.transfer_limit:
+        if self.budget.transfer_allowance() < length:
             raise ValueError("Transfer budget exceeded while reading selected ZIP ranges.")
         headers = {
             "Range": f"bytes={start}-{start + length - 1}",
@@ -260,12 +279,12 @@ class RangeReader(io.RawIOBase):
                         raise ValueError("Remote ZIP changed or byte ranges are unsupported; no whole-drive fallback.")
                     chunks, received = [], 0
                     while received < length:
-                        if self.budget.transferred + length - received > self.budget.transfer_limit:
+                        if self.budget.transfer_allowance() < length - received:
                             raise ValueError("Transfer budget exceeded while retrying ZIP ranges.")
                         chunk = response.read(min(CHUNK, length - received))
                         if not chunk:
                             raise OSError("Truncated remote ZIP range.")
-                        self.budget.transferred += len(chunk)
+                        self.budget.spend(transferred=len(chunk))
                         received += len(chunk)
                         chunks.append(chunk)
                 payload = b"".join(chunks)
