@@ -47,6 +47,24 @@ def load_predictor(config: EvalConfig) -> tuple[Predictor, dict[str, Any]]:
 def _load_omni(
     config: EvalConfig, device: Any, precision: str, runtime: dict[str, Any]
 ) -> tuple[Predictor, dict[str, Any]]:
+    """Build the Omni predictor and the provenance recorded for it.
+
+    The head comes from ``--checkpoint`` when given, otherwise the transferred
+    or random head is used and marked untrained; the model is frozen for inference.
+
+    Args:
+        config: Resolved evaluation config.
+        device: Resolved torch device.
+        precision: Resolved precision name; selects the autocast dtype.
+        runtime: Runtime metadata merged into the returned provenance.
+
+    Returns:
+        The predictor returning native-resolution inverse depth.
+        Provenance for ``run.json``, including base and depth-head fingerprints.
+
+    Raises:
+        ValueError: If the loaded model exposes no depth head.
+    """
     import torch
 
     from omni.model import OmniRFDETR
@@ -96,6 +114,25 @@ def _load_omni(
 def _load_da3(
     config: EvalConfig, device: Any, precision: str, runtime: dict[str, Any]
 ) -> tuple[Predictor, dict[str, Any]]:
+    """Build the DA3 teacher predictor and the provenance recorded for it.
+
+    The teacher predicts raw monocular depth, so its reciprocal is resized back
+    to native resolution and returned as inverse depth; no sky masking is applied.
+
+    Args:
+        config: Resolved evaluation config; ``process_res`` sets the resize.
+        device: Resolved torch device.
+        precision: Resolved precision name; selects the autocast dtype.
+        runtime: Runtime metadata merged into the returned provenance.
+
+    Returns:
+        The predictor returning native-resolution inverse depth.
+        Provenance for ``run.json``, including the teacher's own record.
+
+    Raises:
+        EvaluationError: From the returned predictor if a raw depth map is not
+            finite and positive everywhere.
+    """
     import torch
     from torch.nn import functional as functional
 

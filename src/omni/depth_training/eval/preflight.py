@@ -43,12 +43,38 @@ def preflight(config: EvalConfig, root: Path) -> list[Selection]:
 
 
 def _manifest_paths(config: EvalConfig, root: Path) -> list[Path]:
+    """List the candidate manifests, from ``--manifest`` or the data root.
+
+    Args:
+        config: Resolved evaluation config.
+        root: Resolved data root holding ``manifests/*/manifest.json``.
+
+    Returns:
+        The explicit manifests if given, else every discovered manifest path.
+    """
     return list(config.manifest) if config.manifest else sorted((root / "manifests").glob("*/manifest.json"))
 
 
 def _group_candidates(
     paths: list[Path], config: EvalConfig, root: Path
 ) -> dict[str, list[tuple[Path, dict[str, Any]]]]:
+    """Group manifests by requested benchmark, rejecting unusable candidates.
+
+    A manifest outside ``--root``, of an unrequested benchmark, or for another
+    KITTI split is an error when passed explicitly and silently skipped when
+    discovered, so an unrelated manifest cannot break a normal run.
+
+    Args:
+        paths: Candidate manifest paths.
+        config: Resolved evaluation config; supplies the benchmarks and KITTI split.
+        root: Resolved data root every manifest must live under.
+
+    Returns:
+        Requested benchmark name -> matching ``(path, manifest)`` pairs.
+
+    Raises:
+        ValueError: If an explicit manifest is outside ``root``, unrequested, or the wrong split.
+    """
     candidates: dict[str, list[tuple[Path, dict[str, Any]]]] = {name: [] for name in config.benchmarks}
     for path in paths:
         path = path.expanduser().resolve()
@@ -71,6 +97,24 @@ def _group_candidates(
 def _select_manifest(
     name: str, config: EvalConfig, matches: list[tuple[Path, dict[str, Any]]]
 ) -> tuple[Path, dict[str, Any], int]:
+    """Pick the single manifest to use for one benchmark.
+
+    When several were discovered, exactly one complete full-size manifest is
+    preferred over the ambiguity; anything else must be chosen with ``--manifest``.
+
+    Args:
+        name: Benchmark name being selected.
+        config: Resolved evaluation config.
+        matches: Candidate ``(path, manifest)`` pairs for ``name``.
+
+    Returns:
+        The chosen manifest path.
+        The chosen manifest document.
+        The official full-image count for the benchmark protocol.
+
+    Raises:
+        ValueError: If no single manifest can be chosen.
+    """
     expected_full = _expected_full(name, config)
     if len(matches) > 1 and not config.manifest:
         full = [
@@ -90,12 +134,33 @@ def _select_manifest(
 
 
 def _expected_full(name: str, config: EvalConfig) -> int:
+    """Return the official full-image count for a benchmark's protocol.
+
+    Args:
+        name: Benchmark name.
+        config: Resolved evaluation config; only KITTI's split changes the count.
+
+    Returns:
+        The number of images in the full benchmark for this protocol.
+    """
     if name == "kitti" and config.kitti_split != "eigen_benchmark":
         return KITTI_RAW_FULL_COUNT
     return FULL_COUNTS[name]
 
 
 def _validate_manifest(name: str, config: EvalConfig, manifest: dict[str, Any], path: Path) -> None:
+    """Check a manifest's schema, role, split and selected samples.
+
+    Args:
+        name: Benchmark the manifest must belong to.
+        config: Resolved evaluation config; supplies the expected KITTI split.
+        manifest: Manifest document to check.
+        path: Manifest path, used in error messages.
+
+    Raises:
+        ValueError: If the manifest is not a complete eval-role manifest for the
+            expected split, has incomplete samples, or is the wrong KITTI version.
+    """
     expected_split = config.kitti_split if name == "kitti" else BENCHMARKS[name]
     if manifest.get("schema") != 1:
         raise ValueError(f"Expected a schema-1 manifest: {path}")
@@ -116,6 +181,19 @@ def _validate_manifest(name: str, config: EvalConfig, manifest: dict[str, Any], 
 
 
 def _validated_rows(config: EvalConfig, manifest: dict[str, Any], path: Path) -> list[dict[str, Any]]:
+    """Return the manifest samples in image-key order, honouring ``--max-images``.
+
+    Args:
+        config: Resolved evaluation config; ``max_images`` truncates the list.
+        manifest: Validated manifest document.
+        path: Manifest path, used in error messages.
+
+    Returns:
+        The selected samples, sorted by image key.
+
+    Raises:
+        ValueError: If two samples share an image key.
+    """
     rows = sorted(manifest["samples"], key=lambda sample: sample["image_key"])
     if len({row["image_key"] for row in rows}) != len(rows):
         raise ValueError(f"Duplicate image keys in {path}.")
@@ -131,6 +209,26 @@ def _prepare_extras(
     root: Path,
     checked: dict[str, str],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int | None]:
+    """Load the benchmark-specific side inputs a selection needs.
+
+    DA-2K contributes native coordinate pairs and its annotation record; DIODE
+    contributes its scene index and the resulting validation scan count.
+
+    Args:
+        name: Benchmark name.
+        config: Resolved evaluation config; unused, kept for call symmetry.
+        manifest: Validated manifest document.
+        root: Resolved data root the assets are read from.
+        checked: Verification cache, updated in place for every asset read.
+
+    Returns:
+        DA-2K image id -> native coordinate pairs; empty for other benchmarks.
+        Extra source records to pin in the selection.
+        DIODE validation scan count, or ``None`` when not derivable.
+
+    Raises:
+        ValueError: If DA-2K annotations are missing or disagree with its images.
+    """
     pairs: dict[str, Any] = {}
     annotation_records: list[dict[str, Any]] = []
     index_count: int | None = None
@@ -162,6 +260,24 @@ def _verify_samples(
     checked: dict[str, str],
     seen: set[str],
 ) -> None:
+    """Verify every selected asset and that the frozen protocol accepts it.
+
+    Each image is opened to read its native shape, ground truth must match that
+    shape, and the crop mask must be constructible; DA-2K instead validates its
+    native pairs. ``seen`` is updated so a key cannot repeat across benchmarks.
+
+    Args:
+        name: Benchmark name; selects the DA-2K branch.
+        config: Resolved evaluation config; supplies the crop settings.
+        rows: Selected manifest samples.
+        pairs: DA-2K native coordinate pairs, keyed by image id.
+        root: Resolved data root the assets are read from.
+        checked: Verification cache, updated in place for every asset read.
+        seen: Image keys already claimed by other benchmarks, updated in place.
+
+    Raises:
+        ValueError: If a key repeats, an asset is invalid, or shapes disagree.
+    """
     for row in rows:
         if row["image_key"] in seen:
             raise ValueError("Duplicate image keys across benchmark inputs.")
@@ -192,6 +308,22 @@ def _selection(
     full_count: int,
     index_count: int | None,
 ) -> Selection:
+    """Assemble the validated selection record for one benchmark.
+
+    Args:
+        name: Benchmark name.
+        root: Resolved data root used to record the manifest asset.
+        path: Chosen manifest path.
+        manifest: Validated manifest document.
+        rows: Selected samples, in evaluation order.
+        pairs: DA-2K native coordinate pairs, empty for other benchmarks.
+        annotation_records: Extra source records pinned by the selection.
+        full_count: Official full-image count for the benchmark protocol.
+        index_count: DIODE validation scan count, or ``None``.
+
+    Returns:
+        The selection, including a hash of its ordered image keys.
+    """
     return Selection(
         name=name,
         manifest=file_record(root, path),

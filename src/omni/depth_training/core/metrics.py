@@ -157,6 +157,20 @@ def aligned_metrics(
 def _validated_alignment_inputs(
     prediction: Any, depth: Any, mask: Any
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_], NDArray[np.float64]]:
+    """Validate the alignment inputs and extract the supported ground-truth values.
+
+    Args:
+        prediction: Dense inverse depth, larger=nearer.
+        depth: Metric ground-truth depth in meters, shape (H, W).
+        mask: Boolean evaluation support built from ground truth alone.
+
+    Returns:
+        The ground truth, the inverse-depth prediction, the support mask and the
+        ground-truth values under that mask, all in float64.
+
+    Raises:
+        EvaluationError: If a shape, dtype, pixel count or ground-truth value is unusable.
+    """
     gt = np.asarray(depth, dtype=np.float64)
     if gt.ndim != 2:
         raise EvaluationError("invalid_ground_truth", "Ground truth must be 2D.")
@@ -181,6 +195,25 @@ def _affine_fit(
     support: NDArray[np.bool_],
     depth_range: tuple[float, float],
 ) -> tuple[float, float, float, float]:
+    """Fit ``scale*inverse+shift`` to ``1/ground_truth`` with a positive scale.
+
+    The fit is centered OLS in float64 so the normal equations stay well
+    conditioned; constant predictions fail instead of yielding a zero residual.
+
+    Args:
+        inverse: Dense predicted inverse depth, larger=nearer.
+        target: Ground-truth metric depths in meters under the support mask.
+        support: Boolean evaluation support.
+        depth_range: Inclusive metric bounds, ``(min_meters, max_meters)``.
+
+    Returns:
+        The positive ``scale``, the ``shift``, and the validated ``low`` and ``high``
+        bounds of ``depth_range``.
+
+    Raises:
+        EvaluationError: If the prediction is degenerate or the scale is nonpositive.
+        ValueError: If ``depth_range`` is not finite, positive and increasing.
+    """
     x, y = inverse[support], 1.0 / target
     center_x, center_y = float(x.mean()), float(y.mean())
     centered_x = x - center_x
@@ -199,6 +232,16 @@ def _affine_fit(
 
 
 def _dense_metrics(predicted: NDArray[np.float64], target: NDArray[np.float64]) -> dict[str, float]:
+    """Score aligned metric depths on the support pixels.
+
+    Args:
+        predicted: Aligned depth in meters, one value per support pixel.
+        target: Ground-truth depth in meters for the same pixels.
+
+    Returns:
+        ``abs_rel``, ``sq_rel``, ``rmse``, ``rmse_log``, ``log10`` and the three
+        ``delta`` accuracies, all as floats.
+    """
     difference = predicted - target
     ratio = np.maximum(predicted / target, target / predicted)
     return {

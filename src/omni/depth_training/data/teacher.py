@@ -104,6 +104,16 @@ class Teacher:
 
 
 def _import_da3() -> tuple[Any, Any]:
+    """Import the DA3 inference core after checking the installed source revision.
+
+    Returns:
+        A tuple of:
+            create_object: Config factory from ``depth_anything_3.cfg``.
+            omegaconf: The ``OmegaConf`` module used to build the config.
+
+    Raises:
+        ValueError: If DA3 is missing or was installed from another commit.
+    """
     try:
         distribution = importlib.metadata.distribution("depth-anything-3")
         direct_url = json.loads(distribution.read_text("direct_url.json") or "{}")
@@ -120,6 +130,14 @@ def _import_da3() -> tuple[Any, Any]:
 
 
 def _download_teacher_files() -> dict[str, Path]:
+    """Fetch the pinned teacher files and confirm the checkpoint is Apache-2.0.
+
+    Returns:
+        File name -> local path for the config, weights and model card.
+
+    Raises:
+        ValueError: If the pinned model card does not declare Apache-2.0.
+    """
     from huggingface_hub import hf_hub_download
 
     files = {
@@ -132,6 +150,21 @@ def _download_teacher_files() -> dict[str, Path]:
 
 
 def _load_teacher_model(files: dict[str, Path], create_object: Any, omegaconf: Any, device: torch.device) -> Any:
+    """Build the DA3MONO-LARGE model and load its pinned weights.
+
+    Args:
+        files: Downloaded teacher files, keyed by file name.
+        create_object: DA3 config factory.
+        omegaconf: Module used to materialize the config object.
+        device: Device the model is moved to.
+
+    Returns:
+        The model in eval mode with gradients disabled.
+
+    Raises:
+        ValueError: If the checkpoint is not the monocular non-cross-view variant,
+            or its state dict uses an unexpected namespace.
+    """
     from safetensors.torch import load_file
 
     config = json.loads(files["config.json"].read_text())
@@ -147,6 +180,15 @@ def _load_teacher_model(files: dict[str, Path], create_object: Any, omegaconf: A
 
 
 def _teacher_provenance(files: dict[str, Path], device: torch.device) -> dict[str, Any]:
+    """Record the exact teacher artifacts and runtime flags used for labels.
+
+    Args:
+        files: Downloaded teacher files whose digests and sizes are recorded.
+        device: Device the model runs on; selects the reported GPU name.
+
+    Returns:
+        The provenance document stored with generated depth labels.
+    """
     return {
         "model": TEACHER,
         "model_revision": MODEL_REVISION,

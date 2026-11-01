@@ -25,11 +25,28 @@ DEFAULT_MAX_IMAGES = 100
 
 
 def _manifests(root: Path) -> list[Path]:
+    """List every subset and derived-depth manifest under ``root``.
+
+    Args:
+        root: Data root holding ``manifests`` and ``derived/depth``.
+
+    Returns:
+        Manifest paths sorted so status output stays stable across runs.
+    """
     return sorted([*(root / "manifests").glob("*/manifest.json"), *(root / "derived/depth").glob("*/manifest.json")])
 
 
 def _status(root: Path, verify: bool) -> int:
-    """Report incomplete subsets and optionally rehash every recorded artifact."""
+    """Report incomplete subsets and optionally rehash every recorded artifact.
+
+    Args:
+        root: Data root holding ``manifests``, ``collections`` and the artifacts they record.
+        verify: Rehash every recorded artifact instead of trusting the recorded status.
+
+    Returns:
+        Process exit code: zero when nothing failed, one when any subset, collection or
+        artifact check failed.
+    """
     failures = 0
     checked: dict[str, str] = {}
     for path in _manifests(root):
@@ -44,6 +61,17 @@ def _status(root: Path, verify: bool) -> int:
 
 
 def _report_manifest(root: Path, path: Path, verify: bool, checked: dict[str, str]) -> int:
+    """Print one subset manifest's status and return its failure count.
+
+    Args:
+        root: Data root used to resolve recorded relative paths.
+        path: ``manifest.json`` of the subset being reported.
+        verify: Rehash every recorded artifact instead of trusting the manifest.
+        checked: Relative path to digest map shared across subsets; updated in place.
+
+    Returns:
+        One per incomplete subset, plus any integrity failures.
+    """
     manifest = json.loads(path.read_text())
     complete = sum(row.get("status") == "complete" for row in manifest["samples"])
     print(f"{path.parent.name}: {manifest['status']}, {complete}/{len(manifest['samples'])} selected images")
@@ -60,6 +88,17 @@ def _report_manifest(root: Path, path: Path, verify: bool, checked: dict[str, st
 
 
 def _report_collection(root: Path, path: Path, verify: bool, checked: dict[str, str]) -> int:
+    """Print one collection's counts and return its integrity failure count.
+
+    Args:
+        root: Data root used to resolve recorded relative paths.
+        path: ``collection.json`` of the collection being reported.
+        verify: Rehash every recorded artifact instead of trusting the file.
+        checked: Relative path to digest map shared across subsets; updated in place.
+
+    Returns:
+        Number of integrity failures, or zero when ``verify`` is false.
+    """
     from omni.depth_training.data.collection_io import collection_records
 
     collection = json.loads(path.read_text())
@@ -70,7 +109,18 @@ def _report_collection(root: Path, path: Path, verify: bool, checked: dict[str, 
 
 
 def _verify_records(root: Path, records: Iterable[dict[str, Any]], checked: dict[str, str]) -> int:
-    """Hash each distinct recorded path once; return the number of mismatches."""
+    """Hash each distinct recorded path once; return the number of mismatches.
+
+    Args:
+        root: Data root used to resolve each recorded relative path.
+        records: Recorded sources, annotations and per-image assets to check.
+        checked: Relative path to recorded digest map shared across subsets; updated in
+            place before hashing, so a path recorded twice is neither rehashed nor
+            reported twice.
+
+    Returns:
+        Number of records whose file is missing, has another size, or hashes differently.
+    """
     failures = 0
     for record in records:
         relative = record["path"]
@@ -99,6 +149,12 @@ def add_parser(subparsers: Any) -> None:
 
 
 def _add_fetch_parser(commands: Any, default_root: str) -> None:
+    """Register the ``fetch`` subcommand with its selection and budget flags.
+
+    Args:
+        commands: Subparser group owning the ``data`` subcommands.
+        default_root: Data root used when ``--root`` is omitted.
+    """
     fetch = commands.add_parser("fetch", help="Fetch selected data; see dry-run for archive/range costs")
     fetch.add_argument("dataset", nargs="?", choices=sorted(sources.DATASETS))
     fetch.add_argument("--profile", choices=sorted(sources.PROFILES))
@@ -120,6 +176,12 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
 
 
 def _add_label_parser(commands: Any, default_root: str) -> None:
+    """Register the ``label-depth`` subcommand with its teacher and label flags.
+
+    Args:
+        commands: Subparser group owning the ``data`` subcommands.
+        default_root: Data root used when ``--root`` is omitted.
+    """
     labels = commands.add_parser("label-depth", help="Generate relative inverse-depth labels with Apache DA3MONO-LARGE")
     labels.add_argument("--root", type=Path, default=Path(default_root))
     labels.add_argument(
@@ -144,6 +206,12 @@ def _add_label_parser(commands: Any, default_root: str) -> None:
 
 
 def _add_prepare_parser(commands: Any, default_root: str) -> None:
+    """Register the ``prepare`` subcommand that joins annotations with depth labels.
+
+    Args:
+        commands: Subparser group owning the ``data`` subcommands.
+        default_root: Data root used when ``--root`` is omitted.
+    """
     prepare = commands.add_parser("prepare", help="Join COCO annotations and DA3 labels into train/val indexes")
     prepare.add_argument("--root", type=Path, default=Path(default_root))
     prepare.add_argument("--name", default="omni-pilot-v1", help="New immutable collection name")
@@ -157,6 +225,14 @@ def _add_prepare_parser(commands: Any, default_root: str) -> None:
 
 
 def _collection_config(args: argparse.Namespace) -> Any:
+    """Build the frozen collection recipe from parsed ``prepare`` arguments.
+
+    Args:
+        args: Namespace produced by ``_add_prepare_parser``.
+
+    Returns:
+        The immutable config handed to ``prepare_collection``.
+    """
     from omni.depth_training.data.collection import CollectionConfig
 
     return CollectionConfig(
@@ -171,6 +247,14 @@ def _collection_config(args: argparse.Namespace) -> Any:
 
 
 def _label_config(args: argparse.Namespace) -> Any:
+    """Build the frozen labeling recipe from parsed ``label-depth`` arguments.
+
+    Args:
+        args: Namespace produced by ``_add_label_parser``.
+
+    Returns:
+        The immutable config handed to ``generate_labels``.
+    """
     from omni.depth_training.data.label_config import LabelConfig
 
     return LabelConfig(
@@ -218,6 +302,11 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _list_datasets() -> int:
+    """Print each supported dataset with its version, splits and source terms.
+
+    Returns:
+        Zero, the process exit status for a successful listing.
+    """
     for name, dataset in sources.DATASETS.items():
         print(f"{name:12} SUPPORTED  {dataset.version}  splits={','.join(dataset.sources)}")
         print(f"  {dataset.license_note} {dataset.terms}")
@@ -225,6 +314,18 @@ def _list_datasets() -> int:
 
 
 def _run_fetch(args: argparse.Namespace, root: Path) -> int:
+    """Run a validated fetch request, or print the offline plan for a dry run.
+
+    Args:
+        args: Namespace produced by ``_add_fetch_parser``.
+        root: Resolved data root; a dry run writes nothing under it.
+
+    Returns:
+        The exit status from ``fetch``, or the plan's status for a dry run.
+
+    Raises:
+        ValueError: If terms are not accepted, NYUv2 readers are missing, or the selection is invalid.
+    """
     jobs = _fetch_jobs(args)
     if args.dry_run:
         return _print_fetch_plan(root, jobs)
@@ -258,6 +359,17 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
 
 
 def _fetch_jobs(args: argparse.Namespace) -> list[tuple[str, str, int | None]]:
+    """Validate fetch selection flags and expand them into per-dataset jobs.
+
+    Args:
+        args: Namespace produced by ``_add_fetch_parser``.
+
+    Returns:
+        ``(dataset, split, image count)`` tuples, where ``None`` means the full split.
+
+    Raises:
+        ValueError: If the selection is ambiguous, a budget is invalid, or the role forbids the split.
+    """
     if bool(args.dataset) == bool(args.profile):
         raise ValueError("Choose exactly one dataset or --profile.")
     if args.profile and (args.split or args.max_images is not None or args.full):
@@ -284,6 +396,15 @@ def _fetch_jobs(args: argparse.Namespace) -> list[tuple[str, str, int | None]]:
 
 
 def _print_fetch_plan(root: Path, jobs: list[tuple[str, str, int | None]]) -> int:
+    """Print an offline estimate of a fetch plan without network or file writes.
+
+    Args:
+        root: Data root the real fetch would write to.
+        jobs: Per-dataset selection produced by ``_fetch_jobs``.
+
+    Returns:
+        Zero, the process exit status for a successful plan.
+    """
     known = 0
     print(f"Root: {root}\nOffline estimate; no network, metadata downloads or file writes.")
     seen = set()

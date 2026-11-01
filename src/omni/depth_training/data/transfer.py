@@ -56,6 +56,21 @@ def download(source: Source, relative: str, budget: Budget) -> dict[str, Any]:
 
 
 def _resume_state(partial: Path, state: dict[str, Any], source: Source) -> tuple[int, str | None]:
+    """Decide how much of an earlier partial download may be reused.
+
+    Args:
+        partial: ``.part`` file of the target, if one exists.
+        state: Sidecar state from the previous attempt; may be empty.
+        source: Source being downloaded, whose URL must match the recorded one.
+
+    Returns:
+        A tuple of:
+            offset: Bytes already present and safe to keep.
+            validator: ETag or Last-Modified value the resumed range must match.
+
+    Raises:
+        ValueError: If a partial file exists but belongs to another URL.
+    """
     if partial.exists() and state.get("url") != source.url:
         raise ValueError(f"Unmanaged partial download: {partial}")
     offset = partial.stat().st_size if partial.exists() else 0
@@ -63,6 +78,15 @@ def _resume_state(partial: Path, state: dict[str, Any], source: Source) -> tuple
 
 
 def _request_headers(offset: int, validator: str | None) -> dict[str, str]:
+    """Build request headers, adding a pinned byte range when resuming.
+
+    Args:
+        offset: Bytes already present in the partial file.
+        validator: ETag or Last-Modified value the range must still match.
+
+    Returns:
+        Headers for the download request; identity encoding keeps ranges byte-exact.
+    """
     headers = {"User-Agent": "omni-rfdetr-data/1", "Accept-Encoding": "identity"}
     if offset and validator:
         headers.update({"Range": f"bytes={offset}-", "If-Range": validator})
@@ -78,6 +102,21 @@ def _consume_response(
     validator: str | None,
     budget: Budget,
 ) -> None:
+    """Stream one HTTP response into the partial file and record its validators.
+
+    Args:
+        response: Open response whose body is read to exhaustion.
+        partial: ``.part`` file, appended to or restarted.
+        resume: Sidecar state file rewritten with this response's validators.
+        source: Source being downloaded, recorded by URL.
+        offset: Bytes already present before this response.
+        validator: Validator sent with the range request, if any.
+        budget: Shared transfer and storage budget, debited as bytes arrive.
+
+    Raises:
+        ValueError: If the transfer budget runs out mid-response.
+        OSError: If the body ends short or a byte range is still incomplete.
+    """
     append = bool(offset and validator and response.status == 206)
     total = _content_range_total(response, offset)
     length = response.headers.get("Content-Length")
@@ -119,6 +158,18 @@ def _consume_response(
 
 
 def _content_range_total(response: Any, offset: int) -> int | None:
+    """Read the full resource size from a ``206`` response's ``Content-Range``.
+
+    Args:
+        response: Response that may carry a byte range.
+        offset: Offset the range was requested from, which must match.
+
+    Returns:
+        The total resource size, or ``None`` when the response is not partial.
+
+    Raises:
+        ValueError: If the range is malformed, starts elsewhere, or is already complete.
+    """
     if response.status != 206:
         return None
     interval = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
@@ -128,6 +179,16 @@ def _content_range_total(response: Any, offset: int) -> int | None:
 
 
 def _verify_partial(partial: Path, source: Source, relative: str) -> None:
+    """Check a finished download against the source's size and digests.
+
+    Args:
+        partial: Completed ``.part`` file about to be published.
+        source: Expected size, MD5 and SHA256; unset values are skipped.
+        relative: Path used only in error messages.
+
+    Raises:
+        ValueError: If the size or a published digest disagrees with the source.
+    """
     if source.size is not None and partial.stat().st_size != source.size:
         raise ValueError(f"Unexpected source size: {relative}")
     for algorithm, expected in (("md5", source.md5), ("sha256", source.sha256)):

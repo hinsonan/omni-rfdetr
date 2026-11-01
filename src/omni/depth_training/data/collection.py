@@ -48,7 +48,22 @@ def prepare_collection(config: CollectionConfig) -> int:
 
 
 def _load_depth(root: Path, manifest_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Load the pseudo-depth manifest and index its rows by source image key."""
+    """Load the pseudo-depth manifest and index its rows by source image key.
+
+    Args:
+        root: Data root that contains the manifest.
+        manifest_path: Completed pseudo-depth manifest to load; must live under ``root``.
+
+    Returns:
+        A tuple of:
+            depth: Full manifest, including its ``samples`` and teacher recipe.
+            depth_input: Integrity record of the manifest file.
+            depth_rows: ``samples`` indexed by ``image_key``.
+
+    Raises:
+        ValueError: If the manifest is not a completed DA3MONO-LARGE pseudo-depth manifest,
+            or if two samples share an image key.
+    """
     depth, depth_input = read_manifest(root, manifest_path)
     if (
         depth.get("kind") != "depth-pseudo-labels"

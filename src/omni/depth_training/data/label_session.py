@@ -46,7 +46,28 @@ def _save(
     budget: Budget,
     lock: threading.Lock,
 ) -> dict[str, Any]:
-    """Encode in background; serialize the short shared budget/receipt critical section."""
+    """Encode in background; serialize the short shared budget/receipt critical section.
+
+    Only the extraction and receipt step runs under ``lock``; encoding happens first
+    so writer threads do not serialize on it. Invalid pixels are zeroed before the
+    npz payload is built.
+
+    Args:
+        item: Prepared source image; supplies ``row``, ``original_wh`` and the teacher tensor shape.
+        inverse: Teacher inverse depth (1/meters, larger is nearer) at tensor resolution.
+        valid: Teacher validity mask; sky and otherwise unsupervised pixels are false.
+        relative: Target path relative to the budget root.
+        source: Provenance string recorded in the receipt.
+        dtype: On-disk dtype for inverse depth, ``"float32"`` or ``"float16"``.
+        budget: Shared storage budget.
+        lock: Serializes the shared budget and receipt writes across writer threads.
+
+    Returns:
+        The manifest record for the sample, as built by ``_label_record``.
+
+    Raises:
+        ValueError: If no pixel survives the teacher mask and finiteness checks.
+    """
     inverse = inverse.astype(dtype)
     valid = valid & np.isfinite(inverse) & (inverse > 0)
     inverse[~valid] = 0
@@ -74,7 +95,27 @@ def _label_record(
     original_wh: list[int],
     teacher_hw: list[int],
 ) -> dict[str, Any]:
-    """Derive the index from stored arrays, also recovering completed orphan writes."""
+    """Derive the index from stored arrays, also recovering completed orphan writes.
+
+    Args:
+        row: Source sample row; its ``image`` asset and keys are carried into the record.
+        artifact: Receipt of the written pseudo-label npz.
+        inverse: Inverse depth (1/meters, larger is nearer) as stored; sets ``label_hw``.
+        valid: Validity mask aligned with ``inverse``; statistics use only true pixels.
+        original_wh: Source image (W, H), copied into the record unchanged.
+        teacher_hw: Teacher tensor (H, W), copied into the record unchanged.
+
+    Returns:
+        A manifest record for the sample, ``row`` extended with:
+            status: Always ``"complete"``.
+            label_hw: Stored label (H, W), equal to ``inverse.shape``.
+            valid_fraction: Share of stored pixels that carry supervision.
+            statistics: ``min``, ``max``, ``std`` and ``near_constant`` over valid inverse depth.
+            assets: The RGB asset from ``row["image"]`` and ``artifact`` as pseudo inverse depth.
+
+    Raises:
+        ValueError: If the mask selects no pixels, as when a cached label is empty.
+    """
     values = inverse[valid].astype(np.float32)
     if not len(values):
         raise ValueError("Cached pseudo-label has no valid pixels.")

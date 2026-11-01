@@ -97,6 +97,18 @@ def compare_runs(
 
 
 def _compare_dataset(student: Run, teacher: Run, name: str, *, bootstrap: int, seed: int) -> dict[str, Any]:
+    """Score one benchmark on the images both runs finished.
+
+    Args:
+        student: Run being judged.
+        teacher: Same-protocol reference run.
+        name: Benchmark key such as ``nyuv2``, ``kitti`` or ``da2k``.
+        bootstrap: Paired bootstrap resamples; zero disables resampling.
+        seed: Seed for the bootstrap draws.
+
+    Returns:
+        The dataset's report row: coverage, paired metrics, gates and bootstrap.
+    """
     student_info = student.summary.get("datasets", {}).get(name, {})
     teacher_info = teacher.summary.get("datasets", {}).get(name, {})
     student_rows = _successful(student.rows, name)
@@ -142,6 +154,22 @@ def _coverage(
     paired: list[str],
     has_rows: bool,
 ) -> dict[str, Any]:
+    """Count selected, successful and paired images for one benchmark.
+
+    Falls back to the counts recorded in ``summary.json`` when a run has no
+    per-image rows, so coverage is still reported for old runs.
+
+    Args:
+        student_info: Student summary entry for the benchmark.
+        teacher_info: Teacher summary entry for the benchmark.
+        student_rows: Successfully scored student rows, keyed by sample id.
+        teacher_rows: Successfully scored teacher rows, keyed by sample id.
+        paired: Sample ids scored by both runs.
+        has_rows: Whether both runs provided per-image records at all.
+
+    Returns:
+        Selected, successful and paired image counts for each side.
+    """
     return {
         "student_selected": int(student_info.get("selected_images", 0)),
         "teacher_selected": int(teacher_info.get("selected_images", 0)),
@@ -158,6 +186,18 @@ def _base_dataset(
     paired: list[str],
     has_rows: bool,
 ) -> dict[str, Any]:
+    """Build the coverage and provenance fields shared by every dataset row.
+
+    Args:
+        student_info: Student summary entry for the benchmark.
+        teacher_info: Teacher summary entry for the benchmark.
+        coverage: Image counts from ``_coverage``.
+        paired: Sample ids scored by both runs.
+        has_rows: Whether the row is scored from per-image records or primary metrics.
+
+    Returns:
+        A row fragment carrying coverage, completeness, per-run metrics and source.
+    """
     complete_both = bool(student_info.get("all_selected_succeeded")) and bool(
         teacher_info.get("all_selected_succeeded")
     )
@@ -181,6 +221,25 @@ def _paired_dense(
     bootstrap: int,
     seed: int,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+    """Average per-image dense metrics over the paired subset.
+
+    Dense benchmarks are averaged per image and then across images, and the
+    bootstrap resamples those same pairs.
+
+    Args:
+        student_rows: Successfully scored student rows, keyed by sample id.
+        teacher_rows: Successfully scored teacher rows, keyed by sample id.
+        paired: Sample ids scored by both runs.
+        bootstrap: Paired bootstrap resamples; zero disables resampling.
+        seed: Seed for the bootstrap draws.
+
+    Returns:
+        A tuple of:
+
+        - ``metrics``: student and teacher means keyed by metric name.
+        - ``keys``: gate and reported metrics that dense scoring defines.
+        - ``bootstrap``: the paired bootstrap report.
+    """
     metrics = {
         "student": {key: _mean_metric([student_rows[item] for item in paired], key) for key in DENSE_METRICS},
         "teacher": {key: _mean_metric([teacher_rows[item] for item in paired], key) for key in DENSE_METRICS},
@@ -202,6 +261,25 @@ def _paired_da2k(
     bootstrap: int,
     seed: int,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+    """Score DA-2K ordering on the paired subset.
+
+    DA-2K scores total correct pairs over total pairs rather than averaging
+    per-image accuracies.
+
+    Args:
+        student_rows: Successfully scored student rows, keyed by sample id.
+        teacher_rows: Successfully scored teacher rows, keyed by sample id.
+        paired: Sample ids scored by both runs.
+        bootstrap: Paired bootstrap resamples; zero disables resampling.
+        seed: Seed for the bootstrap draws.
+
+    Returns:
+        A tuple of:
+
+        - ``metrics``: pair accuracy and pair count for each side.
+        - ``keys``: the single gated metric, ``pair_accuracy``.
+        - ``bootstrap``: the paired bootstrap report.
+    """
     student_pairs = _pair_totals([student_rows[key] for key in paired])
     teacher_pairs = _pair_totals([teacher_rows[key] for key in paired])
     metrics = {
@@ -220,6 +298,19 @@ def _paired_da2k(
 def _gate_rows(
     metrics: dict[str, Any], keys: list[str]
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Score each metric pair, requiring at least one gate to pass.
+
+    Args:
+        metrics: Paired student and teacher values keyed by metric name.
+        keys: Metrics to score, a subset of ``GATES`` and ``REPORTED``.
+
+    Returns:
+        A tuple of:
+
+        - ``gates``: gated metrics that both runs recorded.
+        - ``reported``: displayed metrics that never gate.
+        - ``passed``: whether every gate passed; false when none could be scored.
+    """
     gates: dict[str, Any] = {}
     reported: dict[str, Any] = {}
     passed = True
@@ -247,7 +338,22 @@ def _from_primary(
     student_info: dict[str, Any],
     teacher_info: dict[str, Any],
 ) -> dict[str, Any]:
-    """Fallback for runs without per-image records; requires complete-set metrics."""
+    """Fallback for runs without per-image records; requires complete-set metrics.
+
+    Both sides are scored on the metrics recorded in ``summary.json``, which aggregate a
+    run's whole selected set rather than a shared image intersection, so no paired
+    bootstrap is possible.
+
+    Args:
+        base: Row fragment from ``_base_dataset`` carrying coverage, completeness and provenance.
+        student_info: Student summary entry for the benchmark, whose ``metrics`` are complete-set metrics.
+        teacher_info: Teacher summary entry for the benchmark, whose ``metrics`` are complete-set metrics.
+
+    Returns:
+        The dataset report row: ``paired_metrics`` holding those complete-set metrics,
+        plus ``gates``, ``reported`` and an empty ``bootstrap``. ``passed`` is false with
+        an explanatory ``reason`` when either side lacks metrics or no gate could be scored.
+    """
     student_metrics = student_info.get("metrics")
     teacher_metrics = teacher_info.get("metrics")
     if not isinstance(student_metrics, dict) or not isinstance(teacher_metrics, dict):
@@ -281,15 +387,41 @@ def _from_primary(
 
 
 def _successful(rows: list[dict[str, Any]], name: str) -> dict[str, dict[str, Any]]:
+    """Index the successfully scored rows of one benchmark by sample id.
+
+    Args:
+        rows: All per-image records of a run, across every benchmark.
+        name: Benchmark key to keep.
+
+    Returns:
+        Rows whose status is ``ok``, keyed by sample id.
+    """
     return {str(row["sample_id"]): row for row in rows if row.get("dataset") == name and row.get("status") == "ok"}
 
 
 def _mean_metric(rows: list[dict[str, Any]], key: str) -> float | None:
+    """Average one metric across the rows that recorded it.
+
+    Args:
+        rows: Per-image records of a single run on one benchmark.
+        key: Metric name inside each row's ``result`` document.
+
+    Returns:
+        The mean over the rows that carry the metric, or ``None`` when none do.
+    """
     values = [float(row["result"][key]) for row in rows if key in row.get("result", {})]
     return sum(values) / len(values) if values else None
 
 
 def _pair_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Sum DA-2K pair counts across rows.
+
+    Args:
+        rows: Per-image records carrying ``correct_pairs``, ``pairs`` and ``ties``.
+
+    Returns:
+        Totals plus ``pair_accuracy``, which is zero when no pairs were scored.
+    """
     correct = sum(int(row["result"]["correct_pairs"]) for row in rows)
     pairs = sum(int(row["result"]["pairs"]) for row in rows)
     ties = sum(int(row["result"]["ties"]) for row in rows)
@@ -307,6 +439,20 @@ def _report(
     teacher: dict[str, Any],
     publication_ready: bool = False,
 ) -> dict[str, Any]:
+    """Assemble the teacher-gap document that is printed and written.
+
+    Args:
+        passed: Whether every gate passed.
+        reason: Explanation stored when the comparison did not pass.
+        protocol: Protocol identity both runs were scored under.
+        datasets: Per-benchmark rows.
+        student: Provenance record for the student run.
+        teacher: Provenance record for the teacher run.
+        publication_ready: Whether both runs covered every selected image in full benchmarks.
+
+    Returns:
+        The schema-1 report, including allowances, literature and the partial-subset warning.
+    """
     return {
         "schema": 1,
         "kind": "omni-depth-teacher-gap",
@@ -326,6 +472,17 @@ def _report(
 
 
 def _run_directory(path: Path) -> Path:
+    """Resolve an evaluation directory or its ``summary.json`` to the directory.
+
+    Args:
+        path: User-supplied run directory or path to ``summary.json``.
+
+    Returns:
+        The absolute run directory.
+
+    Raises:
+        ValueError: If the path is neither a directory nor a ``summary.json`` file.
+    """
     path = path.expanduser().resolve()
     if path.is_dir():
         return path
@@ -335,6 +492,17 @@ def _run_directory(path: Path) -> Path:
 
 
 def _load_json(path: Path) -> dict[str, Any]:
+    """Read a JSON file that must contain an object.
+
+    Args:
+        path: JSON document to parse.
+
+    Returns:
+        The parsed mapping.
+
+    Raises:
+        ValueError: If the document is valid JSON but not an object.
+    """
     payload = json.loads(path.read_text())
     if not isinstance(payload, dict):
         raise ValueError(f"Expected a JSON object: {path}")

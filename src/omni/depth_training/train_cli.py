@@ -96,6 +96,14 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _recipe(args: argparse.Namespace) -> DepthRecipe:
+    """Apply the command-line overrides to the base recipe.
+
+    Args:
+        args: Parsed ``omni train depth`` flags; only non-``None`` overrides win.
+
+    Returns:
+        A rebuilt recipe; the YAML default is used when ``--config`` is absent.
+    """
     recipe = DepthRecipe.from_yaml(args.config) if args.config else DepthRecipe()
     overrides = {
         "epochs": args.epochs,
@@ -114,6 +122,17 @@ def _recipe(args: argparse.Namespace) -> DepthRecipe:
 
 
 def _output(args: argparse.Namespace) -> Path:
+    """Resolve the run directory, which a resume pins.
+
+    Args:
+        args: Parsed flags carrying ``--output`` and ``--resume``.
+
+    Returns:
+        The absolute run directory; a resume fixes it to its own directory.
+
+    Raises:
+        ValueError: If no directory can be derived, or ``--output`` disagrees with ``--resume``.
+    """
     if args.resume is not None:
         run = Path(args.resume).expanduser().resolve()
         resume_dir = run if run.is_dir() or run.suffix != ".pt" else run.parent
@@ -126,17 +145,45 @@ def _output(args: argparse.Namespace) -> Path:
 
 
 def _collection_path(collection: Path) -> Path:
+    """Resolve a collection directory to the ``collection.json`` inside it.
+
+    Args:
+        collection: Collection directory, or the manifest itself.
+
+    Returns:
+        The absolute path to ``collection.json``.
+    """
     path = Path(collection).expanduser().resolve()
     return path / "collection.json" if path.is_dir() else path
 
 
 def _device_precision(args: argparse.Namespace) -> tuple[torch.device, str]:
+    """Resolve the training device and precision, importing torch lazily.
+
+    Args:
+        args: Parsed flags carrying ``--device`` and ``--precision``.
+
+    Returns:
+        A tuple of:
+
+        - ``device``: the resolved torch device.
+        - ``precision``: the concrete precision name, with ``auto`` resolved.
+    """
     from omni.depth_training.core.runtime import resolve_device_precision
 
     return resolve_device_precision(args.device, args.precision, purpose="depth training")
 
 
 def _provenance(collection: Path, variant: str) -> dict[str, Any]:
+    """Collect the identity recorded with a run.
+
+    Args:
+        collection: Resolved ``collection.json`` to read the index names from.
+        variant: Native-resolution variant being trained.
+
+    Returns:
+        Collection path, counts and index names, plus variant and runtime versions.
+    """
     import torch
 
     payload = json.loads(collection.read_text())
@@ -157,6 +204,20 @@ def _provenance(collection: Path, variant: str) -> dict[str, Any]:
 
 
 def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:
+    """Validate the collection header and print the resolved recipe.
+
+    No model is downloaded and no checkpoint or report is written.
+
+    Args:
+        args: Parsed flags carrying ``--collection`` and ``--variant``.
+        recipe: The recipe that a real run would use.
+
+    Returns:
+        ``0`` once the collection metadata is valid.
+
+    Raises:
+        ValueError: If the collection is missing, not schema-1, or lacks train/val/taxonomy.
+    """
     if args.collection is None:
         raise ValueError("Dry-run requires --collection.")
     path = _collection_path(args.collection)

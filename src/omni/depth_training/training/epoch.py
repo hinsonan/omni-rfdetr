@@ -194,6 +194,24 @@ def _forward_batch(
     photometric_generator: torch.Generator | None,
     ranking_generator: torch.Generator,
 ) -> BatchOutput:
+    """Run one batch through the model and score it against inverse-depth targets.
+
+    Photometric augmentation runs only when training and a generator is supplied;
+    the prediction is bilinearly upsampled to the target grid before scoring.
+
+    Args:
+        model: Depth backbone returning per-pixel inverse-depth maps.
+        batch: Collated samples holding image, inverse-depth target and valid mask.
+        recipe: Loss, augmentation and precision settings for this run.
+        device: Device the batch and autocast context use.
+        precision: ``fp32``, ``fp16`` or ``bf16``; autocast is enabled on CUDA only.
+        train: Whether to apply photometric augmentation.
+        photometric_generator: Seeded augmentation RNG, or ``None`` to skip jitter.
+        ranking_generator: Seeded RNG for ranking-based loss terms.
+
+    Returns:
+        Predictions, targets, masks and the computed loss result for the batch.
+    """
     images, target, valid = _stack(batch, device)
     if train and recipe.photometric and photometric_generator is not None:
         images = _photometric(images, recipe, photometric_generator)
@@ -219,6 +237,20 @@ def _opt_step(
     images: int,
     scaler: torch.amp.GradScaler,
 ) -> None:
+    """Apply one accumulated optimizer step with scaling, clipping and EMA update.
+
+    Args:
+        head: Module whose trainable parameters receive the step.
+        optimizer: Optimizer paired with ``head``.
+        scheduler: Warmup/cosine schedule advanced once per applied step.
+        ema: Shadow weights refreshed after a successful step.
+        recipe: Supplies the gradient clipping norm.
+        images: Supervised images in the accumulation; gradients are divided by it.
+        scaler: AMP gradient scaler; on overflow the step, schedule and EMA are skipped.
+
+    Raises:
+        ValueError: If the accumulation holds no supervised images.
+    """
     if images < 1:
         raise ValueError("Optimizer step needs supervised images.")
     if scaler.is_enabled():
@@ -242,6 +274,17 @@ def _opt_step(
 
 
 def _iter_batches(data: Data, recipe: DepthRecipe, epoch: int, train: bool) -> Iterable[list[dict[str, Any]]]:
+    """Yield batches for one epoch, seeding shuffling and workers from the epoch.
+
+    Args:
+        data: Dataset or in-memory sequence of samples.
+        recipe: Batch size, worker count and sample limits.
+        epoch: Offset added to the recipe seed so a resume replays the same order.
+        train: Whether to shuffle.
+
+    Returns:
+        An iterable of collated sample lists; datasets go through a ``DataLoader``.
+    """
     if isinstance(data, Dataset):
         source: Dataset[dict[str, Any]] = data
         if recipe.limit_samples is not None:
@@ -270,6 +313,12 @@ def _iter_batches(data: Data, recipe: DepthRecipe, epoch: int, train: bool) -> I
 
 
 def _seed_worker(worker_id: int, *, seed: int) -> None:
+    """Seed Python, NumPy and torch in a data-loader worker from its id.
+
+    Args:
+        worker_id: Index assigned by the loader, added to the base seed.
+        seed: Base seed derived from the recipe seed and epoch.
+    """
     import numpy as np
 
     worker_seed = seed + worker_id
@@ -279,6 +328,18 @@ def _seed_worker(worker_id: int, *, seed: int) -> None:
 
 
 def _stack(batch: list[dict[str, Any]], device: torch.device) -> tuple[Tensor, Tensor, Tensor]:
+    """Stack a collated batch into image, inverse-depth target and mask tensors.
+
+    Args:
+        batch: Samples holding ``image`` and ``targets.depth`` entries.
+        device: Device the stacked tensors are moved to.
+
+    Returns:
+        ``[B,3,H,W]`` images, ``[B,H,W]`` inverse-depth targets and the matching valid mask.
+
+    Raises:
+        ValueError: If the stacked shapes do not match the expected image/depth layout.
+    """
     images = torch.stack([sample["image"] for sample in batch])
     target = torch.stack([sample["targets"]["depth"]["inverse_depth"] for sample in batch])
     valid = torch.stack([sample["targets"]["depth"]["valid_mask"] for sample in batch])
@@ -288,12 +349,35 @@ def _stack(batch: list[dict[str, Any]], device: torch.device) -> tuple[Tensor, T
 
 
 def _normalize(images: Tensor, means: Any, stds: Any) -> Tensor:
+    """Normalize images channel-wise with per-channel means and standard deviations.
+
+    Args:
+        images: ``[B,3,H,W]`` images in ``[0,1]``.
+        means: Per-channel means, broadcast over batch and spatial axes.
+        stds: Per-channel standard deviations in the same channel order.
+
+    Returns:
+        The normalized image batch.
+    """
     mean = images.new_tensor(means).view(1, -1, 1, 1)
     std = images.new_tensor(stds).view(1, -1, 1, 1)
     return (images - mean) / std
 
 
 def _photometric(images: Tensor, recipe: DepthRecipe, generator: torch.Generator) -> Tensor:
+    """Apply brightness, contrast, saturation and hue jitter image by image.
+
+    Each image consumes exactly four uniform draws in a fixed order, so a resume
+    replaying the same seed reproduces the same augmentation stream.
+
+    Args:
+        images: ``[B,3,H,W]`` images in ``[0,1]``.
+        recipe: Jitter spans for each operation, applied symmetrically.
+        generator: Seeded RNG driving the draws.
+
+    Returns:
+        The adjusted images clamped back to ``[0,1]``.
+    """
     adjusted = []
     for image in images:
         brightness = 1.0 + _uniform(generator, recipe.brightness)
@@ -309,6 +393,18 @@ def _photometric(images: Tensor, recipe: DepthRecipe, generator: torch.Generator
 
 
 def _uniform(generator: torch.Generator, span: float) -> float:
+    """Draw a symmetric jitter in ``[-span, span]`` from the augmentation stream.
+
+    A zero span returns ``0.0`` without consuming a draw, so disabling one
+    operation leaves the rest of the RNG order unchanged.
+
+    Args:
+        generator: Seeded RNG driving the draw.
+        span: Maximum absolute jitter.
+
+    Returns:
+        The sampled offset.
+    """
     if span == 0:
         return 0.0
     return (torch.rand(1, generator=generator).item() * 2.0 - 1.0) * span
@@ -323,6 +419,7 @@ def as_batch_maps(value: Tensor) -> Tensor:
 
 
 def _identity(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the collated batch unchanged, the default when a dataset has no collate."""
     return batch
 
 

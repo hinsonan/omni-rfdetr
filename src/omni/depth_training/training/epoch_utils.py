@@ -48,12 +48,32 @@ def plan_epoch(data: Any, recipe: DepthRecipe, epochs: int = 1) -> BatchPlan:
 
 
 def _data_length(data: Any) -> int:
+    """Return the sample count of a dataset or sequence.
+
+    Args:
+        data: Dataset or sequence exposing ``__len__``.
+
+    Returns:
+        Number of samples it holds.
+    """
     return len(data)
 
 
 def _progress(
     loader: Iterable[list[dict[str, Any]]], data: Any, recipe: DepthRecipe, epoch: int, *, train: bool
 ) -> Any:
+    """Wrap a batch iterator in a tqdm bar labelled for train or validation.
+
+    Args:
+        loader: Batch iterator to consume.
+        data: Dataset the loader iterates, used for the batch total.
+        recipe: Recipe supplying batch size and epoch horizon.
+        epoch: Zero-based epoch index.
+        train: Labels the bar as the training pass rather than validation.
+
+    Returns:
+        The tqdm-wrapped iterator.
+    """
     return tqdm(
         loader,
         total=plan_epoch(data, recipe).batches,
@@ -65,6 +85,14 @@ def _progress(
 
 
 def _set_postfix(progress: Any, total_loss: float, total_images: int, skipped: int) -> None:
+    """Show the running per-image loss and supervision counts on the bar.
+
+    Args:
+        progress: Bar returned by ``_progress``; its postfix is overwritten.
+        total_loss: Summed loss over supervised images so far.
+        total_images: Supervised images so far.
+        skipped: Images without usable supervision so far.
+    """
     progress.set_postfix(
         loss=f"{total_loss / total_images:.4f}" if total_images else "n/a",
         supervised=total_images,
@@ -80,6 +108,18 @@ def _summarize(
     part_totals: dict[str, float],
     samples: list[DiagnosticSample],
 ) -> EpochSummary:
+    """Turn running totals into a per-image mean loss and supervision counts.
+
+    Args:
+        total_loss: Summed loss over supervised images.
+        total_images: Number of supervised images.
+        skipped: Images without usable supervision.
+        part_totals: Summed loss components keyed by name.
+        samples: Diagnostic samples collected during the pass.
+
+    Returns:
+        The epoch summary; the loss is NaN when no image was supervised.
+    """
     if total_images == 0:
         return EpochSummary(float("nan"), 0, skipped, {}, samples)
     return EpochSummary(
@@ -92,6 +132,15 @@ def _summarize(
 
 
 def _require_finite(value: Tensor, label: str) -> None:
+    """Fail fast instead of training on a NaN or infinite loss.
+
+    Args:
+        value: Scalar tensor just produced by a loss or metric.
+        label: Quantity name quoted in the error message.
+
+    Raises:
+        ValueError: If the value is not finite.
+    """
     if not torch.isfinite(value):
         raise ValueError(f"Non-finite {label}; refusing to continue.")
 

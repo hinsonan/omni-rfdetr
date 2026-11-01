@@ -321,7 +321,21 @@ class OmniRFDETR(nn.Module):
 
     @torch.no_grad()
     def _frozen_forward(self, images: Tensor, tasks: set[str]) -> tuple[dict[str, Tensor], list[Tensor]]:
-        """Extract once; skip projector, transformer and masks for depth-only calls."""
+        """Extract once; skip projector, transformer and masks for depth-only calls.
+
+        All work runs under ``torch.no_grad``, so the returned maps carry no graph; the caller
+        applies trainable heads outside this method.
+
+        Args:
+            images: Normalized ``[B,3,S,S]`` batch; ``S`` must equal ``config.resolution``.
+            tasks: Requested tasks; only ``det``, ``seg`` and ``prompt_*`` run the detector path.
+
+        Returns:
+            A tuple of:
+                out: Detector outputs keyed ``pred_logits``, ``pred_boxes``, ``queries`` and, for
+                    segmentation, ``pred_masks``; empty for depth-only calls.
+                raw_features: Encoder maps ``[B,D,Hf,Wf]``, finest first, that the depth head consumes.
+        """
         size = self.config.resolution
         # RF-DETR's NestedTensor bundles images with a padding mask (True = padding).
         # Our equally sized square inputs need no padding, so their masks are all False.

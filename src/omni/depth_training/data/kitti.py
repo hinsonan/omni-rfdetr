@@ -46,7 +46,24 @@ def _zip_asset(
     *,
     prefix: str = "datasets/kitti/raw",
 ) -> dict[str, Any]:
-    """Extract one native KITTI asset and bind its receipt to the archive validator."""
+    """Extract one native KITTI asset and bind its receipt to the archive validator.
+
+    The receipt source includes the range reader's validator, so a re-published
+    archive invalidates every cached copy of its members.
+
+    Args:
+        archive: Open archive that contains the asset.
+        reader: Range reader that produced ``archive``; its validator identifies the revision.
+        member: Member path inside the archive.
+        budget: Shared storage budget.
+        prefix: Data-root prefix for the extracted copy; defaults to the raw KITTI tree.
+
+    Returns:
+        The stored-file receipt for the member, plus ``zip_crc32`` of the archive entry.
+
+    Raises:
+        ValueError: If the member is a directory or a symlink rather than a regular file.
+    """
     info = archive.getinfo(member)
     if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
         raise ValueError(f"Selected KITTI member is not a regular file: {member}")
@@ -83,7 +100,23 @@ def _project_lidar(
     width: int,
     height: int,
 ) -> Any:
-    """Rasterize sparse raw-Eigen targets: Velodyne forward-x meters, nearest per pixel."""
+    """Rasterize sparse raw-Eigen targets: Velodyne forward-x meters, nearest per pixel.
+
+    Points that are non-finite, behind the camera, or outside the image are dropped,
+    and the smallest forward-x wins where several points land on one pixel.
+
+    Args:
+        lidar: Velodyne ``.bin`` file of float32 x/y/z/intensity rows.
+        camera_calib: ``calib_cam_to_cam.txt`` of the drive.
+        velo_calib: ``calib_velo_to_cam.txt`` of the drive.
+        camera: Native camera directory (``image_02`` or ``image_03``) selecting the projection.
+        width: Output width in pixels.
+        height: Output height in pixels.
+
+    Returns:
+        A (H, W) float32 target in meters; pixels without a LiDAR return are 0, which
+        callers treat as invalid.
+    """
     camera_data, velo_data = _calibration(camera_calib), _calibration(velo_calib)
     rigid, rectify = np.eye(4), np.eye(4)
     rigid[:3, :3], rigid[:3, 3] = velo_data["R"].reshape(3, 3), velo_data["T"]
@@ -182,6 +215,17 @@ def _extract_improved_sample(
     members: dict[str, str],
     writer: SubsetWriter,
 ) -> None:
+    """Extract one improved-GT sample and write its metric depth targets.
+
+    Args:
+        sample: Sample row updated in place with assets and status.
+        targets: Annotated-depth archive holding the official GT PNG.
+        targets_reader: Range reader pinning that archive's validator.
+        archive: Raw drive archive holding the RGB frame.
+        reader: Range reader for the raw drive archive.
+        members: Sample id -> GT member name inside ``targets``.
+        writer: Subset writer supplying the data root and budget.
+    """
     rgb = _zip_asset(archive, reader, f"{sample['id']}.png", writer.budget)
     png = _zip_asset(
         targets, targets_reader, members[sample["id"]], writer.budget, prefix="datasets/kitti/improved"
@@ -252,6 +296,17 @@ def _extract_raw_sample(
     velo: dict[str, Any],
     writer: SubsetWriter,
 ) -> None:
+    """Extract one raw Eigen sample and rasterize its LiDAR depth target.
+
+    Args:
+        sample: Sample row updated in place with assets and status.
+        folder: Drive folder of the frame, used to locate the Velodyne scan.
+        archive: Raw drive archive holding the RGB frame and LiDAR scan.
+        reader: Range reader for the raw drive archive.
+        cam: Already extracted camera calibration asset.
+        velo: Already extracted LiDAR calibration asset.
+        writer: Subset writer supplying the data root and budget.
+    """
     rgb = _zip_asset(archive, reader, f"{sample['id']}.png", writer.budget)
     lidar = _zip_asset(archive, reader, f"{folder}/velodyne_points/data/{sample['frame']:010d}.bin", writer.budget)
     sample["assets"] = [

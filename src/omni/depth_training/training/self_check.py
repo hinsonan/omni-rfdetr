@@ -43,6 +43,11 @@ def self_check() -> int:
 
 
 def _loss_properties() -> dict[str, float]:
+    """Check the loss invariants and return the values printed by the report.
+
+    Returns:
+        The exact-fit ``invariant`` SSI plus the ``trim`` and ``no_trim`` scale estimates.
+    """
     recipe = DepthRecipe()
     target = _pattern(48, 64)
     valid = torch.ones_like(target, dtype=torch.bool)
@@ -58,6 +63,20 @@ def _loss_properties() -> dict[str, float]:
 
 
 def _check_ssi(perfect: torch.Tensor, target: torch.Tensor, valid: torch.Tensor, recipe: DepthRecipe) -> torch.Tensor:
+    """Require the SSI term to ignore a positive affine map of the prediction.
+
+    Args:
+        perfect: Prediction that already fits ``target`` exactly.
+        target: Inverse-depth label map.
+        valid: Boolean mask of supervised pixels.
+        recipe: Loss configuration with ranking and the order penalty disabled.
+
+    Returns:
+        Total loss of the exact fit, used as the baseline by later checks.
+
+    Raises:
+        RuntimeError: If the loss moves under an affine map or is not near zero.
+    """
     first = adaptation_loss(perfect, target, valid, recipe).total
     second = adaptation_loss(4.0 * perfect + 0.7, target, valid, recipe).total
     if not torch.allclose(first, second, rtol=1e-4, atol=1e-5):
@@ -68,6 +87,17 @@ def _check_ssi(perfect: torch.Tensor, target: torch.Tensor, valid: torch.Tensor,
 
 
 def _check_penalties(recipe: DepthRecipe, target: torch.Tensor, valid: torch.Tensor, first: torch.Tensor) -> None:
+    """Require constant and reversed maps to score worse than a positive-scale fit.
+
+    Args:
+        recipe: Loss configuration with the order penalty enabled.
+        target: Inverse-depth label map.
+        valid: Boolean mask of supervised pixels.
+        first: Baseline loss from ``_check_ssi``.
+
+    Raises:
+        RuntimeError: If either degenerate map is not strictly worse than ``first``.
+    """
     constant = adaptation_loss(torch.ones_like(target), target, valid, recipe).total
     reversed_map = target.max() + target.min() - target
     reversed_loss = adaptation_loss(reversed_map, target, valid, recipe).total
@@ -76,6 +106,17 @@ def _check_penalties(recipe: DepthRecipe, target: torch.Tensor, valid: torch.Ten
 
 
 def _check_skip(perfect: torch.Tensor, target: torch.Tensor, valid: torch.Tensor, recipe: DepthRecipe) -> None:
+    """Require images below the valid-pixel floor to be skipped, not averaged in.
+
+    Args:
+        perfect: Prediction that fits ``target`` exactly.
+        target: Inverse-depth label map.
+        valid: Boolean mask of supervised pixels.
+        recipe: Loss configuration supplying ``min_valid_pixels``.
+
+    Raises:
+        RuntimeError: If the sparse image is supervised or not counted as skipped.
+    """
     sparse = valid.clone()
     sparse.view(-1)[15:] = False
     skipped = adaptation_loss(perfect, target, sparse, recipe)
@@ -84,6 +125,16 @@ def _check_skip(perfect: torch.Tensor, target: torch.Tensor, valid: torch.Tensor
 
 
 def _check_ranking(recipe: DepthRecipe, target: torch.Tensor, valid: torch.Tensor) -> None:
+    """Require the ordinal term alone to prefer the true order over its reversal.
+
+    Args:
+        recipe: Base loss configuration; every other term is zeroed out.
+        target: Inverse-depth label map.
+        valid: Boolean mask of supervised pixels.
+
+    Raises:
+        RuntimeError: If the correct ordering is not scored strictly lower.
+    """
     order_recipe = recipe.replace(gradient_weight=0.0, order_penalty=0.0, ssi_trim=0.0, ranking_weight=1.0)
     torch.manual_seed(0)
     correct = adaptation_loss(target, target, valid, order_recipe).total
@@ -94,6 +145,16 @@ def _check_ranking(recipe: DepthRecipe, target: torch.Tensor, valid: torch.Tenso
 
 
 def _check_depth_space(recipe: DepthRecipe, target: torch.Tensor, valid: torch.Tensor) -> None:
+    """Require the metric-depth variant to produce finite gradients.
+
+    Args:
+        recipe: Base loss configuration, re-created with ``space="depth"``.
+        target: Inverse-depth label map.
+        valid: Boolean mask of supervised pixels.
+
+    Raises:
+        RuntimeError: If the backward pass leaves no gradient or a non-finite one.
+    """
     depth_recipe = recipe.replace(space="depth")
     prediction = torch.nn.Parameter(target.clone())
     depth_loss = adaptation_loss(F.softplus(prediction), target, valid, depth_recipe).total
@@ -103,6 +164,18 @@ def _check_depth_space(recipe: DepthRecipe, target: torch.Tensor, valid: torch.T
 
 
 def _check_trimming(target: torch.Tensor, valid: torch.Tensor) -> tuple[float, float]:
+    """Require residual trimming to recover a scale estimate corrupted by outliers.
+
+    Args:
+        target: Inverse-depth label map.
+        valid: Boolean mask of supervised pixels.
+
+    Returns:
+        The untrimmed and trimmed scale estimates of a doubled, partially zeroed map.
+
+    Raises:
+        RuntimeError: If trimming keeps every pixel or does not move the scale toward 2.
+    """
     heavy = (2.0 * target).clone()
     heavy.view(-1)[: heavy.numel() // 10] = 0.0
     _, _, plain = align_positive_scale(heavy, target, valid, trim=0.0)
@@ -117,6 +190,11 @@ def _check_trimming(target: torch.Tensor, valid: torch.Tensor) -> tuple[float, f
 
 
 def _optimizer_properties() -> None:
+    """Require the expected parameter groups, staging, schedule and EMA behaviour.
+
+    Raises:
+        RuntimeError: If any group, stage, schedule point or EMA update is wrong.
+    """
     module = _NamedHead()
     neck = module.neck
     reassemble = cast(nn.Conv2d, neck.reassemble_stage)
@@ -155,6 +233,13 @@ def _optimizer_properties() -> None:
 
 
 def _loop_probe() -> dict[str, float]:
+    """Train the probe for one epoch, resume it for a second, then verify the artifacts.
+
+    Everything runs on CPU inside a temporary directory.
+
+    Returns:
+        The first-epoch ``start`` loss, the ``end`` loss after resume and the ``resumed_epoch``.
+    """
     base = _probe_recipe()
     model = _Probe()
     train_rows = [_sample(index) for index in range(8)]
@@ -181,6 +266,11 @@ def _loop_probe() -> dict[str, float]:
 
 
 def _probe_recipe() -> DepthRecipe:
+    """Return a tiny single-epoch CPU recipe with augmentation disabled.
+
+    Returns:
+        The recipe used by ``_loop_probe``.
+    """
     return DepthRecipe.from_dict(
         {
             **DepthRecipe().to_dict(),
@@ -203,6 +293,17 @@ def _probe_recipe() -> DepthRecipe:
 def _check_probe_artifacts(
     model: nn.Module, output: Path, result: dict[str, Any], resumed: dict[str, Any]
 ) -> None:
+    """Require the resumed run to append an epoch and leave usable artifacts.
+
+    Args:
+        model: Probe module the checkpoint is loaded back into.
+        output: Run directory holding the checkpoint and resume state.
+        result: Result of the first training call.
+        resumed: Result of the resumed training call.
+
+    Raises:
+        RuntimeError: If history, checkpoint metadata, resume state or fingerprint is wrong.
+    """
     if len(resumed["history"]) != 2:
         raise RuntimeError("Resume did not append the second epoch.")
     if resumed["history"][-1]["epoch"] != 1:
@@ -221,12 +322,30 @@ def _check_probe_artifacts(
 
 
 def _pattern(height: int, width: int) -> torch.Tensor:
+    """Return a smooth positive synthetic inverse-depth map.
+
+    Args:
+        height: Number of rows.
+        width: Number of columns.
+
+    Returns:
+        A ``(height, width)`` tensor spanning roughly 0.3 to 2.7, larger=nearer.
+    """
     y = torch.linspace(0.25, 1.8, height)
     x = torch.linspace(0.4, 1.4, width)
     return y[:, None] * x[None, :] + 0.2
 
 
 def _sample(index: int, offset: float = 0.0) -> dict[str, object]:
+    """Build one synthetic 16x16 sample with a fully valid inverse-depth target.
+
+    Args:
+        index: Sample number; each step shifts the target by 0.01.
+        offset: Constant added to the target, used to separate the validation split.
+
+    Returns:
+        A sample dict with a 3-channel image in [0, 1] and its ``inverse_depth``/``valid_mask`` target.
+    """
     target = _pattern(16, 16) + index * 0.01 + offset
     image = (target / target.max()).unsqueeze(0).repeat(3, 1, 1)
     return {

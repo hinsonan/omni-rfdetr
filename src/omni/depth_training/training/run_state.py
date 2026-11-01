@@ -97,7 +97,16 @@ class RunWriter:
 
 @contextmanager
 def _using_state(module: nn.Module, state: dict[str, Tensor]) -> Iterator[None]:
-    """Temporarily install a shadow state (for example EMA) and always restore it."""
+    """Temporarily install a shadow state (for example EMA) and always restore it.
+
+    Args:
+        module: Module whose parameters and buffers are swapped.
+        state: State dict loaded with ``strict=True``; a key or shape mismatch propagates
+            from ``load_state_dict``.
+
+    Yields:
+        Nothing; the shadow state is active only inside the ``with`` block.
+    """
     original = {name: value.detach().clone() for name, value in module.state_dict().items()}
     module.load_state_dict(state, strict=True)
     try:

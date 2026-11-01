@@ -104,6 +104,22 @@ def _build_training(
     precision: str,
     run: RunState,
 ) -> _TrainingObjects:
+    """Build the optimizer, schedule, EMA and scaler, restoring them when resuming.
+
+    Resuming loads the saved head, EMA, optimizer and scheduler state into the new
+    objects and restores the Python and Torch RNG streams.
+
+    Args:
+        head: Depth head being adapted; loaded in place from the saved state.
+        recipe: Recipe supplying learning rates, schedule and EMA decay.
+        plan: Epoch shape giving the total optimizer step count.
+        device: Device training runs on.
+        precision: Requested arithmetic mode; fp16 on CUDA enables the scaler.
+        run: Run state whose saved artifacts are restored when it carries a state.
+
+    Returns:
+        The four training objects for this run.
+    """
     optimizer = adamw(head, recipe)
     scheduler = WarmupCosine(optimizer, plan.steps, recipe)
     ema = ModelEMA(head, recipe.ema_decay)
@@ -127,6 +143,17 @@ def _log_start(
     precision: str,
     provenance: dict[str, Any] | None,
 ) -> None:
+    """Print the run banner before the first epoch.
+
+    Args:
+        run: Run state supplying the output directory and the first epoch.
+        recipe: Recipe supplying the epoch horizon, batch shape and seed.
+        plan: Training-side epoch shape used for the sample count.
+        val_data: validation data, counted for the banner only.
+        device: Device training runs on.
+        precision: Requested arithmetic mode.
+        provenance: Optional run metadata; its ``variant`` is shown when present.
+    """
     variant = provenance.get("variant", "unknown") if provenance else "unknown"
     tqdm.write(
         f"Depth training | variant={variant} device={device} precision={precision} "
@@ -150,6 +177,20 @@ def _run_epochs(
     device: torch.device,
     precision: str,
 ) -> None:
+    """Run the remaining epochs until the horizon is reached or early stopping fires.
+
+    Args:
+        model: Detector with the frozen base and the depth head.
+        head: Depth head being adapted.
+        train_data: Collection training split.
+        val_data: Collection validation split used for checkpoint selection.
+        recipe: Adaptation recipe.
+        run: Run state updated in place after every epoch.
+        objects: Optimizer, schedule, EMA and scaler for the run.
+        writer: Writer for checkpoints, history and state.
+        device: Device training runs on.
+        precision: Requested arithmetic mode.
+    """
     for epoch in range(run.start_epoch, recipe.epochs):
         if _run_epoch(model, head, train_data, val_data, recipe, run, objects, writer, device, precision, epoch):
             break
@@ -168,6 +209,24 @@ def _run_epoch(
     precision: str,
     epoch: int,
 ) -> bool:
+    """Train and validate one epoch, checkpointing only on validation improvement.
+
+    Args:
+        model: Detector with the frozen base and the depth head.
+        head: Depth head being adapted.
+        train_data: Collection training split.
+        val_data: Collection validation split used for checkpoint selection.
+        recipe: Adaptation recipe.
+        run: Run state updated in place: best loss, best epoch and history.
+        objects: Optimizer, schedule, EMA and scaler for the run.
+        writer: Writer for checkpoints, history and state.
+        device: Device training runs on.
+        precision: Requested arithmetic mode.
+        epoch: Zero-based index of the epoch to run.
+
+    Returns:
+        Whether early stopping asked to end the run after this epoch.
+    """
     stage = set_adaptation_stage(head, epoch, recipe)
     started = time.perf_counter()
     train_stats, validation = _train_and_validate(
@@ -203,6 +262,27 @@ def _train_and_validate(
     precision: str,
     epoch: int,
 ) -> tuple[EpochSummary, EpochSummary]:
+    """Run one training pass and one validation pass on the EMA shadow.
+
+    Args:
+        model: Detector with the frozen base and the depth head.
+        head: Depth head being adapted; updated by the training pass.
+        train_data: Collection training split.
+        val_data: Collection validation split used for checkpoint selection.
+        recipe: Adaptation recipe.
+        objects: Optimizer, schedule, EMA and scaler for the run.
+        device: Device training runs on.
+        precision: Requested arithmetic mode.
+        epoch: Zero-based index of the epoch being run.
+
+    Returns:
+        Per-epoch summaries of both passes.
+            train_stats: Training loss and supervision counts.
+            validation: EMA validation loss and supervision counts.
+
+    Raises:
+        ValueError: If either pass supervised no images and produced a non-finite loss.
+    """
     train_stats = train_epoch(
         model,
         head,
@@ -228,6 +308,16 @@ def _train_and_validate(
 
 
 def _should_stop(recipe: DepthRecipe, run: RunState, epoch: int) -> bool:
+    """Decide whether patience on the collection-validation loss is exhausted.
+
+    Args:
+        recipe: Recipe supplying the patience in epochs.
+        run: Run state holding the best epoch so far.
+        epoch: Zero-based index of the epoch just finished.
+
+    Returns:
+        Whether to stop; a message is printed first when stopping.
+    """
     if epoch - run.best_epoch < recipe.patience:
         return False
     tqdm.write(
@@ -249,6 +339,23 @@ def _epoch_row(
     improved: bool,
     started: float,
 ) -> dict[str, Any]:
+    """Assemble the history record written for one epoch.
+
+    Args:
+        recipe: Unused; kept so every per-epoch call takes the same arguments.
+        run: Run state supplying the best loss and best epoch.
+        train_stats: Training summary for the epoch.
+        validation: Collection-validation summary for the epoch.
+        diagnostics: Teacher-label diagnostics for the epoch.
+        optimizer: Source of the reported adapter and preserve learning rates.
+        stage: Adaptation stage name for the epoch.
+        epoch: Zero-based index of the epoch.
+        improved: Whether validation loss beat the run best.
+        started: ``time.perf_counter`` reading taken before the epoch began.
+
+    Returns:
+        The row appended to ``history.jsonl``.
+    """
     elapsed = time.perf_counter() - started
     return {
         "epoch": epoch,

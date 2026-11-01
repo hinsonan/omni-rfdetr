@@ -78,6 +78,22 @@ def adaptation_loss(
 def _prepare_inputs(
     prediction: Tensor, target: Tensor, valid: Tensor, native: Tensor | None
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+    """Coerce maps to ``[B,H,W]``, normalise the mask and check shapes agree.
+
+    Args:
+        prediction: Predicted map as ``[H,W]``, ``[B,H,W]`` or ``[B,1,H,W]``.
+        target: Target map in the same layout as ``prediction``.
+        valid: Boolean mask of supervised pixels; ``[H,W]`` is treated as one image.
+        native: Optional stride-4 prediction batch, only reshaped here.
+
+    Returns:
+        ``prediction`` and ``target`` as ``[B,H,W]``.
+        ``valid`` as a boolean ``[B,H,W]`` mask.
+        ``native`` as ``[B,h,w]``, or ``None`` when it was not given.
+
+    Raises:
+        ValueError: If the shapes disagree or the native batch size differs.
+    """
     prediction = _maps(prediction)
     target = _maps(target)
     valid = valid.bool()
@@ -95,6 +111,17 @@ def _prepare_inputs(
 def _aggregate(
     totals: list[Tensor], parts: dict[str, list[float]], skipped: int, prediction: Tensor
 ) -> LossResult:
+    """Average per-image totals and component values into one batch result.
+
+    Args:
+        totals: Per-image total losses.
+        parts: Per-image detached component values, keyed by term name.
+        skipped: Images dropped for having too few valid pixels.
+        prediction: Batch prediction, used only to attach a zero loss when nothing was supervised.
+
+    Returns:
+        Mean loss over the supervised images; ``total`` stays attached to ``prediction``.
+    """
     if not totals:
         zero = prediction.float().sum() * 0
         return LossResult(zero, 0, skipped, {})
@@ -116,6 +143,21 @@ def _image_loss(
     index: int,
     generator: torch.Generator | None,
 ) -> tuple[Tensor, dict[str, float]] | None:
+    """Combine one image's terms with the optional native-grid stride term.
+
+    Args:
+        prediction: Upsampled ``[H,W]`` prediction for this image.
+        target: ``[H,W]`` target in inverse depth.
+        valid: Boolean mask of supervised pixels.
+        recipe: Loss weights, trimming and pixel floor.
+        native: Full native-grid batch; only ``native[index]`` is used.
+        index: Batch position of this image inside ``native``.
+        generator: Random source for the sampled ordinal term.
+
+    Returns:
+        The attached total and detached component values, or ``None`` when the image has fewer than
+        ``recipe.min_valid_pixels`` valid pixels.
+    """
     terms = _image_terms(prediction, target, valid, recipe, generator)
     if terms is None:
         return None
@@ -172,6 +214,21 @@ def _image_terms(
     include_ranking: bool = True,
     include_penalty: bool = True,
 ) -> ImageTerms | None:
+    """Score one image with SSI, multi-scale gradient and the optional extra terms.
+
+    Args:
+        prediction: ``[H,W]`` prediction in ``recipe.space`` units.
+        target: ``[H,W]`` target in the same space.
+        valid: Boolean mask of supervised pixels.
+        recipe: Term weights, trimming, temperature and pixel floor.
+        generator: Random source for the sampled ordinal term.
+        include_ranking: Whether to add the sampled ordinal term.
+        include_penalty: Whether to add the positive-scale barrier.
+
+    Returns:
+        The attached total plus detached component values, or ``None`` when the image has fewer than
+        ``recipe.min_valid_pixels`` valid pixels.
+    """
     if int(valid.sum()) < recipe.min_valid_pixels:
         return None
     prediction, target = _space(prediction.float(), target.float(), recipe.space)
@@ -193,7 +250,21 @@ def _image_terms(
 
 
 def _space(prediction: Tensor, target: Tensor, space: str) -> tuple[Tensor, Tensor]:
-    """Convert both maps consistently; the depth branch uses a positive floor."""
+    """Convert both maps consistently; the depth branch uses a positive floor.
+
+    Args:
+        prediction: Predicted inverse depth (1/metric depth, larger = nearer).
+        target: Reference inverse depth, converted the same way as the prediction.
+        space: Alignment space; ``"inverse"`` keeps the maps, ``"depth"`` converts both to metric meters.
+
+    Returns:
+        A tuple of:
+            prediction: Prediction in the requested space.
+            target: Reference in the requested space.
+
+    Raises:
+        ValueError: If ``space`` is neither ``"inverse"`` nor ``"depth"``.
+    """
     if space == "inverse":
         return prediction, target
     if space != "depth":
@@ -202,6 +273,17 @@ def _space(prediction: Tensor, target: Tensor, space: str) -> tuple[Tensor, Tens
 
 
 def _maps(value: Tensor) -> Tensor:
+    """View a map as ``[B,H,W]``, accepting ``[H,W]``, ``[B,H,W]`` or ``[B,1,H,W]``.
+
+    Args:
+        value: Map to reshape.
+
+    Returns:
+        The map with a leading batch dimension and no channel axis.
+
+    Raises:
+        ValueError: If the rank or channel count is unsupported.
+    """
     if value.ndim == 2:
         return value.unsqueeze(0)
     if value.ndim == 4 and value.shape[1] == 1:
@@ -218,7 +300,23 @@ def _align(
     trim: float,
     min_pixels: int,
 ) -> tuple[Tensor, Tensor, dict[str, Tensor]]:
-    """Positive-scale centered OLS, optionally refit after dropping large residuals."""
+    """Positive-scale centered OLS, optionally refit after dropping large residuals.
+
+    The fit is refit once on the trimmed pixels, so the returned scale is not the raw OLS slope.
+
+    Args:
+        prediction: Prediction in the target's space, shaped ``[B,H,W]``.
+        target: Reference values on the same grid.
+        valid: Boolean pixels allowed into the fit.
+        trim: Fraction of the largest residuals to drop; ``0`` disables trimming.
+        min_pixels: Fewest pixels the fit and the trimmed mask must keep.
+
+    Returns:
+        A tuple of:
+            aligned: Prediction after the affine fit, with the fitted scale and shift detached.
+            kept: Boolean pixels surviving the trim; equal to ``valid`` when nothing is dropped.
+            stats: ``scale`` (detached) plus the ``variance`` and ``covariance`` of the fit.
+    """
     raw_scale, variance, covariance, mean_x, mean_y = _ols(prediction, target, valid)
     scale = raw_scale.clamp_min(ALIGNMENT_FLOOR)
     aligned = scale.detach() * prediction + (mean_y - scale * mean_x).detach()
@@ -247,6 +345,20 @@ def _align(
 
 
 def _ols(prediction: Tensor, target: Tensor, mask: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Fit centered ordinary least squares on masked pixels only.
+
+    Args:
+        prediction: Prediction values, already in the target's space.
+        target: Reference values.
+        mask: Boolean pixels included in the fit.
+
+    Returns:
+        Unclamped slope ``covariance/variance``.
+        Prediction variance.
+        Prediction/target covariance.
+        Masked prediction mean.
+        Masked target mean.
+    """
     x = prediction[mask]
     y = target[mask]
     mean_x, mean_y = x.mean(), y.mean()
@@ -263,7 +375,18 @@ def _alignment_penalty(
     target: Tensor,
     valid: Tensor,
 ) -> Tensor:
-    """Smooth barrier matching the evaluator's negative-scale/constant-map failures."""
+    """Smooth barrier matching the evaluator's negative-scale/constant-map failures.
+
+    Args:
+        stats: Fit diagnostics from ``_align``; only ``covariance`` and ``variance`` are read.
+        prediction: Unused; accepted so the signature matches the other loss terms.
+        target: Reference values on the same grid, in the target's space.
+        valid: Boolean pixels used for the reference standard deviation.
+
+    Returns:
+        A non-negative scalar: a softplus hinge on a non-positive correlation plus a ramp that
+        grows as the prediction variance collapses toward zero.
+    """
     target_std = target[valid].std(unbiased=False).detach().clamp_min(EPS)
     order = F.softplus(-stats["covariance"] / (stats["variance"].detach().sqrt() * target_std + EPS))
     degeneracy = F.relu(1e-6 - stats["variance"]) / 1e-6
@@ -271,6 +394,17 @@ def _alignment_penalty(
 
 
 def _multiscale_gradient(aligned: Tensor, target: Tensor, mask: Tensor, scales: int) -> Tensor:
+    """Average gradient L1 over a 2x pyramid, stopping once a side drops below 4.
+
+    Args:
+        aligned: Prediction after the affine fit.
+        target: Reference map.
+        mask: Boolean pixels valid at full resolution.
+        scales: Maximum pyramid levels, including the full-resolution one.
+
+    Returns:
+        Mean over the scales that produced a term; zero when none did.
+    """
     total = aligned.new_zeros(())
     used = 0
     prediction, reference, valid = aligned, target, mask
@@ -288,6 +422,16 @@ def _multiscale_gradient(aligned: Tensor, target: Tensor, mask: Tensor, scales: 
 
 
 def _gradient_l1(prediction: Tensor, target: Tensor, mask: Tensor) -> Tensor | None:
+    """Compare horizontal and vertical finite differences on adjacent valid pixels.
+
+    Args:
+        prediction: ``[H,W]`` prediction.
+        target: ``[H,W]`` reference.
+        mask: Boolean valid pixels.
+
+    Returns:
+        Mean over the axes with at least 16 valid pairs, or ``None`` when neither has enough.
+    """
     terms = []
     if prediction.shape[1] >= 2:
         horizontal = mask[:, 1:] & mask[:, :-1]
@@ -311,7 +455,19 @@ def _ranking(
     recipe: DepthRecipe,
     generator: torch.Generator | None,
 ) -> Tensor:
-    """Scale-normalized sampled ordering over pseudo-label pixels, not DA-2K pairs."""
+    """Scale-normalized sampled ordering over pseudo-label pixels, not DA-2K pairs.
+
+    Args:
+        prediction: Prediction in the target's space, shaped ``[B,H,W]``.
+        target: Teacher pseudo-labels on the same grid; their sign defines each pair's order.
+        valid: Boolean pixels eligible to be paired.
+        recipe: Supplies the pair budget, the local-pair fraction and the temperature.
+        generator: Random source for pair sampling; ``None`` uses the global RNG.
+
+    Returns:
+        Scalar softplus ranking loss, averaged over pairs whose target gap exceeds 1e-3 of the
+        target standard deviation; zero when fewer than two pixels are valid or no pair survives.
+    """
     index = valid.nonzero(as_tuple=False)
     count = index.shape[0]
     if count < 2:
@@ -352,6 +508,18 @@ def _ranking(
 def _uniform_pairs(
     index: Tensor, count: int, pair_count: int, generator: torch.Generator | None
 ) -> tuple[Tensor, Tensor]:
+    """Draw uniformly random index pairs that never pair a pixel with itself.
+
+    Args:
+        index: Valid pixel coordinates; only its device is used.
+        count: Number of valid pixels.
+        pair_count: Pairs to draw.
+        generator: Random source, shared with the rest of the loss.
+
+    Returns:
+        Positions into ``index`` for the first pixel of each pair.
+        Positions into ``index`` for the second pixel of each pair.
+    """
     device = index.device
     first = torch.randint(0, count, (pair_count * 2,), device=device, generator=generator)
     second = torch.randint(0, count - 1, (pair_count * 2,), device=device, generator=generator)
@@ -366,6 +534,19 @@ def _local_pairs(
     pair_count: int,
     generator: torch.Generator | None,
 ) -> tuple[Tensor, Tensor]:
+    """Draw pairs anchored on valid pixels and one of their 8 neighbours.
+
+    Args:
+        index: Valid pixel coordinates as ``[count,2]`` row/column positions.
+        prediction: ``[H,W]`` map, used only for its height and width.
+        count: Number of valid pixels.
+        pair_count: Anchors to draw; fewer pairs survive when a neighbour is invalid.
+        generator: Random source, shared with the rest of the loss.
+
+    Returns:
+        Positions into ``index`` for each anchor.
+        Positions into ``index`` for each neighbouring valid pixel.
+    """
     device = index.device
     base = torch.randint(0, count, (pair_count,), device=device, generator=generator)
     offsets = torch.tensor(
@@ -384,7 +565,18 @@ def _local_pairs(
     return base[keep], neighbours[keep]
 
 def _downsample(target: Tensor, valid: Tensor, size: tuple[int, int]) -> tuple[Tensor, Tensor]:
-    """Bilinear inverse-depth resize; supervise only cells covered entirely by valid pixels."""
+    """Bilinear inverse-depth resize; supervise only cells covered entirely by valid pixels.
+
+    Args:
+        target: Inverse-depth map, shaped ``[H,W]``; invalid entries are zeroed before pooling.
+        valid: Boolean pixels of the source map.
+        size: Output ``(height, width)``.
+
+    Returns:
+        A tuple of:
+            target: Resized inverse depth, zero where the mask is False.
+            valid: Boolean cells whose coverage is essentially complete and whose pooled value is finite and positive.
+    """
     weights = F.interpolate(valid.float()[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
     pooled = F.interpolate((target * valid.float())[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
     inverse = pooled / weights.clamp_min(EPS)

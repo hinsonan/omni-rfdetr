@@ -88,6 +88,19 @@ def pin_evaluation(
 def _check_selection(
     selection: Selection, used_keys: set[str], split_hashes: dict[str, set[str]]
 ) -> None:
+    """Reject a held-out selection that leaks into the train or val partition.
+
+    Image keys and RGB bytes are both compared; the same image stored under a
+    different key would otherwise pass a key-only check.
+
+    Args:
+        selection: Preflighted rows of one held-out benchmark.
+        used_keys: Image keys already claimed by the train and val partitions.
+        split_hashes: SHA256 digests per split, keyed ``train`` and ``val``.
+
+    Raises:
+        ValueError: If a benchmark image key or RGB digest overlaps training.
+    """
     if used_keys & {row["image_key"] for row in selection.rows}:
         raise ValueError("Held-out benchmark overlaps train/val image keys.")
     training_hashes = split_hashes["train"] | split_hashes["val"]
@@ -101,6 +114,15 @@ def _check_selection(
 
 
 def _selection_entry(selection: Selection, source: dict[str, Any]) -> dict[str, Any]:
+    """Summarize one pinned benchmark for the collection's evaluation record.
+
+    Args:
+        selection: Preflighted rows of the benchmark.
+        source: Eval manifest entry the benchmark was pinned from; only ``split`` is read.
+
+    Returns:
+        A JSON-ready entry with the manifest, split, counts and selection digest.
+    """
     return {
         "manifest": selection.manifest,
         "split": source["split"],
@@ -129,6 +151,14 @@ def publish_collection(config: CollectionConfig, root: Path, contents: Collectio
 
 
 def _payloads(contents: CollectionContents) -> dict[str, bytes]:
+    """Serialize every collection artifact to its final bytes.
+
+    Args:
+        contents: Validated collection contents.
+
+    Returns:
+        Logical artifact name -> encoded payload, ready to be written or hashed.
+    """
     payloads = {
         "taxonomy": json_bytes(contents.taxonomy),
         "report": json_bytes(contents.report),
@@ -145,6 +175,17 @@ def _payloads(contents: CollectionContents) -> dict[str, bytes]:
 def _collection_document(
     config: CollectionConfig, base: str, contents: CollectionContents, payloads: dict[str, bytes]
 ) -> dict[str, Any]:
+    """Build ``collection.json``: counts, inputs, conventions and file digests.
+
+    Args:
+        config: Collection recipe supplying the name.
+        base: Collection directory relative to the data root.
+        contents: Validated collection contents.
+        payloads: Serialized artifacts whose digests and sizes are recorded.
+
+    Returns:
+        The collection document.
+    """
     return {
         "schema": 1,
         "kind": "omni-training-collection",
@@ -174,6 +215,20 @@ def _collection_document(
 
 
 def _write_destination(config: CollectionConfig, root: Path, base: str, outputs: dict[str, bytes]) -> int:
+    """Publish the collection directory atomically, or verify an identical one.
+
+    Args:
+        config: Collection recipe; ``dry_run`` stops before anything is written.
+        root: Data root the collection is published under.
+        base: Collection directory relative to ``root``.
+        outputs: File name -> bytes to publish.
+
+    Returns:
+        Process exit status, always ``0``.
+
+    Raises:
+        ValueError: If an existing directory holds different or extra files.
+    """
     destination = safe_path(root, base)
     if config.dry_run:
         print(f"Dry run: would write {destination}; no assets copied or outputs written.")

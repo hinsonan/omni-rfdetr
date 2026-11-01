@@ -75,6 +75,15 @@ def _select_source_rows(config: LabelConfig, root: Path) -> list[dict[str, Any]]
 
 
 def _validate_label_config(config: LabelConfig) -> None:
+    """Reject label settings that would produce unusable grids or overrun storage.
+
+    Args:
+        config: Fully resolved ``omni data label-depth`` flags.
+
+    Raises:
+        ValueError: If a count is not positive, ``process_res`` breaks the 14-pixel
+            patch grid, or the storage budget is not finite and positive.
+    """
     sizes = (config.batch_size, config.workers, config.write_workers, config.prefetch, config.label_size)
     if any(n <= 0 for n in sizes):
         raise ValueError("Batch size, worker counts, prefetch and label size must be positive.")
@@ -92,6 +101,15 @@ def _validate_label_config(config: LabelConfig) -> None:
 
 
 def _report_dry_run(rows: list[dict[str, Any]], config: LabelConfig) -> None:
+    """Print the teacher identity and the approximate on-disk label size.
+
+    Nothing is downloaded, loaded or written; the estimate covers only the
+    uncompressed arrays, not ZIP headers, receipts or manifests.
+
+    Args:
+        rows: Selected source rows, one per image to label.
+        config: Label settings supplying the grid size and storage dtype.
+    """
     per_pixel = bytes_per_pixel(config.storage_dtype)
     print(f"Teacher: {TEACHER}@{MODEL_REVISION}, Apache-2.0; code {CODE_REVISION}")
     print(
@@ -103,6 +121,19 @@ def _report_dry_run(rows: list[dict[str, Any]], config: LabelConfig) -> None:
 
 
 def _label_recipe(config: LabelConfig, rows: list[dict[str, Any]], precision: str) -> dict[str, Any]:
+    """Describe every input that determines the generated labels.
+
+    The document is hashed into the output directory name, so changing any field
+    starts a new run instead of resuming a stale one.
+
+    Args:
+        config: Label settings such as resolution, grid size and storage dtype.
+        rows: Selected source rows with their image checksums.
+        precision: Resolved inference precision recorded in the recipe.
+
+    Returns:
+        The JSON-serializable recipe, including teacher and code revisions.
+    """
     return {
         "teacher": TEACHER,
         "model_revision": MODEL_REVISION,
@@ -124,6 +155,14 @@ def _label_recipe(config: LabelConfig, rows: list[dict[str, Any]], precision: st
 
 
 def _label_manifest(recipe: dict[str, Any]) -> dict[str, Any]:
+    """Build the empty output manifest that the label session fills in.
+
+    Args:
+        recipe: Recipe document that identifies this label run.
+
+    Returns:
+        A schema-1 manifest marked ``incomplete`` with no samples yet.
+    """
     return {
         "schema": 1,
         "kind": "depth-pseudo-labels",

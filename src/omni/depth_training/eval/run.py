@@ -51,6 +51,18 @@ def evaluate(config: EvalConfig) -> int:
 
 
 def _validated_config(config: EvalConfig) -> EvalConfig:
+    """Validate flags and return a copy with every path resolved.
+
+    Args:
+        config: Raw ``omni eval depth`` flags from the CLI.
+
+    Returns:
+        A new frozen config with absolute paths, the KITTI crop default applied
+        and the ``--collection`` bundle resolved to per-benchmark manifests.
+
+    Raises:
+        ValueError: If flags conflict, an input is missing, or the collection is unusable.
+    """
     _validate_flags(config)
     root = config.root.expanduser().resolve()
     output, checkpoint, base_weights = _resolve_paths(config, root)
@@ -68,6 +80,14 @@ def _validated_config(config: EvalConfig) -> EvalConfig:
 
 
 def _validate_flags(config: EvalConfig) -> None:
+    """Reject conflicting or out-of-range flags before any I/O.
+
+    Args:
+        config: Raw flags to check.
+
+    Raises:
+        ValueError: If a flag is duplicated, out of range, or inconsistent with ``--model``.
+    """
     if len(set(config.benchmarks)) != len(config.benchmarks):
         raise ValueError("Duplicate --benchmarks entries.")
     if config.max_images is not None and config.max_images <= 0:
@@ -88,6 +108,23 @@ def _validate_flags(config: EvalConfig) -> None:
 
 
 def _resolve_paths(config: EvalConfig, root: Path) -> tuple[Path, Path | None, Path | None]:
+    """Resolve the output directory and the optional model inputs.
+
+    Refusing an existing output and any reserved asset directory keeps source
+    data read-only and stops a run from overwriting an earlier report.
+
+    Args:
+        config: Raw flags supplying the unresolved paths.
+        root: Resolved data root whose reserved subdirectories are off limits.
+
+    Returns:
+        The absolute output directory.
+        The absolute checkpoint path, or ``None`` when not supplied.
+        The absolute base-weights path, or ``None`` when not supplied.
+
+    Raises:
+        ValueError: If the output exists, sits in a reserved asset directory, or an input is missing.
+    """
     output = config.output.expanduser().resolve()
     if output.exists():
         raise ValueError(f"Output already exists; choose a fresh --output directory: {output}")
@@ -99,6 +136,19 @@ def _resolve_paths(config: EvalConfig, root: Path) -> tuple[Path, Path | None, P
 
 
 def _resolve_collection(config: EvalConfig, root: Path) -> tuple[Path, ...] | None:
+    """Resolve the held-out manifests pinned by ``--collection``.
+
+    Args:
+        config: Flags supplying the collection path and requested benchmarks.
+        root: Resolved data root that owns ``collections/``.
+
+    Returns:
+        Verified manifest paths in ``config.benchmarks`` order; the explicit
+        ``--manifest`` tuple when no collection is given; ``None`` for neither.
+
+    Raises:
+        ValueError: If both inputs are set, the collection is misplaced, or its bundle is invalid.
+    """
     if not config.collection:
         return config.manifest
     if config.manifest:
@@ -119,6 +169,18 @@ def _resolve_collection(config: EvalConfig, root: Path) -> tuple[Path, ...] | No
 
 
 def _resolved_input(path: Path | None, label: str) -> Path | None:
+    """Resolve an optional user-supplied file, rejecting a missing path.
+
+    Args:
+        path: Input file as given on the command line, or ``None``.
+        label: Human-readable role of the file, used in the error message.
+
+    Returns:
+        The absolute path, or ``None`` when ``path`` is ``None``.
+
+    Raises:
+        ValueError: If the resolved path is not an existing file.
+    """
     if path is None:
         return None
     resolved = path.expanduser().resolve()
@@ -136,6 +198,26 @@ def _evaluate(
     predictor: Predictor,
     model_metadata: dict[str, Any],
 ) -> int:
+    """Run every selection, streaming one JSON record per image.
+
+    The output directory is created fresh and never reused; on any exception
+    the partial run is still finalized so its artifacts stay self-describing.
+
+    Args:
+        config: Resolved evaluation config.
+        root: Resolved data root that every input is read from.
+        output: Fresh directory that receives all artifacts.
+        settings: Frozen protocol document written to ``protocol.json``.
+        selections: Validated held-out selections, evaluated in order.
+        predictor: Loaded model callable returning inverse depth.
+        model_metadata: Provenance fields recorded in ``run.json``.
+
+    Returns:
+        ``0`` only when every selected image succeeded and the run was not aborted.
+
+    Raises:
+        BaseException: Any evaluation failure, re-raised after finalizing the run.
+    """
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "protocol.json", settings)
     metadata = _run_metadata(config, root, output, selections, model_metadata)
@@ -165,6 +247,21 @@ def _run_metadata(
     selections: list[Selection],
     model_metadata: dict[str, Any],
 ) -> dict[str, Any]:
+    """Build the provenance document written to ``run.json``.
+
+    Source fingerprints let a later comparison prove the protocol did not
+    change; ``status`` starts as ``running`` and is rewritten as the run ends.
+
+    Args:
+        config: Resolved evaluation config; ``manifest`` is left out of the record.
+        root: Resolved data root used to record the collection asset.
+        output: Run directory already holding ``protocol.json``.
+        selections: Validated selections, recorded without their rows and pairs.
+        model_metadata: Predictor provenance stored under ``model``.
+
+    Returns:
+        The metadata mapping, later mutated in place as the run progresses.
+    """
     metadata: dict[str, Any] = {
         "model": model_metadata,
         "protocol_sha256": sha256(output / "protocol.json"),
@@ -212,6 +309,24 @@ def _evaluate_selection(
     failures: list[dict[str, Any]],
     stream: Any,
 ) -> bool:
+    """Evaluate one selection, writing and flushing a record per image.
+
+    A failing image is recorded rather than raised, so one bad sample cannot
+    hide the rest; ``fail_fast`` turns the first failure into an abort request.
+
+    Args:
+        config: Resolved evaluation config.
+        root: Resolved data root.
+        output: Run directory for predictions and previews.
+        selection: Validated benchmark selection to evaluate.
+        predictor: Loaded model callable returning inverse depth.
+        records: Per-image records, appended in place.
+        failures: Failed records, appended in place.
+        stream: Open ``per_image.jsonl`` handle, written and flushed in place.
+
+    Returns:
+        ``True`` when ``fail_fast`` is set and an image failed, else ``False``.
+    """
     name = selection.name
     preview_count = 0
     for row in selection.rows:
@@ -238,6 +353,16 @@ def _evaluate_selection(
 
 
 def _sample_record(name: str, row: dict[str, Any]) -> dict[str, Any]:
+    """Build the pre-evaluation record for one manifest row.
+
+    Args:
+        name: Benchmark name; ``da2k`` keeps only the RGB asset and takes its
+            domain from the image key.
+        row: Validated manifest sample.
+
+    Returns:
+        A record holding dataset, sample id, domain, index and asset records.
+    """
     domain = row.get("domain", Path(str(row["id"])).parts[1] if name == "da2k" else "all")
     return {
         "dataset": name,
@@ -262,6 +387,28 @@ def _evaluate_sample(
     record: dict[str, Any],
     save_preview: bool,
 ) -> bool:
+    """Predict one image, score it, and optionally save its artifacts.
+
+    ``da2k`` is scored pairwise on native coordinates; every other benchmark is
+    scored after GT-assisted alignment under the frozen crop protocol.
+
+    Args:
+        config: Resolved evaluation config.
+        root: Resolved data root.
+        output: Run directory for predictions and previews.
+        name: Benchmark name; selects the scoring path.
+        row: Validated manifest sample.
+        selection: Owning selection, supplying the DA-2K pairs.
+        predictor: Loaded model callable returning inverse depth.
+        record: Record filled in place with result, alignment and artifacts.
+        save_preview: Whether to write a preview JPEG for this image.
+
+    Returns:
+        ``True`` when a preview was written, else ``False``.
+
+    Raises:
+        ValueError: If an asset is missing or the prediction is invalid.
+    """
     image_path = safe_path(root, asset_for_role(row, "rgb")["path"])
     with Image.open(image_path) as image:
         shape = (image.height, image.width)
@@ -302,6 +449,18 @@ def _mark_failed(
     name: str,
     row: dict[str, Any],
 ) -> None:
+    """Record a per-image failure and report it on stderr.
+
+    The record is mutated in place: results are dropped and the error code and
+    message are stored, keeping ``failures.json`` machine-readable.
+
+    Args:
+        record: Record being finalized, mutated in place.
+        failures: Failure list the same record is appended to.
+        error: Exception raised while evaluating the image.
+        name: Benchmark name used in the message.
+        row: Manifest sample that failed.
+    """
     record.update(status="failed", error_code=getattr(error, "code", type(error).__name__), error=str(error))
     record.pop("result", None)
     record.pop("alignment", None)
@@ -318,6 +477,20 @@ def _finalize(
     aborted: bool,
     start: float,
 ) -> int:
+    """Write the closing artifacts and return the process exit code.
+
+    Args:
+        output: Run directory receiving ``summary.json``, ``failures.json`` and ``run.json``.
+        selections: Validated selections used to aggregate per-dataset results.
+        records: Per-image records written so far.
+        failures: Failed records collected during the run.
+        metadata: ``run.json`` document whose ``status`` is updated in place.
+        aborted: Whether the run stopped early, including after an exception.
+        start: ``perf_counter`` reading taken before the first image.
+
+    Returns:
+        ``0`` only when every selected image succeeded and the run was not aborted.
+    """
     summary = summarize_run(selections, records)
     if aborted:
         status = "aborted"

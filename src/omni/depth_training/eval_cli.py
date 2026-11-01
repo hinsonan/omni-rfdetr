@@ -29,6 +29,11 @@ def add_parser(subparsers: Any) -> None:
 
 
 def _add_depth_parser(commands: Any) -> None:
+    """Register ``omni eval depth`` and its flags.
+
+    Args:
+        commands: Subparser group that owns the ``eval`` commands.
+    """
     depth = commands.add_parser("depth", help="Affine-aligned relative-depth and DA-2K ordering metrics")
     depth.add_argument("--root", type=Path, default=Path(os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")))
     depth.add_argument("--benchmarks", nargs="+", choices=sorted(BENCHMARKS), default=list(BENCHMARKS))
@@ -80,6 +85,11 @@ def _add_depth_parser(commands: Any) -> None:
 
 
 def _add_compare_parser(commands: Any) -> None:
+    """Register ``omni eval compare`` and its flags.
+
+    Args:
+        commands: Subparser group that owns the ``eval`` commands.
+    """
     parser = commands.add_parser(
         "compare",
         help="Score a student depth run against a same-protocol teacher run",
@@ -92,6 +102,14 @@ def _add_compare_parser(commands: Any) -> None:
 
 
 def _eval_config(args: argparse.Namespace) -> EvalConfig:
+    """Freeze the parsed ``omni eval depth`` flags into an ``EvalConfig``.
+
+    Args:
+        args: Namespace produced by ``_add_depth_parser``.
+
+    Returns:
+        The config handed to ``eval.run.evaluate``; no path is resolved here.
+    """
     return EvalConfig(
         root=args.root,
         output=args.output,
@@ -121,6 +139,14 @@ def _eval_config(args: argparse.Namespace) -> EvalConfig:
 
 
 def _compare_config(args: argparse.Namespace) -> CompareConfig:
+    """Freeze the parsed ``omni eval compare`` flags into a ``CompareConfig``.
+
+    Args:
+        args: Namespace produced by ``_add_compare_parser``.
+
+    Returns:
+        The config handed to ``_run_compare``.
+    """
     return CompareConfig(
         student=args.student,
         teacher=args.teacher,
@@ -141,6 +167,17 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _run_compare(config: CompareConfig) -> int:
+    """Print the teacher-gap report, optionally write it, and report the outcome.
+
+    Failures are turned into a non-zero exit code instead of propagating, so the
+    command stays scriptable.
+
+    Args:
+        config: Student and teacher runs plus the bootstrap settings.
+
+    Returns:
+        ``0`` when every gate passed, otherwise ``1``.
+    """
     from omni.depth_training.core.storage import atomic_json
     from omni.depth_training.eval.compare import compare_runs, load_run
     from omni.depth_training.eval.compare_report import format_report

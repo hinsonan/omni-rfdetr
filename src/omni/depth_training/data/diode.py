@@ -74,6 +74,14 @@ def fetch_diode(job: FetchJob, writer: SubsetWriter) -> None:
 
 
 def _diode_index_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten the devkit index into sample rows.
+
+    Args:
+        metadata: Parsed devkit ``val`` document.
+
+    Returns:
+        One row per indexed image, ordered by domain, scene, scan and image id.
+    """
     rows = []
     for domain, scenes in metadata["val"].items():
         for scene, scans in scenes.items():
@@ -89,6 +97,21 @@ def _diode_index_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
 def _diode_full_inventory(
     job: FetchJob, writer: SubsetWriter, indexed_keys: set[str]
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Enumerate the complete archive and check it against the official release.
+
+    Args:
+        job: Unused; kept for the shared per-dataset helper signature.
+        writer: Subset writer supplying the data root and budget.
+        indexed_keys: Image ids the devkit index references, all of which must exist.
+
+    Returns:
+        A tuple of:
+            rows: Sample rows for all 771 validation images.
+            archive_record: Source record for the downloaded archive.
+
+    Raises:
+        ValueError: If the archive is not the official 325/446 split or lacks indexed ids.
+    """
     archive_record = download(DIODE, f"downloads/{DIODE.filename}", writer.budget)
     print("Indexing complete DIODE archive (the devkit index is incomplete).", flush=True)
     rows = diode_archive_rows(safe_path(writer.budget.root, archive_record["path"]), writer.budget.root)
@@ -101,6 +124,16 @@ def _diode_full_inventory(
 
 
 def _diode_benchmark(job: FetchJob, indexed_keys: set[str], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Describe the pinned DIODE validation benchmark.
+
+    Args:
+        job: Fetch job; ``count`` decides which selection source is recorded.
+        indexed_keys: Image ids present in the devkit index.
+        rows: Candidate rows, used to count images the index omits.
+
+    Returns:
+        The benchmark descriptor stored in the manifest.
+    """
     return {
         "name": "DIODE official validation",
         "full_count": 771,
@@ -116,6 +149,19 @@ def _diode_benchmark(job: FetchJob, indexed_keys: set[str], rows: list[dict[str,
 def _diode_samples(
     job: FetchJob, metadata: dict[str, Any], rows: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
+    """Interleave the domains so a small subset still spans indoors and outdoor.
+
+    Args:
+        job: Fetch job supplying ``count``, ``seed`` and ``excluded``.
+        metadata: Parsed devkit ``val`` document, whose keys name the domains.
+        rows: Candidate rows for the current selection mode.
+
+    Returns:
+        The ordered sample rows, truncated to ``count`` when it is set.
+
+    Raises:
+        ValueError: If more images are requested than are eligible.
+    """
     groups = [
         sample_rows([row for row in rows if row["domain"] == domain], None, job.seed, job.excluded)
         for domain in sorted(metadata["val"])
@@ -127,6 +173,14 @@ def _diode_samples(
 
 
 def _diode_needed(samples: list[dict[str, Any]]) -> dict[str, tuple[dict[str, Any], str]]:
+    """Map the archive members of the selected samples to their role.
+
+    Args:
+        samples: Selected sample rows.
+
+    Returns:
+        Archive member name -> (owning sample, asset role).
+    """
     needed = {}
     for sample in samples:
         for suffix, role in ((".png", "rgb"), ("_depth.npy", "depth"), ("_depth_mask.npy", "valid_mask")):
@@ -137,6 +191,17 @@ def _diode_needed(samples: list[dict[str, Any]]) -> dict[str, tuple[dict[str, An
 def _extract_diode(
     writer: SubsetWriter, archive_record: dict[str, Any], needed: dict[str, tuple[dict[str, Any], str]]
 ) -> None:
+    """Stream the selected members out of the archive onto their samples.
+
+    Args:
+        writer: Subset writer supplying the data root and budget.
+        archive_record: Source record locating the downloaded archive.
+        needed: Member name -> (sample, role); matched entries are removed in place.
+
+    Raises:
+        ValueError: If a selected member is not a regular file, has no payload,
+            or is missing from the archive.
+    """
     with tarfile.open(safe_path(writer.budget.root, archive_record["path"]), "r|gz") as archive:
         for member in archive:
             key = str(PurePosixPath(member.name))

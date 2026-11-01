@@ -17,6 +17,15 @@ from omni.depth_training.training.run_state import RunState
 
 
 def _validate_fit_args(device: torch.device, precision: str) -> None:
+    """Reject precision choices the training loop cannot honor.
+
+    Args:
+        device: Device training will run on.
+        precision: Requested arithmetic mode for the depth head.
+
+    Raises:
+        ValueError: If the precision is unknown, or a non-fp32 mode is asked for on CPU.
+    """
     if precision not in {"fp32", "fp16", "bf16"}:
         raise ValueError("precision must be fp32, fp16 or bf16.")
     if device.type == "cpu" and precision != "fp32":
@@ -24,12 +33,34 @@ def _validate_fit_args(device: torch.device, precision: str) -> None:
 
 
 def _open_run(output: Path, recipe: DepthRecipe, resume: Path | None) -> RunState:
+    """Create a fresh run directory or reopen an existing one.
+
+    Args:
+        output: Run directory to create, or the directory being resumed.
+        recipe: Recipe recorded with the run.
+        resume: Previous run directory or its ``training_state.pt``; ``None`` starts fresh.
+
+    Returns:
+        Run state positioned at the first epoch still to be trained.
+    """
     if resume is None:
         return _fresh_run(output, recipe)
     return _resume_run(output, recipe, resume)
 
 
 def _fresh_run(output: Path, recipe: DepthRecipe) -> RunState:
+    """Create the run directory and persist the recipe before training starts.
+
+    Args:
+        output: Directory to create; it must not exist yet.
+        recipe: Recipe written to ``recipe.json``.
+
+    Returns:
+        Run state at epoch 0 with no best checkpoint yet.
+
+    Raises:
+        ValueError: If the directory already exists.
+    """
     output = output.expanduser().resolve()
     if output.exists():
         raise ValueError(f"Output already exists; choose a fresh directory: {output}")
@@ -39,6 +70,20 @@ def _fresh_run(output: Path, recipe: DepthRecipe) -> RunState:
 
 
 def _resume_run(output: Path, recipe: DepthRecipe, resume: Path) -> RunState:
+    """Restore run state from ``training_state.pt`` of a previous run.
+
+    Args:
+        output: Run directory to continue; must be the directory holding the state file.
+        recipe: Recipe the saved state must still agree with.
+        resume: Previous run directory or its ``training_state.pt``.
+
+    Returns:
+        Run state positioned after the last finished epoch, with the best loss and history loaded.
+
+    Raises:
+        FileNotFoundError: If the state file is missing.
+        ValueError: If ``output`` is not that run's directory or the recipe no longer matches.
+    """
     state_path = _state_path(resume)
     if not state_path.is_file():
         raise FileNotFoundError(state_path)
@@ -59,6 +104,19 @@ def _resume_run(output: Path, recipe: DepthRecipe, resume: Path) -> RunState:
 
 
 def _freeze_base(model: nn.Module) -> str | None:
+    """Freeze the pretrained base in place and fingerprint it before training.
+
+    The fingerprint is compared every epoch so silent encoder drift fails loudly.
+
+    Args:
+        model: Detector whose ``base`` submodule must stay frozen.
+
+    Returns:
+        Fingerprint of the base as found, or ``None`` when the model has no base module.
+
+    Raises:
+        RuntimeError: If a base parameter is still trainable after freezing.
+    """
     base = getattr(model, "base", None)
     if not isinstance(base, nn.Module):
         return None
@@ -73,6 +131,15 @@ def _freeze_base(model: nn.Module) -> str | None:
 
 
 def _assert_base_unchanged(model: nn.Module, expected: str | None) -> None:
+    """Verify the frozen base still matches its pre-training fingerprint.
+
+    Args:
+        model: Detector whose ``base`` submodule was frozen.
+        expected: Fingerprint recorded by ``_freeze_base``; ``None`` skips the check.
+
+    Raises:
+        RuntimeError: If the base fingerprint changed during training.
+    """
     if expected is None:
         return
     base = getattr(model, "base", None)
@@ -94,6 +161,18 @@ def _log_epoch(
     lr_preserve: float,
     elapsed: float,
 ) -> None:
+    """Print one epoch's losses, supervision counts, learning rates and diagnostics.
+
+    Args:
+        recipe: Recipe supplying the epoch horizon.
+        row: History record already appended for this epoch.
+        train_stats: Training summary for the epoch.
+        validation: Collection-validation summary for the epoch.
+        diagnostics: Teacher-label diagnostics; omitted from the output when empty.
+        lr_adapter: Current learning rate of the adapter parameter groups.
+        lr_preserve: Current learning rate of the preserve parameter groups.
+        elapsed: Wall-clock seconds spent in the epoch.
+    """
     tqdm.write(
         f"Epoch {row['epoch'] + 1}/{recipe.epochs} stage={row['stage']} "
         f"train_loss={train_stats.loss:.5f} val_loss={validation.loss:.5f} "
@@ -131,17 +210,44 @@ def _group_learning_rate(optimizer: torch.optim.Optimizer, role: str) -> float:
 
 
 def _format_parts(parts: dict[str, float]) -> str:
+    """Render named loss components as one sorted ``name=value`` line.
+
+    Args:
+        parts: Loss component totals or means keyed by name.
+
+    Returns:
+        Space-separated ``name=value`` pairs, or ``"none"`` when there are no parts.
+    """
     if not parts:
         return "none"
     return " ".join(f"{name}={value:.4f}" for name, value in sorted(parts.items()))
 
 
 def _state_path(resume: Path) -> Path:
+    """Resolve the ``training_state.pt`` path for a resume argument.
+
+    Args:
+        resume: Run directory, or a path already naming the state file.
+
+    Returns:
+        The state file path, whether or not it exists yet.
+    """
     path = resume.expanduser().resolve()
     return path if path.suffix == ".pt" else path / "training_state.pt"
 
 
 def _validate_state(state: dict[str, Any], recipe: DepthRecipe) -> None:
+    """Check that a saved state still describes the run being started.
+
+    Extending the epoch horizon is allowed; changing the objective or optimizer is not.
+
+    Args:
+        state: Document loaded from ``training_state.pt``.
+        recipe: Recipe of the run that is about to continue.
+
+    Raises:
+        ValueError: If the schema is unknown, the recipe is missing or it no longer matches.
+    """
     if state.get("schema") != 1:
         raise ValueError("training_state.pt has an unsupported schema.")
     saved = state.get("recipe")
@@ -158,6 +264,14 @@ def _validate_state(state: dict[str, Any], recipe: DepthRecipe) -> None:
 
 
 def _read_history(output: Path) -> list[dict[str, Any]]:
+    """Load previously written history rows so a resumed run keeps one log.
+
+    Args:
+        output: Run directory holding ``history.jsonl``.
+
+    Returns:
+        Parsed rows in file order, or an empty list when the file does not exist.
+    """
     path = output / "history.jsonl"
     if not path.is_file():
         return []
@@ -166,5 +280,10 @@ def _read_history(output: Path) -> list[dict[str, Any]]:
 
 
 def _seed(seed: int) -> None:
+    """Seed the Python and Torch RNGs used by sampling and augmentation.
+
+    Args:
+        seed: Seed applied to ``random`` and to Torch's default CPU generator.
+    """
     random.seed(seed)
     torch.manual_seed(seed)

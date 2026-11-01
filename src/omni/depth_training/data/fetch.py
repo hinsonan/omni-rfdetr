@@ -60,7 +60,16 @@ def _coco_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _subset_annotations(metadata: dict[str, Any], ids: set[int]) -> dict[str, Any]:
-    """Preserve category IDs, licenses and LVIS federated image metadata."""
+    """Preserve category IDs, licenses and LVIS federated image metadata.
+
+    Args:
+        metadata: Full COCO/LVIS annotations object; its other top-level keys are kept as-is.
+        ids: Image ids to keep; an annotation is kept when its ``image_id`` is in this set.
+
+    Returns:
+        A shallow copy of ``metadata`` holding only the selected ``images`` and
+        ``annotations``, with categories, licenses and federated metadata untouched.
+    """
     return {
         **metadata,
         "images": [row for row in metadata["images"] if row["id"] in ids],
@@ -69,6 +78,19 @@ def _subset_annotations(metadata: dict[str, Any], ids: set[int]) -> dict[str, An
 
 
 def _generated(relative: str, value: Any, budget: Budget) -> dict[str, Any]:
+    """Write generated annotations, or verify an identical earlier copy.
+
+    Args:
+        relative: Target path relative to the data root.
+        value: JSON-serializable annotations to publish.
+        budget: Shared storage budget.
+
+    Returns:
+        The receipt record for the generated file.
+
+    Raises:
+        ValueError: If an existing file differs or has no valid receipt.
+    """
     target = safe_path(budget.root, relative)
     if target.exists():
         if json.loads(target.read_text()) != value:
@@ -82,6 +104,19 @@ def _generated(relative: str, value: Any, budget: Budget) -> dict[str, Any]:
 
 
 def _fetch_images(manifest: dict[str, Any], budget: Budget) -> None:
+    """Download the RGB asset of every sample, updating the manifest in place.
+
+    A failing sample is marked ``missing`` with its error before the exception is
+    re-raised, so the selected ids stay exactly as requested.
+
+    Args:
+        manifest: Manifest whose ``samples`` receive ``assets`` and ``status``.
+        budget: Shared transfer and storage budget.
+
+    Raises:
+        ValueError: If a download is rejected by the source or budget.
+        OSError: If a download fails in transport or on disk.
+    """
     for sample in manifest["samples"]:
         try:
             sample["assets"] = [download(Source(sample["url"], ""), sample["path"], budget)]
@@ -122,7 +157,19 @@ def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
 
 
 def _zip_member(archive: zipfile.ZipFile, name: str) -> zipfile.ZipInfo:
-    """Resolve exact names first, then unambiguously recover unflagged UTF-8 bytes."""
+    """Resolve exact names first, then unambiguously recover unflagged UTF-8 bytes.
+
+    Args:
+        archive: Open archive that holds the member.
+        name: Member path as written in the manifest, before encoding repair.
+
+    Returns:
+        The matching ``ZipInfo``. For a recovered name its ``filename`` stays in
+        cp437 form, so callers must open the returned object rather than ``name``.
+
+    Raises:
+        ValueError: If no unflagged member decodes to ``name``, or more than one does.
+    """
     try:
         return archive.getinfo(name)
     except KeyError:
@@ -208,6 +255,14 @@ def _exclusion_digest(excluded: frozenset[str]) -> str:
 
 
 def _manifest_template(job: FetchJob) -> dict[str, Any]:
+    """Build the manifest skeleton recorded before any asset is fetched.
+
+    Args:
+        job: Fetch job supplying dataset, split, role, seed, count and exclusions.
+
+    Returns:
+        A manifest with provenance fields filled in and empty sample/source lists.
+    """
     exclusion_hash = _exclusion_digest(job.excluded)
     version = (
         "eigen-benchmark-652-improved-b017a816"

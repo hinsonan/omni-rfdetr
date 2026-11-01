@@ -94,6 +94,11 @@ class WarmupCosine:
         return 0.5 * (1.0 + math.cos(math.pi * progress))
 
     def _apply(self) -> None:
+        """Write the current scheduled rate into every optimizer parameter group.
+
+        Each group keeps its own peak rate from the optimizer and is only scaled
+        between that peak and the shared ``min_lr`` floor.
+        """
         peak = self.scale(self.step_index)
         for base, floor, group in zip(self.bases, self.floors, self.optimizer.param_groups, strict=True):
             group["lr"] = base * (floor + (1.0 - floor) * peak)

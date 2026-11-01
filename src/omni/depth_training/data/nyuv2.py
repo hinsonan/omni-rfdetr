@@ -62,6 +62,20 @@ def fetch_nyuv2(job: FetchJob, writer: SubsetWriter) -> None:
 def _extract_nyuv2_sample(
     sample: dict[str, Any], images: Any, depths: Any, reader: RangeReader, writer: SubsetWriter
 ) -> None:
+    """Write one NYUv2 labeled sample's RGB, metric depth and validity mask.
+
+    Existing assets with valid receipts are reused as a whole instead of rewritten.
+
+    Args:
+        sample: Sample row updated in place with assets and status.
+        images: HDF5 ``images`` dataset, indexed by the one-based sample id.
+        depths: HDF5 ``depths`` dataset, transposed to (H, W) on read.
+        reader: Range reader whose validator is pinned into each receipt.
+        writer: Subset writer supplying the data root and budget.
+
+    Raises:
+        ValueError: If the image or depth array has an unexpected dtype.
+    """
     index = sample["id"] - 1
     prefix = f"datasets/nyuv2/labeled/{sample['id']:04d}"
     source = f"{NYUV2.url}#validator={reader.validator};matlab-index={sample['id']};transpose-v1"

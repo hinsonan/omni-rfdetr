@@ -75,6 +75,17 @@ class OmniDataset(Dataset[dict[str, Any]]):
         return batch
 
     def _flip(self, sample_id: str) -> bool:
+        """Decide deterministically whether a sample is mirrored in this epoch.
+
+        Hashing seed, epoch and sample id keeps flips reproducible regardless of
+        worker order.
+
+        Args:
+            sample_id: Stable sample identifier.
+
+        Returns:
+            ``True`` when the image and its targets should be mirrored.
+        """
         digest = hashlib.sha256(f"{self.seed}:{self.epoch}:{sample_id}".encode()).digest()
         return int.from_bytes(digest[:8], "big") / 2**64 < self.horizontal_flip
 
@@ -85,6 +96,17 @@ class OmniDataset(Dataset[dict[str, Any]]):
         hw: tuple[int, int],
         flip: bool,
     ) -> dict[str, Any]:
+        """Convert COCO boxes to output pixels, optionally mirrored.
+
+        Args:
+            reference: Instance target record naming the annotation set and image.
+            wh: Original ``(width,height)``.
+            hw: Output ``(height,width)``.
+            flip: Whether to mirror the boxes horizontally.
+
+        Returns:
+            Instance fields with absolute xyxy boxes, scaled areas and contiguous labels.
+        """
         annotations = self.annotations[reference["annotation_set"]].get(reference["image_id"], [])
         width, height = wh
         out_h, out_w = hw
@@ -107,6 +129,20 @@ class OmniDataset(Dataset[dict[str, Any]]):
         }
 
     def _masks(self, reference: dict[str, Any], wh: tuple[int, int], hw: tuple[int, int], flip: bool) -> torch.Tensor:
+        """Decode COCO segmentations at output resolution, optionally mirrored.
+
+        Args:
+            reference: Instance target record naming the annotation set and image.
+            wh: Original ``(width,height)``.
+            hw: Output ``(height,width)``.
+            flip: Whether to mirror the masks horizontally.
+
+        Returns:
+            Boolean ``[N,H,W]`` masks; an image without annotations yields an empty stack.
+
+        Raises:
+            ValueError: If a decoded mask disagrees with the RGB geometry.
+        """
         from pycocotools import mask as mask_api
 
         annotations = self.annotations[reference["annotation_set"]].get(reference["image_id"], [])
@@ -160,6 +196,21 @@ class OmniDataset(Dataset[dict[str, Any]]):
         }
 
     def _load_rgb(self, row: dict[str, Any], width: int, height: int, hw: tuple[int, int], flip: bool) -> Any:
+        """Load one image as unnormalized RGB in [0,1] at output resolution.
+
+        Args:
+            row: Index row naming the image path.
+            width: Expected original width.
+            height: Expected original height.
+            hw: Output ``(height,width)``.
+            flip: Whether to mirror horizontally.
+
+        Returns:
+            Float ``[3,H,W]`` tensor scaled to [0,1].
+
+        Raises:
+            ValueError: If the file no longer matches the prepared dimensions.
+        """
         with Image.open(safe_path(self.root, row["image"]["path"])) as original:
             if original.size != (width, height):
                 raise ValueError("RGB dimensions changed since collection preparation.")
@@ -171,6 +222,18 @@ class OmniDataset(Dataset[dict[str, Any]]):
     def _instance_target(
         self, row: dict[str, Any], width: int, height: int, hw: tuple[int, int], flip: bool
     ) -> dict[str, Any]:
+        """Build the instance target, adding decoded masks when requested.
+
+        Args:
+            row: Index row for the sample.
+            width: Original width.
+            height: Original height.
+            hw: Output ``(height,width)``.
+            flip: Whether to mirror horizontally.
+
+        Returns:
+            Instance fields plus ``masks`` and ``valid_masks`` when masks are among the tasks.
+        """
         reference = row["targets"]["instances"]
         target = self._objects(reference, (width, height), hw, flip)
         if "masks" in self.tasks:
@@ -187,6 +250,21 @@ class OmniDataset(Dataset[dict[str, Any]]):
     def _pose_target(
         self, row: dict[str, Any], width: int, height: int, hw: tuple[int, int], flip: bool
     ) -> dict[str, Any]:
+        """Build the pose target with keypoints in output pixels.
+
+        Invisible keypoints have their coordinates zeroed but keep their visibility
+        flag in ``valid_keypoints``.
+
+        Args:
+            row: Index row for the sample.
+            width: Original width.
+            height: Original height.
+            hw: Output ``(height,width)``.
+            flip: Whether to mirror horizontally, which also swaps left/right joints.
+
+        Returns:
+            Instance fields extended with ``keypoints`` ``[N,K,3]`` and ``valid_keypoints`` ``[N,K]``.
+        """
         reference = row["targets"]["pose"]
         annotations = self.annotations[reference["annotation_set"]].get(reference["image_id"], [])
         pose = self._objects(reference, (width, height), hw, flip)
@@ -205,6 +283,22 @@ class OmniDataset(Dataset[dict[str, Any]]):
     def _depth_target(
         self, row: dict[str, Any], width: int, height: int, hw: tuple[int, int], flip: bool
     ) -> dict[str, Any]:
+        """Load stored inverse depth, resize it and mirror it with the RGB image.
+
+        Args:
+            row: Index row naming the depth asset.
+            width: Expected original width.
+            height: Expected original height.
+            hw: Output ``(height,width)``.
+            flip: Whether to mirror horizontally.
+
+        Returns:
+            Inverse depth and valid mask in output geometry, plus the label kind,
+            supervision mode and source valid fraction.
+
+        Raises:
+            ValueError: If dtypes or recorded geometry no longer match the collection.
+        """
         reference = row["targets"]["depth"]
         with np.load(safe_path(self.root, reference["asset"]["path"]), allow_pickle=False) as arrays:
             if arrays["valid_mask"].dtype != bool or arrays["inverse_depth"].dtype not in (
@@ -246,6 +340,22 @@ def _validate_options(
     horizontal_flip: float,
     image_size: int | tuple[int, int] | None,
 ) -> tuple[frozenset[str], tuple[int, int] | None, float]:
+    """Validate and normalise the dataset options shared by every split.
+
+    Args:
+        split: ``train`` or ``val``; validation forbids horizontal flipping.
+        tasks: Requested tasks, a non-empty subset of boxes, masks, pose and depth.
+        horizontal_flip: Probability of mirroring a training image.
+        image_size: Square side, ``(height,width)``, or ``None`` for native RGB.
+
+    Returns:
+        The selected tasks as a frozenset.
+        The output ``(height,width)``, or ``None`` for native RGB.
+        The validated flip probability.
+
+    Raises:
+        ValueError: If any option is out of range or inconsistent with ``split``.
+    """
     if split not in {"train", "val"}:
         raise ValueError("split must be train or val.")
     selected = frozenset(tasks)
@@ -265,6 +375,20 @@ def _validate_options(
 
 
 def _load_index(root: Path, collection: dict[str, Any], split: str, checked: dict[str, str]) -> list[dict[str, Any]]:
+    """Read the split's JSONL index and check it against the collection counts.
+
+    Args:
+        root: Collection data root.
+        collection: Parsed ``collection.json``.
+        split: Split whose index is loaded.
+        checked: Digest cache of already verified files, updated in place.
+
+    Returns:
+        One row per sample, in collection order.
+
+    Raises:
+        ValueError: If the row count or partition disagrees with the metadata.
+    """
     index = verify_record(root, collection["files"][split], checked)
     with index.open() as stream:
         rows = [json.loads(line) for line in stream]
@@ -276,6 +400,17 @@ def _load_index(root: Path, collection: dict[str, Any], split: str, checked: dic
 def _load_taxonomy(
     root: Path, collection: dict[str, Any], checked: dict[str, str]
 ) -> tuple[dict[str, Any], dict[int, int]]:
+    """Load the taxonomy and its category-id to contiguous-label map.
+
+    Args:
+        root: Collection data root.
+        collection: Parsed ``collection.json``.
+        checked: Digest cache of already verified files, updated in place.
+
+    Returns:
+        The taxonomy document.
+        Category id to contiguous label map.
+    """
     taxonomy_path = verify_record(root, collection["files"]["taxonomy"], checked)
     taxonomy: dict[str, Any] = json.loads(taxonomy_path.read_text())
     category_map = {int(key): value for key, value in taxonomy["category_id_to_contiguous"].items()}
@@ -289,6 +424,18 @@ def _load_annotations(
     tasks: frozenset[str],
     checked: dict[str, str],
 ) -> dict[str, dict[int, list[Any]]]:
+    """Load and index the COCO annotation sets needed by the requested tasks.
+
+    Args:
+        root: Collection data root.
+        collection: Parsed ``collection.json``.
+        split: Split whose annotation sets are loaded.
+        tasks: Requested tasks; boxes/masks load instances, pose loads pose.
+        checked: Digest cache of already verified files, updated in place.
+
+    Returns:
+        Annotation set name to image id to annotations.
+    """
     annotations: dict[str, dict[int, list[Any]]] = {}
     kinds = set()
     if tasks & {"boxes", "masks"}:
@@ -326,6 +473,11 @@ def _pose_flip(taxonomy: dict[str, Any]) -> list[int]:
 
 
 def _require_masks() -> None:
+    """Fail early when mask loading was requested without pycocotools.
+
+    Raises:
+        ValueError: If ``pycocotools`` cannot be imported.
+    """
     try:
         import pycocotools.mask  # noqa: F401
     except ImportError as error:

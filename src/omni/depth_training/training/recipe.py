@@ -83,6 +83,11 @@ class DepthRecipe:
         self._validate_limits()
 
     def _validate_scalars(self) -> None:
+        """Reject non-finite scalars, an empty name and out-of-range probabilities or spans.
+
+        Raises:
+            ValueError: If a scalar is non-finite or outside its documented interval.
+        """
         numeric = (
             self.lr,
             self.lr_preserve,
@@ -116,6 +121,11 @@ class DepthRecipe:
             raise ValueError("Photometric spans must be in [0, 1].")
 
     def _validate_training(self) -> None:
+        """Check run length, learning rates, decay and staging bounds.
+
+        Raises:
+            ValueError: If a count is not positive, ``min_lr`` is not below both peaks, or a bound is violated.
+        """
         if self.epochs < 1 or self.batch_size < 1 or self.accumulation < 1 or self.workers < 0:
             raise ValueError("epochs, batch_size and accumulation must be positive; workers must be >= 0.")
         if not self.lr > 0 or not self.lr_preserve > 0 or not 0 <= self.min_lr < min(self.lr, self.lr_preserve):
@@ -126,6 +136,11 @@ class DepthRecipe:
             raise ValueError("adapt_only_epochs must be >= 0 and patience >= 1.")
 
     def _validate_loss(self) -> None:
+        """Check the alignment space and every loss weight, trim fraction and pair count.
+
+        Raises:
+            ValueError: If a loss field is outside its documented range.
+        """
         if self.space not in {"inverse", "depth"}:
             raise ValueError("space must be 'inverse' or 'depth'.")
         if not 0 <= self.ssi_trim < 0.9:
@@ -144,6 +159,11 @@ class DepthRecipe:
             raise ValueError("val_diagnostics must be nonnegative (0 disables metric diagnostics).")
 
     def _validate_limits(self) -> None:
+        """Allow the sample and batch caps to be omitted but not set below one.
+
+        Raises:
+            ValueError: If a limit is present and not positive.
+        """
         for name in ("limit_samples", "limit_batches"):
             value = getattr(self, name)
             if value is not None and value < 1:
