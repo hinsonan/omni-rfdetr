@@ -314,9 +314,7 @@ def _run_metadata(
         "status": "running",
     }
     if config.collection:
-        collection_path = config.collection.expanduser().resolve()
-        if collection_path.is_dir():
-            collection_path /= "collection.json"
+        collection_path = _collection_document(config.collection, root)
         collection = json.loads(collection_path.read_text())
         metadata["collection"] = file_record(root, collection_path)
         metadata["evaluation_bundle"] = collection["files"]["evaluation"]
