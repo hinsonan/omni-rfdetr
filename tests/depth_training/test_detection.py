@@ -43,11 +43,11 @@ class TaxonomyTest(unittest.TestCase):
 
     def test_class_split_keeps_base_blocks_and_rare_classes(self) -> None:
         rows = [
-            *({"class_name": "Wheelchair", "canonical_name": "wheelchair"} for _ in range(3)),
-            *({"class_name": "Tennis ball", "canonical_name": "tennis ball"} for _ in range(2)),
-            *({"class_name": "Automobile", "canonical_name": "car"} for _ in range(4)),
-            *({"class_name": "Furniture", "canonical_name": "furniture"} for _ in range(4)),
-            *({"class_name": "Llama", "canonical_name": "llama"} for _ in range(1)),
+            *({"ImageID": f"w{i}", "class_name": "Wheelchair", "canonical_name": "wheelchair"} for i in range(3)),
+            *({"ImageID": f"t{i}", "class_name": "Tennis ball", "canonical_name": "tennis ball"} for i in range(2)),
+            *({"ImageID": f"c{i}", "class_name": "Automobile", "canonical_name": "car"} for i in range(4)),
+            *({"ImageID": f"f{i}", "class_name": "Furniture", "canonical_name": "furniture"} for i in range(4)),
+            *({"ImageID": "l0", "class_name": "Llama", "canonical_name": "llama"} for _ in range(1)),
         ]
         split = build_class_split(rows, min_instances=2)
         self.assertEqual(split["base"], list(COCO_CLASSES))

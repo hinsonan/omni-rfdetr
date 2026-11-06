@@ -17,7 +17,21 @@ from pathlib import Path
 from typing import Any
 
 from omni.depth_training.core.storage import atomic_write_bytes, json_bytes
-from omni.depth_training.data.sources import DATASETS
+from omni.depth_training.data.sources import (
+    DATASETS,
+    DIODE_INDEX,
+    NYUV2_SPLIT,
+    OPENIMAGES_BOXES,
+    OPENIMAGES_CLASSES,
+)
+
+#: Standalone metadata sources that are not listed under ``DatasetSpec.sources``.
+_STANDALONE_SOURCES = (
+    ("diode", DIODE_INDEX),
+    ("nyuv2", NYUV2_SPLIT),
+    ("openimages", OPENIMAGES_BOXES),
+    ("openimages", OPENIMAGES_CLASSES),
+)
 
 #: Legacy run directory names that already match a layered task.
 _TASK_DIRS = frozenset({"depth", "detection"})
@@ -137,6 +151,9 @@ def _source_locations() -> dict[str, tuple[str, str]]:
         version = spec.raw_version or spec.version
         for source in spec.sources.values():
             locations.setdefault(source.filename, (dataset, version))
+    for dataset, source in _STANDALONE_SOURCES:
+        spec = DATASETS[dataset]
+        locations.setdefault(source.filename, (dataset, spec.raw_version or spec.version))
     return locations
 
 

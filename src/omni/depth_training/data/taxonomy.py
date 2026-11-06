@@ -319,13 +319,13 @@ def build_class_split(
     """Split observed detection classes into COCO base classes and novel classes.
 
     Novel classes are canonical names that are not in the base namespace, are
-    not blocked, and carry at least ``min_instances`` boxes. Classes that fail
+    not blocked, and carry at least ``min_instances`` images. Classes that fail
     either test are recorded as excluded.
 
     Args:
         rows: Normalized detection rows; each carries ``class_name`` and may
             carry a precomputed ``canonical_name``.
-        min_instances: Minimum box count for a class to become novel.
+        min_instances: Minimum distinct-image count for a class to become novel.
         synonyms: Display-name to canonical-name map used for unmapped rows.
         blocklist: Ambiguous or abstract class names to exclude, matched
             case-insensitively.
@@ -366,7 +366,11 @@ def build_class_split(
 def _class_counts(
     rows: Iterable[Mapping[str, Any]], synonyms: Mapping[str, str]
 ) -> dict[str, int]:
-    """Count boxes per canonical class name.
+    """Count distinct images per canonical class name.
+
+    Few-shot support is sampled per image, so a class must clear the minimum in
+    images rather than boxes; otherwise a class with many boxes in a handful of
+    images passes the split and then fails the K-shot gate.
 
     Args:
         rows: Normalized detection rows.
@@ -374,10 +378,10 @@ def _class_counts(
             precomputed canonical name.
 
     Returns:
-        Canonical class name to box count.
+        Canonical class name to distinct-image count.
     """
-    counts: dict[str, int] = {}
+    images: dict[str, set[str]] = {}
     for row in rows:
         name = row.get("canonical_name") or canonical_name(str(row["class_name"]), synonyms)
-        counts[name] = counts.get(name, 0) + 1
-    return counts
+        images.setdefault(name, set()).add(str(row["ImageID"]))
+    return {name: len(ids) for name, ids in images.items()}
