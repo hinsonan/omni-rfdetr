@@ -10,6 +10,7 @@ import threading
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from omni.depth_training.core.provenance import code_fingerprint
 from omni.depth_training.core.runtime import library_versions, resolve_device_precision
 from omni.depth_training.core.storage import (
     Budget,
+    atomic_json,
     safe_path,
     used_bytes,
     write_lock,
@@ -45,24 +47,36 @@ def generate_labels(config: LabelConfig) -> int:
     if config.dry_run:
         _report_dry_run(rows, config)
         return 0
+    device, precision = resolve_device_precision(config.device, config.precision, purpose="label generation")
+    _publish_recipe(config, root, rows, precision)
     if config.devices:
-        _run_devices(config, root, rows)
+        _run_devices(config, root, rows, device, precision)
         return 0
-    _run_local(config, root, rows)
+    _run_local(config, root, rows, device, precision)
     return 0
 
 
-def _run_local(config: LabelConfig, root: Path, rows: list[dict[str, Any]]) -> None:
+def _run_local(
+    config: LabelConfig,
+    root: Path,
+    rows: list[dict[str, Any]],
+    device: Any,
+    precision: str,
+) -> None:
     """Generate every row this rank owns in the current process."""
-    device, precision = resolve_device_precision(config.device, config.precision, purpose="label generation")
     session = _session(config, root, rows, device, precision, _budget(config, root))
     with write_lock(root) if config.take_lock else nullcontext():
         session.run()
 
 
-def _run_devices(config: LabelConfig, root: Path, rows: list[dict[str, Any]]) -> None:
+def _run_devices(
+    config: LabelConfig,
+    root: Path,
+    rows: list[dict[str, Any]],
+    device: Any,
+    precision: str,
+) -> None:
     """Fan out one label process per CUDA device, then publish the merged manifest."""
-    device, precision = resolve_device_precision(config.device, config.precision, purpose="label generation")
     if device.type != "cuda":
         raise ValueError("--devices fans out over CUDA devices; use --device for a single-device run.")
     per_rank_gb = _per_rank_storage(config, root, len(config.devices))
@@ -105,9 +119,12 @@ def _session(
 ) -> LabelSession:
     """Build a label session sharing the recipe-derived directory and manifest path."""
     recipe = _label_recipe(config, rows, precision)
-    key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
-    # A 16-hex prefix keeps paths short; collisions are implausible at this scale.
-    base = f"derived/depth/da3mono-{key[:RECIPE_HASH_PREFIX]}"
+    key = _recipe_key(recipe)
+    if config.name is not None:
+        base = f"labels/depth/{config.name}"
+    else:
+        # A 16-hex prefix keeps legacy paths short; collisions are implausible at this scale.
+        base = f"derived/depth/da3mono-{key[:RECIPE_HASH_PREFIX]}"
     name = "manifest.json" if config.shards == 1 else f"manifest.part{config.shard_rank}.json"
     path = safe_path(root, f"{base}/{name}")
     return LabelSession(
@@ -124,6 +141,81 @@ def _session(
         budget,
         threading.Lock(),
     )
+
+
+def _publish_recipe(
+    config: LabelConfig,
+    root: Path,
+    rows: list[dict[str, Any]],
+    precision: str,
+) -> None:
+    """Write a named label set's recipe sidecar once and refuse a stale one.
+
+    The recipe hash is the same full SHA-256 the legacy directory name encoded,
+    so adding ``recipe.json`` never changes which inputs map to which labels.
+
+    Args:
+        config: Label settings; only a named set with shard rank 0 writes.
+        root: Data root holding the ``labels/`` layer.
+        rows: Selected source rows that the recipe hash covers.
+        precision: Resolved inference precision recorded in the recipe.
+
+    Raises:
+        ValueError: If the existing recipe hash differs from this run's hash.
+    """
+    if config.name is None or config.shard_rank != 0:
+        return
+    key = _recipe_key(_label_recipe(config, rows, precision))
+    path = safe_path(root, f"labels/depth/{config.name}/recipe.json")
+    if path.is_file():
+        previous = json.loads(path.read_text())
+        if previous.get("hash") != key:
+            raise ValueError(f"label set {config.name} is stale for this recipe; choose a new --name")
+        return
+    atomic_json(path, _recipe_record(config, rows, precision, key))
+
+
+def _recipe_key(recipe: dict[str, Any]) -> str:
+    """Return the full SHA-256 hex digest of a label recipe document."""
+    return hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+
+
+def _recipe_record(
+    config: LabelConfig,
+    rows: list[dict[str, Any]],
+    precision: str,
+    key: str,
+) -> dict[str, Any]:
+    """Describe a named label set's provenance without adding fields to the hash.
+
+    Args:
+        config: Label settings supplying the name and numeric recipe fields.
+        rows: Selected source rows supplying the input manifest references.
+        precision: Resolved inference precision recorded in the recipe.
+        key: Full recipe hash that the directory's manifest also implies.
+
+    Returns:
+        The schema-1 ``recipe.json`` document.
+    """
+    return {
+        "schema": 1,
+        "hash": key,
+        "name": config.name,
+        "teacher": TEACHER,
+        "model_revision": MODEL_REVISION,
+        "code_revision": CODE_REVISION,
+        "inputs": sorted({row["input_manifest"] for row in rows}),
+        "process_res": config.process_res,
+        "label_size": config.label_size,
+        "storage_dtype": config.storage_dtype,
+        "precision": precision,
+        "created_utc": _utc_now(),
+    }
+
+
+def _utc_now() -> str:
+    """Return the current UTC time in ISO 8601 form."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _per_rank_storage(config: LabelConfig, root: Path, shards: int) -> float:
@@ -211,6 +303,8 @@ def _child_command(
         "--checkpoint-every",
         str(config.checkpoint_every),
     ]
+    if config.name is not None:
+        command.extend(["--name", config.name])
     if config.max_images is not None:
         command.extend(["--max-images", str(config.max_images)])
     return command

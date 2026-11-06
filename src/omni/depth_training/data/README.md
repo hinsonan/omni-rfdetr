@@ -1,19 +1,31 @@
-# Generate depth datasets
+# Generate depth and detection datasets
 
-`omni.depth_training.data` is the complete path from public source
-images to an immutable depth-training collection. It contains the downloader,
-the NYUv2/KITTI benchmark preparation, the DA3MONO-LARGE pseudo-label generator,
-the collection builder, the `omni data` CLI and a Python API.
+`omni.depth_training.data` is the complete path from public source images to
+immutable training and evaluation datasets. It implements the five-layer data
+root:
 
 ```text
-omni data fetch / label-depth / prepare        (CLI: ../data_cli.py)
-        |                    |                         |
-   fetch.py             pseudo_labels.py          collection.py
-   subset.py            label_session.py          collection_rows.py
-   transfer.py          teacher.py                openimages.py
-        |                    |                         |
- $OMNI_DATA_HOME/     derived/depth/<recipe>/     collections/<name>/
- manifests/           per-image .npz              train.jsonl, val.jsonl, extra.jsonl, ...
+raw/ -> selections/ -> labels/ -> datasets/ -> runs/
+```
+
+- `raw/` holds every upstream byte once, verified and immutable.
+- `selections/` records deterministic image subsets.
+- `labels/` holds per-image targets: teacher pseudo-depth or native detection boxes.
+- `datasets/` assembles depth collections and zero/few-shot detection datasets.
+- `runs/` holds training and evaluation outputs.
+
+The same COCO and Open Images bytes and selections serve both the depth and
+detection pipelines: no second download and no copied images.
+
+```text
+omni data fetch / label-depth / prepare / migrate     (CLI: ../data_cli.py)
+        |              |              |          |
+   fetch.py      pseudo_labels.py  collection.py  migrate.py
+   subset.py     label_session.py  collection_rows.py  detection.py
+   transfer.py   teacher.py        prepare.py    taxonomy.py / fsod.py
+        |              |              |          |
+  raw/<ds>/<ver>/  labels/depth/   datasets/depth/  datasets/detection/
+  selections/...   <name>/         <name>/          <name>/
 ```
 
 `data/__init__.py` exports the Python API lazily; importing the package never
@@ -21,19 +33,25 @@ imports torch, OpenCV, h5py or scipy.
 
 | Module | Responsibility |
 |---|---|
-| `sources.py` | Dataset catalog, source URLs, licences and selection profiles |
+| `sources.py` | Dataset catalog, source URLs, raw versions, licences and selection profiles |
+| `catalog.py` | One verified record per raw source file |
 | `transfer.py` | Resumable HTTP downloads, byte ranges, receipts and budgets |
-| `subset.py` | `FetchJob`, `SubsetWriter` and deterministic row sampling |
+| `subset.py` | `FetchJob`, `SubsetWriter`, selection names and deterministic row sampling |
 | `fetch.py` | Per-dataset fetchers for COCO/LVIS/DA-2K and dispatch |
-| `openimages.py` | Open Images V7 RGB images plus the subset boxable annotations |
+| `openimages.py` | Open Images V7 RGB images plus the raw boxable CSVs |
 | `diode.py` | DIODE validation inventory, selection and extraction |
 | `nyuv2.py` | NYUv2 official test preparation via HDF5 byte ranges |
 | `kitti.py` | KITTI Eigen raw and improved ground-truth preparation |
 | `teacher.py` | Pinned DA3MONO-LARGE preprocessing, inference and provenance |
 | `pseudo_labels.py` | Label recipe, manifest and `generate_labels` entry point |
 | `label_session.py` | Resumable label cache scan, batching and checkpointing |
-| `collection.py` | Joins COCO annotations, labels and held-out manifests; publishes the collection |
+| `prepare.py` | Resolves depth selections and chains `--auto-label` before collection build |
+| `collection.py` | Joins COCO annotations, labels and held-out manifests; publishes `datasets/depth/` |
 | `collection_rows.py` | Per-row join of COCO annotations with pseudo-depth labels |
+| `detection.py` | Extracts normalized native boxes into `labels/detection/` |
+| `taxonomy.py` | Open Images -> COCO synonyms, blocklist and class split |
+| `fsod.py` | Builds zero-shot (`zsd`) and few-shot (`fsod`) detection datasets |
+| `migrate.py` | One-time legacy-root relocation and path rewrite |
 
 Loading and verifying a collection for training is in
 [`../training/depth_dataset.py`](../training/depth_dataset.py) (`build_datasets`, `verify_datasets`); see
@@ -52,63 +70,96 @@ export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 omni data list
 ```
 
-1. **Select and download** seeded COCO train and dev subsets. The dev subset excludes the
-   train images. Use `--dry-run` first; downloads are capped by `--max-transfer-gb`.
+1. **Select and download** seeded COCO and Open Images subsets. The dev subset
+   excludes the train images. Use `--dry-run` first; downloads are capped by
+   `--max-transfer-gb`.
 
    ```bash
    omni data fetch coco --split train --role train --max-images 3500 --seed 42 --dry-run
    omni data fetch coco --split train --role train --max-images 3500 --seed 42 --accept-terms
-   TRAIN="$OMNI_DATA_HOME/manifests/coco-train-train-3500-seed42/manifest.json"
    omni data fetch coco --split train --role dev --max-images 300 --seed 42 \
-     --exclude-manifest "$TRAIN" --accept-terms
+     --exclude-selection coco/train-train-3500-seed42 --accept-terms
+   omni data fetch openimages --split train --max-images 5000 --seed 42 --accept-terms
    omni data status
    ```
 
-   The dev directory name includes an exclusion hash. Use the exact printed path as `DEV`.
-   The pilot's train manifest has an exclusion hash too; copy its printed path rather than
-   guessing. Resuming reuses verified files.
+   Selections live at `selections/<dataset>/<name>/manifest.json`. Every command
+   accepts the name (`coco/train-train-3500-seed42`) or a full path. The dev name
+   includes an exclusion hash; use the name printed by fetch. Resuming reuses
+   verified files.
 
-2. **Generate labels** for both completed manifests. Dry-run loads no teacher.
-
-   ```bash
-   omni data label-depth --manifest "$TRAIN" "$DEV" --dry-run
-   omni data label-depth --manifest "$TRAIN" "$DEV" --batch-size 2 --workers 4 --precision auto
-   ```
-
-3. **Publish the collection.** Use the full label manifest; add held-out manifests with
-   `--eval-manifest` to pin them separately. Remove `--dry-run` to publish.
+2. **Build the depth dataset with `--auto-label`.** It computes the union of the
+   train, val and extra selections, hashes the recipe, reuses
+   `labels/depth/pilot-v3/` when it matches, and otherwise runs the teacher. The
+   labels and collection are written only after every check passes.
 
    ```bash
-   LABELS="$OMNI_DATA_HOME/derived/depth/<exact-full-recipe>/manifest.json"
-   omni data prepare --name my-depth-collection \
-     --train-manifest "$TRAIN" --val-manifest "$DEV" --depth-manifest "$LABELS" --dry-run
-   omni data prepare --name my-depth-collection \
-     --train-manifest "$TRAIN" --val-manifest "$DEV" --depth-manifest "$LABELS"
+   omni data prepare --kind depth --name pilot-v3 --auto-label \
+     --train-selection coco/train-train-3500-seed42 \
+     --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
+     --extra-selection openimages/train-train-5000-seed42 \
+     --eval-selection eval/da2k-full eval/diode-full \
+                       eval/kitti-eigen_benchmark-full eval/nyuv2-full
    omni data verify
    ```
 
-   Add `--extra-manifest "$OPENIMAGES"` to fold a depth-only Open Images
-   selection into the training set as the `extra` partition.
+   `--label-set NAME` joins an existing label set under another dataset name.
+   `--depth-manifest PATH` remains as a legacy explicit override.
 
-4. **Train** with `omni train depth --collection "$OMNI_DATA_HOME/collections/my-depth-collection"`
-   (see the [training guide](../training/README.md)).
+3. **Train** with `omni train depth --collection pilot-v3` (see the
+   [training guide](../training/README.md)).
+
+Detection datasets reuse the same selections and never load a teacher:
+
+```bash
+# Targeted novel-class selection.
+omni data fetch openimages --split train --max-images 2000 --seed 42 \
+  --name train-novel-2000-seed42 \
+  --require-classes configs/novel-classes.txt --accept-terms
+
+# Zero-shot dataset.
+omni data prepare --kind detection --protocol zsd --name oi-coco-zsd \
+  --base-selection coco/train-train-3500-seed42 \
+  --novel-selection openimages/train-novel-2000-seed42 \
+  --min-instances 20
+
+# Few-shot datasets share the same boxes; only the shot count differs.
+omni data prepare --kind detection --protocol fsod --name oi-coco-5shot \
+  --base-selection coco/train-train-3500-seed42 \
+  --novel-selection openimages/train-novel-2000-seed42 \
+  --min-instances 20 --shots 5 --seed 42
+```
+
+Detection preparation extracts boxes once into
+`labels/detection/<selection>/` and writes `datasets/detection/<name>/`. It
+enforces exactly `K` support images per novel class and disjoint support/query
+images.
 
 The Python equivalents take frozen configs:
 
 ```python
 from omni.depth_training.data.collection import CollectionConfig, prepare_collection
-from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
+from omni.depth_training.data.label_config import LabelConfig
+from omni.depth_training.data.prepare import prepare_depth
 
-generate_labels(
-    LabelConfig(root=root, manifests=(train_manifest, dev_manifest), dry_run=True)
+prepare_depth(
+    CollectionConfig(
+        root=root,
+        name="pilot-v3",
+        train_manifest=train_manifest,
+        val_manifest=dev_manifest,
+        label_set="pilot-v3",
+    ),
+    auto_label=True,
+    label_options=LabelConfig(root=root, manifests=(), dry_run=True),
 )
 prepare_collection(
     CollectionConfig(
         root=root,
-        name="my-depth-collection",
+        name="pilot-v3",
         train_manifest=train_manifest,
         val_manifest=dev_manifest,
-        depth_manifest=depth_manifest,
+        label_set="pilot-v3",
         eval_manifests=(benchmark_manifest,),
         dry_run=True,
     )
@@ -119,15 +170,44 @@ prepare_collection(
 
 ```text
 $OMNI_DATA_HOME/
-  manifests/<dataset>-<split>-<role>-<count|full>-seed<seed>[-exclude<hash>]/
-  derived/depth/da3mono-<recipe-hash>/manifest.json   label index
-  derived/depth/da3mono-<recipe-hash>/labels/*.npz     per-image labels
-  collections/<name>/collection.json, train.jsonl, val.jsonl, taxonomy.json, report.json
-  collections/<name>/evaluation.json                  only with --eval-manifest
+├── raw/<dataset>/<raw_version>/            upstream bytes + catalog.json
+├── selections/<dataset>/<name>/manifest.json
+├── labels/depth/<name>/manifest.json       label index
+├── labels/depth/<name>/recipe.json         content hash, inputs and teacher
+├── labels/depth/<name>/labels/*.npz        per-image labels
+├── labels/detection/<selection>/           boxes.jsonl + classes.json
+├── datasets/depth/<name>/                  collection.json, train/val/extra.jsonl,
+│                                           evaluation.json, taxonomy.json, report.json
+├── datasets/detection/<name>/              dataset.json, classes.json, base.jsonl,
+│                                           novel.jsonl, support/query/episodes.jsonl
+└── runs/<task>/<name>/                     checkpoints and history
 ```
 
-Collections are indexes only: no image or label file is copied, moved or resplit.
-Existing collection names are never overwritten with different content.
+Datasets and collections are indexes only: no image or label file is copied,
+moved or resplit. Existing names are never overwritten with different content.
+
+## Migrating a legacy root
+
+`omni data migrate` relocates the old flat tree (`downloads/`, `images/`,
+`manifests/`, `derived/depth/`, `collections/`, `runs/<name>`) into the five
+layers and rewrites root-relative path values in selection and label manifests,
+`collection.json`, `train/val/extra.jsonl`, `evaluation.json` and `.omni.json`
+receipts. Manifest keys and numeric recipes do not change.
+
+```bash
+# Inspect every move and rewrite first; nothing is changed.
+omni data migrate --root "$OMNI_DATA_HOME" --dry-run \
+  --label-map b122a666a414386a=pilot-v3
+
+# Apply it; rewritten originals are copied to .migrate-backup-<utc>/.
+omni data migrate --root "$OMNI_DATA_HOME" \
+  --label-map b122a666a414386a=pilot-v3
+omni data verify
+```
+
+Moves whose source is absent are skipped. A non-empty destination is never
+overwritten. Without `--label-map`, `da3mono-<hash>` becomes
+`labels/depth/legacy-<hash[:8]>`. Keep the backup until `omni data verify` passes.
 
 ## Safety rules
 
@@ -139,12 +219,17 @@ Existing collection names are never overwritten with different content.
 
 ## Recipe identity and existing pilot
 
-`label-depth` derives its directory from a hash of the recipe, which includes the
-SHA-256 of `pseudo_labels.py` and `teacher.py`. Any edit to those files, even a refactor, creates a new recipe
-directory and regenerates labels. The existing pilot recipe
-(`da3mono-b122a666a414386a`) was produced by the code before this package move.
-Do not rerun `label-depth` for that selection without deciding how to handle this.
-Existing collections remain valid because they reference the recorded hashes.
+A named label set lives at `labels/depth/<name>/` and records its full recipe in
+`recipe.json`: content hash, input selections, teacher and model/code revisions,
+resolution, grid size, storage dtype and precision. The hash includes the SHA-256
+of `pseudo_labels.py` and `teacher.py`, so any edit to those files, even a
+refactor, makes an existing name stale. `prepare --auto-label` reuses a matching
+set and fails with a clear stale-recipe message rather than silently reusing it.
+
+The legacy pilot recipe (`da3mono-b122a666a414386a`) predates this package move.
+`omni data migrate --label-map b122a666a414386a=pilot-v3` moves it to
+`labels/depth/pilot-v3/` and rewrites the collections that reference it. Without
+a map, the migration uses `legacy-<hash[:8]>`.
 
 ## Reference
 
@@ -296,8 +381,9 @@ or stale lock files produce an explicit error for inspection. Only one downloade
 may write to a root at once.
 
 Each subset is recorded under
-`manifests/<dataset>-<split>-<role>-<count-or-full>-seed<seed>/manifest.json`
-(with an additional exclusion fingerprint when needed). Records contain exact IDs,
+`selections/<dataset>/<split>-<role>-<count-or-full>-seed<seed>/manifest.json`
+(with an additional exclusion fingerprint when needed; `--name` overrides the
+generated tag). Records contain exact IDs,
 image paths, source/version, SHA256/byte counts, annotation references, source terms
 and completion/errors. Missing downloads are not replaced by different examples;
 incomplete subsets and failed integrity checks return a nonzero exit status.
@@ -312,15 +398,16 @@ training; a small exclusion manifest excludes only its listed images:
 
 ```bash
 omni data fetch coco --split train --max-images 2000 --role train \
-  --exclude-manifest "$OMNI_DATA_HOME/manifests/lvis-val-eval-full-seed42/manifest.json" \
+  --exclude-selection lvis/val-eval-full-seed42 \
   --accept-terms
 ```
 
-This is exact image-key exclusion, **not** near-duplicate detection, class-disjoint
-splitting or few-shot episode generation. Those are not implemented yet. Smoke
-subsets check pipeline correctness; do not tune on them and then claim independent
-full-benchmark evaluation. Selecting a dataset does not remove exposure already
-present in pretrained base/teacher checkpoints.
+This is exact image-key exclusion, **not** near-duplicate detection. Class-disjoint
+zero/few-shot detection datasets are built separately with
+`omni data prepare --kind detection`. Smoke subsets check pipeline correctness;
+do not tune on them and then claim independent full-benchmark evaluation.
+Selecting a dataset does not remove exposure already present in pretrained
+base/teacher checkpoints.
 
 `--accept-terms` records acknowledgment of source terms; it does **not** certify
 commercial clearance, filter individual image licenses, or relicense the data.
@@ -363,23 +450,23 @@ For the existing pilot downloaded inside this repository:
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 
 # Inspect both source partitions; no teacher download/model load/output writes.
-omni data label-depth --manifest \
-  "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
-  "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
+omni data label-depth --name pilot-v3 --manifest \
+  "$OMNI_DATA_HOME"/selections/coco/train-train-3500-seed42/manifest.json \
+  "$OMNI_DATA_HOME"/selections/coco/train-dev-300-seed42-excl-bbb0bbf6/manifest.json \
   --dry-run
 
 # First test 20 training images.
-omni data label-depth --manifest \
-  "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
+omni data label-depth --name pilot-v3 --manifest \
+  "$OMNI_DATA_HOME"/selections/coco/train-train-3500-seed42/manifest.json \
   --max-images 20 --batch-size 2 --workers 4
 
 # Then generate all 3,500 training + 300 development labels.
-omni data label-depth --manifest \
-  "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
-  "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
+omni data label-depth --name pilot-v3 --manifest \
+  "$OMNI_DATA_HOME"/selections/coco/train-train-3500-seed42/manifest.json \
+  "$OMNI_DATA_HOME"/selections/coco/train-dev-300-seed42-excl-bbb0bbf6/manifest.json \
   --batch-size 2 --workers 4 --write-workers 2 --prefetch 16
 
-# Includes derived label manifests as well as original downloaded data.
+# Includes named label manifests as well as original downloaded data.
 omni data verify
 ```
 
@@ -415,8 +502,9 @@ Original source manifests, pixels and benchmark ground truth remain unchanged.
 
 ### Saved data and resume
 
-Labels and a training index are written to
-`derived/depth/da3mono-<recipe-hash>/`. Each uncompressed `.npz` contains:
+Labels and a training index are written to `labels/depth/<name>/` (or the
+legacy `derived/depth/da3mono-<recipe-hash>/` when `--name` is omitted). Each
+uncompressed `.npz` contains:
 
 | Key | Meaning |
 |---|---|
@@ -464,25 +552,26 @@ From the repository root, for the current pilot:
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 
-omni data prepare --name omni-pilot-v1 \
-  --train-manifest "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
-  --val-manifest "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
-  --depth-manifest "$OMNI_DATA_HOME"/derived/depth/da3mono-b122a666a414386a/manifest.json \
-  --dry-run
+omni data prepare --kind depth --name omni-pilot-v1 \
+  --train-selection coco/train-train-3500-seed42 \
+  --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
+  --label-set pilot-v3 --dry-run
 ```
 
-Remove `--dry-run` to publish the collection. Replace the depth recipe directory
-if your run generated another recipe. Choose a **single complete full-selection
-manifest**, not a smoke run; the program never guesses between teacher recipes.
-You can pass `--root ./omni-depth-pilot` instead of setting `OMNI_DATA_HOME`.
+Remove `--dry-run` to publish the collection. Add `--auto-label` to generate
+missing labels for the train/val/extra union first. Choose a **single complete
+full-selection** label set, not a smoke run; the program never guesses between
+teacher recipes. You can pass `--root ./omni-depth-pilot` instead of setting
+`OMNI_DATA_HOME`.
 
 ```text
-collections/omni-pilot-v1/
+datasets/depth/omni-pilot-v1/
 ├── collection.json     # Version, conventions, pinned input hashes and teacher recipe
 ├── taxonomy.json       # Original COCO categories, contiguous label mapping, pose skeleton
 ├── train.jsonl         # One joined record per training image
 ├── val.jsonl           # One joined record per validation image
-├── extra.jsonl         # Present only with --extra-manifest: depth-only rows
+├── extra.jsonl         # Present only with --extra-selection: depth-only rows
+├── evaluation.json     # Present only with --eval-selection: pinned held-out benchmarks
 └── report.json         # Coverage, overlap checks and low-depth-coverage warnings
 ```
 
@@ -497,29 +586,49 @@ substituted for upstream RF-DETR's own label convention.
 ### Open Images as an extra corpus
 
 ```bash
-omni data fetch openimages --split train --max-images 25000 \
-  --role train --accept-terms --max-transfer-gb 40
-omni data label-depth \
-  --manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json \
-  --process-res 504 --label-size 504 --storage-dtype float16 --max-storage-gb 60
-omni data prepare --name omni-pilot-v3 \
-  --train-manifest "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
-  --val-manifest "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
-  --depth-manifest "$OMNI_DATA_HOME"/derived/depth/da3mono-<exact-full-recipe>/manifest.json \
-  --extra-manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json
+omni data fetch openimages --split train --max-images 25000 --role train \
+  --name openimages-depth-25000 --accept-terms --max-transfer-gb 40
+omni data prepare --kind depth --name omni-pilot-v3 --auto-label \
+  --train-selection coco/train-train-3500-seed42 \
+  --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
+  --extra-selection openimages/openimages-depth-25000
 ```
 
 - The fetch pulls the image list, the boxable box CSV and the class names in one
-  job. Boxes are **subset** to the selected images into `boxes.jsonl`, and
-  `classes.json` keeps only the MIDs that subset uses. Nothing is joined into a
-  collection: Open Images has 600 MID classes and no keypoints, so its rows carry
-  depth targets only and never enter the COCO taxonomy.
+  job into `raw/openimages/v7/`. Depth collections only join the selected RGB
+  images, so Open Images rows carry depth targets only and never enter the COCO
+  taxonomy. Detection datasets read the same raw CSVs to extract their own boxes.
 - The per-image CC licence is recorded on every sample and aggregated in
   `manifest["licenses"]`. This project does **not** filter on it.
 - Rows with a recorded `Rotation` other than `0`/`nan` are skipped, because the
   stored pixels and the box coordinates would otherwise disagree.
 - Selection is hash-ordered by seed, so raising `--max-images` keeps every
   previously chosen image and reuses its downloaded bytes.
+
+### Detection datasets (zero-shot and few-shot)
+
+Detection preparation reads the same selections and raw CSVs, extracts normalized
+native boxes once into `labels/detection/<dataset>-<version>-<selection>/`, and
+assembles `datasets/detection/<name>/`. It never loads the depth teacher.
+
+```bash
+omni data prepare --kind detection --protocol zsd --name oi-coco-zsd \
+  --base-selection coco/train-train-3500-seed42 \
+  --novel-selection openimages/train-novel-2000-seed42 \
+  --min-instances 20
+
+omni data prepare --kind detection --protocol fsod --name oi-coco-5shot \
+  --base-selection coco/train-train-3500-seed42 \
+  --novel-selection openimages/train-novel-2000-seed42 \
+  --min-instances 20 --shots 5 --seed 42
+```
+
+`--class-split auto` derives the base/novel split from the novel selection,
+`--min-instances` and the curated synonym/blocklist taxonomy. Pass a JSON file to
+pin a split. `zsd` writes `base.jsonl` and `novel.jsonl`; `fsod` adds
+`support.jsonl`, `query.jsonl` and optional `episodes.jsonl`. The builder enforces
+exactly `K` support images per novel class, disjoint support/query keys and RGB
+digests, base-only boxes in base rows and novel-only boxes in query rows.
 
 ### Scaling out
 
@@ -554,8 +663,8 @@ omni data fetch openimages --split train --max-images 25000 --role train \
 **Multiple DA3 instances**
 
 ```bash
-omni data label-depth \
-  --manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json \
+omni data label-depth --name openimages-depth-25000 \
+  --manifest "$OMNI_DATA_HOME"/selections/openimages/openimages-depth-25000/manifest.json \
   --devices 0,1,2,3 --batch-size 2 --process-res 504 --label-size 504 \
   --storage-dtype float16 --max-storage-gb 60
 ```
@@ -566,8 +675,8 @@ omni data label-depth \
   because CUDA cannot be initialised before `fork()`.
 - Work is sharded deterministically by `sha256(image_key) % N`. The shard count
   and rank are **excluded from the recipe hash**, so every rank computes the same
-  `derived/depth/da3mono-<hash>/` directory. Sharding the row list instead would
-  produce N incompatible directories.
+  `labels/depth/<name>/` directory. Sharding the row list instead would produce N
+  incompatible directories.
 - The parent holds the root write lock for the whole run and pre-downloads the
   teacher weights once, so N children do not race the same 1.4 GB Hugging Face
   download.
@@ -594,8 +703,9 @@ omni data label-depth \
 
 The recipe hash covers `pseudo_labels.py` and `teacher.py` (see
 [Recipe identity](#recipe-identity-and-existing-pilot)). Editing either file
-mid-run starts a new directory and relabels everything — at 25,000 images that is
-expensive. Freeze the code for the whole run, on every rank.
+mid-run makes an existing label-set name stale and requires a new `--name`, which
+relabels everything — at 25,000 images that is expensive. Freeze the code for the
+whole run, on every rank.
 
 **Runbook**
 
@@ -604,28 +714,26 @@ export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 
 # 0. Measure, do not assume: 200 images, one GPU, note images/s.
 omni data fetch openimages --split train --max-images 200 --role train \
-  --accept-terms --download-workers 16
-omni data label-depth \
-  --manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-200-seed42/manifest.json \
+  --name openimages-measure --accept-terms --download-workers 16
+omni data label-depth --name openimages-measure \
+  --manifest "$OMNI_DATA_HOME"/selections/openimages/openimages-measure/manifest.json \
   --process-res 504 --label-size 504 --storage-dtype float16 --max-images 200
 
 # 1. Full fetch: parallel, resumable, selection-preserving.
 omni data fetch openimages --split train --max-images 25000 --role train \
-  --accept-terms --download-workers 32 --max-transfer-gb 40
+  --name openimages-depth-25000 --accept-terms --download-workers 32 --max-transfer-gb 40
 
 # 2. Label across all GPUs: one recipe, four ranks, one merged manifest.
-omni data label-depth \
-  --manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json \
+omni data label-depth --name openimages-depth-25000 \
+  --manifest "$OMNI_DATA_HOME"/selections/openimages/openimages-depth-25000/manifest.json \
   --devices 0,1,2,3 --batch-size 2 --process-res 504 --label-size 504 \
   --storage-dtype float16 --max-storage-gb 60
 
-# 3. Collection, then train. LABELS is the full-recipe manifest printed above.
-LABELS="$OMNI_DATA_HOME/derived/depth/da3mono-<exact-full-recipe>/manifest.json"
-omni data prepare --name omni-pilot-v3 \
-  --train-manifest "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
-  --val-manifest "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
-  --depth-manifest "$LABELS" \
-  --extra-manifest "$OMNI_DATA_HOME"/manifests/openimages-train-train-25000-seed42/manifest.json
+# 3. Collection, then train. Auto-label reuses the full label set.
+omni data prepare --kind depth --name omni-pilot-v3 --auto-label \
+  --train-selection coco/train-train-3500-seed42 \
+  --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
+  --extra-selection openimages/openimages-depth-25000
 ```
 
 Labeling wall time is `ceil(images / GPUs) / rate + merge`, where `rate` is the
@@ -657,15 +765,12 @@ training/validation selections and a separate evaluation bundle:
 
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
-omni data prepare --name omni-pilot-v2 \
-  --train-manifest "$OMNI_DATA_HOME"/manifests/coco-train-train-3500*/manifest.json \
-  --val-manifest "$OMNI_DATA_HOME"/manifests/coco-train-dev-300-seed42/manifest.json \
-  --depth-manifest "$OMNI_DATA_HOME"/derived/depth/da3mono-b122a666a414386a/manifest.json \
-  --eval-manifest \
-    "$OMNI_DATA_HOME"/manifests/da2k-test-eval-full-seed42/manifest.json \
-    "$OMNI_DATA_HOME"/manifests/diode-val-eval-full-seed42/manifest.json \
-    "$OMNI_DATA_HOME"/manifests/nyuv2-test-eval-full-seed42/manifest.json \
-    "$OMNI_DATA_HOME"/manifests/kitti-eigen_benchmark-eval-full-seed42/manifest.json
+omni data prepare --kind depth --name omni-pilot-v2 \
+  --train-selection coco/train-train-3500-seed42 \
+  --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
+  --label-set pilot-v3 \
+  --eval-selection eval/da2k-full eval/diode-full \
+                   eval/nyuv2-full eval/kitti-eigen_benchmark-full
 ```
 
 The additional `evaluation.json` pins **1,033 DA-2K + 771 DIODE + 654 NYUv2 + 652
@@ -678,9 +783,9 @@ Use the pinned bundle rather than discovering manifests again:
 
 ```bash
 omni eval depth --root "$OMNI_DATA_HOME" \
-  --collection "$OMNI_DATA_HOME"/collections/omni-pilot-v2 \
+  --collection omni-pilot-v2 \
   --allow-untrained --variant seg-nano --precision fp32 --device cuda \
-  --output ./runs/depth-baseline-full-seg-nano-fp32-v2
+  --output ./runs/depth/depth-baseline-full-seg-nano-fp32-v2
 ```
 
 ## Task-aware PyTorch loader
@@ -693,7 +798,7 @@ from torch.utils.data import DataLoader
 from omni.depth_training.training.dataset import OmniDataset
 
 dataset = OmniDataset(
-    "omni-depth-pilot/collections/omni-pilot-v1",
+    "omni-depth-pilot/datasets/depth/omni-pilot-v1",
     split="train",  # "val" for the fixed development partition
     tasks=("depth", "pose"),  # Available: boxes, masks, pose, depth
     image_size=312,  # Square; or (height, width); None = native RGB

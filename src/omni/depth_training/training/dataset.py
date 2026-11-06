@@ -454,10 +454,28 @@ def _load_annotations(
 
 
 def _data_root(collection_path: Path) -> Path:
-    """Collections live at ``<root>/collections/<name>/collection.json``."""
-    if collection_path.parent.parent.name != "collections":
-        raise ValueError(f"Expected <root>/collections/<name>/collection.json, got {collection_path}.")
-    return collection_path.parent.parent.parent
+    """Return the data root for a layered or legacy collection document.
+
+    Args:
+        collection_path: ``collection.json`` to locate.
+
+    Returns:
+        ``<root>`` for ``<root>/datasets/depth/<name>/collection.json`` or the
+        legacy ``<root>/collections/<name>/collection.json``.
+
+    Raises:
+        ValueError: If the document is not in either layout, with a migration hint.
+    """
+    parent = collection_path.parent
+    if parent.parent.name == "depth" and parent.parent.parent.name == "datasets":
+        return collection_path.parents[3]
+    if parent.parent.name == "collections":
+        return collection_path.parents[2]
+    raise ValueError(
+        f"Expected <root>/datasets/depth/<name>/collection.json (or legacy "
+        f"<root>/collections/<name>/collection.json), got {collection_path}. "
+        "Move legacy collections with `omni data migrate`."
+    )
 
 
 def _collection_path(collection: str | Path) -> Path:

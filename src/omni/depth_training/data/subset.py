@@ -33,6 +33,28 @@ class FetchJob:
     excluded: frozenset[str]
     download_workers: int = 8
     checkpoint_every: int = 500
+    name: str | None = None
+    required_classes: frozenset[str] = frozenset()
+
+
+def selection_tag(job: FetchJob) -> str:
+    """Return the deterministic directory name for one fetch job.
+
+    Args:
+        job: Fetch job supplying split, role, count, seed, exclusions and an
+            optional explicit name.
+
+    Returns:
+        The explicit name when set, otherwise a tag of the form
+        ``<split>-<role>-<count|full>-seed<seed>[-excl-<8hex>]``.
+    """
+    if job.name:
+        return job.name
+    tag = f"{job.split}-{job.role}-{'full' if job.count is None else job.count}-seed{job.seed}"
+    if job.excluded:
+        digest = hashlib.sha256("\n".join(sorted(job.excluded)).encode()).hexdigest()
+        tag += f"-excl-{digest[:8]}"
+    return tag
 
 
 @dataclass

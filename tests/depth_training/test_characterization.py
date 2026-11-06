@@ -156,7 +156,7 @@ class FetchArtifactTest(unittest.TestCase):
             root = Path(directory)
 
             self.assertEqual(run_stub_fetch(root), 0)
-            manifest = json.loads((root / "manifests/da2k-test-smoke-1-seed42/manifest.json").read_text())
+            manifest = json.loads((root / "selections/da2k/test-smoke-1-seed42/manifest.json").read_text())
             self.assertTrue(MANIFEST_KEYS <= set(manifest))
 
 

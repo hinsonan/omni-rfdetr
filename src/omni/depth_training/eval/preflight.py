@@ -47,12 +47,16 @@ def _manifest_paths(config: EvalConfig, root: Path) -> list[Path]:
 
     Args:
         config: Resolved evaluation config.
-        root: Resolved data root holding ``manifests/*/manifest.json``.
+        root: Resolved data root holding ``selections/**/manifest.json``.
 
     Returns:
-        The explicit manifests if given, else every discovered manifest path.
+        The explicit manifests if given, else every discovered selection manifest.
     """
-    return list(config.manifest) if config.manifest else sorted((root / "manifests").glob("*/manifest.json"))
+    return (
+        list(config.manifest)
+        if config.manifest
+        else sorted((root / "selections").rglob("manifest.json"))
+    )
 
 
 def _group_candidates(

@@ -11,7 +11,8 @@ from PIL import Image
 
 from omni.depth_training.core.provenance import code_fingerprint
 from omni.depth_training.core.storage import cached_file, extract_stream, safe_path, save_npy_array
-from omni.depth_training.data.sources import NYUV2, NYUV2_SPLIT
+from omni.depth_training.data.catalog import record_source
+from omni.depth_training.data.sources import DATASETS, NYUV2, NYUV2_SPLIT
 from omni.depth_training.data.subset import FetchJob, SubsetWriter, sample_rows
 from omni.depth_training.data.transfer import RangeReader, download
 
@@ -24,8 +25,10 @@ def fetch_nyuv2(job: FetchJob, writer: SubsetWriter) -> None:
     except ImportError as error:
         raise ValueError('NYUv2 requires optional readers: python -m pip install -e ".[data]"') from error
 
-    split = download(NYUV2_SPLIT, f"downloads/{NYUV2_SPLIT.filename}", writer.budget)
+    version, raw = _raw_location()
+    split = download(NYUV2_SPLIT, f"{raw}/{NYUV2_SPLIT.filename}", writer.budget)
     writer.manifest["sources"].append(split)
+    record_source(writer.budget.root, "nyuv2", version, split)
     ids = np.asarray(loadmat(safe_path(writer.budget.root, split["path"]))["testNdxs"]).reshape(-1)
     if len(ids) != 654 or len(set(ids.tolist())) != 654 or (ids < 1).any() or (ids > 1449).any():
         raise ValueError("NYUv2 split must contain 654 unique one-based indices in [1,1449].")
@@ -59,6 +62,18 @@ def fetch_nyuv2(job: FetchJob, writer: SubsetWriter) -> None:
     writer.write()
 
 
+def _raw_location() -> tuple[str, str]:
+    """Return NYUv2's short raw version and relative raw prefix.
+
+    Returns:
+        A tuple of the short raw version and the ``raw/nyuv2/<version>`` prefix
+        used for downloads and extracted assets.
+    """
+    spec = DATASETS["nyuv2"]
+    version = spec.raw_version or spec.version
+    return version, f"raw/nyuv2/{version}"
+
+
 def _extract_nyuv2_sample(
     sample: dict[str, Any], images: Any, depths: Any, reader: RangeReader, writer: SubsetWriter
 ) -> None:
@@ -77,7 +92,7 @@ def _extract_nyuv2_sample(
         ValueError: If the image or depth array has an unexpected dtype.
     """
     index = sample["id"] - 1
-    prefix = f"datasets/nyuv2/labeled/{sample['id']:04d}"
+    prefix = f"{_raw_location()[1]}/labeled/{sample['id']:04d}"
     source = f"{NYUV2.url}#validator={reader.validator};matlab-index={sample['id']};transpose-v1"
     suffixes = ((".png", "rgb"), ("_depth.npy", "depth"), ("_valid.npy", "valid_mask"))
     cached = [

@@ -20,6 +20,7 @@ from omni.depth_training.core.storage import (
     safe_path,
     write_lock,
 )
+from omni.depth_training.data.catalog import record_source
 from omni.depth_training.data.diode import fetch_diode
 from omni.depth_training.data.openimages import fetch_openimages
 from omni.depth_training.data.sources import DA2K, DATASETS, GB, Source
@@ -29,6 +30,7 @@ from omni.depth_training.data.subset import (
     fetch_images,
     generated_json,
     sample_rows,
+    selection_tag,
 )
 from omni.depth_training.data.transfer import download
 
@@ -61,11 +63,8 @@ class FetchConfig:
 
 
 def fetch_one(job: FetchJob, budget: Budget) -> None:
-    """Fetch one job into ``manifests/<tag>``, reusing an identical existing recipe."""
-    tag = f"{job.dataset}-{job.split}-{job.role}-{'full' if job.count is None else job.count}-seed{job.seed}"
-    if job.excluded:
-        tag += f"-exclude{_exclusion_digest(job.excluded)[:12]}"
-    base = f"manifests/{tag}"
+    """Fetch one job into ``selections/<dataset>/<tag>``, reusing an identical recipe."""
+    base = f"selections/{job.dataset}/{selection_tag(job)}"
     manifest = _manifest_template(job)
     writer = SubsetWriter(budget.root, base, manifest, budget)
     if writer.path.exists():
@@ -89,8 +88,10 @@ def fetch_one(job: FetchJob, budget: Budget) -> None:
 
 def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
     source: Source = DATASETS[job.dataset].sources[job.split]
-    record = download(source, f"downloads/{source.filename}", writer.budget)
+    version, raw = _raw_location(job.dataset)
+    record = download(source, f"{raw}/{source.filename}", writer.budget)
     writer.manifest["sources"].append(record)
+    record_source(writer.budget.root, job.dataset, version, record)
     archive = safe_path(writer.budget.root, record["path"])
     member = (
         f"annotations/instances_{job.split}2017.json"
@@ -117,8 +118,10 @@ def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
 
 
 def fetch_da2k(job: FetchJob, writer: SubsetWriter) -> None:
-    record = download(DA2K, f"downloads/{DA2K.filename}", writer.budget)
+    version, raw = _raw_location("da2k")
+    record = download(DA2K, f"{raw}/{DA2K.filename}", writer.budget)
     writer.manifest["sources"].append(record)
+    record_source(writer.budget.root, "da2k", version, record)
     with zipfile.ZipFile(safe_path(writer.budget.root, record["path"])) as archive:
         names = archive.namelist()
         annotations = [name for name in names if PurePosixPath(name).name == "annotations.json"]
@@ -146,7 +149,7 @@ def fetch_da2k(job: FetchJob, writer: SubsetWriter) -> None:
                     extract_stream(
                         stream,
                         info.file_size,
-                        f"datasets/da2k/{sample['id']}",
+                        f"{raw}/{sample['id']}",
                         f"{DA2K.url}#{member}",
                         writer.budget,
                     )
@@ -201,7 +204,7 @@ def _coco_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
                 "image_key": f"coco2017:{relative}",
                 "image": image,
                 "url": f"{COCO_HOST}/{relative}",
-                "path": f"images/coco2017/{relative}",
+                "path": f"raw/coco/2017/{relative}",
             }
         )
     return rows
@@ -262,6 +265,21 @@ def _exclusion_digest(excluded: frozenset[str]) -> str:
     return hashlib.sha256("\n".join(sorted(excluded)).encode()).hexdigest()
 
 
+def _raw_location(dataset: str) -> tuple[str, str]:
+    """Return a dataset's short raw version and relative raw prefix.
+
+    Args:
+        dataset: Dataset name such as ``coco``.
+
+    Returns:
+        A tuple of the short raw version and the ``raw/<dataset>/<version>``
+        prefix used for every downloaded file.
+    """
+    spec = DATASETS[dataset]
+    version = spec.raw_version or spec.version
+    return version, f"raw/{dataset}/{version}"
+
+
 def _manifest_template(job: FetchJob) -> dict[str, Any]:
     """Build the manifest skeleton recorded before any asset is fetched.
 
@@ -277,7 +295,7 @@ def _manifest_template(job: FetchJob) -> dict[str, Any]:
         if job.dataset == "kitti" and job.split == "eigen_benchmark"
         else DATASETS[job.dataset].version
     )
-    return {
+    manifest = {
         "schema": 1,
         "downloader_version": __version__,
         "downloader_sha256": code_fingerprint(
@@ -309,3 +327,6 @@ def _manifest_template(job: FetchJob) -> dict[str, Any]:
         "annotations": [],
         "created_utc": datetime.now(timezone.utc).isoformat(),
     }
+    if job.required_classes:
+        manifest["selection_filter"] = {"required_classes": sorted(job.required_classes)}
+    return manifest

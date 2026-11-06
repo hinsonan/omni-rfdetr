@@ -1,12 +1,13 @@
-"""Open Images V7 fetching: RGB images plus the boxable annotation subset.
+"""Open Images V7 fetching: RGB images plus the raw boxable annotation files.
 
 Only RGB is used for depth supervision; the teacher supplies every depth label.
-Boxes and class names are downloaded and subset in the same pass so the corpus is
-ready for detector work without a second download, but nothing here joins them
-into a collection. The per-image licence is recorded, never filtered.
+The image list, box CSV and class CSV are downloaded once into ``raw/`` so the
+detection pipeline can extract its own labels later without a second download.
+The per-image licence is recorded, never filtered.
 
-Reading order: ``fetch_openimages`` selects rows from the image list, resolves the
-per-image URLs, then subsets boxes and downloads pixels.
+Reading order: ``fetch_openimages`` downloads the metadata, optionally filters
+the image list by required classes, resolves the per-image URLs, then downloads
+pixels.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.depth_training.core.storage import safe_path
+from omni.depth_training.data.catalog import record_source
 from omni.depth_training.data.sources import (
     DATASETS,
     OPENIMAGES_BOXES,
@@ -28,8 +30,6 @@ from omni.depth_training.data.subset import (
     FetchJob,
     SubsetWriter,
     fetch_images,
-    generated_json,
-    generated_jsonl,
     sample_rows,
 )
 from omni.depth_training.data.transfer import download
@@ -39,10 +39,11 @@ UPRIGHT_DEGREES = 0.0
 
 
 def fetch_openimages(job: FetchJob, writer: SubsetWriter) -> None:
-    """Fetch the selected RGB images plus the boxable annotation subset.
+    """Fetch the selected RGB images plus the raw annotation files.
 
     Args:
-        job: Dataset, split, count, seed, role and excluded image keys.
+        job: Dataset, split, count, seed, role, excluded image keys and any
+            required class MIDs or display names.
         writer: Manifest writer for this selection.
 
     Raises:
@@ -51,15 +52,25 @@ def fetch_openimages(job: FetchJob, writer: SubsetWriter) -> None:
         OSError: If a transfer fails.
     """
     images = _download(DATASETS[job.dataset].sources[job.split], writer)
+    boxes = _download(OPENIMAGES_BOXES, writer)
+    classes = _download(OPENIMAGES_CLASSES, writer)
     with safe_path(writer.budget.root, images["path"]).open(newline="") as stream:
         rows = openimages_rows(csv.DictReader(stream), job.split)
+    if job.required_classes:
+        rows = _class_filtered_rows(
+            rows,
+            safe_path(writer.budget.root, boxes["path"]),
+            safe_path(writer.budget.root, classes["path"]),
+            job.required_classes,
+        )
+        writer.manifest["selection_filter"] = {"required_classes": sorted(job.required_classes)}
     writer.manifest["samples"] = sample_rows(rows, job.count, job.seed, job.excluded)
     writer.manifest["licenses"] = _license_counts(writer.manifest["samples"])
     writer.write()
+    raw = _raw_location(job.dataset)[1]
     for sample in writer.manifest["samples"]:
         sample["url"] = f"{OPENIMAGES_HOST}/{job.split}/{sample['id']}.jpg"
-        sample["path"] = f"images/openimages-v7/{job.split}/{sample['id']}.jpg"
-    _subset_annotations(writer)
+        sample["path"] = f"{raw}/{job.split}/{sample['id']}.jpg"
     fetch_images(writer, workers=job.download_workers, checkpoint_every=job.checkpoint_every)
 
 
@@ -114,8 +125,23 @@ def openimages_rows(records: Iterable[dict[str, str]], split: str) -> list[dict[
     ]
 
 
+def _raw_location(dataset: str) -> tuple[str, str]:
+    """Return a dataset's short raw version and relative raw prefix.
+
+    Args:
+        dataset: Dataset name such as ``openimages``.
+
+    Returns:
+        A tuple of the short raw version and the ``raw/<dataset>/<version>``
+        prefix used for every downloaded file.
+    """
+    spec = DATASETS[dataset]
+    version = spec.raw_version or spec.version
+    return version, f"raw/{dataset}/{version}"
+
+
 def _download(source: Source, writer: SubsetWriter) -> dict[str, Any]:
-    """Download one metadata file and record it in the manifest's sources.
+    """Download one metadata file into ``raw/`` and record it in the catalog.
 
     Args:
         source: Official archive or metadata file to fetch.
@@ -124,9 +150,70 @@ def _download(source: Source, writer: SubsetWriter) -> dict[str, Any]:
     Returns:
         The stored-file receipt.
     """
-    record = download(source, f"downloads/{source.filename}", writer.budget)
+    version, raw = _raw_location("openimages")
+    record = download(source, f"{raw}/{source.filename}", writer.budget)
     writer.manifest["sources"].append(record)
+    record_source(writer.budget.root, "openimages", version, record)
     return record
+
+
+def _class_filtered_rows(
+    rows: list[dict[str, Any]],
+    boxes_path: Path,
+    classes_path: Path,
+    required: frozenset[str],
+) -> list[dict[str, Any]]:
+    """Keep image rows whose boxes include a required class MID or display name.
+
+    Args:
+        rows: Candidate image rows for the split.
+        boxes_path: Downloaded box CSV.
+        classes_path: Downloaded class-description CSV.
+        required: Class MIDs or display names requested by the job.
+
+    Returns:
+        Rows whose image has at least one box of a required class.
+    """
+    mids = _required_mids(classes_path, required)
+    allowed = _image_ids_with_mids(boxes_path, mids)
+    return [row for row in rows if row["id"] in allowed]
+
+
+def _required_mids(path: Path, required: frozenset[str]) -> set[str]:
+    """Resolve requested class MIDs or case-insensitive display names to MIDs.
+
+    Args:
+        path: Downloaded class-description CSV.
+        required: Exact MIDs or case-insensitive display names.
+
+    Returns:
+        LabelName MIDs matching at least one requested class.
+    """
+    wanted = {value.casefold() for value in required}
+    mids = set()
+    with path.open(newline="") as stream:
+        for record in csv.DictReader(stream):
+            if record["LabelName"] in required or record["DisplayName"].casefold() in wanted:
+                mids.add(record["LabelName"])
+    return mids
+
+
+def _image_ids_with_mids(path: Path, mids: set[str]) -> set[str]:
+    """Collect image ids whose box rows use one of the given class MIDs.
+
+    Args:
+        path: Downloaded box CSV.
+        mids: LabelName MIDs that qualify an image.
+
+    Returns:
+        ImageID values with at least one qualifying box.
+    """
+    selected = set()
+    with path.open(newline="") as stream:
+        for record in csv.DictReader(stream):
+            if record["LabelName"] in mids:
+                selected.add(record["ImageID"])
+    return selected
 
 
 def _license_counts(samples: list[dict[str, Any]]) -> dict[str, int]:
@@ -143,52 +230,3 @@ def _license_counts(samples: list[dict[str, Any]]) -> dict[str, int]:
         license_url = sample["image"]["license"]
         counts[license_url] = counts.get(license_url, 0) + 1
     return dict(sorted(counts.items()))
-
-
-def _subset_annotations(writer: SubsetWriter) -> None:
-    """Write the selected images' boxes and the class names they use.
-
-    The full box CSV is transient: only rows whose ``ImageID`` was selected reach
-    the manifest, mirroring how ``fetch_coco`` subsets COCO annotations.
-
-    Args:
-        writer: Manifest writer whose selection is already final.
-
-    Raises:
-        ValueError: If an existing subset differs or a metadata file cannot be reused.
-    """
-    boxes = _download(OPENIMAGES_BOXES, writer)
-    classes = _download(OPENIMAGES_CLASSES, writer)
-    selected = {sample["id"] for sample in writer.manifest["samples"]}
-    with safe_path(writer.budget.root, boxes["path"]).open(newline="") as stream:
-        rows = [row for row in csv.DictReader(stream) if row["ImageID"] in selected]
-    writer.manifest["annotations"].append(
-        generated_jsonl(f"{writer.base}/boxes.jsonl", rows, writer.budget)
-    )
-    writer.manifest["annotations"].append(
-        generated_json(
-            f"{writer.base}/classes.json",
-            _class_map(safe_path(writer.budget.root, classes["path"]), rows),
-            writer.budget,
-        )
-    )
-
-
-def _class_map(path: Path, rows: list[dict[str, str]]) -> dict[str, str]:
-    """Map only the class MIDs this selection actually uses to display names.
-
-    Args:
-        path: Downloaded class-description CSV.
-        rows: Subset box rows whose ``LabelName`` values are required.
-
-    Returns:
-        MID to display name for the used classes, sorted by MID.
-    """
-    used = {row["LabelName"] for row in rows}
-    with path.open(newline="") as stream:
-        names = {
-            record["LabelName"]: record["DisplayName"]
-            for record in csv.DictReader(stream)
-            if record["LabelName"] in used
-        }
-    return dict(sorted(names.items()))

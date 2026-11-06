@@ -23,7 +23,8 @@ from omni.depth_training.core.storage import (
     safe_path,
     save_npy_array,
 )
-from omni.depth_training.data.sources import KITTI_IMPROVED_INDEX, KITTI_INDEX
+from omni.depth_training.data.catalog import record_source
+from omni.depth_training.data.sources import DATASETS, KITTI_IMPROVED_INDEX, KITTI_INDEX
 from omni.depth_training.data.subset import FetchJob, SubsetWriter, sample_rows
 from omni.depth_training.data.transfer import RangeReader, download
 
@@ -61,9 +62,23 @@ def fetch_kitti(job: FetchJob, writer: SubsetWriter) -> None:
     raise ValueError(f"Unknown KITTI split {job.split!r}; use 'eigen' or 'eigen_benchmark'.")
 
 
+def _raw_location() -> tuple[str, str]:
+    """Return KITTI's short raw version and relative raw prefix.
+
+    Returns:
+        A tuple of the short raw version and the ``raw/kitti/<version>`` prefix
+        used for downloads and extracted assets.
+    """
+    spec = DATASETS["kitti"]
+    version = spec.raw_version or spec.version
+    return version, f"raw/kitti/{version}"
+
+
 def fetch_kitti_improved(job: FetchJob, writer: SubsetWriter) -> None:
-    index = download(KITTI_IMPROVED_INDEX, f"downloads/{KITTI_IMPROVED_INDEX.filename}", writer.budget)
+    version, raw = _raw_location()
+    index = download(KITTI_IMPROVED_INDEX, f"{raw}/{KITTI_IMPROVED_INDEX.filename}", writer.budget)
     writer.manifest["sources"].append(index)
+    record_source(writer.budget.root, "kitti", version, index)
     rows = kitti_rows(safe_path(writer.budget.root, index["path"]).read_text().splitlines(), KITTI_IMPROVED_COUNT)
     if any(row["camera"] != "image_02" for row in rows):
         raise ValueError("The pinned Eigen benchmark split must use the left camera.")
@@ -106,8 +121,10 @@ def fetch_kitti_improved(job: FetchJob, writer: SubsetWriter) -> None:
 
 def fetch_kitti_raw(job: FetchJob, writer: SubsetWriter) -> None:
     """Fetch selected original 697-frame Eigen RGB/LiDAR/calibration and project GT."""
-    index = download(KITTI_INDEX, f"downloads/{KITTI_INDEX.filename}", writer.budget)
+    version, raw = _raw_location()
+    index = download(KITTI_INDEX, f"{raw}/{KITTI_INDEX.filename}", writer.budget)
     writer.manifest["sources"].append(index)
+    record_source(writer.budget.root, "kitti", version, index)
     lines = safe_path(writer.budget.root, index["path"]).read_text().splitlines()
     rows = kitti_rows(lines, KITTI_RAW_COUNT)
     writer.manifest["samples"] = sample_rows(rows, job.count, job.seed, job.excluded)
@@ -208,7 +225,7 @@ def _zip_asset(
     member: str,
     budget: Any,
     *,
-    prefix: str = "datasets/kitti/raw",
+    prefix: str | None = None,
 ) -> dict[str, Any]:
     """Extract one native KITTI asset and bind its receipt to the archive validator.
 
@@ -228,6 +245,7 @@ def _zip_asset(
     Raises:
         ValueError: If the member is a directory or a symlink rather than a regular file.
     """
+    prefix = prefix or f"{_raw_location()[1]}/raw"
     info = archive.getinfo(member)
     if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
         raise ValueError(f"Selected KITTI member is not a regular file: {member}")
@@ -329,12 +347,16 @@ def _extract_improved_sample(
     """
     rgb = _zip_asset(archive, reader, f"{sample['id']}.png", writer.budget)
     png = _zip_asset(
-        targets, targets_reader, members[sample["id"]], writer.budget, prefix="datasets/kitti/improved"
+        targets,
+        targets_reader,
+        members[sample["id"]],
+        writer.budget,
+        prefix=f"{_raw_location()[1]}/improved",
     )
     with Image.open(safe_path(writer.budget.root, rgb["path"])) as image:
         wh = image.size
     depth = decode_improved_depth(safe_path(writer.budget.root, png["path"]), wh)
-    prefix = f"datasets/kitti/eigen_benchmark/{sample['id']}"
+    prefix = f"{_raw_location()[1]}/eigen_benchmark/{sample['id']}"
     source = f"kitti-eigen-improved-camera-z-png256-v1:{rgb['sha256']}:{png['sha256']}"
     target = save_npy_array(depth, f"{prefix}_depth.npy", source, writer.budget)
     valid = save_npy_array(depth > 0, f"{prefix}_valid.npy", source, writer.budget)
@@ -386,7 +408,7 @@ def _extract_raw_sample(
         width,
         height,
     )
-    prefix = f"datasets/kitti/eigen/{sample['id']}"
+    prefix = f"{_raw_location()[1]}/eigen/{sample['id']}"
     source = "kitti-eigen-raw-forward-x-v1:" + ":".join(asset["sha256"] for asset in sample["assets"])
     for values, suffix, role in ((depth, "depth", "depth"), (depth > 0, "valid", "valid_mask")):
         asset = save_npy_array(values, f"{prefix}_{suffix}.npy", source, writer.budget)

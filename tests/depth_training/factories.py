@@ -152,7 +152,7 @@ def make_collection_root(root: Path) -> CollectionFixture:
         "teacher": {"license": "Apache-2.0"},
     }
     for split, ids, role in (("train", [1, 2], "train"), ("val", [3], "dev")):
-        manifest_path = root / f"manifests/{split}/manifest.json"
+        manifest_path = root / f"selections/coco/{split}/manifest.json"
         paths[split] = manifest_path
         manifest: dict[str, Any] = {
             "schema": 1,
@@ -167,7 +167,7 @@ def make_collection_root(root: Path) -> CollectionFixture:
         }
         images, annotations, poses = [], [], []
         for image_id in ids:
-            image_path = root / f"images/coco2017/train2017/{image_id:012}.png"
+            image_path = root / f"raw/coco/2017/train2017/{image_id:012}.png"
             image_path.parent.mkdir(parents=True, exist_ok=True)
             rgb = np.zeros((6, 8, 3), dtype=np.uint8)
             rgb[..., 0] = np.arange(8)[None] * 20
@@ -195,7 +195,7 @@ def make_collection_root(root: Path) -> CollectionFixture:
                 points = [0, 0, 0] * 17
                 points[3:9] = [2, 2, 2, 3, 2, 1]
                 poses.append({**annotation, "keypoints": points, "num_keypoints": 2})
-            label_path = root / f"derived/depth/fixture/labels/{image_id}.npz"
+            label_path = root / f"labels/depth/fixture/labels/{image_id}.npz"
             label_path.parent.mkdir(parents=True, exist_ok=True)
             inverse = np.tile(np.arange(1, 5, dtype=np.float32), (4, 1))
             valid = np.ones((4, 4), dtype=bool)
@@ -236,15 +236,15 @@ def make_collection_root(root: Path) -> CollectionFixture:
             manifest["annotations"].append(manifest_asset_record(root, path))
         manifests[split] = manifest
         write_json(manifest_path, manifest)
-    paths["depth"] = root / "derived/depth/fixture/manifest.json"
+    paths["depth"] = root / "labels/depth/fixture/manifest.json"
     write_json(paths["depth"], depth)
     command = [
         "data", "prepare", "--root", str(root), "--name", "fixture",
-        "--train-manifest", str(paths["train"]),
-        "--val-manifest", str(paths["val"]),
-        "--depth-manifest", str(paths["depth"]),
+        "--train-selection", "coco/train",
+        "--val-selection", "coco/val",
+        "--label-set", "fixture",
     ]
-    return CollectionFixture(root, manifests, paths, depth, command, root / "collections/fixture")
+    return CollectionFixture(root, manifests, paths, depth, command, root / "datasets/depth/fixture")
 
 
 def add_openimages(root: Path, depth_path: Path, ids: tuple[str, ...] = ("oi-a", "oi-b")) -> Path:
@@ -264,7 +264,7 @@ def add_openimages(root: Path, depth_path: Path, ids: tuple[str, ...] = ("oi-a",
     import numpy as np
     from PIL import Image
 
-    manifest_path = root / "manifests/openimages/manifest.json"
+    manifest_path = root / "selections/openimages/train/manifest.json"
     manifest: dict[str, Any] = {
         "schema": 1,
         "status": "complete",
@@ -281,7 +281,7 @@ def add_openimages(root: Path, depth_path: Path, ids: tuple[str, ...] = ("oi-a",
     }
     depth = json.loads(depth_path.read_text())
     for index, image_id in enumerate(ids):
-        image_path = root / f"images/openimages-v7/train/{image_id}.png"
+        image_path = root / f"raw/openimages/v7/train/{image_id}.png"
         image_path.parent.mkdir(parents=True, exist_ok=True)
         rgb = np.zeros((6, 8, 3), dtype=np.uint8)
         rgb[..., 2] = np.arange(8)[None] * 20
@@ -298,7 +298,7 @@ def add_openimages(root: Path, depth_path: Path, ids: tuple[str, ...] = ("oi-a",
                 "assets": [rgb_asset],
             }
         )
-        label_path = root / f"derived/depth/fixture/labels/{image_id}.npz"
+        label_path = root / f"labels/depth/fixture/labels/{image_id}.npz"
         label_path.parent.mkdir(parents=True, exist_ok=True)
         inverse = np.tile(np.arange(1, 5, dtype=np.float32), (4, 1))
         valid = np.ones((4, 4), dtype=bool)
@@ -352,6 +352,12 @@ def make_eval_root(root: Path) -> EvalFixture:
 
     predictions: dict[str, Any] = {}
     manifests: dict[str, Path] = {}
+    raw_versions = {
+        "da2k": "528f83c",
+        "diode": "2019-depth",
+        "nyuv2": "test-654",
+        "kitti": "eigen-b017a816",
+    }
     for dataset, split, shape in (
         ("da2k", "test", (8, 12)),
         ("diode", "val", (8, 12)),
@@ -363,7 +369,7 @@ def make_eval_root(root: Path) -> EvalFixture:
         for index in range(2):
             image_id = f"images/outdoor/{index}.png" if dataset == "da2k" else str(index)
             key = f"{dataset}:{image_id}"
-            image_path = root / f"datasets/{dataset}/{index}.png"
+            image_path = root / f"raw/{dataset}/{raw_versions[dataset]}/{index}.png"
             image_path.parent.mkdir(parents=True, exist_ok=True)
             Image.new("RGB", (shape[1], shape[0]), (index * 50, 90, 150)).save(image_path)
             gt = np.linspace(1, 6, shape[0] * shape[1], dtype=np.float32).reshape(shape)
@@ -389,7 +395,7 @@ def make_eval_root(root: Path) -> EvalFixture:
                     "benchmark_index": index,
                 }
             )
-        path = root / f"manifests/{dataset}/manifest.json"
+        path = root / f"selections/eval/{dataset}/manifest.json"
         annotations = []
         if dataset == "da2k":
             annotation_path = path.with_name("annotations.json")

@@ -1,8 +1,7 @@
-"""Open Images V7 fetching: row selection, licence recording and annotation subsetting."""
+"""Open Images V7 fetching: row selection, licence recording and raw metadata."""
 
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,43 +88,50 @@ class OpenImagesFetchTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.budget = Budget(self.root, 10_000_000, 10_000_000, 0)
-        self.writer = self.make_writer("manifests/openimages")
+        self.writer = self.make_writer("selections/openimages")
 
     def make_writer(self, base: str) -> SubsetWriter:
         return SubsetWriter(self.root, base, {"sources": [], "annotations": [], "samples": []}, self.budget)
 
-    def fetch(self, count: int) -> None:
-        job = FetchJob("openimages", "train", count, 42, "train", frozenset())
+    def fetch(self, count: int, required_classes: frozenset[str] = frozenset()) -> None:
+        job = FetchJob(
+            "openimages", "train", count, 42, "train", frozenset(), required_classes=required_classes
+        )
         with patch("omni.depth_training.data.openimages.download", _fake_download), patch(
             "omni.depth_training.data.openimages.fetch_images"
         ):
             fetch_openimages(job, self.writer)
 
-    def test_fetch_records_licences_and_subsets_annotations(self) -> None:
+    def test_fetch_records_licences_and_raw_paths(self) -> None:
         self.fetch(1)
         manifest = self.writer.manifest
         selected = manifest["samples"][0]
         self.assertEqual(len(manifest["samples"]), 1)
         self.assertIn(selected["id"], {"aaa", "bbb"})
         self.assertTrue(selected["url"].startswith("https://open-images-dataset.s3.amazonaws.com/train/"))
-        self.assertTrue(selected["path"].startswith("images/openimages-v7/train/"))
+        self.assertTrue(selected["path"].startswith("raw/openimages/v7/train/"))
         self.assertEqual(sum(manifest["licenses"].values()), 1)
         self.assertEqual(set(manifest["licenses"]), {selected["image"]["license"]})
-        self.assertEqual(
-            sorted(Path(record["path"]).name for record in manifest["annotations"]),
-            ["boxes.jsonl", "classes.json"],
-        )
-        boxes = (self.root / "manifests/openimages/boxes.jsonl").read_text().splitlines()
-        self.assertTrue(boxes)
-        self.assertTrue(all(json.loads(line)["ImageID"] == selected["id"] for line in boxes))
-        classes = json.loads((self.root / "manifests/openimages/classes.json").read_text())
-        self.assertTrue(set(classes) <= {"/m/01", "/m/02"})
-        self.assertNotIn("/m/03", classes)
+        self.assertEqual(manifest["annotations"], [])
+        for filename in CSVS:
+            self.assertTrue((self.root / f"raw/openimages/v7/{filename}").is_file())
+
+    def test_required_classes_filter_images_and_record_the_filter(self) -> None:
+        for index, required in enumerate((frozenset({"chair"}), frozenset({"/m/02"}))):
+            with self.subTest(required=required):
+                self.writer = self.make_writer(f"selections/openimages-filter-{index}")
+                self.fetch(1, required_classes=required)
+                manifest = self.writer.manifest
+                self.assertEqual([sample["id"] for sample in manifest["samples"]], ["aaa"])
+                self.assertEqual(
+                    manifest["selection_filter"], {"required_classes": sorted(required)}
+                )
+                self.assertEqual(manifest["annotations"], [])
 
     def test_refetch_with_a_larger_selection_reuses_metadata(self) -> None:
         self.fetch(1)
         first = self.writer.manifest["samples"][0]["id"]
-        self.writer = self.make_writer("manifests/openimages-2")
+        self.writer = self.make_writer("selections/openimages-2")
         self.fetch(2)
         self.assertEqual(len(self.writer.manifest["samples"]), 2)
         self.assertIn(first, {sample["id"] for sample in self.writer.manifest["samples"]})

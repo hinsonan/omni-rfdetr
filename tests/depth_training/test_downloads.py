@@ -22,7 +22,7 @@ def _samples() -> list[dict[str, Any]]:
             "id": index,
             "image_key": f"fixture:{index}",
             "url": f"https://example.invalid/{index}.jpg",
-            "path": f"images/fixture/{index:02d}.jpg",
+            "path": f"raw/fixture/v1/{index:02d}.jpg",
         }
         for index in range(12)
     ]
@@ -32,7 +32,7 @@ def _writer(root: Path, samples: list[dict[str, Any]]) -> SubsetWriter:
     """Build a writer whose budget covers the temporary root."""
     root.mkdir(parents=True, exist_ok=True)
     budget = Budget(root, 1_000_000, 1_000_000, 0)
-    return SubsetWriter(root, "manifests/fixture", {"samples": samples}, budget)
+    return SubsetWriter(root, "selections/fixture", {"samples": samples}, budget)
 
 
 def _stub_download(

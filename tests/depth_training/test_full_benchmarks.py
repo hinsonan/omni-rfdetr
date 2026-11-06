@@ -47,11 +47,12 @@ class FullBenchmarkTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="omni-full-benchmark-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        (self.root / "downloads").mkdir()
+        (self.root / "raw/diode/2019-depth").mkdir(parents=True)
+        (self.root / "raw/kitti/eigen-b017a816").mkdir(parents=True)
 
     def test_full_diode_includes_images_absent_from_devkit(self) -> None:
-        archive = self.root / "downloads/diode-val.tar.gz"
-        index = self.root / "downloads/diode_meta.json"
+        archive = self.root / "raw/diode/2019-depth/diode-val.tar.gz"
+        index = self.root / "raw/diode/2019-depth/diode_meta.json"
         metadata: dict[str, Any] = {"val": {}}
         rgb = png_bytes(np.zeros((2, 3, 3), dtype=np.uint8))
         depth = array_bytes(np.ones((2, 3, 1), dtype=np.float32))
@@ -81,7 +82,7 @@ class FullBenchmarkTest(unittest.TestCase):
             "omni.depth_training.data.diode.download", side_effect=download
         ):
             job = FetchJob("diode", "val", None, 42, "smoke", frozenset())
-            fetch_diode(job, SubsetWriter(self.root, "manifests/full-diode", manifest, budget))
+            fetch_diode(job, SubsetWriter(self.root, "selections/full-diode", manifest, budget))
         self.assertEqual(len(manifest["samples"]), 771)
         self.assertTrue(all(s["status"] == "complete" and len(s["assets"]) == 3 for s in manifest["samples"]))
         self.assertEqual(manifest["benchmark"]["devkit_index_count"], 612)
@@ -92,7 +93,7 @@ class FullBenchmarkTest(unittest.TestCase):
             "omni.depth_training.data.diode.download", side_effect=download
         ):
             job = FetchJob("diode", "val", 50, 42, "smoke", frozenset())
-            fetch_diode(job, SubsetWriter(self.root, "manifests/subset-diode", subset, budget))
+            fetch_diode(job, SubsetWriter(self.root, "selections/subset-diode", subset, budget))
         self.assertEqual(sum(s["domain"] == "indoors" for s in subset["samples"]), 25)
         self.assertTrue({s["image_key"] for s in subset["samples"]} <= full_keys)
 
@@ -115,7 +116,7 @@ class FullBenchmarkTest(unittest.TestCase):
     def test_improved_kitti_native_gt_range_fixture_and_resume(self) -> None:
         folder = "2011_09_26/2011_09_26_drive_0002_sync"
         drive = folder.split("/")[1]
-        index = self.root / "downloads/index.txt"
+        index = self.root / "raw/kitti/eigen-b017a816/index.txt"
         index.write_text("\n".join(f"{folder} {i} l" for i in range(652)) + "\n")
         gt = np.array([[0, 256, 512], [2560, 128, 65535]], dtype=np.uint16)
         rgb = png_bytes(np.zeros((2, 3, 3), dtype=np.uint8))
@@ -148,7 +149,7 @@ class FullBenchmarkTest(unittest.TestCase):
                 patch("omni.depth_training.data.kitti.download", side_effect=download),
             ):
                 job = FetchJob("kitti", "eigen_benchmark", 2, 42, "smoke", frozenset())
-                fetch_kitti_improved(job, SubsetWriter(self.root, "manifests/improved", manifest, budget))
+                fetch_kitti_improved(job, SubsetWriter(self.root, "selections/improved", manifest, budget))
             self.assertEqual(manifest["benchmark"]["full_count"], 652)
             self.assertEqual(len(manifest["samples"]), 2)
             for sample in manifest["samples"]:

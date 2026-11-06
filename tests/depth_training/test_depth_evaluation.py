@@ -198,7 +198,7 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(result["selected_images"], 1)
         self.assertEqual(result["manifest_images"], 2)
         self.assertFalse(result["full_benchmark"])
-        duplicate = self.root / "manifests/da2k-extra/manifest.json"
+        duplicate = self.root / "selections/eval/da2k-extra/manifest.json"
         write_json(duplicate, json.loads(self.manifests["da2k"].read_text()))
         self.output = self.root / "ambiguous"
         self.command[self.command.index("--output") + 1] = str(self.output)
@@ -229,7 +229,7 @@ class EvaluatorTest(unittest.TestCase):
         original["samples"] = [
             {**template, "id": str(i), "image_key": f"nyuv2:{i}", "benchmark_index": i} for i in range(654)
         ]
-        full = self.root / "manifests/nyuv2-full/manifest.json"
+        full = self.root / "selections/eval/nyuv2-full/manifest.json"
         write_json(full, original)
         self.assertEqual(self.run_mock(["--benchmarks", "nyuv2", "--max-images", "1"]), 0)
         run = json.loads((self.output / "run.json").read_text())

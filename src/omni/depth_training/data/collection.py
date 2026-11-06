@@ -18,10 +18,11 @@ import re
 import tempfile
 from collections.abc import Iterator
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from omni.depth_training.core.paths import resolve_label_set
 from omni.depth_training.core.provenance import code_fingerprint
 from omni.depth_training.core.storage import json_bytes, safe_path, verify_record, write_lock
 from omni.depth_training.data.collection_rows import (
@@ -37,7 +38,7 @@ from omni.depth_training.eval.config import EvalConfig
 from omni.depth_training.eval.preflight import preflight
 from omni.depth_training.eval.types import Selection
 
-#: Logical artifact name -> file name inside ``collections/<name>/``.
+#: Logical artifact name -> file name inside ``datasets/depth/<name>/``.
 FILENAMES = {
     "taxonomy": "taxonomy.json",
     "report": "report.json",
@@ -56,10 +57,11 @@ class CollectionConfig:
     name: str
     train_manifest: Path
     val_manifest: Path
-    depth_manifest: Path
+    depth_manifest: Path | None = None
     eval_manifests: tuple[Path, ...] = ()
     extra_manifests: tuple[Path, ...] = ()
     dry_run: bool = False
+    label_set: str | None = None
 
 
 def prepare_collection(config: CollectionConfig) -> int:
@@ -67,15 +69,42 @@ def prepare_collection(config: CollectionConfig) -> int:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", config.name):
         raise ValueError("--name must be 1-80 letters/digits/hyphens/underscores, starting with a letter/digit.")
     root = config.root.expanduser().resolve()
+    config = _resolved_config(config, root)
     # A dry run writes nothing, so it must not take the single-writer lock.
     with nullcontext() if config.dry_run else write_lock(root):
         return CollectionBuilder(config, root).build()
+
+
+def _resolved_config(config: CollectionConfig, root: Path) -> CollectionConfig:
+    """Resolve a label-set name to the depth manifest a collection joins.
+
+    Args:
+        config: Collection recipe; ``depth_manifest`` may be ``None``.
+        root: Resolved data root holding the ``labels/depth/`` layer.
+
+    Returns:
+        The recipe with ``depth_manifest`` filled in.
+
+    Raises:
+        ValueError: If neither an explicit depth manifest nor a label-set name
+            is available, or the named label set does not exist.
+    """
+    if config.depth_manifest is not None:
+        return config
+    label_set = config.label_set or config.name
+    if not label_set:
+        raise ValueError(
+            "No depth labels: provide --depth-manifest, or a --label-set/--name that names labels/depth/<name>."
+        )
+    return replace(config, depth_manifest=resolve_label_set(root, label_set), label_set=label_set)
 
 
 class CollectionBuilder:
     """Accumulate train/val splits and publish one immutable collection."""
 
     def __init__(self, config: CollectionConfig, root: Path) -> None:
+        if config.depth_manifest is None:
+            raise ValueError("Depth labels were not resolved; provide --depth-manifest or a label-set name.")
         self.config, self.root = config, root
         self.depth, self.depth_input, self.depth_rows = _load_depth(root, config.depth_manifest)
         self.checked: dict[str, str] = {}
@@ -229,7 +258,7 @@ class CollectionContents:
 
 def publish_collection(config: CollectionConfig, root: Path, contents: CollectionContents) -> int:
     """Write one immutable collection directory, or verify an identical existing one."""
-    base = f"collections/{config.name}"
+    base = f"datasets/depth/{config.name}"
     payloads = _payloads(contents)
     collection = _collection_document(config, base, contents, payloads)
     outputs = {FILENAMES[key]: payload for key, payload in payloads.items()}

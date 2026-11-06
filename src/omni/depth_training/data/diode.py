@@ -9,7 +9,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from omni.depth_training.core.storage import extract_stream, safe_path
-from omni.depth_training.data.sources import DIODE, DIODE_INDEX
+from omni.depth_training.data.catalog import record_source
+from omni.depth_training.data.sources import DATASETS, DIODE, DIODE_INDEX
 from omni.depth_training.data.subset import FetchJob, SubsetWriter, sample_rows
 from omni.depth_training.data.transfer import download
 
@@ -56,8 +57,10 @@ def diode_archive_rows(path: Path, root: Path) -> list[dict[str, Any]]:
 
 
 def fetch_diode(job: FetchJob, writer: SubsetWriter) -> None:
-    index = download(DIODE_INDEX, f"downloads/{DIODE_INDEX.filename}", writer.budget)
+    version, raw = _raw_location()
+    index = download(DIODE_INDEX, f"{raw}/{DIODE_INDEX.filename}", writer.budget)
     writer.manifest["sources"].append(index)
+    record_source(writer.budget.root, "diode", version, index)
     metadata = json.loads(safe_path(writer.budget.root, index["path"]).read_text())
     rows = _diode_index_rows(metadata)
     indexed_keys = {row["id"] for row in rows}
@@ -68,9 +71,22 @@ def fetch_diode(job: FetchJob, writer: SubsetWriter) -> None:
     writer.manifest["samples"] = _diode_samples(job, metadata, rows)
     writer.write()
     needed = _diode_needed(writer.manifest["samples"])
-    archive_record = archive_record or download(DIODE, f"downloads/{DIODE.filename}", writer.budget)
+    archive_record = archive_record or download(DIODE, f"{raw}/{DIODE.filename}", writer.budget)
     writer.manifest["sources"].append(archive_record)
+    record_source(writer.budget.root, "diode", version, archive_record)
     _extract_diode(writer, archive_record, needed)
+
+
+def _raw_location() -> tuple[str, str]:
+    """Return DIODE's short raw version and relative raw prefix.
+
+    Returns:
+        A tuple of the short raw version and the ``raw/diode/<version>`` prefix
+        used for downloads and extracted assets.
+    """
+    spec = DATASETS["diode"]
+    version = spec.raw_version or spec.version
+    return version, f"raw/diode/{version}"
 
 
 def _diode_index_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
@@ -112,7 +128,8 @@ def _diode_full_inventory(
     Raises:
         ValueError: If the archive is not the official 325/446 split or lacks indexed ids.
     """
-    archive_record = download(DIODE, f"downloads/{DIODE.filename}", writer.budget)
+    _, raw = _raw_location()
+    archive_record = download(DIODE, f"{raw}/{DIODE.filename}", writer.budget)
     print("Indexing complete DIODE archive (the devkit index is incomplete).", flush=True)
     rows = diode_archive_rows(safe_path(writer.budget.root, archive_record["path"]), writer.budget.root)
     counts = {domain: sum(row["domain"] == domain for row in rows) for domain in ("indoors", "outdoor")}
@@ -215,7 +232,11 @@ def _extract_diode(
                 raise ValueError(f"DIODE archive member has no payload: {key}")
             with stream:
                 asset = extract_stream(
-                    stream, member.size, f"datasets/diode/{key}", f"{DIODE.url}#{key}", writer.budget
+                    stream,
+                    member.size,
+                    f"{_raw_location()[1]}/{key}",
+                    f"{DIODE.url}#{key}",
+                    writer.budget,
                 )
             sample["assets"].append({**asset, "role": role})
             if len(sample["assets"]) == 3:

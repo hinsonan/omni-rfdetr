@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from omni.depth_training.core.paths import data_root, resolve_dataset
 from omni.depth_training.core.storage import safe_path
 from omni.depth_training.training.recipe import NATIVE_RESOLUTION, DepthRecipe
 
@@ -24,7 +26,13 @@ def add_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser("train", help="Train sibling heads on a frozen RF-DETR base")
     commands = parser.add_subparsers(dest="train_command", required=True)
     depth = commands.add_parser("depth", help="Adapt the transferred DPT on DA3 inverse-depth labels")
-    depth.add_argument("--collection", type=Path, help="Prepared Omni collection directory or collection.json")
+    depth.add_argument(
+        "--root",
+        type=Path,
+        default=Path(os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")),
+        help="Data root used to resolve a bare --collection name",
+    )
+    depth.add_argument("--collection", type=Path, help="Dataset name, directory or collection.json")
     depth.add_argument("--output", type=Path, help="New run directory (or the resumed run directory)")
     depth.add_argument("--resume", type=Path, help="Continue a run from training_state.pt")
     depth.add_argument(
@@ -65,7 +73,7 @@ def run(args: argparse.Namespace) -> int:
         from omni.model import OmniRFDETR
 
         device, precision = _device_precision(args)
-        collection = _collection_path(args.collection)
+        collection = _collection_path(args.collection, args.root)
         size = NATIVE_RESOLUTION[args.variant]
         train_data, val_data = build_datasets(
             collection, image_size=size, horizontal_flip=recipe.horizontal_flip, seed=recipe.seed
@@ -145,17 +153,25 @@ def _output(args: argparse.Namespace) -> Path:
     return Path(args.output).expanduser().resolve()
 
 
-def _collection_path(collection: Path) -> Path:
-    """Resolve a collection directory to the ``collection.json`` inside it.
+def _collection_path(collection: str | Path, root: Path) -> Path:
+    """Resolve a dataset name, directory or document to ``collection.json``.
 
     Args:
-        collection: Collection directory, or the manifest itself.
+        collection: Existing dataset directory, existing document, or a bare
+            name resolved under ``<root>/datasets/depth/``.
+        root: Data root used only for bare names.
 
     Returns:
         The absolute path to ``collection.json``.
+
+    Raises:
+        ValueError: If a bare name matches no prepared depth dataset.
     """
-    path = Path(collection).expanduser().resolve()
-    return path / "collection.json" if path.is_dir() else path
+    path = Path(collection).expanduser()
+    if path.exists():
+        path = path.resolve()
+        return path / "collection.json" if path.is_dir() else path
+    return resolve_dataset(root.expanduser().resolve(), collection)
 
 
 def _device_precision(args: argparse.Namespace) -> tuple[torch.device, str]:
@@ -200,7 +216,7 @@ def _provenance(collection: Path, variant: str) -> dict[str, Any]:
             "taxonomy": files.get("taxonomy"),
             "held_out_bundle_pinned": "evaluation" in files,
         },
-        "data": _data_provenance(collection.parent.parent.parent, payload.get("inputs", [])),
+        "data": _data_provenance(data_root(collection), payload.get("inputs", [])),
         "variant": variant,
         "python": platform.python_version(),
         "torch": str(torch.__version__),
@@ -255,7 +271,7 @@ def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     """
     if args.collection is None:
         raise ValueError("Dry-run requires --collection.")
-    path = _collection_path(args.collection)
+    path = _collection_path(args.collection, args.root)
     payload = json.loads(path.read_text())
     if payload.get("schema") != 1 or payload.get("kind") != "omni-training-collection":
         raise ValueError("Expected an Omni schema-1 training collection.")

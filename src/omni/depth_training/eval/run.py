@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image
 
 from omni.depth_training.core.metrics import DEPTH_RANGES_M, aligned_metrics, native_mask, pairwise_metrics, protocol
+from omni.depth_training.core.paths import resolve_dataset
 from omni.depth_training.core.provenance import code_fingerprint
 from omni.depth_training.core.storage import file_record, safe_path, sha256, verify_record
 from omni.depth_training.eval import predictors
@@ -28,8 +29,10 @@ from omni.depth_training.eval.types import Selection
 
 #: Data-root subdirectories that hold source or derived assets; never write reports there.
 RESERVED_ASSET_DIRS = frozenset({"images", "datasets", "manifests", "derived", "downloads", "collections"})
-#: A collection lives at ``<root>/collections/<name>/collection.json``.
+#: Legacy collections live at ``<root>/collections/<name>/collection.json``.
 COLLECTIONS_DIR = "collections"
+#: Layered collections live at ``<root>/datasets/depth/<name>/collection.json``.
+DEPTH_DATASETS_DIR = "depth"
 
 
 def evaluate(config: EvalConfig) -> int:
@@ -139,8 +142,8 @@ def _resolve_collection(config: EvalConfig, root: Path) -> tuple[Path, ...] | No
     """Resolve the held-out manifests pinned by ``--collection``.
 
     Args:
-        config: Flags supplying the collection path and requested benchmarks.
-        root: Resolved data root that owns ``collections/``.
+        config: Flags supplying the collection name or path and requested benchmarks.
+        root: Resolved data root that owns ``datasets/depth/`` and ``collections/``.
 
     Returns:
         Verified manifest paths in ``config.benchmarks`` order; the explicit
@@ -153,11 +156,15 @@ def _resolve_collection(config: EvalConfig, root: Path) -> tuple[Path, ...] | No
         return config.manifest
     if config.manifest:
         raise ValueError("Choose --collection or --manifest, not both.")
-    collection_path = config.collection.expanduser().resolve()
-    if collection_path.is_dir():
-        collection_path /= "collection.json"
-    if collection_path.parent.parent != root / COLLECTIONS_DIR:
-        raise ValueError(f"The collection must be under {root / COLLECTIONS_DIR}/<name>.")
+    collection_path = _collection_document(config.collection, root)
+    if collection_path.parent.parent not in (
+        root / "datasets" / DEPTH_DATASETS_DIR,
+        root / COLLECTIONS_DIR,
+    ):
+        raise ValueError(
+            f"The collection must be under {root / 'datasets' / DEPTH_DATASETS_DIR}/<name> "
+            f"or {root / COLLECTIONS_DIR}/<name>."
+        )
     collection = json.loads(collection_path.read_text())
     if collection.get("kind") != "omni-training-collection" or collection.get("schema") != 1:
         raise ValueError("Expected an Omni collection with a pinned evaluation.json bundle.")
@@ -166,6 +173,23 @@ def _resolve_collection(config: EvalConfig, root: Path) -> tuple[Path, ...] | No
     if bundle.get("schema") != 1 or bundle.get("kind") != "omni-held-out-depth" or bundle.get("role") != "eval":
         raise ValueError("Invalid held-out evaluation bundle.")
     return tuple(verify_record(root, bundle["benchmarks"][name]["manifest"], {}) for name in config.benchmarks)
+
+
+def _collection_document(value: Path, root: Path) -> Path:
+    """Resolve a collection name or path to its ``collection.json``.
+
+    Args:
+        value: Existing collection directory or document, or a bare name.
+        root: Data root used only for bare names.
+
+    Returns:
+        The absolute path to ``collection.json``.
+    """
+    path = value.expanduser()
+    if not path.exists():
+        return resolve_dataset(root, value)
+    path = path.resolve()
+    return path / "collection.json" if path.is_dir() else path
 
 
 def _resolved_input(path: Path | None, label: str) -> Path | None:

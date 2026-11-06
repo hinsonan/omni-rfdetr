@@ -23,7 +23,7 @@ from omni.depth_training.data.label_session import LabelSession, shard_of
 from omni.depth_training.data.pseudo_labels import _child_command, generate_labels
 from omni.depth_training.data.teacher import PreparedImage
 
-BASE = "derived/depth/test"
+BASE = "labels/depth/test"
 SOURCE = "omni-depth-labels:test"
 
 
@@ -40,7 +40,7 @@ def _rows(root: Path, keys: list[str]) -> list[dict[str, Any]]:
                 "id": index,
                 "image_key": key,
                 "role": "train",
-                "input_manifest": "manifests/coco/manifest.json",
+                "input_manifest": "selections/coco/manifest.json",
                 "image": {"path": relative, "sha256": sha256(path), "bytes": path.stat().st_size},
             }
         )
@@ -63,7 +63,7 @@ def _source_manifest(root: Path, keys: list[str]) -> Path:
         "sources": [],
         "annotations": [],
     }
-    path = root / "manifests/coco/manifest.json"
+    path = root / "selections/coco/manifest.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(manifest))
     return path
@@ -231,7 +231,14 @@ class ShardedRunTest(unittest.TestCase):
         root = Path(temporary.name)
         manifest = _source_manifest(root, ["k1", "k2", "k3", "k4"])
         config = LabelConfig(
-            root=root, manifests=(manifest,), label_size=4, batch_size=2, shards=2, device="cpu", precision="fp32"
+            root=root,
+            manifests=(manifest,),
+            label_size=4,
+            batch_size=2,
+            shards=2,
+            device="cpu",
+            precision="fp32",
+            name="sharded",
         )
         with (
             patch("omni.depth_training.data.label_session.Teacher", _FakeTeacher),
@@ -241,7 +248,7 @@ class ShardedRunTest(unittest.TestCase):
                 self.assertEqual(generate_labels(replace(config, shard_rank=rank)), 0)
             self.assertEqual(generate_labels(replace(config, shards=1, shard_rank=0)), 0)
 
-        directory = next(root.glob("derived/depth/da3mono-*"))
+        directory = root / "labels/depth/sharded"
         self.assertTrue((directory / "manifest.part0.json").is_file())
         self.assertTrue((directory / "manifest.part1.json").is_file())
         merged = json.loads((directory / "manifest.json").read_text())
@@ -250,6 +257,52 @@ class ShardedRunTest(unittest.TestCase):
         self.assertEqual(sorted(sample["image_key"] for sample in merged["samples"]), ["k1", "k2", "k3", "k4"])
         self.assertEqual(merged["last_run"]["reused_images"], 4)
         self.assertEqual(merged["last_run"]["new_images"], 0)
+
+
+class NamedLabelSetTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="omni-named-labels-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.manifest = _source_manifest(self.root, ["k1", "k2"])
+        self.config = LabelConfig(
+            root=self.root,
+            manifests=(self.manifest,),
+            label_size=4,
+            batch_size=2,
+            device="cpu",
+            precision="fp32",
+            name="pilot-v3",
+        )
+
+    def test_named_label_set_writes_manifest_and_recipe(self) -> None:
+        with (
+            patch("omni.depth_training.data.label_session.Teacher", _FakeTeacher),
+            patch("omni.depth_training.data.label_session._prepare_row", _fake_prepare),
+        ):
+            self.assertEqual(generate_labels(self.config), 0)
+
+        directory = self.root / "labels/depth/pilot-v3"
+        self.assertTrue((directory / "manifest.json").is_file())
+        recipe = json.loads((directory / "recipe.json").read_text())
+        manifest = json.loads((directory / "manifest.json").read_text())
+        self.assertEqual(recipe["schema"], 1)
+        self.assertEqual(recipe["name"], "pilot-v3")
+        self.assertEqual(recipe["inputs"], ["selections/coco/manifest.json"])
+        self.assertEqual(len(recipe["hash"]), 64)
+        expected = hashlib.sha256(json.dumps(manifest["recipe"], sort_keys=True).encode()).hexdigest()
+        self.assertEqual(recipe["hash"], expected)
+        self.assertEqual(manifest["status"], "complete")
+
+    def test_named_label_set_refuses_a_changed_recipe(self) -> None:
+        with (
+            patch("omni.depth_training.data.label_session.Teacher", _FakeTeacher),
+            patch("omni.depth_training.data.label_session._prepare_row", _fake_prepare),
+        ):
+            self.assertEqual(generate_labels(self.config), 0)
+            with self.assertRaises(ValueError) as caught:
+                generate_labels(replace(self.config, label_size=8))
+        self.assertIn("label set pilot-v3 is stale for this recipe; choose a new --name", str(caught.exception))
 
 
 class FanOutTest(unittest.TestCase):

@@ -17,6 +17,8 @@ class LabelConfig:
     excluded from the recipe hash; ``devices`` makes the parent fan out one
     child process per CUDA device; ``take_lock`` is false in those children
     because the parent owns the root write lock for the whole fan-out.
+    ``name`` selects ``labels/depth/<name>`` and records a ``recipe.json``
+    sidecar; ``None`` keeps the legacy ``derived/depth/da3mono-<hash>`` path.
     """
 
     root: Path
@@ -40,3 +42,4 @@ class LabelConfig:
     shard_rank: int = 0
     devices: tuple[int, ...] = ()
     take_lock: bool = True
+    name: str | None = None

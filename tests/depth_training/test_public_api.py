@@ -33,7 +33,7 @@ class FetchConfigTest(unittest.TestCase):
             root = Path(directory)
 
             self.assertEqual(run_stub_fetch(root), 0)
-            manifest_path = root / "manifests/da2k-test-smoke-1-seed42/manifest.json"
+            manifest_path = root / "selections/da2k/test-smoke-1-seed42/manifest.json"
             manifest = json.loads(manifest_path.read_text())
             self.assertEqual(manifest["status"], "complete")
             self.assertEqual(manifest["dataset"], "da2k")

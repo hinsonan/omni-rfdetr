@@ -102,6 +102,7 @@ class DatasetSpec:
     sources: Mapping[str, Source]
     range_primary: bool = False
     download_note: str | None = None
+    raw_version: str | None = None
 
 
 # Adding a dataset means: a ``DatasetSpec`` here, a fetcher in ``fetch.FETCHERS``,
@@ -112,11 +113,13 @@ DATASETS: dict[str, DatasetSpec] = {
         terms="https://cocodataset.org/#termsofuse",
         license_note="Annotations CC BY 4.0; images retain their own source terms.",
         sources={"val": COCO, "train": COCO},
+        raw_version="2017",
     ),
     "lvis": DatasetSpec(
         version="v1",
         terms="https://www.lvisdataset.org/?p=dataset",
         license_note="Annotations CC BY 4.0; images reuse COCO sources and their terms.",
+        raw_version="v1",
         sources={
             split: Source(
                 f"https://dl.fbaipublicfiles.com/LVIS/lvis_v1_{split}.json.zip",
@@ -131,18 +134,21 @@ DATASETS: dict[str, DatasetSpec] = {
         terms="https://huggingface.co/datasets/depth-anything/DA-2K",
         license_note="Official dataset card: Apache-2.0. Evaluation-only project policy.",
         sources={"test": DA2K},
+        raw_version="528f83c",
     ),
     "diode": DatasetSpec(
         version="2019-depth",
         terms="https://diode-dataset.org/",
         license_note="Official dataset: MIT. Validation is evaluation-only project policy.",
         sources={"val": DIODE},
+        raw_version="2019-depth",
     ),
     "nyuv2": DatasetSpec(
         version="labeled-1449-test-654",
         terms="https://cs.nyu.edu/~fergus/datasets/nyu_depth_v2.html",
         license_note="Original NYUv2 source terms apply; evaluation-only project policy, no mirror relicensing.",
         sources={"test": NYUV2},
+        raw_version="test-654",
         range_primary=True,
         download_note="The 2.97 GB labeled HDF5 file is read by HTTP ranges; only selected RGB/depth arrays "
         "are saved. Small official split metadata is also downloaded. No whole-file fallback.",
@@ -152,6 +158,7 @@ DATASETS: dict[str, DatasetSpec] = {
         terms="https://www.cvlibs.net/datasets/kitti/",
         license_note="KITTI CC BY-NC-SA 3.0; split metadata from Monodepth2. Evaluation-only project policy.",
         sources={"eigen": KITTI_INDEX, "eigen_benchmark": KITTI_IMPROVED_INDEX},
+        raw_version="eigen-b017a816",
         download_note="Primary source is the split list only; native RGB/raw or improved GT use HTTP ZIP ranges. "
         "eigen_benchmark uses official accumulated-LiDAR PNGs, not raw reprojection. No whole-drive fallback.",
     ),
@@ -161,6 +168,7 @@ DATASETS: dict[str, DatasetSpec] = {
         license_note="Per-image CC licences are recorded on every sample and aggregated in the manifest; "
         "this project does not filter on them. Boxable annotations are fetched alongside the RGB images.",
         sources={"train": OPENIMAGES_IMAGES},
+        raw_version="v7",
         download_note="The image list, box and class-name CSVs are whole-file downloads; RGB images are "
         "per-image requests. Boxes are subset to the selected images, never stored whole.",
     ),
