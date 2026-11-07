@@ -3,7 +3,8 @@
 The notebooks are executable documentation. These checks keep them parseable,
 portable and small enough to review: valid nbformat-4 JSON, a markdown title,
 Python-only code cells after magics are stripped, no machine-specific absolute
-paths and no committed outputs.
+paths and no committed outputs. All notebooks live in the top-level
+``notebooks/`` directory; packages under ``src/`` contain no ``.ipynb`` files.
 """
 
 from __future__ import annotations
@@ -16,17 +17,16 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-NOTEBOOK_DIRS = (
-    REPO_ROOT / "notebooks",
-    REPO_ROOT / "src/omni/zero_shot/notebooks",
-)
+NOTEBOOK_DIR = REPO_ROOT / "notebooks"
+#: Vendored checkouts and the local data root are not part of this repository's docs.
+IGNORED_NOTEBOOK_DIRS = ("rf-detr", "omni-depth-pilot", ".git")
 MAGIC_PREFIXES = ("!", "%")
 ABSOLUTE_PREFIXES = ("/home/", "/Users/")
 
 
 def _notebooks() -> list[Path]:
-    """Return every committed notebook in the two documentation directories."""
-    return sorted(path for directory in NOTEBOOK_DIRS for path in directory.glob("*.ipynb"))
+    """Return every committed notebook in the top-level documentation directory."""
+    return sorted(NOTEBOOK_DIR.glob("*.ipynb"))
 
 
 def _source(cell: dict[str, Any]) -> str:
@@ -42,14 +42,25 @@ def _python_source(source: str) -> str:
 
 
 class NotebookContractTest(unittest.TestCase):
-    """Enforce the notebook contract shared by all four Phase 9 notebooks."""
+    """Enforce the notebook contract shared by every committed notebook."""
 
     def test_notebooks_exist(self) -> None:
-        """Both documentation directories contain at least one notebook."""
+        """The documentation directory contains at least one notebook."""
+        self.assertTrue(NOTEBOOK_DIR.is_dir())
         self.assertTrue(_notebooks())
-        for directory in NOTEBOOK_DIRS:
-            with self.subTest(directory=directory):
-                self.assertTrue(list(directory.glob("*.ipynb")))
+
+    def test_depth_inference_notebook_exists(self) -> None:
+        """The depth demo is a committed notebook, not a module artifact."""
+        self.assertTrue((NOTEBOOK_DIR / "depth-inference.ipynb").is_file())
+
+    def test_no_notebooks_inside_modules(self) -> None:
+        """No ``.ipynb`` lives under ``src/``; notebooks are documentation only."""
+        found = [
+            path
+            for path in (REPO_ROOT / "src").rglob("*.ipynb")
+            if not any(part in IGNORED_NOTEBOOK_DIRS for part in path.parts)
+        ]
+        self.assertEqual(found, [])
 
     def test_every_notebook_is_valid_nbformat_4_json(self) -> None:
         """Each file parses as JSON and declares nbformat 4."""
