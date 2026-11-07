@@ -19,9 +19,9 @@ from PIL import Image
 
 from omni.depth_training.core.paths import resolve_dataset
 from omni.depth_training.core.storage import sha256
-from omni.depth_training.core.zero_shot_checkpoint import load_zero_shot_head
 from omni.depth_training.eval.report import write_json
-from omni.depth_training.eval.zero_shot_config import ZeroShotEvalConfig
+from omni.zero_shot.checkpoint import load_zero_shot_head
+from omni.zero_shot.eval_config import ZeroShotEvalConfig
 
 if TYPE_CHECKING:
     from omni.prompts import PromptSupport
@@ -174,7 +174,7 @@ def summarize(
         ``mAP50``, ``mAP50_95``, ``per_class_ap50``, ``num_images``,
         ``num_gt`` and ``num_detections``.
     """
-    from omni.depth_training.core.detection_metrics import detection_metrics
+    from omni.zero_shot.metrics import detection_metrics
 
     return detection_metrics(detections, ground_truth, classes)
 
@@ -183,7 +183,7 @@ def evaluate_detection(config: ZeroShotEvalConfig) -> int:
     """Run one zero-shot, generalized or standard detection evaluation.
 
     The output directory is fresh. A dry run reads dataset metadata only and
-    writes nothing. Few-shot mode delegates lazily to ``eval.fsod`` because that
+    writes nothing. Few-shot mode delegates lazily to ``omni.zero_shot.fsod`` because that
     evaluator arrives in a later phase.
 
     Args:
@@ -197,7 +197,7 @@ def evaluate_detection(config: ZeroShotEvalConfig) -> int:
         if config.dry_run:
             return _dry_run(config)
         if config.mode == "fsod":
-            from omni.depth_training.eval.fsod import evaluate_fsod
+            from omni.zero_shot.fsod import evaluate_fsod
 
             return int(evaluate_fsod(config))
         return _evaluate(config)
@@ -482,7 +482,7 @@ def _jobs(
     Returns:
         Jobs in report order: novel, then the generalized block when requested.
     """
-    from omni.depth_training.training.zero_shot.text import build_text_bank
+    from omni.zero_shot.text import build_text_bank
 
     if config.mode == "zsd":
         novel = tuple(str(name) for name in classes["novel"])
@@ -660,7 +660,7 @@ def _protocol(config: ZeroShotEvalConfig, checkpoint: dict[str, Any]) -> dict[st
     Returns:
         Template, blending, threshold, NMS, IoU, shot, mode and digest fields.
     """
-    from omni.depth_training.core.detection_metrics import DEFAULT_IOU_THRESHOLDS
+    from omni.zero_shot.metrics import DEFAULT_IOU_THRESHOLDS
 
     return {
         "schema": 1,

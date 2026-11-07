@@ -6,7 +6,7 @@ import unittest
 
 import torch
 
-from omni.depth_training.core.detection_metrics import (
+from omni.zero_shot.metrics import (
     average_precision,
     detection_metrics,
     iou_matrix,

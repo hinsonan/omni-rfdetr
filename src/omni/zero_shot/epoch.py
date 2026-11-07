@@ -24,16 +24,16 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import DataLoader, Dataset, Subset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
-from omni.depth_training.core.detection_metrics import detection_metrics
 from omni.depth_training.training.common.optim import ModelEMA, WarmupCosine, trainable
-from omni.depth_training.training.zero_shot.dataset import collate
-from omni.depth_training.training.zero_shot.losses import (
+from omni.zero_shot.dataset import collate
+from omni.zero_shot.losses import (
     focal_alignment_loss,
     prototype_alignment_loss,
 )
-from omni.depth_training.training.zero_shot.matching import match_queries
-from omni.depth_training.training.zero_shot.recipe import ZeroShotHead, ZeroShotRecipe
-from omni.depth_training.training.zero_shot.text import TextBank
+from omni.zero_shot.matching import match_queries
+from omni.zero_shot.metrics import detection_metrics
+from omni.zero_shot.recipe import ZeroShotHead, ZeroShotRecipe
+from omni.zero_shot.text import TextBank
 
 Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
 

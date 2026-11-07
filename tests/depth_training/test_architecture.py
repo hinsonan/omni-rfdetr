@@ -12,7 +12,10 @@ import unittest
 
 from factories import REPO_ROOT
 
-ROOT = REPO_ROOT / "src/omni/depth_training"
+ROOTS = (
+    REPO_ROOT / "src/omni/depth_training",
+    REPO_ROOT / "src/omni/zero_shot",
+)
 MAX_SUMMARY_CHARS = 100
 
 
@@ -20,22 +23,23 @@ class ArchitectureTest(unittest.TestCase):
     def test_private_functions_are_documented(self) -> None:
         """Every private helper explains itself in the package's Google style."""
         failures: list[str] = []
-        for path in sorted(ROOT.rglob("*.py")):
-            relative = path.relative_to(ROOT)
-            for node in ast.walk(ast.parse(path.read_text())):
-                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    continue
-                if not node.name.startswith("_") or node.name.startswith("__"):
-                    continue
-                docstring = ast.get_docstring(node)
-                if docstring is None:
-                    failures.append(f"{relative}:{node.name}: missing docstring")
-                    continue
-                summary = docstring.splitlines()[0].strip()
-                if not summary.endswith("."):
-                    failures.append(f"{relative}:{node.name}: summary must end with a period")
-                if len(summary) > MAX_SUMMARY_CHARS:
-                    failures.append(f"{relative}:{node.name}: summary is {len(summary)} chars")
+        for root in ROOTS:
+            for path in sorted(root.rglob("*.py")):
+                relative = path.relative_to(REPO_ROOT / "src")
+                for node in ast.walk(ast.parse(path.read_text())):
+                    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    if not node.name.startswith("_") or node.name.startswith("__"):
+                        continue
+                    docstring = ast.get_docstring(node)
+                    if docstring is None:
+                        failures.append(f"{relative}:{node.name}: missing docstring")
+                        continue
+                    summary = docstring.splitlines()[0].strip()
+                    if not summary.endswith("."):
+                        failures.append(f"{relative}:{node.name}: summary must end with a period")
+                    if len(summary) > MAX_SUMMARY_CHARS:
+                        failures.append(f"{relative}:{node.name}: summary is {len(summary)} chars")
         self.assertEqual(failures, [])
 
 

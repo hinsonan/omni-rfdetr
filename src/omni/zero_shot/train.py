@@ -34,7 +34,6 @@ from torch.utils.data import Dataset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from omni.depth_training.core.storage import atomic_torch
-from omni.depth_training.core.zero_shot_checkpoint import save_zero_shot_head
 from omni.depth_training.training.common.optim import ModelEMA, WarmupCosine, decay_parameter
 from omni.depth_training.training.common.run_state import (
     RunState,
@@ -43,15 +42,16 @@ from omni.depth_training.training.common.run_state import (
     save_training_state,
     using_state,
 )
-from omni.depth_training.training.zero_shot.epoch import (
+from omni.zero_shot.checkpoint import save_zero_shot_head
+from omni.zero_shot.epoch import (
     BatchPlan,
     EpochSummary,
     plan_epoch,
     train_epoch,
     validate_epoch,
 )
-from omni.depth_training.training.zero_shot.recipe import ZeroShotHead, ZeroShotRecipe
-from omni.depth_training.training.zero_shot.text import TextBank, save_text_bank
+from omni.zero_shot.recipe import ZeroShotHead, ZeroShotRecipe
+from omni.zero_shot.text import TextBank, save_text_bank
 
 Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
 

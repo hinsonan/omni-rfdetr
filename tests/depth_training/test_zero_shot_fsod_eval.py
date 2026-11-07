@@ -15,15 +15,15 @@ from unittest.mock import patch
 import torch
 from PIL import Image
 
-from omni.depth_training.eval.fsod import (
+from omni.prompts import SIGLIP_MODEL, PromptSupport
+from omni.zero_shot.eval import detect_open_vocab
+from omni.zero_shot.eval_config import ZeroShotEvalConfig
+from omni.zero_shot.fsod import (
     _check_disjoint,
     evaluate_fsod,
     nested_support_rows,
     support_prototypes,
 )
-from omni.depth_training.eval.zero_shot import detect_open_vocab
-from omni.depth_training.eval.zero_shot_config import ZeroShotEvalConfig
-from omni.prompts import SIGLIP_MODEL, PromptSupport
 
 FEATURE_KEY = "seg-nano:312:test"
 METRIC_KEYS = {"mAP50", "mAP50_95", "per_class_ap50", "num_images", "num_gt", "num_detections"}
@@ -264,7 +264,7 @@ class EvaluateFsodArtifactsTest(unittest.TestCase):
             )
             model = _StubModel({"cat": torch.tensor([0.0, 1.0]), "dog": torch.tensor([1.0, 0.0])})
             with patch(
-                "omni.depth_training.training.zero_shot.text.build_text_bank",
+                "omni.zero_shot.text.build_text_bank",
                 new=_fake_build_text_bank,
             ):
                 self.assertEqual(evaluate_fsod(config, model), 0)

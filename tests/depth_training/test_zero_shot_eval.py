@@ -12,14 +12,14 @@ import torch
 from PIL import Image
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.eval.zero_shot import (
+from omni.prompts import SIGLIP_MODEL, PromptSupport
+from omni.zero_shot.eval import (
     detect_open_vocab,
     evaluate_detection,
     score_rows,
     summarize,
 )
-from omni.depth_training.eval.zero_shot_config import ZeroShotEvalConfig
-from omni.prompts import SIGLIP_MODEL, PromptSupport
+from omni.zero_shot.eval_config import ZeroShotEvalConfig
 
 DIM = 768
 HALF = DIM // 2
@@ -313,9 +313,9 @@ class EvaluateDetectionTest(unittest.TestCase):
                 "metadata": {},
             }
             with patch("omni.model.OmniRFDETR", return_value=model), patch(
-                "omni.depth_training.eval.zero_shot.load_zero_shot_head", return_value=payload
+                "omni.zero_shot.eval.load_zero_shot_head", return_value=payload
             ), patch(
-                "omni.depth_training.training.zero_shot.text.build_text_bank",
+                "omni.zero_shot.text.build_text_bank",
                 new=_fake_build_text_bank,
             ):
                 self.assertEqual(evaluate_detection(config), 0)

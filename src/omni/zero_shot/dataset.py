@@ -18,7 +18,7 @@ from torch import Tensor
 from torch.utils.data import Dataset
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
-from omni.depth_training.training.zero_shot.index import (
+from omni.zero_shot.index import (
     deterministic_split,
     image_key,
     read_partition,

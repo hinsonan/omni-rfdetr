@@ -12,7 +12,7 @@ class ZeroShotEvalConfig:
 
     Built once by the CLI so no evaluation module sees an ``argparse`` object.
     ``dataset``, ``checkpoint``, ``output`` and ``base_weights`` are absolute
-    paths after ``eval.zero_shot._validated_config`` has resolved them.
+    paths after ``omni.zero_shot.eval._validated_config`` has resolved them.
 
     ``mode`` selects the protocol: ``zsd`` scores novel images with a novel text
     bank, ``fsod`` delegates to the few-shot evaluator, and ``standard`` scores

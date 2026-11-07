@@ -12,13 +12,13 @@ from factories import REPO_ROOT
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.core.zero_shot_checkpoint import load_zero_shot_head
-from omni.depth_training.training.zero_shot.epoch import plan_epoch
-from omni.depth_training.training.zero_shot.recipe import ZeroShotRecipe, load_recipe
-from omni.depth_training.training.zero_shot.self_check import self_check
-from omni.depth_training.training.zero_shot.text import TextBank, load_text_bank
-from omni.depth_training.training.zero_shot.train import train_zero_shot
 from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead, fingerprint
+from omni.zero_shot.checkpoint import load_zero_shot_head
+from omni.zero_shot.epoch import plan_epoch
+from omni.zero_shot.recipe import ZeroShotRecipe, load_recipe
+from omni.zero_shot.self_check import self_check
+from omni.zero_shot.text import TextBank, load_text_bank
+from omni.zero_shot.train import train_zero_shot
 
 QUERIES = 4
 HISTORY_KEYS = {"epoch", "train_loss", "val_map50", "lr", "unmatched_gt", "matched_queries", "seconds"}
@@ -104,7 +104,7 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(recipe.to_dict()["name"], "zsd-adapt")
         self.assertEqual(ZeroShotRecipe.from_dict(recipe.to_dict()), recipe)
         loaded = load_recipe(
-            REPO_ROOT / "src/omni/depth_training/training/zero_shot/configs/zsd-adapt.yaml"
+            REPO_ROOT / "src/omni/zero_shot/configs/zsd-adapt.yaml"
         )
         self.assertEqual(loaded, recipe)
 

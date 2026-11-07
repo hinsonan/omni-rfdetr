@@ -790,12 +790,12 @@ omni eval depth --root "$OMNI_DATA_HOME" \
 
 ## Task-aware PyTorch loader
 
-Loading is implemented in `training/dataset.py`; it is included here because it reads
+Loading is implemented in `training/depth/dataset.py`; it is included here because it reads
 the collections this package creates.
 
 ```python
 from torch.utils.data import DataLoader
-from omni.depth_training.training.dataset import OmniDataset
+from omni.depth_training.training.depth.dataset import OmniDataset
 
 dataset = OmniDataset(
     "omni-depth-pilot/datasets/depth/omni-pilot-v1",

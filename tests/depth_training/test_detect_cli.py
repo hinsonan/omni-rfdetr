@@ -23,7 +23,7 @@ from PIL import Image
 
 from omni import main
 from omni.depth_training.cli import add_parser
-from omni.depth_training.training.zero_shot.dataset import deterministic_split
+from omni.zero_shot.dataset import deterministic_split
 
 BASE_CLASSES = ["person", "cat", "dog"]
 ROWS = 20

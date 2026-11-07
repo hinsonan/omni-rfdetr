@@ -1,8 +1,8 @@
-"""``omni eval`` CLI: held-out depth evaluation, teacher-gap comparison and
-open-vocabulary detection evaluation.
+"""``omni eval`` CLI: held-out depth evaluation and teacher-gap comparison.
 
 Importing this module does not import torch; model code is loaded only by the
-evaluator after its input preflight.
+evaluator after its input preflight. The zero-shot detection command lives in
+:mod:`omni.zero_shot.cli`.
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from typing import Any
 
 from omni.depth_training.eval.config import CompareConfig, EvalConfig
 from omni.depth_training.eval.preflight import BENCHMARKS
-from omni.depth_training.eval.zero_shot_config import ZeroShotEvalConfig
 from omni.depth_training.training.common.resolution import NATIVE_RESOLUTION
 
 #: Same variants the trainer accepts, so the two commands cannot drift.
@@ -28,7 +27,9 @@ def add_parser(subparsers: Any) -> None:
     commands = parser.add_subparsers(dest="eval_command", required=True)
     _add_depth_parser(commands)
     _add_compare_parser(commands)
-    _add_detect_parser(commands)
+    from omni.zero_shot.cli import add_eval_parser
+
+    add_eval_parser(commands)
 
 
 def _add_depth_parser(commands: Any) -> None:
@@ -104,48 +105,6 @@ def _add_compare_parser(commands: Any) -> None:
     parser.add_argument("--seed", type=int, default=42)
 
 
-def _add_detect_parser(commands: Any) -> None:
-    """Register ``omni eval detect`` and its flags.
-
-    Args:
-        commands: Subparser group that owns the ``eval`` commands.
-    """
-    detect = commands.add_parser(
-        "detect", help="Zero-shot, few-shot or standard open-vocabulary detection"
-    )
-    detect.add_argument(
-        "--root",
-        type=Path,
-        default=Path(os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")),
-        help="Data root used to resolve a bare --dataset name",
-    )
-    detect.add_argument("--dataset", type=Path, required=True, help="Dataset name, directory or dataset.json")
-    detect.add_argument(
-        "--checkpoint", type=Path, required=True, help="Schema-1 zero-shot detection-head checkpoint"
-    )
-    detect.add_argument(
-        "--output", type=Path, required=True, help="New output directory; never overwrite existing runs"
-    )
-    detect.add_argument("--mode", choices=("zsd", "fsod", "standard"), default="zsd")
-    detect.add_argument("--variant", choices=VARIANTS, default="seg-nano")
-    detect.add_argument(
-        "--base-weights", type=Path, help="Local official RF-DETR Seg weights (otherwise upstream default)"
-    )
-    detect.add_argument("--device", default="auto")
-    detect.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="auto")
-    detect.add_argument("--template", default="a photo of a {class}", help="Text template containing {class}")
-    detect.add_argument("--generalized", action="store_true", help="Add the base plus novel bank for --mode zsd")
-    detect.add_argument("--alpha", type=float, default=0.5, help="Text weight when blending text and visual scores")
-    detect.add_argument("--shots", nargs="+", type=int, help="Few-shot counts to report as one curve")
-    detect.add_argument("--support-aggregate", choices=("per_image", "per_box"), default="per_image")
-    detect.add_argument("--threshold", type=float, default=0.0, help="Minimum cosine score; not a probability")
-    detect.add_argument("--nms-iou", type=float, default=0.5)
-    detect.add_argument("--top-k", type=int, default=100)
-    detect.add_argument("--previews", type=int, default=24, help="Detection preview panels; zero disables")
-    detect.add_argument("--limit-samples", type=int)
-    detect.add_argument("--dry-run", action="store_true", help="Validate dataset paths; no model or output writes")
-
-
 def _eval_config(args: argparse.Namespace) -> EvalConfig:
     """Freeze the parsed ``omni eval depth`` flags into an ``EvalConfig``.
 
@@ -201,45 +160,13 @@ def _compare_config(args: argparse.Namespace) -> CompareConfig:
     )
 
 
-def _detect_config(args: argparse.Namespace) -> ZeroShotEvalConfig:
-    """Freeze the parsed ``omni eval detect`` flags into a config.
-
-    Args:
-        args: Namespace produced by ``_add_detect_parser``.
-
-    Returns:
-        The config handed to ``eval.zero_shot.evaluate_detection``; no path is
-        resolved here.
-    """
-    return ZeroShotEvalConfig(
-        root=args.root,
-        dataset=args.dataset,
-        checkpoint=args.checkpoint,
-        output=args.output,
-        mode=args.mode,
-        variant=args.variant,
-        base_weights=args.base_weights,
-        device=args.device,
-        precision=args.precision,
-        template=args.template,
-        generalized=args.generalized,
-        alpha=args.alpha,
-        shots=tuple(args.shots) if args.shots is not None else None,
-        support_aggregate=args.support_aggregate,
-        threshold=args.threshold,
-        nms_iou=args.nms_iou,
-        top_k=args.top_k,
-        previews=args.previews,
-        limit_samples=args.limit_samples,
-        dry_run=args.dry_run,
-    )
-
-
 def run(args: argparse.Namespace) -> int:
     if args.eval_command == "compare":
         return _run_compare(_compare_config(args))
     if args.eval_command == "detect":
-        return _run_detect(_detect_config(args))
+        from omni.zero_shot.cli import run_eval
+
+        return run_eval(args)
     if args.eval_command != "depth":
         raise ValueError(f"Unknown eval command: {args.eval_command!r}")
     from omni.depth_training.eval.run import evaluate
@@ -280,18 +207,3 @@ def _run_compare(config: CompareConfig) -> int:
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as error:
         print(f"Compare error: {error}", file=sys.stderr)
         return 1
-
-
-def _run_detect(config: ZeroShotEvalConfig) -> int:
-    """Dispatch ``omni eval detect`` to the zero-shot evaluator.
-
-    Args:
-        config: Frozen ``omni eval detect`` flags.
-
-    Returns:
-        ``0`` when every requested benchmark completed, otherwise ``1``.
-    """
-    from omni.depth_training.eval.zero_shot import evaluate_detection
-
-    return evaluate_detection(config)
-

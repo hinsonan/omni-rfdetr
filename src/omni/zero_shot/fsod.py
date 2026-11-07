@@ -4,11 +4,11 @@ Text and visual prototypes share one frozen forward and one label order, so the
 two cosine matrices can be blended before thresholding. Support images are
 selected by a stable hash, which makes the 1/2/5/10-shot curves nested subsets
 of the same dataset build. Importing this module does not import torch; scoring
-imports it lazily through ``eval.zero_shot``.
+imports it lazily through ``omni.zero_shot.eval``.
 
-The run artifacts mirror ``eval.zero_shot``: ``summary.json``, ``protocol.json``,
+The run artifacts mirror ``omni.zero_shot.eval``: ``summary.json``, ``protocol.json``,
 ``run.json``, ``per_image.jsonl``, ``failures.json`` and previews. The helper
-copies below stay local because ``eval.zero_shot`` keeps them private and this
+copies below stay local because ``omni.zero_shot.eval`` keeps them private and this
 module must not import private names across modules.
 """
 
@@ -27,8 +27,8 @@ from PIL import Image
 from omni.depth_training.core.paths import resolve_dataset
 from omni.depth_training.core.storage import sha256
 from omni.depth_training.eval.report import write_json
-from omni.depth_training.eval.zero_shot import score_rows, summarize
-from omni.depth_training.eval.zero_shot_config import ZeroShotEvalConfig
+from omni.zero_shot.eval import score_rows, summarize
+from omni.zero_shot.eval_config import ZeroShotEvalConfig
 
 if TYPE_CHECKING:
     from omni.prompts import PromptSupport
@@ -403,8 +403,8 @@ def _load_model(config: ZeroShotEvalConfig, device: Any) -> tuple[Any, dict[str,
     Returns:
         The loaded model and checkpoint metadata.
     """
-    from omni.depth_training.core.zero_shot_checkpoint import load_zero_shot_head
     from omni.model import OmniRFDETR
+    from omni.zero_shot.checkpoint import load_zero_shot_head
 
     model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
     return model, load_zero_shot_head(model, config.checkpoint)
@@ -469,7 +469,7 @@ def _text_bank(
     Returns:
         A ``siglip2`` text support bank.
     """
-    from omni.depth_training.training.zero_shot.text import build_text_bank
+    from omni.zero_shot.text import build_text_bank
 
     return build_text_bank(classes, _template(config, checkpoint), device=device).support(model)
 
@@ -525,7 +525,7 @@ def _protocol(
     Returns:
         Template, blending, threshold, NMS, shot, seed and digest fields.
     """
-    from omni.depth_training.core.detection_metrics import DEFAULT_IOU_THRESHOLDS
+    from omni.zero_shot.metrics import DEFAULT_IOU_THRESHOLDS
 
     return {
         "schema": 1,

@@ -9,13 +9,13 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.training.zero_shot.text import (
+from omni.prompts import SIGLIP_MODEL
+from omni.zero_shot.text import (
     TextBank,
     build_text_bank,
     load_text_bank,
     save_text_bank,
 )
-from omni.prompts import SIGLIP_MODEL
 
 
 class _StubModel:

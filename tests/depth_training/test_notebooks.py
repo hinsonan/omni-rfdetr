@@ -18,7 +18,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NOTEBOOK_DIRS = (
     REPO_ROOT / "notebooks",
-    REPO_ROOT / "src/omni/depth_training/notebooks",
+    REPO_ROOT / "src/omni/zero_shot/notebooks",
 )
 MAGIC_PREFIXES = ("!", "%")
 ABSOLUTE_PREFIXES = ("/home/", "/Users/")

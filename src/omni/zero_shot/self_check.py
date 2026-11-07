@@ -15,13 +15,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.core.zero_shot_checkpoint import load_zero_shot_head
-from omni.depth_training.training.zero_shot.losses import focal_alignment_loss
-from omni.depth_training.training.zero_shot.matching import match_queries
-from omni.depth_training.training.zero_shot.recipe import ZeroShotRecipe
-from omni.depth_training.training.zero_shot.text import TextBank, load_text_bank
-from omni.depth_training.training.zero_shot.train import train_zero_shot
 from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead
+from omni.zero_shot.checkpoint import load_zero_shot_head
+from omni.zero_shot.losses import focal_alignment_loss
+from omni.zero_shot.matching import match_queries
+from omni.zero_shot.recipe import ZeroShotRecipe
+from omni.zero_shot.text import TextBank, load_text_bank
+from omni.zero_shot.train import train_zero_shot
 
 #: Query count returned by the probe detector.
 _QUERIES = 4
