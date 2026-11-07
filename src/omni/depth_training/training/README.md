@@ -19,11 +19,88 @@ selected on NYUv2, KITTI, DA-2K or DIODE. `omni data prepare` already rejects
 train/val overlap with the pinned held-out bundle, including identical RGB bytes
 under a different image key.
 
+## Quick start
+
+```bash
+export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
+
+# 1. Build labels and the depth collection
+omni data prepare --root "$OMNI_DATA_HOME" --kind depth --name pilot-v3 --auto-label \
+  --train-selection coco/train-3500-seed42 \
+  --val-selection   coco/dev-300-seed42 \
+  --extra-selection openimages/train-5000-seed42 \
+  --eval-selection  da2k/eval-full diode/eval-full kitti/eval-full nyuv2/eval-full
+
+# 2. Check the collection and recipe without loading a model
+omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 --dry-run
+
+# 3. Adapt the depth head
+omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
+  --output "$OMNI_DATA_HOME/runs/depth/pilot-v3" \
+  --variant seg-nano --epochs 20 --batch-size 4 --accumulation 4 --precision auto
+
+# 4. Evaluate the pinned held-out bundle
+omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
+  --checkpoint "$OMNI_DATA_HOME/runs/depth/pilot-v3/depth_head.pt" \
+  --variant seg-nano --output "$OMNI_DATA_HOME/runs/eval/pilot-v3"
+```
+
+`--collection` accepts a bare name (`pilot-v3`), a directory, or a
+`collection.json`. A bare name needs `--root`. `--dry-run` reads metadata only;
+`--self-check` runs synthetic loss/loop probes with no model or dataset.
+
+## How training works
+
+The RF-DETR encoder is frozen. Only the transferred DPT decoder adapts to the
+frozen feature distribution, and the saved checkpoint contains only that head.
+
+```mermaid
+flowchart LR
+    R["raw/"] --> S["selections/"]
+    S --> L["labels/depth/&lt;name&gt;/"]
+    L --> D["datasets/depth/&lt;name&gt;/"]
+    D --> T["runs/depth/&lt;name&gt;/"]
+    D --> E["runs/eval/&lt;name&gt;/"]
+```
+
+```mermaid
+flowchart TD
+    A["collection.json<br/>train + extra + val"] --> B["OmniDataset<br/>RGB [0,1] + inverse depth"]
+    B --> C["Frozen RF-DETR encoder<br/>no gradients"]
+    C --> D["Transferred DPT decoder<br/>adapter projections + preserved head"]
+    D --> E["Loss<br/>trimmed SSI + gradients + ranking + guard"]
+    E --> F["AdamW<br/>adapter lr, preserve lr"]
+    F --> G["EMA shadow"]
+    G --> H["Validate on collection val<br/>never NYUv2/KITTI/DA-2K/DIODE"]
+    H --> I{"val loss improved?"}
+    I -- yes --> J["write depth_head.pt"]
+    I -- no --> K{"patience reached?"}
+    J --> K
+    K -- no --> B
+    K -- yes --> L["stop"]
+```
+
+Per epoch:
+
+1. Train on `train + extra`; validate on the COCO dev partition.
+2. Epoch 0 trains adapter projections only; later epochs train the full decoder.
+3. Validation uses EMA weights; `depth_head.pt` keeps the best EMA state.
+4. The base fingerprint is checked before and after the run.
+
+```mermaid
+flowchart LR
+    A["omni eval depth"] --> B["preflight<br/>checksums + pinned bundle"]
+    B --> C["predictor<br/>student or DA3 teacher"]
+    C --> D["per-benchmark metrics<br/>DA-2K / DIODE / KITTI / NYUv2"]
+    D --> E["summary.json + failures.json + previews"]
+    E --> F["omni eval compare"]
+```
+
 ## Data contract
 
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
-omni train depth --dry-run --collection "$OMNI_DATA_HOME/collections/omni-pilot-v2"
+omni train depth --dry-run --root "$OMNI_DATA_HOME" --collection pilot-v3
 ```
 
 `OmniDataset` returns unnormalized RGB `[3,H,W]` in `[0,1]` and a depth target:
@@ -46,14 +123,14 @@ normalizes. Training resizes to the variant's native square size (`seg-nano` 312
 `seg-2xlarge` 768). Each size needs its own head.
 
 When a collection carries a depth-only `extra` partition (from
-`omni data prepare --extra-manifest`), the training split is `train` + `extra`
+`omni data prepare --extra-selection`), the training split is `train` + `extra`
 concatenated, and validation stays the COCO dev partition. `val_loss` will look
 worse than `train_loss` by construction once the corpora differ; selection is
 still made on the COCO dev partition because that is the deployment-like domain.
 
 When that `extra` selection was labeled by a multi-GPU `omni data label-depth`
-run, pass the merged `derived/depth/da3mono-<hash>/manifest.json` to
-`--extra-manifest`. The per-rank `manifest.part<rank>.json` files are transient
+run, pass the merged `labels/depth/<name>/manifest.json` to
+`--extra-selection`. The per-rank `manifest.part<rank>.json` files are transient
 and must not be passed to `prepare`.
 
 ## Loss
@@ -176,8 +253,9 @@ NumPy RNG or the FP16 scaler. Do not rely on resume for a real experiment.
 The syntax currently requires the collection and the original arguments again:
 
 ```bash
-omni train depth --collection "$OMNI_DATA_HOME/collections/omni-pilot-v2" \
-  --resume runs/depth-nano --config src/omni/depth_training/training/depth/configs/da-adapt.yaml
+omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
+  --resume "$OMNI_DATA_HOME/runs/depth/pilot-v3" \
+  --config src/omni/depth_training/training/depth/configs/da-adapt.yaml
 ```
 
 Changing recipe parameters is refused except increasing `--epochs`. Changing that
@@ -265,13 +343,14 @@ unverified; reduce batch size if needed.
 
 ```bash
 omni eval depth --root "$OMNI_DATA_HOME" \
-  --collection "$OMNI_DATA_HOME/collections/omni-pilot-v2" \
-  --checkpoint runs/depth-nano/depth_head.pt --variant seg-nano \
-  --precision fp32 --device cuda --output runs/depth-nano-eval
+  --collection pilot-v3 \
+  --checkpoint "$OMNI_DATA_HOME/runs/depth/pilot-v3/depth_head.pt" \
+  --variant seg-nano --precision fp32 --device cuda \
+  --output "$OMNI_DATA_HOME/runs/eval/pilot-v3"
 
 omni eval depth --root "$OMNI_DATA_HOME" \
-  --collection "$OMNI_DATA_HOME/collections/omni-pilot-v2" \
-  --model da3 --output runs/da3-teacher-eval
+  --collection pilot-v3 --model da3 \
+  --output "$OMNI_DATA_HOME/runs/eval/da3-teacher"
 ```
 
 Dense benchmarks can legitimately finish with `nonpositive_alignment` failures.
@@ -290,8 +369,9 @@ will refuse the cross-protocol gap.
 ## Teacher-gap comparison
 
 ```bash
-omni eval compare --student runs/depth-nano-eval --teacher runs/da3-teacher-eval \
-  --output runs/teacher-gap.json
+omni eval compare --student "$OMNI_DATA_HOME/runs/eval/pilot-v3" \
+  --teacher "$OMNI_DATA_HOME/runs/eval/da3-teacher" \
+  --output "$OMNI_DATA_HOME/runs/eval/teacher-gap.json"
 ```
 
 - The command compares selected protocol fields, but does **not** currently prove
@@ -316,8 +396,10 @@ omni eval compare --student runs/depth-nano-eval --teacher runs/da3-teacher-eval
 python -m omni train depth --self-check
 python -m omni train depth --dry-run --collection <collection>
 python -m omni eval compare --help
-python -m pytest tests/test_training_recipe.py tests/test_training_losses.py \
-  tests/test_training_loop.py tests/test_eval_compare.py -q
+python -m pytest tests/depth_training/test_training_recipe.py \
+  tests/depth_training/test_training_losses.py \
+  tests/depth_training/test_training_loop.py \
+  tests/depth_training/test_eval_compare.py -q
 ```
 
 The self-check covers SSI invariance, trimming, skipped images, ordinal ordering,
