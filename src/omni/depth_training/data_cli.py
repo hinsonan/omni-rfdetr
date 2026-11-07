@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import tarfile
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.depth_training.core.paths import resolve_selection
-from omni.depth_training.core.storage import file_record, safe_path, sha256
+from omni.depth_training.core.storage import safe_path, sha256
 from omni.depth_training.data import sources
 
 #: Images fetched when ``--max-images``/``--full`` are omitted for one dataset.
@@ -54,15 +55,9 @@ def run(args: argparse.Namespace) -> int:
                 label_names=_label_map(args.label_map),
             )
         if args.data_command == "prepare":
-            if args.kind == "detection":
-                return _run_detection_prepare(args)
-            from omni.depth_training.data.prepare import prepare_depth
-
-            return prepare_depth(
-                _collection_config(args),
-                auto_label=args.auto_label,
-                label_options=_label_options(args),
-            )
+            module = import_module(_PREPARE_MODULES[args.kind])
+            result: int = module.run_prepare(args)
+            return result
         if args.data_command == "label-depth":
             from omni.depth_training.data.pseudo_labels import generate_labels
 
@@ -111,13 +106,16 @@ def _status(root: Path, verify: bool) -> int:
     manifests = _manifests(root)
     for path in manifests:
         failures += _report_manifest(root, path, verify, checked)
-    collections = sorted((root / "datasets/depth").glob("*/collection.json"))
-    for path in collections:
-        failures += _report_collection(root, path, verify, checked)
     detections = sorted((root / "datasets/detection").glob("*/dataset.json"))
     for path in detections:
-        failures += _report_detection(root, path, verify, checked)
-    if not manifests and not collections and not detections:
+        failures += _report_layout(root, path, verify, checked)
+    layouts = [
+        path for task in ("depth", "standard")
+        for path in sorted((root / "datasets" / task).glob("*/dataset.json"))
+    ]
+    for path in layouts:
+        failures += _report_layout(root, path, verify, checked)
+    if not manifests and not detections and not layouts:
         print(f"No selection, label or dataset manifests in {root}")
     if verify:
         print(f"Verified {len(checked)} distinct files; {failures} failure(s).")
@@ -154,7 +152,7 @@ def _layer_bytes(path: Path) -> int:
     """
     if not path.is_dir():
         return 0
-    return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+    return sum(item.stat().st_size for item in path.rglob("*") if not item.is_symlink() and item.is_file())
 
 
 def _format_size(size: int) -> str:
@@ -256,17 +254,36 @@ def _datasets_summary(root: Path) -> str:
         One entry per dataset with its recorded partition counts, or ``(none)``.
     """
     parts: list[str] = []
-    for path in sorted((root / "datasets/depth").glob("*/collection.json")):
-        document = json.loads(path.read_text())
-        counts = document.get("counts", {})
-        detail = " ".join(f"{name}={count}" for name, count in counts.items())
-        parts.append(f"depth: {path.parent.name} ({detail})")
     for path in sorted((root / "datasets/detection").glob("*/dataset.json")):
         document = json.loads(path.read_text())
-        counts = document.get("counts", {})
+        counts = _layout_counts(document)
         detail = " ".join(f"{name}={count}" for name, count in counts.items())
         parts.append(f"detection: {path.parent.name} ({document.get('protocol', '?')}; {detail})")
+    for task in ("depth", "standard"):
+        for path in sorted((root / "datasets" / task).glob("*/dataset.json")):
+            document = json.loads(path.read_text())
+            counts = _layout_counts(document)
+            detail = " ".join(f"{name}={count}" for name, count in counts.items())
+            parts.append(f"{task}: {path.parent.name} ({detail})")
     return "; ".join(parts) or "(none)"
+
+
+def _layout_counts(document: dict[str, Any]) -> dict[str, Any]:
+    """Return published dataset split counts for the status display.
+
+    Args:
+        document: Dataset metadata, which may contain counts or split summaries.
+
+    Returns:
+        Split names and their recorded image counts.
+    """
+    counts = document.get("counts")
+    if isinstance(counts, dict):
+        return counts
+    splits = document.get("splits", {})
+    if not isinstance(splits, dict):
+        return {}
+    return {name: value.get("images", "?") for name, value in splits.items() if isinstance(value, dict)}
 
 
 def _runs_summary(root: Path) -> str:
@@ -315,88 +332,113 @@ def _report_manifest(root: Path, path: Path, verify: bool, checked: dict[str, st
     return failures + _verify_records(root, records, checked)
 
 
-def _report_collection(root: Path, path: Path, verify: bool, checked: dict[str, str]) -> int:
-    """Print one collection's counts and return its integrity failure count.
+def _report_layout(root: Path, path: Path, verify: bool, checked: dict[str, str]) -> int:
+    """Report a split-folder dataset and verify its published asset receipt.
 
     Args:
-        root: Data root used to resolve recorded relative paths.
-        path: ``collection.json`` of the collection being reported.
-        verify: Rehash every recorded artifact instead of trusting the file.
-        checked: Relative path to digest map shared across subsets; updated in place.
+        root: Data root containing the dataset and any linked source assets.
+        path: Dataset metadata file.
+        verify: Whether to verify all receipt entries.
+        checked: Shared digest cache of root-relative paths.
 
     Returns:
-        Number of integrity failures, or zero when ``verify`` is false.
-    """
-    from omni.depth_training.data.collection import collection_records
-
-    collection = json.loads(path.read_text())
-    print(f"{path.parent.name}: collection, {collection['counts']}")
-    if not verify:
-        return 0
-    return _verify_records(root, collection_records(root, collection), checked)
-
-
-def _report_detection(root: Path, path: Path, verify: bool, checked: dict[str, str]) -> int:
-    """Print one detection dataset's counts and return its failure count.
-
-    Args:
-        root: Data root used to resolve recorded relative paths.
-        path: ``dataset.json`` of the detection dataset being reported.
-        verify: Rehash every recorded artifact instead of trusting the file.
-        checked: Relative path to digest map shared across datasets; updated in place.
-
-    Returns:
-        Number of integrity failures, or zero when ``verify`` is false.
+        Number of invalid assets or receipt failures.
     """
     document = json.loads(path.read_text())
-    print(f"{path.parent.name}: detection, {document.get('counts', {})}")
+    print(f"{path.parent.name}: {document.get('task', document.get('kind', 'dataset'))}, {_layout_counts(document)}")
     if not verify:
         return 0
-    files = document.get("files", {})
-    records = [file_record(root, path), *files.values()]
-    failures = _verify_records(root, records, checked)
-    for name in ("base", "novel", "support", "query"):
-        record = files.get(name)
-        if not isinstance(record, dict):
-            continue
-        rows_path = safe_path(root, record["path"])
-        for line in rows_path.read_text().splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            failures += _verify_records(root, [row["image"]], checked)
-            annotation_set = row.get("targets", {}).get("detection", {}).get("annotation_set")
-            failures += _verify_records(root, _annotation_records(root, annotation_set), checked)
-    return failures
+    receipt = path.parent / "_omni_assets.json"
+    if not receipt.is_file():
+        print(f"  FAILED missing asset receipt: {receipt}")
+        return 1
+    payload = json.loads(receipt.read_text())
+    storage = payload.get("storage")
+    files = payload.get("files")
+    if payload.get("schema") != 1 or storage not in {"copy", "symlink"} or not isinstance(files, dict):
+        print(f"  FAILED invalid asset receipt: {receipt}")
+        return 1
+    if "dataset.json" not in files:
+        print(f"  FAILED dataset metadata missing from asset receipt: {receipt}")
+        return 1
+    failures = 0
+    for relative, record in files.items():
+        try:
+            if not isinstance(relative, str) or not isinstance(record, dict):
+                raise ValueError("Invalid asset record")
+            dataset_relative = Path(relative)
+            if dataset_relative.is_absolute() or ".." in dataset_relative.parts or "\\" in relative:
+                raise ValueError("Unsafe dataset path")
+            asset = path.parent / dataset_relative
+            root_relative = asset.relative_to(root).as_posix()
+            safe_path(root, root_relative)
+            kind = record.get("kind")
+            if kind not in {"asset", "generated"}:
+                raise ValueError("Unknown asset kind")
+            if asset.is_symlink() != (kind == "asset" and storage == "symlink"):
+                raise ValueError("Unexpected link or copy")
+            failures += _verify_records(root, [{**record, "path": root_relative}], checked)
+        except (ValueError, KeyError, OSError, TypeError) as error:
+            print(f"  FAILED dataset asset {relative}: {error}")
+            failures += 1
+    return failures + _verify_layout_coco(path.parent, files)
 
 
-def _annotation_records(root: Path, value: Any) -> list[dict[str, Any]]:
-    """Resolve a detection row's annotation-set reference to verifiable records.
+def _verify_layout_coco(dataset: Path, files: dict[str, Any]) -> int:
+    """Check split COCO references and reject duplicate image bytes across splits.
 
     Args:
-        root: Data root used to resolve the annotation-set directory.
-        value: ``targets.detection.annotation_set`` from one detection row; it is
-            a relative directory in this schema and may be a record in a
-            compatible variant.
+        dataset: Dataset directory containing the split folders.
+        files: Published asset receipt indexed by dataset-relative path.
 
     Returns:
-        The record itself when one was supplied, else the receipts for
-        ``boxes.jsonl`` and ``classes.json`` beside the annotation set.
+        Number of invalid COCO splits or cross-split overlaps.
     """
-    if isinstance(value, dict):
-        return [value]
-    if not isinstance(value, str):
-        return []
-    directory = safe_path(root, value)
-    records: list[dict[str, Any]] = []
-    for name in ("boxes.jsonl", "classes.json"):
-        path = directory / name
-        receipt = path.with_name(f"{name}.omni.json")
-        if receipt.is_file():
-            records.append(json.loads(receipt.read_text()))
-        elif path.is_file():
-            records.append(file_record(root, path))
-    return records
+    seen: dict[str, str] = {}
+    failures = 0
+    for split in ("train", "valid", "test"):
+        annotation_path = dataset / split / "_annotations.coco.json"
+        if not annotation_path.exists():
+            continue
+        try:
+            if f"{split}/_annotations.coco.json" not in files:
+                raise ValueError("COCO annotations missing from asset receipt")
+            coco = json.loads(annotation_path.read_text())
+            images = coco["images"]
+            annotations = coco["annotations"]
+            categories = coco["categories"]
+            image_ids = {image["id"] for image in images}
+            category_ids = {category["id"] for category in categories}
+            annotation_ids = {annotation["id"] for annotation in annotations}
+            if (
+                len(image_ids) != len(images)
+                or len(category_ids) != len(categories)
+                or len(annotation_ids) != len(annotations)
+            ):
+                raise ValueError("Duplicate COCO IDs")
+            for image in images:
+                name = image["file_name"]
+                if not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts or "\\" in name:
+                    raise ValueError("Unsafe COCO image path")
+                if int(image["width"]) <= 0 or int(image["height"]) <= 0:
+                    raise ValueError("Invalid COCO image dimensions")
+                record = files[f"{split}/{name}"]
+                digest = record["sha256"]
+                if digest in seen and seen[digest] != split:
+                    raise ValueError(f"Image bytes occur in both {seen[digest]} and {split}")
+                seen[digest] = split
+            if any(row["image_id"] not in image_ids or row["category_id"] not in category_ids for row in annotations):
+                raise ValueError("Annotation references an unknown image or category")
+            for row in annotations:
+                box = row["bbox"]
+                if len(box) != 4 or not all(math.isfinite(float(value)) for value in box):
+                    raise ValueError("Invalid COCO box")
+                if float(box[2]) <= 0 or float(box[3]) <= 0:
+                    raise ValueError("Non-positive COCO box")
+        except (ValueError, KeyError, OSError, TypeError) as error:
+            print(f"  FAILED {split} COCO annotations: {error}")
+            failures += 1
+    return failures
 
 
 def _verify_records(root: Path, records: Iterable[dict[str, Any]], checked: dict[str, str]) -> int:
@@ -416,6 +458,9 @@ def _verify_records(root: Path, records: Iterable[dict[str, Any]], checked: dict
     for record in records:
         relative = record["path"]
         if relative in checked:
+            if checked[relative] != record["sha256"]:
+                print(f"  FAILED conflicting integrity records: {relative}")
+                failures += 1
             continue
         checked[relative] = record["sha256"]
         asset = safe_path(root, relative)
@@ -752,82 +797,32 @@ def _label_config(args: argparse.Namespace) -> Any:
     )
 
 
+_PREPARE_MODULES = {
+    "standard": "omni.depth_training.data.standard",
+    "depth": "omni.depth_training.data.prepare",
+    "detection": "omni.depth_training.data.fsod",
+}
+
+
 def _add_prepare_parser(commands: Any, default_root: str) -> None:
-    """Register ``prepare`` for depth collections and detection datasets.
+    """Register task-specific dataset preparation commands.
 
     Args:
         commands: Subparser group owning the ``data`` subcommands.
         default_root: Data root used when ``--root`` is omitted.
     """
-    prepare = commands.add_parser(
-        "prepare", help="Build a depth dataset or a zero/few-shot detection dataset"
-    )
-    prepare.add_argument("--root", type=Path, default=Path(default_root))
-    prepare.add_argument("--kind", choices=("depth", "detection"), default="depth")
-    prepare.add_argument("--name", default="omni-pilot-v1", help="New immutable dataset name")
-    prepare.add_argument("--dry-run", action="store_true", help="Validate all joins/checksums without writing")
-    _add_depth_prepare_flags(prepare)
-    _add_detection_prepare_flags(prepare)
-
-
-def _add_depth_prepare_flags(prepare: Any) -> None:
-    """Register the depth selections, label set and label pass-through flags.
-
-    Args:
-        prepare: The ``prepare`` subparser.
-    """
-    prepare.add_argument("--train-selection", help="COCO train-role selection name or path")
-    prepare.add_argument("--train-manifest", type=Path, help="Legacy explicit COCO train manifest")
-    prepare.add_argument("--val-selection", help="COCO dev-role selection name or path")
-    prepare.add_argument("--val-manifest", type=Path, help="Legacy explicit COCO dev manifest")
-    prepare.add_argument(
-        "--extra-selection",
-        nargs="+",
-        help="Depth-only Open Images selection names or paths added as extra training rows",
-    )
-    prepare.add_argument(
-        "--extra-manifest",
-        type=Path,
-        nargs="+",
-        help="Legacy explicit depth-only Open Images manifests",
-    )
-    prepare.add_argument(
-        "--eval-selection", nargs="+", help="Held-out benchmark selection names or paths to pin"
-    )
-    prepare.add_argument(
-        "--eval-manifest", type=Path, nargs="+", help="Legacy explicit held-out benchmark manifests"
-    )
-    prepare.add_argument("--label-set", help="labels/depth/<name> to join (default: --name)")
-    prepare.add_argument("--depth-manifest", type=Path, help="Legacy explicit pseudo-depth manifest")
-    prepare.add_argument("--auto-label", action="store_true", help="Label train, val and extra if needed")
-    prepare.add_argument("--process-res", type=int, default=504, help="Teacher longest side, multiple of 14")
-    prepare.add_argument("--label-size", type=int, default=312, help="Saved square depth grid")
-    prepare.add_argument("--storage-dtype", choices=("float32", "float16"), default="float32")
-    prepare.add_argument("--precision", choices=("auto", "fp32", "fp16", "bf16"), default="auto")
-    prepare.add_argument("--batch-size", type=int, default=2)
-    prepare.add_argument("--workers", type=int, default=4, help="CPU image loading/preprocessing threads")
-    prepare.add_argument("--devices", type=_device_list, help="Comma-separated CUDA indices for label fan-out")
-    prepare.add_argument("--max-storage-gb", type=float, default=30)
-    prepare.add_argument("--reserve-gb", type=float, default=1)
-    prepare.add_argument("--checkpoint-every", type=int, default=50)
-
-
-def _add_detection_prepare_flags(prepare: Any) -> None:
-    """Register the zero/few-shot detection selection and class-split flags.
-
-    Args:
-        prepare: The ``prepare`` subparser.
-    """
-    prepare.add_argument("--protocol", choices=("standard", "zsd", "fsod"), default="zsd")
-    prepare.add_argument("--base-selection", help="Base-class selection name or path")
-    prepare.add_argument("--base-manifest", type=Path, help="Legacy explicit base-class manifest")
-    prepare.add_argument("--novel-selection", help="Novel-class selection name or path")
-    prepare.add_argument("--novel-manifest", type=Path, help="Legacy explicit novel-class manifest")
-    prepare.add_argument("--class-split", default="auto", help="Class-split JSON path, or auto")
-    prepare.add_argument("--min-instances", type=int, default=20)
-    prepare.add_argument("--shots", type=int, default=5, help="Support images per novel class (fsod only)")
-    prepare.add_argument("--episodes", type=int, help="Optional N-way episode count")
-    prepare.add_argument("--seed", type=int, default=42)
+    prepare = commands.add_parser("prepare", help="Build a split-folder dataset")
+    kinds = prepare.add_subparsers(dest="kind", required=True)
+    for kind, module_name in _PREPARE_MODULES.items():
+        parser = kinds.add_parser(kind, help=f"Build a {kind} dataset")
+        parser.add_argument("--root", type=Path, default=Path(default_root))
+        parser.add_argument("--name", required=True, help="New immutable dataset name")
+        parser.add_argument(
+            "--storage", choices=("symlink", "copy"), default="symlink",
+            help="Link to verified assets or copy them into the dataset",
+        )
+        parser.add_argument("--dry-run", action="store_true", help="Validate and report without writing")
+        import_module(module_name).add_arguments(parser)
 
 
 def _add_migrate_parser(commands: Any, default_root: str) -> None:
@@ -875,211 +870,3 @@ def _label_map(values: list[str]) -> dict[str, str]:
             raise ValueError(f"Expected --label-map HASH=NAME, got {value!r}.")
         mapping[digest] = name
     return mapping
-
-
-def _depth_manifest(
-    root: Path,
-    selection: str | None,
-    manifest: Path | None,
-    noun: str,
-) -> Path | None:
-    """Resolve one depth input from its selection name or legacy manifest path.
-
-    Args:
-        root: Data root that resolves selection names.
-        selection: ``--<noun>-selection`` value, or ``None``.
-        manifest: ``--<noun>-manifest`` value, or ``None``.
-        noun: Flag stem used in error messages.
-
-    Returns:
-        The resolved manifest path, or ``None`` when neither flag was given.
-
-    Raises:
-        ValueError: If both spellings are supplied.
-    """
-    if selection is not None and manifest is not None:
-        raise ValueError(f"Use --{noun}-selection or --{noun}-manifest, not both.")
-    if selection is not None:
-        return resolve_selection(root, selection)
-    return Path(manifest).expanduser().resolve() if manifest is not None else None
-
-
-def _depth_manifests(
-    root: Path,
-    selections: list[str] | None,
-    manifests: list[Path] | None,
-    noun: str,
-) -> tuple[Path, ...]:
-    """Resolve a repeated depth input given as selection names or manifest paths.
-
-    Args:
-        root: Data root that resolves selection names.
-        selections: ``--<noun>-selection`` values, or ``None``.
-        manifests: ``--<noun>-manifest`` values, or ``None``.
-        noun: Flag stem used in error messages.
-
-    Returns:
-        The resolved manifest paths, in the order given.
-
-    Raises:
-        ValueError: If both spellings are supplied.
-    """
-    if selections and manifests:
-        raise ValueError(f"Use --{noun}-selection or --{noun}-manifest, not both.")
-    if selections:
-        return tuple(resolve_selection(root, value) for value in selections)
-    return tuple(Path(value).expanduser().resolve() for value in manifests or ())
-
-
-def _collection_config(args: argparse.Namespace) -> Any:
-    """Build the frozen depth collection recipe from parsed ``prepare`` arguments.
-
-    Args:
-        args: Namespace produced by ``_add_prepare_parser``.
-
-    Returns:
-        The immutable config handed to ``prepare_depth``.
-
-    Raises:
-        ValueError: If train or val is missing, or a selection and its legacy
-            manifest alias are both supplied.
-    """
-    from omni.depth_training.data.collection import CollectionConfig
-
-    root = args.root.expanduser().resolve()
-    train = _depth_manifest(root, args.train_selection, args.train_manifest, "train")
-    val = _depth_manifest(root, args.val_selection, args.val_manifest, "val")
-    if train is None or val is None:
-        raise ValueError(
-            "prepare --kind depth requires --train-selection/--train-manifest "
-            "and --val-selection/--val-manifest."
-        )
-    return CollectionConfig(
-        root=root,
-        name=args.name,
-        train_manifest=train,
-        val_manifest=val,
-        depth_manifest=Path(args.depth_manifest).expanduser().resolve() if args.depth_manifest else None,
-        eval_manifests=_depth_manifests(root, args.eval_selection, args.eval_manifest, "eval"),
-        extra_manifests=_depth_manifests(root, args.extra_selection, args.extra_manifest, "extra"),
-        dry_run=args.dry_run,
-        label_set=args.label_set,
-    )
-
-
-def _label_options(args: argparse.Namespace) -> Any:
-    """Build the teacher and storage recipe forwarded to auto-labeling.
-
-    Args:
-        args: Namespace produced by ``_add_prepare_parser``.
-
-    Returns:
-        A ``LabelConfig`` whose root, manifests and name are replaced by
-        ``prepare_depth`` before any labels are generated.
-    """
-    from omni.depth_training.data.label_config import LabelConfig
-
-    return LabelConfig(
-        root=args.root,
-        manifests=(),
-        process_res=args.process_res,
-        label_size=args.label_size,
-        storage_dtype=args.storage_dtype,
-        precision=args.precision,
-        batch_size=args.batch_size,
-        workers=args.workers,
-        devices=args.devices or (),
-        max_storage_gb=args.max_storage_gb,
-        reserve_gb=args.reserve_gb,
-        checkpoint_every=args.checkpoint_every,
-        dry_run=args.dry_run,
-    )
-
-
-def _detection_manifest(
-    root: Path,
-    selection: str | None,
-    manifest: Path | None,
-    noun: str,
-) -> Path:
-    """Resolve one required detection input from a selection name or manifest path.
-
-    Args:
-        root: Data root that resolves selection names.
-        selection: ``--<noun>-selection`` value, or ``None``.
-        manifest: ``--<noun>-manifest`` value, or ``None``.
-        noun: Flag stem used in error messages.
-
-    Returns:
-        The resolved manifest path.
-
-    Raises:
-        ValueError: If neither or both spellings are supplied.
-    """
-    if selection is not None and manifest is not None:
-        raise ValueError(f"Use --{noun}-selection or --{noun}-manifest, not both.")
-    if selection is not None:
-        return resolve_selection(root, selection)
-    if manifest is None:
-        raise ValueError(f"prepare --kind detection requires --{noun}-selection or --{noun}-manifest.")
-    return Path(manifest).expanduser().resolve()
-
-
-def _detection_config(args: argparse.Namespace) -> Any:
-    """Build the frozen detection dataset recipe from parsed ``prepare`` arguments.
-
-    Args:
-        args: Namespace produced by ``_add_prepare_parser``.
-
-    Returns:
-        The immutable config handed to ``prepare_detection``.
-
-    Raises:
-        ValueError: If a required input is missing or a numeric flag is invalid.
-    """
-    from omni.depth_training.data.detection_config import DetectionConfig
-
-    root = args.root.expanduser().resolve()
-    if args.min_instances <= 0:
-        raise ValueError("--min-instances must be positive.")
-    if args.shots <= 0:
-        raise ValueError("--shots must be positive.")
-    if args.episodes is not None and args.episodes <= 0:
-        raise ValueError("--episodes must be positive when given.")
-    class_split = None if args.class_split == "auto" else Path(args.class_split).expanduser().resolve()
-    return DetectionConfig(
-        root=root,
-        name=args.name,
-        protocol=args.protocol,
-        base_manifest=_detection_manifest(root, args.base_selection, args.base_manifest, "base"),
-        novel_manifest=_detection_manifest(root, args.novel_selection, args.novel_manifest, "novel"),
-        class_split=class_split,
-        min_instances=args.min_instances,
-        shots=args.shots,
-        episodes=args.episodes,
-        seed=args.seed,
-        dry_run=args.dry_run,
-    )
-
-
-def _run_detection_prepare(args: argparse.Namespace) -> int:
-    """Dispatch detection preparation to the fsod builder when it is available.
-
-    Args:
-        args: Namespace produced by ``_add_prepare_parser``.
-
-    Returns:
-        The exit status from ``prepare_detection``.
-
-    Raises:
-        ValueError: If detection preparation is not part of this build yet.
-    """
-    config = _detection_config(args)
-    try:
-        module = import_module("omni.depth_training.data.fsod")
-    except ImportError as error:
-        raise ValueError(
-            "Detection dataset preparation is not available in this build yet; use --kind depth."
-        ) from error
-    result: int = module.prepare_detection(config)
-    return result

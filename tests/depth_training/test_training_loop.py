@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 import torch
 from factories import REPO_ROOT, NamedHead, ProbeModel, probe_recipe, sample
@@ -68,6 +69,24 @@ class OptimizerTest(unittest.TestCase):
 
 
 class LoopTest(unittest.TestCase):
+    def test_validation_installs_device_local_ema_and_serializes_once(self) -> None:
+        original = ModelEMA.state_dict
+        calls = 0
+
+        def tracked(ema: ModelEMA) -> dict[str, torch.Tensor]:
+            nonlocal calls
+            calls += 1
+            return original(ema)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(ModelEMA, "state_dict", tracked):
+            output = Path(directory) / "run"
+            train_depth(
+                ProbeModel(), [sample(0)], [sample(0)], probe_recipe(epochs=1), output, device=torch.device("cpu")
+            )
+            self.assertEqual(calls, 1)  # Only the resumable-state serialization.
+            state = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            self.assertTrue(all(value.device.type == "cpu" for value in state["ema"].values()))
+
     def test_all_invalid_batch_is_counted_as_skipped(self) -> None:
         from omni.depth_training.training.depth.epoch import validate_epoch
 
@@ -142,21 +161,21 @@ class CliTest(unittest.TestCase):
             root = Path(directory)
             payload = {
                 "schema": 1,
-                "kind": "omni-training-collection",
-                "counts": {"train": 3, "val": 1},
+                "kind": "omni-depth-dataset",
+                "counts": {"train": 3, "valid": 1},
                 "files": {
                     "train": {"path": "train.jsonl"},
-                    "val": {"path": "val.jsonl"},
+                    "valid": {"path": "valid/depth.jsonl"},
                     "taxonomy": {"path": "taxonomy.json"},
                 },
             }
-            (root / "collection.json").write_text(json.dumps(payload))
+            (root / "dataset.json").write_text(json.dumps(payload))
             self.assertEqual(
                 main(["train", "depth", "--dry-run", "--collection", str(root)]),
                 0,
             )
             payload["kind"] = "something-else"
-            (root / "collection.json").write_text(json.dumps(payload))
+            (root / "dataset.json").write_text(json.dumps(payload))
             self.assertEqual(main(["train", "depth", "--dry-run", "--collection", str(root)]), 1)
 
     def test_help_does_not_import_torch_or_rfdetr(self) -> None:
@@ -172,7 +191,8 @@ class Blocker:
 
 sys.meta_path.insert(0, Blocker())
 from omni import main
-for argv in (["--help"], ["train", "depth", "--help"], ["eval", "compare", "--help"], ["eval", "depth", "--help"]):
+for argv in (["--help"], ["data", "prepare", "depth", "--help"], ["train", "depth", "--help"],
+             ["eval", "compare", "--help"], ["eval", "depth", "--help"]):
     try:
         main(argv)
     except SystemExit as error:

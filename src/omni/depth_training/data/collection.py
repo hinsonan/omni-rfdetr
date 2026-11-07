@@ -1,8 +1,8 @@
-"""Immutable, portable training indexes over existing COCO and pseudo-depth assets.
+"""Build immutable split-local depth datasets from verified source assets.
 
-No images or annotations are copied. Preparation verifies checksums and geometry;
-native evaluator annotations and immutable source manifests remain authoritative.
-This module deliberately does not import torch or load a teacher.
+Preparation verifies checksums and geometry, then publishes generated indexes and
+annotations alongside linked or copied RGB and pseudo-depth assets. Held-out
+benchmark manifests remain separate. This module does not load a teacher.
 
 Reading order: ``prepare_collection`` validates the recipe and hands it to
 ``CollectionBuilder``, which accumulates the splits and then publishes one
@@ -12,19 +12,16 @@ has passed, so a failed preparation leaves no partial collection behind.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
-import tempfile
-from collections.abc import Iterator
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from omni.depth_training.core.paths import resolve_label_set
-from omni.depth_training.core.provenance import code_fingerprint
-from omni.depth_training.core.storage import json_bytes, safe_path, verify_record, write_lock
+from omni.depth_training.core.storage import json_bytes, safe_path, verify_record
 from omni.depth_training.data.collection_rows import (
     LOW_COVERAGE_FRACTION,
     extra_report,
@@ -37,16 +34,6 @@ from omni.depth_training.data.collection_rows import (
 from omni.depth_training.eval.config import EvalConfig
 from omni.depth_training.eval.preflight import preflight
 from omni.depth_training.eval.types import Selection
-
-#: Logical artifact name -> file name inside ``datasets/depth/<name>/``.
-FILENAMES = {
-    "taxonomy": "taxonomy.json",
-    "report": "report.json",
-    "train": "train.jsonl",
-    "val": "val.jsonl",
-    "extra": "extra.jsonl",
-    "evaluation": "evaluation.json",
-}
 
 
 @dataclass(frozen=True)
@@ -62,6 +49,10 @@ class CollectionConfig:
     extra_manifests: tuple[Path, ...] = ()
     dry_run: bool = False
     label_set: str | None = None
+    test_manifest: Path | None = None
+    storage: str = "symlink"
+    val_fraction: float | None = None
+    seed: int = 42
 
 
 def prepare_collection(config: CollectionConfig) -> int:
@@ -70,9 +61,8 @@ def prepare_collection(config: CollectionConfig) -> int:
         raise ValueError("--name must be 1-80 letters/digits/hyphens/underscores, starting with a letter/digit.")
     root = config.root.expanduser().resolve()
     config = _resolved_config(config, root)
-    # A dry run writes nothing, so it must not take the single-writer lock.
-    with nullcontext() if config.dry_run else write_lock(root):
-        return CollectionBuilder(config, root).build()
+    # Publication owns the write lock; a dry run takes no lock and writes nothing.
+    return CollectionBuilder(config, root).build()
 
 
 def _resolved_config(config: CollectionConfig, root: Path) -> CollectionConfig:
@@ -123,8 +113,23 @@ class CollectionBuilder:
     def add_split(self, split: str, manifest_path: Path, role: str) -> None:
         source, source_input = read_manifest(self.root, manifest_path)
         self.inputs.append(source_input)
-        if source.get("dataset") != "coco" or source.get("split") != "train" or source.get("role") != role:
-            raise ValueError(f"{split} requires a COCO train-source manifest with role={role}; no benchmark inputs.")
+        if (
+            source.get("dataset") not in {"coco", "openimages"} or source.get("split") != "train"
+            or source.get("role") not in {"train", "dev"}
+        ):
+            raise ValueError(f"{split} requires a COCO/Open Images train-source selection; no benchmark inputs.")
+        role = source["role"]
+        if source["dataset"] == "openimages":
+            rows, hashes, low_coverage = extra_rows(
+                self.root, source, source_input, self.depth_rows, self.depth, self.checked, self.used_keys
+            )
+            for row in rows:
+                row["partition"] = split
+            self.partitions[split] = rows
+            self.split_hashes[split] = hashes
+            self.report["partitions"][split] = extra_report(rows, low_coverage)
+            self.report["warnings"].append(f"{split}: Open Images depth-only; no COCO detection annotations.")
+            return
         data, annotation_sets = load_split(self.root, source, source_input, split, self.checked)
         self.annotation_sets.update(annotation_sets)
         if self.taxonomy is not None and data.taxonomy != self.taxonomy:
@@ -159,7 +164,7 @@ class CollectionBuilder:
         )
 
     def add_extra(self, manifest_path: Path) -> None:
-        """Add one depth-only RGB corpus as the ``extra`` training partition.
+        """Add one depth-only RGB corpus for the published training split.
 
         The corpus carries no annotations in this collection's taxonomy, so only
         depth targets are indexed. Its image keys and RGB bytes join the overlap
@@ -183,9 +188,11 @@ class CollectionBuilder:
         rows, hashes, low_coverage = extra_rows(
             self.root, source, source_input, self.depth_rows, self.depth, self.checked, self.used_keys
         )
-        self.partitions["extra"] = rows
-        self.split_hashes["extra"] = hashes
-        self.report["partitions"]["extra"] = extra_report(rows, low_coverage)
+        if hashes & self.split_hashes.get("extra", set()):
+            raise ValueError("Duplicate RGB bytes across extra selections.")
+        self.partitions.setdefault("extra", []).extend(rows)
+        self.split_hashes.setdefault("extra", set()).update(hashes)
+        self.report["partitions"].setdefault("extra", []).append(extra_report(rows, low_coverage))
         if low_coverage:
             self.report["warnings"].append(
                 f"extra: {len(low_coverage)} images have <{LOW_COVERAGE_FRACTION:.0%} "
@@ -194,12 +201,43 @@ class CollectionBuilder:
 
     def build(self) -> int:
         self.add_split("train", self.config.train_manifest, "train")
-        self.add_split("val", self.config.val_manifest, "dev")
+        if self.config.val_fraction is not None:
+            fraction = self.config.val_fraction
+            if not 0 < fraction < 1:
+                raise ValueError("--val-fraction must be strictly between 0 and 1.")
+            import random
+
+            rows = self.partitions["train"]
+            shuffled = list(rows)
+            random.Random(self.config.seed).shuffle(shuffled)
+            count = round(len(rows) * fraction)
+            if count < 1 or count >= len(rows):
+                raise ValueError("Fraction split must leave nonempty train and valid splits.")
+            selected = {row["sample_id"] for row in shuffled[:count]}
+            self.partitions["val"] = [row for row in rows if row["sample_id"] in selected]
+            self.partitions["train"] = [row for row in rows if row["sample_id"] not in selected]
+            for row in self.partitions["val"]:
+                row["partition"] = "val"
+            self.split_hashes["val"] = {row["image"]["sha256"] for row in self.partitions["val"]}
+            self.split_hashes["train"] = {row["image"]["sha256"] for row in self.partitions["train"]}
+            for kind in ("instances", "pose"):
+                if f"coco_train_{kind}" in self.annotation_sets:
+                    self.annotation_sets[f"coco_val_{kind}"] = self.annotation_sets[f"coco_train_{kind}"]
+            for row in self.partitions["val"]:
+                for kind in ("instances", "pose"):
+                    if kind in row["targets"]:
+                        row["targets"][kind]["annotation_set"] = f"coco_val_{kind}"
+        else:
+            self.add_split("val", self.config.val_manifest, "dev")
+        if self.config.test_manifest is not None:
+            self.add_split("test", self.config.test_manifest, "dev")
         for manifest_path in self.config.extra_manifests:
             self.add_extra(manifest_path)
-        training = self.split_hashes["train"] | self.split_hashes.get("extra", set())
-        if training & self.split_hashes["val"]:
-            raise ValueError("Train/extra and val contain identical image bytes under different keys.")
+        seen_hashes: set[str] = set()
+        for split, hashes in self.split_hashes.items():
+            if seen_hashes & hashes:
+                raise ValueError(f"Duplicate image bytes across splits: {split}.")
+            seen_hashes.update(hashes)
         self.report["train_val_overlap"] = 0
         self.report["unused_depth_labels"] = len(set(self.depth_rows) - self.used_keys)
         contents = CollectionContents(
@@ -257,13 +295,71 @@ class CollectionContents:
 
 
 def publish_collection(config: CollectionConfig, root: Path, contents: CollectionContents) -> int:
-    """Write one immutable collection directory, or verify an identical existing one."""
-    base = f"datasets/depth/{config.name}"
-    payloads = _payloads(contents)
-    collection = _collection_document(config, base, contents, payloads)
-    outputs = {FILENAMES[key]: payload for key, payload in payloads.items()}
-    outputs["collection.json"] = json_bytes(collection)
-    status = _write_destination(config, root, base, outputs)
+    """Publish a split-local, portable depth dataset atomically."""
+    from omni.depth_training.data.layout import publish_layout
+
+    destination = root / "datasets" / "depth" / config.name
+    files: dict[str, bytes | Path] = {}
+    metadata: dict[str, Any] = {
+        "schema": 1, "kind": "omni-depth-dataset", "name": config.name,
+        "storage": config.storage, "counts": {}, "files": {}, "annotation_sets": {},
+        "inputs": contents.inputs, "depth_recipe": contents.depth["recipe"],
+        "teacher": contents.depth["teacher"],
+        "split_recipe": {"val_fraction": config.val_fraction, "seed": config.seed},
+        "detection_coverage": "Only source-annotated images appear in COCO; extra depth-only images are excluded.",
+    }
+    if contents.evaluation is not None:
+        evaluation = json_bytes(contents.evaluation)
+        files["evaluation.json"] = evaluation
+        metadata["files"]["evaluation"] = _bytes_record("evaluation.json", evaluation)
+    taxonomy = json_bytes(contents.taxonomy)
+    files["taxonomy.json"] = taxonomy
+    metadata["files"]["taxonomy"] = _bytes_record("taxonomy.json", taxonomy)
+    report = json_bytes(contents.report)
+    files["report.json"] = report
+    metadata["files"]["report"] = _bytes_record("report.json", report)
+    for old_split in ("train", "val", "test"):
+        if old_split not in contents.partitions:
+            continue
+        split = "valid" if old_split == "val" else old_split
+        rows = copy.deepcopy(contents.partitions[old_split])
+        if old_split == "train":
+            rows.extend(copy.deepcopy(contents.partitions.get("extra", [])))
+        for row in rows:
+            row["partition"] = split
+            stem = hashlib.sha256(row["sample_id"].encode()).hexdigest()
+            image = row["image"]
+            image_path = f"{split}/{stem}{Path(image['path']).suffix.lower()}"
+            depth = row["targets"]["depth"]["asset"]
+            depth_path = f"{split}/depth/{stem}.npz"
+            files[image_path] = safe_path(root, image["path"])
+            files[depth_path] = safe_path(root, depth["path"])
+            image["path"], depth["path"] = image_path, depth_path
+        index_path = f"{split}/depth.jsonl"
+        index = b"".join((json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode() for row in rows)
+        files[index_path] = index
+        metadata["files"][split] = _bytes_record(index_path, index)
+        metadata["counts"][split] = len(rows)
+        for kind in ("instances", "pose"):
+            name = f"coco_{old_split}_{kind}"
+            if name not in contents.annotation_sets:
+                continue
+            source = json.loads(verify_record(root, contents.annotation_sets[name], {}).read_text())
+            annotated = [row for row in rows if kind in row["targets"]]
+            by_id = {row["source"]["image_id"]: row for row in annotated}
+            source["images"] = [
+                {**image, "file_name": Path(by_id[image["id"]]["image"]["path"]).name}
+                for image in source["images"] if image["id"] in by_id
+            ]
+            source["annotations"] = [a for a in source["annotations"] if a["image_id"] in by_id]
+            filename = "_annotations.coco.json" if kind == "instances" else "_pose.coco.json"
+            annotation_path = f"{split}/{filename}"
+            annotation = json_bytes(source)
+            files[annotation_path] = annotation
+            metadata["annotation_sets"][name] = _bytes_record(annotation_path, annotation)
+    files["dataset.json"] = json_bytes(metadata)
+    size = publish_layout(root, destination, files, storage=config.storage, dry_run=config.dry_run)
+    print(f"{'Would publish' if config.dry_run else 'Published'} {destination}; physical bytes={size}.")
     print(
         f"Validated train={len(contents.partitions['train'])}, "
         f"val={len(contents.partitions['val'])}"
@@ -272,7 +368,12 @@ def publish_collection(config: CollectionConfig, root: Path, contents: Collectio
     )
     for warning in contents.report["warnings"]:
         print(f"Warning: {warning}")
-    return status
+    return 0
+
+
+def _bytes_record(path: str, payload: bytes) -> dict[str, Any]:
+    """Build a dataset-relative integrity receipt for generated bytes."""
+    return {"path": path, "sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}
 
 
 def pin_evaluation(
@@ -321,22 +422,22 @@ def pin_evaluation(
 def _check_selection(
     selection: Selection, used_keys: set[str], split_hashes: dict[str, set[str]]
 ) -> None:
-    """Reject a held-out selection that leaks into the train or val partition.
+    """Reject a held-out selection that leaks into any dataset split.
 
     Image keys and RGB bytes are both compared; the same image stored under a
     different key would otherwise pass a key-only check.
 
     Args:
         selection: Preflighted rows of one held-out benchmark.
-        used_keys: Image keys already claimed by the train and val partitions.
-        split_hashes: SHA256 digests per split, keyed ``train`` and ``val``.
+        used_keys: Image keys already claimed by the dataset partitions.
+        split_hashes: SHA256 digests for every dataset partition.
 
     Raises:
         ValueError: If a benchmark image key or RGB digest overlaps training.
     """
     if used_keys & {row["image_key"] for row in selection.rows}:
         raise ValueError("Held-out benchmark overlaps train/val image keys.")
-    training_hashes = split_hashes["train"] | split_hashes["val"]
+    training_hashes = set().union(*split_hashes.values())
     if any(
         asset["sha256"] in training_hashes
         for row in selection.rows
@@ -364,131 +465,3 @@ def _selection_entry(selection: Selection, source: dict[str, Any]) -> dict[str, 
         "full_benchmark": len(selection.rows) == selection.benchmark_full_count,
         "selection_sha256": selection.selection_sha256,
     }
-
-
-def _payloads(contents: CollectionContents) -> dict[str, bytes]:
-    """Serialize every collection artifact to its final bytes.
-
-    Args:
-        contents: Validated collection contents.
-
-    Returns:
-        Logical artifact name -> encoded payload, ready to be written or hashed.
-    """
-    payloads = {
-        "taxonomy": json_bytes(contents.taxonomy),
-        "report": json_bytes(contents.report),
-        **{
-            split: b"".join((json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode() for row in rows)
-            for split, rows in contents.partitions.items()
-        },
-    }
-    if contents.evaluation is not None:
-        payloads["evaluation"] = json_bytes(contents.evaluation)
-    return payloads
-
-
-def _collection_document(
-    config: CollectionConfig, base: str, contents: CollectionContents, payloads: dict[str, bytes]
-) -> dict[str, Any]:
-    """Build ``collection.json``: counts, inputs, conventions and file digests.
-
-    Args:
-        config: Collection recipe supplying the name.
-        base: Collection directory relative to the data root.
-        contents: Validated collection contents.
-        payloads: Serialized artifacts whose digests and sizes are recorded.
-
-    Returns:
-        The collection document.
-    """
-    return {
-        "schema": 1,
-        "kind": "omni-training-collection",
-        "name": config.name,
-        "builder_sha256": code_fingerprint([Path(__file__)]),
-        "counts": {split: len(rows) for split, rows in contents.partitions.items()},
-        "inputs": contents.inputs,
-        "annotation_sets": contents.annotation_sets,
-        "depth_recipe": contents.depth["recipe"],
-        "teacher": contents.depth["teacher"],
-        "conventions": {
-            "paths": "relative to data root",
-            "boxes": "native COCO xywh pixels",
-            "keypoints": "COCO xyv pixels; v=0 unlabeled,1 occluded,2 visible",
-            "depth": "relative inverse depth, larger=nearer, not meters; square grid covers full image",
-            "validation": "COCO train-source dev partition; depth is teacher agreement, not independent accuracy",
-        },
-        "files": {
-            key: {
-                "path": f"{base}/{FILENAMES[key]}",
-                "sha256": hashlib.sha256(payload).hexdigest(),
-                "bytes": len(payload),
-            }
-            for key, payload in payloads.items()
-        },
-    }
-
-
-def _write_destination(config: CollectionConfig, root: Path, base: str, outputs: dict[str, bytes]) -> int:
-    """Publish the collection directory atomically, or verify an identical one.
-
-    Args:
-        config: Collection recipe; ``dry_run`` stops before anything is written.
-        root: Data root the collection is published under.
-        base: Collection directory relative to ``root``.
-        outputs: File name -> bytes to publish.
-
-    Returns:
-        Process exit status, always ``0``.
-
-    Raises:
-        ValueError: If an existing directory holds different or extra files.
-    """
-    destination = safe_path(root, base)
-    if config.dry_run:
-        print(f"Dry run: would write {destination}; no assets copied or outputs written.")
-        return 0
-    if destination.exists():
-        if set(p.name for p in destination.iterdir()) != set(outputs) or any(
-            not (destination / name).is_file() or (destination / name).read_bytes() != payload
-            for name, payload in outputs.items()
-        ):
-            raise ValueError(f"Existing collection differs; choose another --name. Nothing overwritten: {destination}")
-        print(f"Already prepared and verified: {destination}")
-        return 0
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    # Staging is private to this operation; publication is a single directory rename.
-    with tempfile.TemporaryDirectory(prefix=".prepare-", dir=destination.parent) as temporary:
-        staging = Path(temporary) / config.name
-        staging.mkdir()
-        for name, payload in outputs.items():
-            (staging / name).write_bytes(payload)
-        staging.rename(destination)
-    print(f"Prepared: {destination}")
-    return 0
-
-
-def collection_records(root: Path, collection: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """Yield the complete integrity inventory for `omni data verify`."""
-    yield from collection["inputs"]
-    yield from collection["files"].values()
-    yield from collection["annotation_sets"].values()
-    for split in ("train", "val", "extra"):
-        if split not in collection["files"]:
-            continue
-        path = verify_record(root, collection["files"][split], {})
-        with path.open() as stream:
-            for line in stream:
-                row = json.loads(line)
-                yield row["image"]
-                yield row["targets"]["depth"]["asset"]
-    if "evaluation" in collection["files"]:
-        bundle_path = verify_record(root, collection["files"]["evaluation"], {})
-        for benchmark in json.loads(bundle_path.read_text())["benchmarks"].values():
-            path = verify_record(root, benchmark["manifest"], {})
-            source = json.loads(path.read_text())
-            yield from source["sources"]
-            yield from source["annotations"]
-            for row in source["samples"]:
-                yield from row["assets"]

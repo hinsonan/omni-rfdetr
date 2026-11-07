@@ -8,6 +8,7 @@ import json
 import pickle
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ from PIL import Image
 from torch.utils.data import DataLoader
 
 from omni import main
+from omni.depth_training.data.collection import CollectionConfig, prepare_collection
 from omni.depth_training.data.teacher import PreparedImage
 from omni.depth_training.training.depth.dataset import OmniDataset
 
@@ -50,11 +52,17 @@ class CollectionTest(unittest.TestCase):
         self.manifests = fixture.manifests
         self.paths = fixture.paths
         self.depth = fixture.depth
-        self.command = fixture.command
         self.output = fixture.output
+        self.config = CollectionConfig(
+            root=self.root,
+            name="fixture",
+            train_manifest=self.paths["train"],
+            val_manifest=self.paths["val"],
+            depth_manifest=self.paths["depth"],
+        )
 
     def prepare(self) -> None:
-        self.assertEqual(main(self.command), 0)
+        self.assertEqual(prepare_collection(self.config), 0)
 
     def test_extra_partition_trains_beyond_coco(self) -> None:
         from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
@@ -62,21 +70,21 @@ class CollectionTest(unittest.TestCase):
 
         extra = add_openimages(self.root, self.paths["depth"])
         self.assertEqual(generate_labels(LabelConfig(root=self.root, manifests=(extra,), dry_run=True)), 0)
-        self.assertEqual(main([*self.command, "--extra-manifest", str(extra)]), 0)
-        collection = json.loads((self.output / "collection.json").read_text())
-        self.assertEqual(collection["counts"]["extra"], 2)
-        self.assertIn("extra", collection["files"])
-        rows = [json.loads(line) for line in (self.output / "extra.jsonl").read_text().splitlines()]
-        self.assertTrue(all(row["partition"] == "extra" for row in rows))
-        self.assertTrue(all(set(row["targets"]) == {"depth"} for row in rows))
+        self.assertEqual(prepare_collection(replace(self.config, extra_manifests=(extra,))), 0)
+        collection = json.loads((self.output / "dataset.json").read_text())
+        self.assertEqual(collection["counts"]["train"], 4)
+        rows = [json.loads(line) for line in (self.output / "train/depth.jsonl").read_text().splitlines()]
+        extra_rows = [row for row in rows if row["source"]["dataset"] == "openimages"]
+        self.assertEqual(len(extra_rows), 2)
+        self.assertTrue(all(row["partition"] == "train" for row in extra_rows))
+        self.assertTrue(all(set(row["targets"]) == {"depth"} for row in extra_rows))
+        coco = json.loads((self.output / "train/_annotations.coco.json").read_text())
+        self.assertEqual(len(coco["images"]), 2)
         train, val = build_datasets(self.output, image_size=8, horizontal_flip=1.0, seed=3)
         self.assertEqual((len(train), len(val)), (4, 1))
         self.assertEqual(verify_datasets(train, val)["train"]["images"], 4)
 
     def test_depth_training_dataset_and_preparation_api(self) -> None:
-        from dataclasses import replace
-
-        from omni.depth_training.data.collection import CollectionConfig, prepare_collection
         from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
         from omni.depth_training.training.depth.build import build_datasets, verify_datasets
 
@@ -104,13 +112,11 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(report["train"]["images"], 2)
         self.assertEqual(report["val"]["images"], 1)
         asset = train.rows[0]["targets"]["depth"]["asset"]
-        (self.root / asset["path"]).write_bytes(b"corrupt")
+        (self.output / asset["path"]).write_bytes(b"corrupt")
         with self.assertRaises(ValueError):
             verify_datasets(train, val)
 
     def test_prepare_resolves_a_named_label_set(self) -> None:
-        from omni.depth_training.data.collection import CollectionConfig, prepare_collection
-
         labels = self.root / "labels/depth/fixture"
         labels.mkdir(parents=True, exist_ok=True)
         (labels / "manifest.json").write_text(self.paths["depth"].read_text())
@@ -122,13 +128,16 @@ class CollectionTest(unittest.TestCase):
             label_set="fixture",
         )
         self.assertEqual(prepare_collection(config), 0)
-        self.assertTrue((self.root / "datasets/depth/named/collection.json").is_file())
+        self.assertTrue((self.root / "datasets/depth/named/dataset.json").is_file())
 
     def test_auto_label_prepare_builds_and_reuses_a_complete_label_set(self) -> None:
+        from omni.depth_training.data.label_config import LabelConfig
+        from omni.depth_training.data.prepare import prepare_depth
+
         command = [
-            "data", "prepare", "--root", str(self.root), "--name", "auto",
-            "--train-manifest", str(self.paths["train"]),
-            "--val-manifest", str(self.paths["val"]),
+            "data", "prepare", "depth", "--root", str(self.root), "--name", "auto",
+            "--train-selection", str(self.paths["train"]),
+            "--val-selection", str(self.paths["val"]),
             "--auto-label", "--label-size", "4", "--process-res", "28",
         ]
         with (
@@ -138,22 +147,41 @@ class CollectionTest(unittest.TestCase):
             self.assertEqual(main(command), 0)
         output = self.root / "datasets/depth/auto"
         labels = self.root / "labels/depth/auto"
-        self.assertTrue((output / "collection.json").is_file())
+        self.assertTrue((output / "dataset.json").is_file())
         self.assertTrue((labels / "manifest.json").is_file())
         self.assertTrue((labels / "recipe.json").is_file())
         self.assertEqual(json.loads((labels / "manifest.json").read_text())["status"], "complete")
+        cache_before = {path.name: path.read_bytes() for path in (labels / "manifest.json", labels / "recipe.json")}
         with patch(
             "omni.depth_training.data.label_session.Teacher",
             side_effect=AssertionError("a complete label set must be reused"),
         ):
-            self.assertEqual(main(command), 0)
+            self.assertEqual(main([
+                "data", "prepare", "depth", "--root", str(self.root), "--name", "reuse",
+                "--train-selection", str(self.paths["train"]), "--val-selection", str(self.paths["val"]),
+                "--label-set", "auto",
+            ]), 0)
+            config = replace(self.config, name="auto-reuse", depth_manifest=None, label_set="auto")
+            options = LabelConfig(root=self.root, manifests=(), label_size=4, process_res=28)
+            self.assertEqual(prepare_depth(config, auto_label=True, label_options=options), 0)
+            with self.assertRaisesRegex(ValueError, "stale"):
+                prepare_depth(
+                    replace(config, name="stale"), auto_label=True,
+                    label_options=replace(options, sky_threshold=0.4),
+                )
+        self.assertEqual(cache_before, {path.name: path.read_bytes() for path in (
+            labels / "manifest.json", labels / "recipe.json"
+        )})
+        self.assertTrue((self.root / "datasets/depth/reuse/dataset.json").is_file())
+        self.assertTrue((self.root / "datasets/depth/auto-reuse/dataset.json").is_file())
+        self.assertFalse((self.root / "datasets/depth/stale").exists())
 
     def test_depth_dataset_rejects_validation_augmentation(self) -> None:
         from omni.depth_training.training.depth.build import DepthDataset
 
         self.prepare()
         with self.assertRaises(ValueError):
-            DepthDataset(self.output, "val", horizontal_flip=0.5)
+            DepthDataset(self.output, "valid", horizontal_flip=0.5)
 
     def test_depth_verification_rejects_duplicate_rgb_across_splits(self) -> None:
         from omni.depth_training.training.depth.build import build_datasets, verify_datasets
@@ -164,24 +192,26 @@ class CollectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "overlap"):
             verify_datasets(train, val)
 
-    def test_prepare_dry_run_resume_and_verify(self) -> None:
+    def test_prepare_dry_run_reject_existing_and_verify(self) -> None:
         before = {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
-        self.assertEqual(main([*self.command, "--dry-run"]), 0)
+        self.assertEqual(prepare_collection(replace(self.config, dry_run=True)), 0)
         self.assertFalse((self.root / "datasets").exists())
         self.prepare()
-        metadata = json.loads((self.output / "collection.json").read_text())
-        self.assertEqual(metadata["counts"], {"train": 2, "val": 1})
-        rows = [json.loads(line) for line in (self.output / "train.jsonl").read_text().splitlines()]
+        metadata = json.loads((self.output / "dataset.json").read_text())
+        self.assertEqual(metadata["counts"], {"train": 2, "valid": 1})
+        rows = [json.loads(line) for line in (self.output / "train/depth.jsonl").read_text().splitlines()]
         self.assertEqual(rows[1]["targets"]["instances"]["state"], "annotated_empty")
         self.assertEqual(rows[1]["targets"]["pose"]["state"], "no_labeled_keypoints")
-        mtimes = {p: p.stat().st_mtime_ns for p in self.output.iterdir()}
-        self.prepare()
-        self.assertEqual(mtimes, {p: p.stat().st_mtime_ns for p in self.output.iterdir()})
+        mtimes = {p: p.stat().st_mtime_ns for p in self.output.rglob("*") if p.is_file()}
+        with self.assertRaisesRegex(ValueError, "exists"):
+            prepare_collection(self.config)
+        self.assertEqual(mtimes, {p: p.stat().st_mtime_ns for p in self.output.rglob("*") if p.is_file()})
         for relative, payload in before.items():
             self.assertEqual((self.root / relative).read_bytes(), payload)
         self.assertEqual(main(["data", "verify", "--root", str(self.root)]), 0)
-        (self.output / "train.jsonl").write_text("modified")
-        self.assertEqual(main(self.command), 1)
+        (self.output / "train/depth.jsonl").write_text("modified")
+        with self.assertRaises(ValueError):
+            OmniDataset(self.output)
         self.assertEqual(main(["data", "verify", "--root", str(self.root)]), 1)
 
     def test_task_routing_and_empty_targets(self) -> None:
@@ -198,7 +228,7 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(boxes[1]["targets"]["instances"]["boxes"].shape, (0, 4))
         self.assertEqual(boxes[1]["targets"]["pose"]["keypoints"].shape, (0, 17, 3))
         with self.assertRaises(ValueError):
-            OmniDataset(self.output, split="val", horizontal_flip=0.5)
+            OmniDataset(self.output, split="valid", horizontal_flip=0.5)
         with self.assertRaises(ValueError):
             OmniDataset(self.output, tasks=("unknown",))
 
@@ -253,7 +283,7 @@ class CollectionTest(unittest.TestCase):
             write_json(path, document)
             self.manifests["train"]["annotations"][0] = manifest_asset_record(self.root, path)
             write_json(self.paths["train"], self.manifests["train"])
-            self.assertEqual(main([*self.command, "--name", name]), 0)
+            self.assertEqual(prepare_collection(replace(self.config, name=name)), 0)
             dataset = OmniDataset(self.root / f"datasets/depth/{name}", tasks=("masks",))
             sample = dataset[0]
             torch.testing.assert_close(sample["targets"]["instances"]["masks"][0], torch.from_numpy(expected).bool())
@@ -277,38 +307,45 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(len(report["partitions"]["train"]["depth_valid_fraction_below_0_1"]), 1)
         row["assets"][1]["path"] = "../outside.npz"
         write_json(self.paths["depth"], self.depth)
-        self.assertEqual(main([*self.command, "--name", "unsafe"]), 1)
+        with self.assertRaises(ValueError):
+            prepare_collection(replace(self.config, name="unsafe"))
 
     def test_reject_benchmark_and_missing_label(self) -> None:
         manifest = self.manifests["val"]
         manifest["role"] = "eval"
         write_json(self.paths["val"], manifest)
-        self.assertEqual(main(self.command), 1)
+        with self.assertRaises(ValueError):
+            prepare_collection(self.config)
         manifest["role"] = "dev"
         write_json(self.paths["val"], manifest)
         self.depth["samples"].pop()
         write_json(self.paths["depth"], self.depth)
-        self.assertEqual(main(self.command), 1)
+        with self.assertRaises(ValueError):
+            prepare_collection(self.config)
         self.assertFalse(self.output.exists())
 
     def test_reject_duplicate_depth_and_wrong_geometry(self) -> None:
         self.depth["samples"].append(copy.deepcopy(self.depth["samples"][0]))
         write_json(self.paths["depth"], self.depth)
-        self.assertEqual(main(self.command), 1)
+        with self.assertRaises(ValueError):
+            prepare_collection(self.config)
         self.depth["samples"].pop()
         self.depth["samples"][0]["original_wh"] = [7, 6]
         write_json(self.paths["depth"], self.depth)
-        self.assertEqual(main(self.command), 1)
+        with self.assertRaises(ValueError):
+            prepare_collection(self.config)
 
     def test_reject_changed_assets_and_pose_identity(self) -> None:
         path = self.root / self.manifests["train"]["annotations"][1]["path"]
         document = json.loads(path.read_text())
         document["annotations"][0]["bbox"][0] += 1
         write_json(path, document)
-        self.assertEqual(main(self.command), 1)  # Checksum mismatch.
+        with self.assertRaises(ValueError):  # Checksum mismatch.
+            prepare_collection(self.config)
         self.manifests["train"]["annotations"][1] = manifest_asset_record(self.root, path)
         write_json(self.paths["train"], self.manifests["train"])
-        self.assertEqual(main(self.command), 1)  # Checksum now valid, identity is not.
+        with self.assertRaises(ValueError):  # Checksum now valid, identity is not.
+            prepare_collection(self.config)
 
     def test_reject_image_byte_leakage(self) -> None:
         source = self.root / self.manifests["train"]["samples"][0]["assets"][0]["path"]
@@ -320,7 +357,8 @@ class CollectionTest(unittest.TestCase):
         write_json(self.paths["val"], self.manifests["val"])
         self.depth["samples"][-1]["image"] = leaked
         write_json(self.paths["depth"], self.depth)
-        self.assertEqual(main(self.command), 1)
+        with self.assertRaises(ValueError):
+            prepare_collection(self.config)
         self.assertFalse(self.output.exists())
 
     def test_reproducible_flips_and_portable_paths(self) -> None:
@@ -334,13 +372,15 @@ class CollectionTest(unittest.TestCase):
         relocated = self.root.parent / (self.root.name + "-moved")
         self.root.rename(relocated)
         try:
-            moved = OmniDataset(relocated / "datasets/depth/fixture", split="val", tasks=("depth",))
+            moved = OmniDataset(relocated / "datasets/depth/fixture", split="valid", tasks=("depth",))
             self.assertEqual(len(moved), 1)
             self.assertEqual(moved[0]["image"].shape, (3, 6, 8))
         finally:
             relocated.rename(self.root)
 
     def test_pinned_held_out_bundle_stays_out_of_training(self) -> None:
+        from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
+
         image_path = self.root / "raw/da2k/528f83c/image.png"
         image_path.parent.mkdir(parents=True)
         Image.new("RGB", (8, 6), (7, 18, 29)).save(image_path)
@@ -367,7 +407,23 @@ class CollectionTest(unittest.TestCase):
             "annotations": [manifest_asset_record(self.root, annotations)],
         }
         write_json(path, benchmark)
-        self.assertEqual(main([*self.command, "--eval-manifest", str(path)]), 0)
+        label_config = LabelConfig(
+            root=self.root, name="pinned", manifests=(self.paths["train"], self.paths["val"]),
+            label_size=4, process_res=28,
+        )
+        with (
+            patch("omni.depth_training.data.label_session.Teacher", FakeTeacher),
+            patch("omni.depth_training.data.label_session._prepare_row", fake_prepare),
+        ):
+            self.assertEqual(generate_labels(label_config), 0)
+        label_manifest = json.loads((self.root / "labels/depth/pinned/manifest.json").read_text())
+        self.assertNotIn(f"da2k:{image_id}", {row["image_key"] for row in label_manifest["samples"]})
+        command = [
+            "data", "prepare", "depth", "--root", str(self.root), "--name", "fixture",
+            "--train-selection", str(self.paths["train"]), "--val-selection", str(self.paths["val"]),
+            "--label-set", "pinned", "--eval-selection", str(path),
+        ]
+        self.assertEqual(main(command), 0)
         bundle = json.loads((self.output / "evaluation.json").read_text())
         self.assertEqual(bundle["role"], "eval")
         self.assertEqual(bundle["benchmarks"]["da2k"]["images"], 1)
@@ -401,7 +457,7 @@ class CollectionTest(unittest.TestCase):
         image_path.write_bytes((self.root / self.manifests["train"]["samples"][0]["assets"][0]["path"]).read_bytes())
         benchmark["samples"][0]["assets"] = [{**manifest_asset_record(self.root, image_path), "role": "rgb"}]
         write_json(path, benchmark)
-        self.assertEqual(main([*self.command, "--name", "leaked", "--eval-manifest", str(path)]), 1)
+        self.assertEqual(main([*command, "--name", "leaked"]), 1)
 
 
 if __name__ == "__main__":

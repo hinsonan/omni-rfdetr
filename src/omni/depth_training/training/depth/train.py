@@ -75,6 +75,8 @@ def train_depth(
     if run.start_epoch >= recipe.epochs:
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
     base_fingerprint = _freeze_base(model)
+    if run.state is not None:
+        _validate_resume_base(run.output, base_fingerprint, getattr(model, "variant", None))
     model.to(device)
     _seed(recipe.seed)
     plan = plan_epoch(train_data, recipe, recipe.epochs)
@@ -146,6 +148,32 @@ def _freeze_base(model: nn.Module) -> str | None:
     if any(parameter.requires_grad for parameter in base.parameters()):
         raise RuntimeError("Frozen base still exposes trainable parameters.")
     return base_fingerprint
+
+
+def _validate_resume_base(output: Path, expected: str | None, variant: str | None) -> None:
+    """Require the resumed run's best checkpoint to identify the same base.
+
+    Args:
+        output: Original run directory containing the best depth checkpoint.
+        expected: Fingerprint of the base supplied for this resume.
+        variant: Variant supplied for this resume.
+
+    Raises:
+        ValueError: If the checkpoint or base identity is missing or incompatible.
+    """
+    path = output / "depth_head.pt"
+    if not path.is_file() or expected is None:
+        raise ValueError("Cannot verify the original base for this depth resume.")
+    with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if (
+        not isinstance(checkpoint, dict)
+        or checkpoint.get("schema") != 1
+        or checkpoint.get("kind") != "omni-depth-head"
+        or checkpoint.get("variant") != variant
+        or checkpoint.get("base_fingerprint") != expected
+    ):
+        raise ValueError("Depth resume checkpoint belongs to a different or unidentified base.")
 
 
 def _submodule(model: nn.Module, name: str) -> nn.Module:
@@ -323,7 +351,7 @@ def _checkpoint(
         "diagnostics": diagnostics,
         "provenance": provenance or {},
     }
-    with using_state(head, ema.state_dict()):
+    with using_state(head, ema.shadow):
         payload = save_depth_head(model, trained=True, metadata=metadata)
     atomic_torch(output / "depth_head.pt", payload)
 
@@ -499,7 +527,7 @@ def _train_and_validate(
     )
     if not math.isfinite(train_stats.loss):
         raise ValueError("Training produced no supervised images; refusing to select a checkpoint.")
-    with torch.no_grad(), using_state(head, objects.ema.state_dict()):
+    with torch.no_grad(), using_state(head, objects.ema.shadow):
         validation = validate_epoch(
             model, head, val_data, recipe, device, precision, epoch, diagnostics=recipe.val_diagnostics
         )

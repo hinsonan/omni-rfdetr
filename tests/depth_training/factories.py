@@ -239,7 +239,9 @@ def make_collection_root(root: Path) -> CollectionFixture:
     paths["depth"] = root / "labels/depth/fixture/manifest.json"
     write_json(paths["depth"], depth)
     command = [
-        "data", "prepare", "--root", str(root), "--name", "fixture",
+        # The synthetic label manifest has no DA3 recipe sidecar. Generate a
+        # matching cache before exercising this command, or use the builder API.
+        "data", "prepare", "depth", "--root", str(root), "--name", "fixture",
         "--train-selection", "coco/train",
         "--val-selection", "coco/val",
         "--label-set", "fixture",

@@ -41,25 +41,24 @@ python -m pip install --no-deps \
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 
 # 1. Fetch source images and annotations.
-omni data fetch coco --split train --role train --max-images 5000 --accept-terms
-omni data fetch coco --split train --role dev --max-images 500 --accept-terms
+omni data fetch coco --split train --role train --max-images 5000 --name train-5000 --accept-terms
+omni data fetch coco --split train --role dev --max-images 500 --name dev-500 \
+  --exclude-selection coco/train-5000 --accept-terms
 
-# 2. Generate DA3 relative-inverse-depth pseudo-labels.
-omni data label-depth --manifest "$OMNI_DATA_HOME/manifests/coco-train-train-5000-seed42/manifest.json" \
-  --manifest "$OMNI_DATA_HOME/manifests/coco-train-dev-500-seed42/manifest.json" \
-  --max-images 5000 --dry-run
-omni data label-depth --manifest ... --max-images 5000
-
-# 3. Join COCO annotations and pseudo-labels into an immutable collection.
-omni data prepare --name pilot \
-  --train-manifest ... --val-manifest ... --depth-manifest ...
+# 2. Prepare split folders, generating DA3 pseudo-labels if needed.
+# Use the selection names printed by fetch; make sure train and dev are disjoint.
+omni data prepare depth --name pilot --auto-label \
+  --train-selection coco/train-5000 --val-selection coco/dev-500 --dry-run
+omni data prepare depth --name pilot --auto-label \
+  --train-selection coco/train-5000 --val-selection coco/dev-500
 
 # 4. Validate the recipe, then train.
-omni train depth --collection "$OMNI_DATA_HOME/collections/pilot" --output runs/pilot --dry-run
-omni train depth --collection "$OMNI_DATA_HOME/collections/pilot" --output runs/pilot
+omni train depth --collection "$OMNI_DATA_HOME/datasets/depth/pilot" --output runs/pilot --dry-run
+omni train depth --collection "$OMNI_DATA_HOME/datasets/depth/pilot" --output runs/pilot
 
-# 5. Evaluate held-out benchmarks and compare with the teacher.
-omni eval depth --collection "$OMNI_DATA_HOME/collections/pilot" \
+# 5. After preparing with --eval-selection (or supplying --manifest), evaluate
+#    held-out benchmarks and compare with a same-protocol teacher run.
+omni eval depth --collection "$OMNI_DATA_HOME/datasets/depth/pilot" \
   --checkpoint runs/pilot/depth_head.pt --output evals/pilot
 omni eval compare --student evals/pilot --teacher evals/da3
 ```
@@ -76,7 +75,7 @@ A dry run validates inputs and prints the plan without network access or writes.
 | `list` | Show supported datasets, versions, licences and source terms |
 | `fetch` | Download one dataset or a named profile into a data root |
 | `label-depth` | Generate resumable DA3 inverse-depth pseudo-labels |
-| `prepare` | Validate joins/checksums and publish an immutable collection |
+| `prepare standard`, `prepare depth`, `prepare detection` | Validate and publish split-folder datasets |
 | `status` | Report incomplete subsets and collections |
 | `verify` | Rehash every recorded artifact |
 
@@ -89,7 +88,7 @@ SHA256 still match.
 
 | Flag | Meaning |
 |---|---|
-| `--collection` | Prepared collection directory or `collection.json` |
+| `--collection`, `--dataset` | Prepared depth dataset directory or `dataset.json` |
 | `--output` | Fresh run directory, or the resumed run directory |
 | `--resume` | Continue from `training_state.pt` |
 | `--config` | Recipe YAML; defaults to `training/depth/configs/da-adapt.yaml` |
@@ -132,7 +131,7 @@ from omni.depth_training.training.depth.build import DepthDataset, build_dataset
 from omni.depth_training.training.depth.recipe import DepthRecipe
 from omni.depth_training.training.depth.train import train_depth
 
-train, val = build_datasets("/data/collections/pilot", image_size=312, horizontal_flip=0.5)
+train, val = build_datasets("/data/datasets/depth/pilot", image_size=312, horizontal_flip=0.5)
 sample = train[0]
 rgb = sample["image"]                       # float32 [3,H,W] in [0,1]
 inverse = sample["targets"]["depth"]["inverse_depth"]  # float32 [H,W], larger = nearer
@@ -158,4 +157,4 @@ immutable; the held-out evaluation bundle is never a training split.
 The trainer, resume and teacher-gap comparison are experimental. Read
 [`training/README.md`](training/README.md) before training or interpreting scores.
 `omni train depth --dry-run` checks collection metadata only; use
-`omni data prepare --dry-run` or `omni data verify` for full asset preflight.
+`omni data prepare depth --dry-run` or `omni data verify` for data preflight.

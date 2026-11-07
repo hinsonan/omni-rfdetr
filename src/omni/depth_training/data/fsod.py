@@ -8,203 +8,264 @@ written until every gate passes, and publication is one directory rename.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
-import tempfile
-from contextlib import nullcontext
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
+from omni.depth_training.core.paths import resolve_selection
 from omni.depth_training.core.storage import (
     Budget,
     json_bytes,
-    safe_path,
     verify_record,
-    write_lock,
 )
 from omni.depth_training.data.collection_rows import read_manifest
-from omni.depth_training.data.detection import detection_label_set, detection_labels
+from omni.depth_training.data.detection import detection_labels
 from omni.depth_training.data.detection_config import DetectionConfig
-from omni.depth_training.data.taxonomy import build_class_split
+from omni.depth_training.data.taxonomy import DEFAULT_SYNONYMS, build_class_split, canonical_name
 
 #: Detection datasets index metadata only; generated files never hit a real cap.
 _UNLIMITED_STORAGE = 1 << 62
 
 
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register detection dataset preparation flags on a task parser."""
+    parser.add_argument("--protocol", choices=("zsd", "fsod"), default="zsd")
+    parser.add_argument("--base-selection", required=True)
+    parser.add_argument("--val-selection", help="Separate base validation selection")
+    parser.add_argument("--novel-selection", help="Optional novel test selection")
+    parser.add_argument("--val-fraction", type=float, help="Seeded base validation fraction (default 0.1)")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--class-split", type=Path)
+    parser.add_argument("--min-instances", type=int, default=20)
+    parser.add_argument("--shots", type=int, default=5)
+    parser.add_argument("--episodes", type=int)
+
+
+def run_prepare(args: argparse.Namespace) -> int:
+    """Resolve selections and publish the requested detection layout."""
+    root = Path(args.root).expanduser().resolve()
+    return prepare_detection(DetectionConfig(
+        root=root, name=args.name, protocol=args.protocol,
+        base_manifest=resolve_selection(root, args.base_selection),
+        val_manifest=resolve_selection(root, args.val_selection) if args.val_selection else None,
+        novel_manifest=resolve_selection(root, args.novel_selection) if args.novel_selection else None,
+        val_fraction=args.val_fraction, seed=args.seed, class_split=args.class_split,
+        min_instances=args.min_instances, shots=args.shots, episodes=args.episodes,
+        storage=args.storage, dry_run=args.dry_run,
+    ))
+
+
 def prepare_detection(config: DetectionConfig) -> int:
-    """Validate and publish one zero/few-shot detection dataset.
+    """Validate and atomically publish one zero/few-shot detection dataset."""
+    from omni.depth_training.data.layout import publish_layout
 
-    Args:
-        config: Fully resolved ``omni data prepare --kind detection`` recipe.
-
-    Returns:
-        Zero after publishing, or after printing the dry-run plan.
-
-    Raises:
-        ValueError: If the name is invalid, the protocol is unknown, the data
-            root is missing, a selection is unusable, or a gate fails.
-    """
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", config.name):
-        raise ValueError("--name must be 1-80 letters/digits/hyphens/underscores, starting with a letter/digit.")
-    if config.protocol not in {"standard", "zsd", "fsod"}:
-        raise ValueError(f"Unknown detection protocol: {config.protocol!r}")
+        raise ValueError("--name must be 1-80 letters/digits/hyphens/underscores.")
+    if config.protocol not in {"zsd", "fsod"}:
+        raise ValueError("Detection protocol must be zsd or fsod.")
+    if config.protocol == "fsod" and config.novel_manifest is None:
+        raise ValueError("Few-shot preparation requires --novel-selection.")
+    if config.val_manifest is not None and config.val_fraction is not None:
+        raise ValueError("Choose --val-selection or --val-fraction, not both.")
+    fraction = 0.1 if config.val_fraction is None else config.val_fraction
+    if not 0 < fraction < 1:
+        raise ValueError("--val-fraction must lie strictly between 0 and 1.")
+    if config.episodes is not None and config.episodes < 1:
+        raise ValueError("episodes must be positive.")
     root = config.root.expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Data root does not exist: {root}")
-    # A dry run writes nothing, so it must not take the single-writer lock.
-    with nullcontext() if config.dry_run else write_lock(root):
-        budget = Budget(root, 0, _UNLIMITED_STORAGE, 0)
-        return DetectionBuilder(config, root, budget).build()
+    budget = Budget(root, 0, _UNLIMITED_STORAGE, 0)
+    builder = DetectionBuilder(config, root, budget)
+    files = builder.build()
+    destination = root / "datasets" / "detection" / config.name
+    size = publish_layout(root, destination, files, storage=config.storage, dry_run=config.dry_run)
+    print(f"{'Would prepare' if config.dry_run else 'Prepared'}: {destination} ({size} physical bytes)")
+    print("Base train/valid available; " + ("novel test available" if config.novel_manifest else "no test split"))
+    return 0
 
 
 class DetectionBuilder:
-    """Accumulate base, novel, support and query rows and publish one dataset."""
+    """Build authoritative base splits and optional novel test indexes."""
 
     def __init__(self, config: DetectionConfig, root: Path, budget: Budget) -> None:
         self.config, self.root, self.budget = config, root, budget
-        self.base_manifest, self.base_input = read_manifest(root, config.base_manifest)
-        self.novel_manifest, self.novel_input = read_manifest(root, config.novel_manifest)
         self.checked: dict[str, str] = {}
-        self.base_labels, _ = detection_labels(
-            root, config.base_manifest, budget, write=not config.dry_run
-        )
-        self.novel_labels, _ = detection_labels(
-            root, config.novel_manifest, budget, write=not config.dry_run
-        )
-        self.base_annotation_set = detection_label_set(config.base_manifest)
-        self.novel_annotation_set = detection_label_set(config.novel_manifest)
-        self.split = _class_split(config, self.novel_labels)
+        self.sources: dict[str, tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], Path]] = {}
+        for role, path in (("base", config.base_manifest), ("valid", config.val_manifest),
+                           ("novel", config.novel_manifest)):
+            if path is not None:
+                manifest, receipt = read_manifest(root, path)
+                labels, _ = detection_labels(root, path, budget, write=False)
+                self.sources[role] = (manifest, receipt, labels, path)
+        self._check_sources()
+        novel_labels = self.sources["novel"][2] if "novel" in self.sources else []
+        self.split = _class_split(config, novel_labels)
+        synonyms = {**DEFAULT_SYNONYMS, **self.split["synonyms"]}
+        self.split["synonyms"] = synonyms
+        for key in ("base", "novel"):
+            self.split[key] = [canonical_name(name, synonyms) for name in self.split[key]]
+        for _, _, labels, _ in self.sources.values():
+            for label in labels:
+                label["canonical_name"] = canonical_name(str(label["class_name"]), synonyms)
         self.base_classes = list(self.split["base"])
         self.novel_classes = list(self.split["novel"])
-        self.base_ids = {name: index for index, name in enumerate(self.base_classes)}
-        self.novel_ids = {name: index for index, name in enumerate(self.novel_classes)}
-        self.base_rows: list[dict[str, Any]] = []
-        self.novel_rows: list[dict[str, Any]] = []
-        self.support_rows: list[dict[str, Any]] = []
-        self.query_rows: list[dict[str, Any]] = []
-        self.episodes: list[dict[str, Any]] = []
+        normalized_base = [canonical_name(name, self.split["synonyms"]) for name in self.base_classes]
+        normalized_novel = [canonical_name(name, self.split["synonyms"]) for name in self.novel_classes]
+        if (not self.base_classes or any(not name for name in normalized_base + normalized_novel)
+                or len(set(normalized_base)) != len(normalized_base)
+                or len(set(normalized_novel)) != len(normalized_novel)
+                or set(normalized_base) & set(normalized_novel)):
+            raise ValueError("Base and novel classes must be unique and disjoint after canonicalization.")
+        if "novel" in self.sources and not self.novel_classes:
+            raise ValueError("Novel selection has no eligible novel classes.")
+        self.ids = {name: index for index, name in enumerate(self.base_classes + self.novel_classes)}
 
-    def add_base(self) -> None:
-        """Build base-partition rows, restricted to base-class boxes."""
-        self.base_rows = _selection_rows(
-            self.root,
-            self.base_manifest,
-            self.base_input,
-            self.base_labels,
-            self.base_annotation_set,
-            "base",
-            self.base_classes,
-            self.base_ids,
-            self.checked,
-        )
+    def _check_sources(self) -> None:
+        """Reject duplicate keys and content across all source selections."""
+        keys: set[str] = set()
+        digests: set[str] = set()
+        source_ids: set[tuple[str, str, str, str]] = set()
+        for manifest, _, _, _ in self.sources.values():
+            for sample in manifest["samples"]:
+                key, source_id = str(sample["image_key"]), str(sample["id"])
+                identity = (str(manifest["dataset"]), str(manifest["version"]), str(manifest["split"]), source_id)
+                if key in keys or identity in source_ids:
+                    raise ValueError(f"Duplicate/overlapping image key or source ID: {key}")
+                source_ids.add(identity)
+                keys.add(key)
+                asset = _rgb_asset(sample)
+                verify_record(self.root, asset, self.checked)
+                digest = str(asset["sha256"])
+                if digest in digests:
+                    raise ValueError(f"Duplicate/overlapping image bytes: {key}")
+                digests.add(digest)
 
-    def add_novel(self) -> None:
-        """Build novel-partition rows, restricted to novel-class boxes."""
-        self.novel_rows = _selection_rows(
-            self.root,
-            self.novel_manifest,
-            self.novel_input,
-            self.novel_labels,
-            self.novel_annotation_set,
-            "novel",
-            self.novel_classes,
-            self.novel_ids,
-            self.checked,
-        )
+    def _rows(self, role: str, classes: list[str]) -> list[dict[str, Any]]:
+        """Build rows from one source restricted to the supplied class namespace."""
+        manifest, receipt, labels, _ = self.sources[role]
+        return _selection_rows(self.root, manifest, receipt, labels, role, classes, self.ids, self.checked)
 
-    def build(self) -> int:
-        """Assemble every partition, enforce the gates and publish the dataset.
+    def build(self) -> dict[str, bytes | Path]:
+        """Build split-local COCO, indexes and protocol metadata without writing."""
+        base = self._rows("base", self.base_classes)
+        if "valid" in self.sources:
+            train, valid = base, self._rows("valid", self.base_classes)
+        else:
+            fraction = 0.1 if self.config.val_fraction is None else self.config.val_fraction
+            ordered = sorted(base, key=lambda row: hashlib.sha256(
+                f"{self.config.seed}:{row['sample_id']}".encode()).digest())
+            count = max(1, round(len(ordered) * fraction))
+            valid, train = ordered[:count], ordered[count:]
+        if not train or not valid:
+            raise ValueError("Both base train and valid splits must contain annotated images.")
+        if any(not any(row["targets"]["detection"]["boxes"] for row in rows) for rows in (train, valid)):
+            raise ValueError("Both base train and valid splits require at least one positive image.")
+        partitions = {"train": train, "valid": valid}
+        if "novel" in self.sources:
+            # Keep base annotations on fully annotated COCO test images for generalized evaluation.
+            source = self.sources["novel"][0]["dataset"]
+            classes = self.base_classes + self.novel_classes if source == "coco" else self.novel_classes
+            rows = self._rows("novel", classes)
+            rows = [row for row in rows if _row_classes(row) & set(self.novel_classes)]
+            if not rows:
+                raise ValueError("Novel test split contains no eligible annotated images.")
+            partitions["test"] = rows
+        return self._outputs(partitions)
 
-        Returns:
-            Zero after publishing or printing the dry-run plan.
-
-        Raises:
-            ValueError: If a partition carries the wrong classes, a novel class
-                lacks enough support images, or support and query overlap.
-        """
-        self.add_base()
-        self.add_novel()
-        _require_classes(self.base_rows, set(self.base_classes), "base")
-        _require_classes(self.novel_rows, set(self.novel_classes), "novel")
+    def _outputs(self, partitions: dict[str, list[dict[str, Any]]]) -> dict[str, bytes | Path]:
+        """Serialize split-local assets and matching COCO and Omni indexes."""
+        files: dict[str, bytes | Path] = {}
+        image_id = annotation_id = 0
+        for split, rows in partitions.items():
+            images, annotations = [], []
+            for row in rows:
+                image_id += 1
+                rgb = row["image"]
+                source = verify_record(self.root, rgb, self.checked)
+                filename = hashlib.sha256(row["sample_id"].encode()).hexdigest() + source.suffix.lower()
+                relative = f"{split}/{filename}"
+                files[relative] = source
+                row["partition"] = split
+                row["image"] = {**rgb, "path": relative, "id": image_id}
+                images.append({"id": image_id, "file_name": filename,
+                               "width": rgb["width"], "height": rgb["height"]})
+                for box in row["targets"]["detection"]["boxes"]:
+                    annotation_id += 1
+                    box["annotation_id"] = annotation_id
+                    x, y, width, height = box["bbox"]
+                    if (width <= 0 or height <= 0 or x < 0 or y < 0
+                            or x + width > rgb["width"] + 1e-3 or y + height > rgb["height"] + 1e-3):
+                        raise ValueError(f"Invalid bounding box in {row['sample_id']}")
+                    annotation = dict(box.pop("source_annotation", {}))
+                    annotation.update(id=annotation_id, image_id=image_id, category_id=box["class_id"] + 1,
+                                      bbox=box["bbox"], iscrowd=int(box["iscrowd"]))
+                    annotation.setdefault("area", width * height)
+                    annotations.append(annotation)
+            categories = [{"id": i + 1, "name": name} for i, name in enumerate(self.base_classes + self.novel_classes)]
+            files[f"{split}/_annotations.coco.json"] = json_bytes(
+                {"images": images, "annotations": annotations, "categories": categories})
+            files[f"{split}.jsonl"] = _jsonl_bytes(rows)
+        counts = {name: len(rows) for name, rows in partitions.items()}
         if self.config.protocol == "fsod":
-            self.support_rows = _sample_shots(
-                self.novel_rows, self.novel_classes, self.config.shots, self.config.seed
-            )
-            self.query_rows = _query_rows(self.novel_rows, self.support_rows)
-            _check_gates(
-                self.support_rows, self.query_rows, self.novel_classes, self.config.shots
-            )
+            novel = partitions["test"]
+            support = _sample_shots(novel, self.novel_classes, self.config.shots, self.config.seed)
+            query = _query_rows(novel, support)
+            _check_gates(support, query, self.novel_classes, self.config.shots)
+            if not query:
+                raise ValueError("Few-shot query split must not be empty.")
+            for name, rows in (("support", support), ("query", query)):
+                files[f"{name}.jsonl"] = _jsonl_bytes(rows)
+                counts[name] = len(rows)
             if self.config.episodes:
-                self.episodes = _episodes(
-                    self.support_rows,
-                    self.novel_classes,
-                    self.config.shots,
-                    self.config.episodes,
-                    self.config.seed,
-                )
-        return _publish(self.config, self.root, self._outputs())
-
-    def _outputs(self) -> dict[str, bytes]:
-        """Serialize every dataset artifact to its final bytes.
-
-        Returns:
-            File name to payload, including ``dataset.json`` and every JSONL
-            partition that this protocol publishes.
-        """
-        base = f"datasets/detection/{self.config.name}"
-        partitions = {"base": self.base_rows, "novel": self.novel_rows}
-        if self.config.protocol == "fsod":
-            partitions["support"] = self.support_rows
-            partitions["query"] = self.query_rows
-            if self.episodes:
-                partitions["episodes"] = self.episodes
-        payloads = {
-            f"{name}.jsonl": _jsonl_bytes(rows) for name, rows in partitions.items()
+                files["episodes.jsonl"] = _jsonl_bytes(_episodes(
+                    support, self.novel_classes, self.config.shots, self.config.episodes, self.config.seed))
+        classes = _classes_document(self.split)
+        classes["category_ids"] = {name: index + 1 for name, index in self.ids.items()}
+        classes["source_ids"] = {role: sorted({(str(row["canonical_name"]), str(row["LabelName"]))
+                                                for row in source[2]}) for role, source in self.sources.items()}
+        files["classes.json"] = json_bytes(classes)
+        test_source = self.sources.get("novel")
+        test_boxes = [box for row in partitions.get("test", []) for box in row["targets"]["detection"]["boxes"]]
+        generalized = bool(test_source and test_source[0]["dataset"] == "coco"
+                           and any(box["class"] in self.base_classes for box in test_boxes)
+                           and not any(box["iscrowd"] for box in test_boxes))
+        source_info = {role: {"selection": _selection_name(self.root, source[3]),
+                              "manifest_sha256": source[1]["sha256"], "dataset": source[0]["dataset"]}
+                       for role, source in self.sources.items()}
+        novel_in_base = sum(1 for role in ("base", "valid") if role in self.sources
+                            for label in self.sources[role][2] if label["canonical_name"] in self.novel_classes)
+        document = {"schema": 2, "kind": "omni-detection-dataset", "task": "detection", "name": self.config.name,
+                    "protocol": self.config.protocol, "storage": self.config.storage,
+                    "seed": self.config.seed, "shots": self.config.shots if self.config.protocol == "fsod" else None,
+                    "class_split": "classes.json", "counts": counts, "sources": source_info,
+                    "splits": {name: {"index": f"{name}.jsonl",
+                                      "role": "novel-test" if name == "test" else "base-" + name}
+                               for name in partitions},
+                    "split_recipe": {"val_fraction": None if self.config.val_manifest else
+                                     (0.1 if self.config.val_fraction is None else self.config.val_fraction),
+                                     "seed": self.config.seed},
+                    "annotation_coverage": {
+                        "generalized_test": generalized,
+                        "limitations": "Open Images boxes are partial, do not imply exhaustive negatives or masks; "
+                                       "unknown novel objects may occur in base images.",
+                        "known_novel_boxes_in_base": novel_in_base},
+                    "conventions": {"boxes": "native pixels xywh", "test": "novel only; never used for selection",
+                                    "upstream_novel_eval": False}}
+        document["files"] = {
+            name: {"path": name, "sha256": hashlib.sha256(value).hexdigest(), "bytes": len(value)}
+            if isinstance(value, bytes) else
+            {"path": name, "sha256": self.checked[value.relative_to(self.root).as_posix()],
+             "bytes": value.stat().st_size}
+            for name, value in files.items()
         }
-        payloads["classes.json"] = json_bytes(_classes_document(self.split))
-        records = {
-            name: _file_record(base, name, payload) for name, payload in payloads.items()
-        }
-        counts: dict[str, int] = {
-            "base": len(self.base_rows),
-            "novel": len(self.novel_rows),
-        }
-        if self.config.protocol == "fsod":
-            counts["support"] = len(self.support_rows)
-            counts["query"] = len(self.query_rows)
-        document = {
-            "schema": 1,
-            "kind": "omni-detection-dataset",
-            "name": self.config.name,
-            "protocol": self.config.protocol,
-            "shots": self.config.shots if self.config.protocol == "fsod" else None,
-            "seed": self.config.seed,
-            "class_split": "classes.json",
-            "base": {
-                "selection": _selection_name(self.root, self.config.base_manifest),
-                "classes": len(self.base_classes),
-                "images": len(self.base_rows),
-            },
-            "novel": {
-                "selection": _selection_name(self.root, self.config.novel_manifest),
-                "classes": len(self.novel_classes),
-                "images": len(self.novel_rows),
-            },
-            "counts": counts,
-            "files": records,
-            "conventions": {
-                "boxes": "native pixels, xywh, top-left origin",
-                "classes": "canonical names; see classes.json",
-                "support_query_disjoint": self.config.protocol == "fsod",
-            },
-            "created_utc": _utc_now(),
-        }
-        payloads["dataset.json"] = json_bytes(document)
-        return payloads
+        files["dataset.json"] = json_bytes(document)
+        return files
 
 
 def _selection_rows(
@@ -212,7 +273,6 @@ def _selection_rows(
     manifest: dict[str, Any],
     manifest_input: dict[str, Any],
     labels: list[dict[str, Any]],
-    annotation_set: str,
     partition: str,
     classes: list[str],
     class_ids: dict[str, int],
@@ -225,7 +285,6 @@ def _selection_rows(
         manifest: Parsed selection manifest.
         manifest_input: Integrity record of the selection manifest.
         labels: Normalized detection rows for the same selection.
-        annotation_set: Relative ``labels/detection`` directory to record.
         partition: Partition name written into each row.
         classes: Canonical classes this partition may carry.
         class_ids: Class name to contiguous id map.
@@ -243,7 +302,7 @@ def _selection_rows(
             for box in grouped.get(str(sample["id"]), [])
             if box["canonical_name"] in allowed
         ]
-        if not boxes:
+        if not boxes and manifest["dataset"] != "coco":
             continue
         rows.append(
             _row(
@@ -251,7 +310,6 @@ def _selection_rows(
                 sample,
                 manifest,
                 manifest_input,
-                annotation_set,
                 partition,
                 boxes,
                 class_ids,
@@ -266,7 +324,6 @@ def _row(
     sample: dict[str, Any],
     manifest: dict[str, Any],
     manifest_input: dict[str, Any],
-    annotation_set: str,
     partition: str,
     boxes: list[dict[str, Any]],
     class_ids: dict[str, int],
@@ -279,7 +336,6 @@ def _row(
         sample: Selection sample being indexed.
         manifest: Parsed selection manifest supplying source metadata.
         manifest_input: Integrity record of the selection manifest.
-        annotation_set: Relative ``labels/detection`` directory.
         partition: Partition name written into the row.
         boxes: Allowed normalized boxes for this image.
         class_ids: Class name to contiguous id map.
@@ -303,6 +359,8 @@ def _row(
             "class_id": class_ids[box["canonical_name"]],
             "bbox": _native_box(box, width, height),
             "iscrowd": bool(box["IsGroupOf"]),
+            "source_id": box["LabelName"],
+            "source_annotation": box.get("source_annotation", {}),
         }
         for box in boxes
     ]
@@ -317,7 +375,7 @@ def _row(
             "manifest": manifest_input["path"],
         },
         "image": {**rgb, "width": width, "height": height},
-        "targets": {"detection": {"annotation_set": annotation_set, "boxes": targets}},
+        "targets": {"detection": {"boxes": targets}},
     }
 
 
@@ -607,6 +665,8 @@ def _class_split(
     path = config.class_split.expanduser()
     document: dict[str, Any] = json.loads(path.read_text())
     try:
+        if not isinstance(document["base"], list) or not isinstance(document["novel"], list):
+            raise TypeError("class lists must be arrays")
         base = [str(name) for name in document["base"]]
         novel = [str(name) for name in document["novel"]]
     except (KeyError, TypeError) as error:
@@ -654,24 +714,6 @@ def _jsonl_bytes(rows: list[dict[str, Any]]) -> bytes:
     )
 
 
-def _file_record(base: str, name: str, payload: bytes) -> dict[str, Any]:
-    """Record one published file's relative path, digest and size.
-
-    Args:
-        base: Dataset directory relative to the data root.
-        name: File name inside the dataset directory.
-        payload: Exact published bytes.
-
-    Returns:
-        A receipt-style record.
-    """
-    return {
-        "path": f"{base}/{name}",
-        "sha256": hashlib.sha256(payload).hexdigest(),
-        "bytes": len(payload),
-    }
-
-
 def _selection_name(root: Path, manifest_path: Path) -> str:
     """Name a selection relative to ``selections/`` for the dataset document.
 
@@ -688,83 +730,3 @@ def _selection_name(root: Path, manifest_path: Path) -> str:
     if path.is_relative_to(selections):
         return path.parent.relative_to(selections).as_posix()
     return path.relative_to(root).as_posix()
-
-
-def _publish(config: DetectionConfig, root: Path, outputs: dict[str, bytes]) -> int:
-    """Publish one dataset directory atomically, or verify an identical one.
-
-    Args:
-        config: Detection recipe; ``dry_run`` stops before anything is written.
-        root: Data root the dataset is published under.
-        outputs: File name to bytes to publish.
-
-    Returns:
-        Process exit status, always ``0``.
-
-    Raises:
-        ValueError: If an existing directory holds different or extra files.
-    """
-    destination = safe_path(root, f"datasets/detection/{config.name}")
-    if config.dry_run:
-        print(f"Dry run: would write {destination}; no assets copied or outputs written.")
-        return 0
-    if destination.exists():
-        if set(path.name for path in destination.iterdir()) != set(outputs):
-            raise ValueError(
-                f"Existing detection dataset differs; choose another --name. "
-                f"Nothing overwritten: {destination}"
-            )
-        for name, payload in outputs.items():
-            existing = (destination / name).read_bytes()
-            if not _same_payload(name, existing, payload):
-                raise ValueError(
-                    f"Existing detection dataset differs; choose another --name. "
-                    f"Nothing overwritten: {destination}"
-                )
-        print(f"Already prepared and verified: {destination}")
-        return 0
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    # Staging is private to this operation; publication is a single directory rename.
-    with tempfile.TemporaryDirectory(prefix=".prepare-", dir=destination.parent) as temporary:
-        staging = Path(temporary) / config.name
-        staging.mkdir()
-        for name, payload in outputs.items():
-            (staging / name).write_bytes(payload)
-        staging.rename(destination)
-    print(f"Prepared: {destination}")
-    return 0
-
-
-def _same_payload(name: str, existing: bytes, payload: bytes) -> bool:
-    """Compare an existing published file with the freshly built bytes.
-
-    ``dataset.json`` embeds a creation timestamp, so it is compared as JSON
-    with that field removed; every other file must match byte for byte.
-
-    Args:
-        name: File name being compared.
-        existing: Bytes already on disk.
-        payload: Bytes this run would publish.
-
-    Returns:
-        True when the files describe the same dataset.
-    """
-    if name != "dataset.json":
-        return existing == payload
-    try:
-        left: dict[str, Any] = json.loads(existing)
-        right: dict[str, Any] = json.loads(payload)
-    except json.JSONDecodeError:
-        return False
-    left.pop("created_utc", None)
-    right.pop("created_utc", None)
-    return left == right
-
-
-def _utc_now() -> str:
-    """Return the current UTC time in ISO 8601 form.
-
-    Returns:
-        An ISO 8601 timestamp.
-    """
-    return datetime.now(timezone.utc).isoformat()

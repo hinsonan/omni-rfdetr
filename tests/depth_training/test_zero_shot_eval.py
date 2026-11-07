@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -246,50 +247,36 @@ def _fake_build_text_bank(
     return _Bank(labels, tuple(range(len(labels))))
 
 
+def _published_dataset(root: Path) -> Path:
+    """Write a minimal explicit split dataset for evaluation tests."""
+    dataset = root / "datasets/detection/demo"
+    dataset.mkdir(parents=True)
+    for index, name in enumerate(("train", "valid", "test")):
+        image = dataset / name / "image.png"
+        image.parent.mkdir()
+        Image.new("RGB", (100, 50), (index * 40, 0, 0)).save(image)
+        row = {"sample_id": f"demo:{index}", "partition": name,
+               "image": {"path": f"{name}/image.png", "sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
+                         "width": 100, "height": 50},
+               "targets": {"detection": {"boxes": [{"class": "cat" if name == "test" else "person",
+                                                     "class_id": 1 if name == "test" else 0,
+                                                     "bbox": [0, 0, 20, 10]}]}}}
+        filename = f"{name}.jsonl"
+        (dataset / filename).write_text(json.dumps(row) + "\n")
+    (dataset / "classes.json").write_text(json.dumps({"base": ["person"], "novel": ["cat"]}))
+    files = {path.name: {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                         "bytes": path.stat().st_size} for path in dataset.iterdir() if path.is_file()}
+    (dataset / "dataset.json").write_text(json.dumps({"schema": 2, "kind": "omni-detection-dataset",
+        "name": "demo", "protocol": "zsd", "storage": "copy",
+        "counts": {"train": 1, "valid": 1, "test": 1}, "files": files}))
+    return dataset
+
+
 class EvaluateDetectionTest(unittest.TestCase):
     def test_run_writes_summary_with_documented_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            dataset_dir = root / "datasets/detection/demo"
-            dataset_dir.mkdir(parents=True)
-            row = {
-                "sample_id": "demo:1",
-                "partition": "novel",
-                "image": {"path": "raw/demo/1.png", "width": 100, "height": 50},
-                "targets": {"detection": {"boxes": [{"class": "cat", "bbox": [0, 0, 20, 10]}]}},
-            }
-            (dataset_dir / "novel.jsonl").write_text(json.dumps(row) + "\n")
-            (dataset_dir / "classes.json").write_text(
-                json.dumps(
-                    {
-                        "schema": 1,
-                        "base": ["person"],
-                        "novel": ["cat"],
-                        "synonyms": {},
-                        "excluded": [],
-                        "counts": {"base": 1, "novel": 1},
-                    }
-                )
-            )
-            (dataset_dir / "dataset.json").write_text(
-                json.dumps(
-                    {
-                        "schema": 1,
-                        "kind": "omni-detection-dataset",
-                        "name": "demo",
-                        "protocol": "zsd",
-                        "class_split": "classes.json",
-                        "counts": {"novel": 1},
-                        "files": {
-                            "novel.jsonl": {
-                                "path": "datasets/detection/demo/novel.jsonl",
-                                "sha256": "0" * 64,
-                                "bytes": 1,
-                            }
-                        },
-                    }
-                )
-            )
+            dataset_dir = _published_dataset(root)
             checkpoint = root / "detection_head.pt"
             checkpoint.write_bytes(b"")
             output = root / "runs/eval/demo"
@@ -340,49 +327,7 @@ class DryRunTest(unittest.TestCase):
     def test_dry_run_verifies_paths_without_creating_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            dataset_dir = root / "datasets/detection/demo"
-            dataset_dir.mkdir(parents=True)
-            image_path = root / "raw/demo/1.png"
-            image_path.parent.mkdir(parents=True)
-            Image.new("RGB", (100, 50)).save(image_path)
-            row = {
-                "sample_id": "demo:1",
-                "partition": "novel",
-                "image": {"path": "raw/demo/1.png", "width": 100, "height": 50},
-                "targets": {"detection": {"boxes": [{"class": "cat", "bbox": [10, 5, 20, 10]}]}},
-            }
-            (dataset_dir / "novel.jsonl").write_text(json.dumps(row) + "\n")
-            (dataset_dir / "classes.json").write_text(
-                json.dumps(
-                    {
-                        "schema": 1,
-                        "base": ["person"],
-                        "novel": ["cat"],
-                        "synonyms": {},
-                        "excluded": [],
-                        "counts": {"base": 1, "novel": 1},
-                    }
-                )
-            )
-            (dataset_dir / "dataset.json").write_text(
-                json.dumps(
-                    {
-                        "schema": 1,
-                        "kind": "omni-detection-dataset",
-                        "name": "demo",
-                        "protocol": "zsd",
-                        "class_split": "classes.json",
-                        "counts": {"novel": 1},
-                        "files": {
-                            "novel.jsonl": {
-                                "path": "datasets/detection/demo/novel.jsonl",
-                                "sha256": "0" * 64,
-                                "bytes": 1,
-                            }
-                        },
-                    }
-                )
-            )
+            dataset_dir = _published_dataset(root)
             checkpoint = root / "detection_head.pt"
             checkpoint.write_bytes(b"")
             output = root / "runs/eval/demo"

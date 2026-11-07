@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from torch.nn import functional as F  # noqa: N812
@@ -27,6 +28,14 @@ class _StubModel:
     @property
     def _feature_key(self) -> str:
         raise AssertionError("support must read the public feature_key")
+
+
+def _encode_prompts(prompts: tuple[str, ...]) -> torch.Tensor:
+    """Produce deterministic, prompt-dependent vectors without downloading a model."""
+    return torch.stack([
+        torch.randn(768, generator=torch.Generator().manual_seed(sum(map(ord, prompt))))
+        for prompt in prompts
+    ])
 
 
 class TextBankTest(unittest.TestCase):
@@ -77,6 +86,17 @@ class TextBankTest(unittest.TestCase):
             build_text_bank(("cat",), "no placeholder")
         with self.assertRaises(ValueError):
             build_text_bank(("cat", "cat"))
+
+    def test_digest_tracks_order_synonyms_and_embeddings(self) -> None:
+        with patch("omni.zero_shot.text.encode_siglip_text", side_effect=_encode_prompts):
+            original = build_text_bank(("cat", "dog"))
+            repeated = build_text_bank(("cat", "dog"))
+            reordered = build_text_bank(("dog", "cat"))
+            synonym = build_text_bank(("cat", "dog"), synonyms={"kitten": "cat"})
+        with patch("omni.zero_shot.text.encode_siglip_text", side_effect=lambda prompts: -_encode_prompts(prompts)):
+            changed_vectors = build_text_bank(("cat", "dog"))
+        self.assertEqual(original.sha256, repeated.sha256)
+        self.assertEqual(len({original.sha256, reordered.sha256, synonym.sha256, changed_vectors.sha256}), 4)
 
 
 if __name__ == "__main__":

@@ -53,13 +53,14 @@ COLLECTION_KEYS = {
     "schema",
     "kind",
     "name",
-    "builder_sha256",
+    "storage",
     "counts",
     "inputs",
     "annotation_sets",
     "depth_recipe",
     "teacher",
-    "conventions",
+    "split_recipe",
+    "detection_coverage",
     "files",
 }
 SUMMARY_KEYS = {"datasets", "all_selected_succeeded", "status", "elapsed_seconds", "warning"}
@@ -124,11 +125,15 @@ class CollectionArtifactTest(unittest.TestCase):
             self.assertEqual(prepare_collection(config), 0)
             self.assertEqual(
                 {path.name for path in fixture.output.iterdir()},
-                {"collection.json", "taxonomy.json", "report.json", "train.jsonl", "val.jsonl"},
+                {"dataset.json", "taxonomy.json", "report.json", "_omni_assets.json", "train", "valid"},
             )
-            collection = json.loads((fixture.output / "collection.json").read_text())
+            collection = json.loads((fixture.output / "dataset.json").read_text())
             self.assertTrue(COLLECTION_KEYS <= set(collection))
-            self.assertEqual(collection["counts"], {"train": 2, "val": 1})
+            self.assertEqual(collection["kind"], "omni-depth-dataset")
+            self.assertEqual(collection["counts"], {"train": 2, "valid": 1})
+            for split in ("train", "valid"):
+                self.assertTrue((fixture.output / split / "depth.jsonl").is_file())
+                self.assertTrue((fixture.output / split / "_annotations.coco.json").is_file())
 
 
 class EvaluationArtifactTest(unittest.TestCase):

@@ -50,8 +50,8 @@ def file_record(root: Path, path: Path) -> dict[str, Any]:
 
 
 def used_bytes(root: Path) -> int:
-    """Total bytes of every file under a data root, for storage-cap baselines."""
-    return sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
+    """Count file bytes under a data root without following asset symlinks."""
+    return sum(path.stat().st_size for path in root.rglob("*") if not path.is_symlink() and path.is_file())
 
 
 def verify_record(root: Path, record: dict[str, Any], checked: dict[str, str]) -> Path:

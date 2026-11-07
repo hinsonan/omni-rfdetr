@@ -10,8 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from omni.depth_training.core.storage import verify_record
-from omni.depth_training.training.depth.dataset import OmniDataset, collection_partitions
+from omni.depth_training.training.depth.dataset import OmniDataset, verify_dataset_asset
 
 
 class DepthDataset(OmniDataset):
@@ -21,8 +20,7 @@ class DepthDataset(OmniDataset):
     with a boolean validity mask. Geometry and deterministic flips are shared
     by image and target. Native-sized images require list collation.
 
-    ``include_extra`` folds the collection's depth-only ``extra`` partition into
-    the training split, so a second RGB corpus trains without a CLI flag.
+    Depth-only extra images are already included in the published training split.
     """
 
     def __init__(
@@ -35,9 +33,9 @@ class DepthDataset(OmniDataset):
         seed: int = 42,
         include_extra: bool = True,
     ) -> None:
+        if not include_extra:
+            raise ValueError("Depth-only extra images are part of train in the split layout; they cannot be excluded.")
         partitions: str | tuple[str, ...] = split
-        if include_extra and split == "train" and "extra" in collection_partitions(collection):
-            partitions = ("train", "extra")
         super().__init__(
             collection, partitions, ("depth",), image_size=image_size, horizontal_flip=horizontal_flip, seed=seed
         )
@@ -67,7 +65,6 @@ def verify_datasets(train: DepthDataset, val: DepthDataset) -> dict[str, Any]:
     """
     if train.root != val.root or train.collection != val.collection:
         raise ValueError("Train and val must come from the same collection.")
-    checked: dict[str, str] = {}
     keys: dict[str, set[str]] = {}
     hashes: dict[str, set[str]] = {}
     report: dict[str, Any] = {}
@@ -82,8 +79,8 @@ def verify_datasets(train: DepthDataset, val: DepthDataset) -> dict[str, Any]:
             depth = row["targets"]["depth"]
             if depth["kind"] != "relative_inverse_depth" or depth["supervision"] != "pseudo":
                 raise ValueError(f"Unexpected depth supervision: {row['sample_id']}")
-            verify_record(dataset.root, image, checked)
-            verify_record(dataset.root, depth["asset"], checked)
+            verify_dataset_asset(dataset.root, dataset.collection, image)
+            verify_dataset_asset(dataset.root, dataset.collection, depth["asset"])
             hashes[split].add(image["sha256"])
             dataset[index]  # Also validates RGB dimensions and decoded labels.
             low_coverage += int(depth["valid_fraction"] < 0.1)

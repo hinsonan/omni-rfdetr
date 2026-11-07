@@ -18,7 +18,7 @@ import hashlib
 import json
 import sys
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +29,7 @@ from omni.depth_training.core.storage import sha256
 from omni.depth_training.eval.report import write_json
 from omni.zero_shot.eval import score_rows, summarize
 from omni.zero_shot.eval_config import ZeroShotEvalConfig
+from omni.zero_shot.index import read_published_classes, read_published_partition, validate_published_splits
 
 if TYPE_CHECKING:
     from omni.prompts import PromptSupport
@@ -51,11 +52,13 @@ def evaluate_fsod(config: ZeroShotEvalConfig, model: Any | None = None) -> int:
     """
     try:
         dataset = _dataset_path(config)
+        config = replace(config, dataset=dataset)
         document = _load_json(dataset)
-        classes_document = _load_json(_classes_path(dataset, document))
+        validate_published_splits(dataset, document)
+        classes_document = read_published_classes(dataset, document)
         classes = tuple(str(name) for name in classes_document["novel"])
-        support_rows = _read_rows(dataset.parent / "support.jsonl")
-        query_rows = _read_rows(dataset.parent / "query.jsonl")
+        support_rows = read_published_partition(dataset, document, "support")
+        query_rows = read_published_partition(dataset, document, "query")
         _check_disjoint(support_rows, query_rows)
         declared = _declared_shots(document)
         shot_counts = _shot_counts(config.shots, declared)
@@ -68,7 +71,7 @@ def evaluate_fsod(config: ZeroShotEvalConfig, model: Any | None = None) -> int:
             checkpoint = _caller_checkpoint(config, model)
         query_rows = _limited_rows(query_rows, config.limit_samples)
         text = _text_bank(model, classes, config, checkpoint, device)
-        absolute_support = _absolute_rows(support_rows, config.root)
+        absolute_support = _absolute_rows(support_rows, dataset.parent)
         visual = {
             shots: support_prototypes(
                 model,
@@ -286,29 +289,6 @@ def _dataset_name(dataset: Path, document: dict[str, Any]) -> str:
     return str(name) if name else dataset.parent.name
 
 
-def _read_rows(path: Path) -> list[dict[str, Any]]:
-    """Read one JSONL partition without importing torch.
-
-    Args:
-        path: Partition file to read.
-
-    Returns:
-        Parsed object rows in file order.
-
-    Raises:
-        ValueError: If a line is not a JSON object.
-    """
-    rows: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                value = json.loads(line)
-                if not isinstance(value, dict):
-                    raise ValueError(f"Partition row is not an object: {path}")
-                rows.append(value)
-    return rows
-
-
 def _sample_id(row: dict[str, Any]) -> str:
     """Return the stable sample identity recorded for one partition row.
 
@@ -337,6 +317,10 @@ def _check_disjoint(support_rows: Sequence[dict[str, Any]], query_rows: Sequence
     shared = sorted(support_ids & query_ids)
     if shared:
         raise ValueError(f"Support and query partitions share {len(shared)} sample_id(s); first: {shared[0]}")
+    support_hashes = {row["image"]["sha256"] for row in support_rows}
+    query_hashes = {row["image"]["sha256"] for row in query_rows}
+    if support_hashes & query_hashes:
+        raise ValueError("Support and query partitions share image bytes.")
 
 
 def _declared_shots(document: dict[str, Any]) -> int:
@@ -587,6 +571,7 @@ def _run_document(
         "query_sha256": sha256(query_path),
         "checkpoint": checkpoint,
         "configuration": _configuration(config),
+        "annotation_coverage": document.get("annotation_coverage"),
         "runtime": runtime_metadata(device, precision, seed=seed, cpu_threads=1),
         "base_fingerprint": str(checkpoint.get("base_fingerprint", "")),
     }
@@ -654,7 +639,7 @@ def _score_shots(
                         threshold=config.threshold,
                         nms_iou=config.nms_iou,
                         top_k=config.top_k,
-                        root=config.root,
+                        root=config.dataset.parent,
                     )
                 except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
                     failures.append({"benchmark": name, "sample_id": _sample_id(row), "error": str(error)})
@@ -664,7 +649,7 @@ def _score_shots(
                 for record in records:
                     stream.write(json.dumps({"benchmark": name, **record}, sort_keys=True, allow_nan=False) + "\n")
                 if previews > 0:
-                    image_path = config.root / str(row["image"]["path"])
+                    image_path = config.dataset.parent / str(row["image"]["path"])
                     _write_preview(
                         output / "previews" / f"{name}-{index:04d}.jpg",
                         image_path,

@@ -21,7 +21,7 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import Dataset
 
 from omni.depth_training.core.coco import index_annotations
-from omni.depth_training.core.storage import safe_path, verify_record
+from omni.depth_training.core.storage import verify_record
 
 
 class OmniDataset(Dataset[dict[str, Any]]):
@@ -44,11 +44,12 @@ class OmniDataset(Dataset[dict[str, Any]]):
         seed: int = 42,
     ) -> None:
         path = _collection_path(collection)
-        self.root = _data_root(path)
+        self.root = path.parent
         self.collection: dict[str, Any] = json.loads(path.read_text())
-        if self.collection.get("schema") != 1 or self.collection.get("kind") != "omni-training-collection":
-            raise ValueError("Expected an Omni schema-1 training collection.")
-        self.splits = (split,) if isinstance(split, str) else tuple(split)
+        if self.collection.get("schema") != 1 or self.collection.get("kind") != "omni-depth-dataset":
+            raise ValueError("Expected an Omni schema-1 depth dataset.")
+        requested = (split,) if isinstance(split, str) else tuple(split)
+        self.splits = tuple("valid" if name == "val" else name for name in requested)
         self.tasks, self.image_size, self.horizontal_flip = _validate_options(
             self.splits, tasks, horizontal_flip, image_size
         )
@@ -179,8 +180,12 @@ class OmniDataset(Dataset[dict[str, Any]]):
         rgb = self._load_rgb(row, width, height, hw, flip)
         targets: dict[str, Any] = {}
         if self.tasks & {"boxes", "masks"}:
+            if "instances" not in row["targets"]:
+                raise ValueError(f"Detection annotations are unavailable for {row['sample_id']} (depth-only image).")
             targets["instances"] = self._instance_target(row, width, height, hw, flip)
         if "pose" in self.tasks:
+            if "pose" not in row["targets"]:
+                raise ValueError(f"Pose annotations are unavailable for {row['sample_id']} (depth-only image).")
             targets["pose"] = self._pose_target(row, width, height, hw, flip)
         if "depth" in self.tasks:
             targets["depth"] = self._depth_target(row, width, height, hw, flip)
@@ -214,7 +219,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
         Raises:
             ValueError: If the file no longer matches the prepared dimensions.
         """
-        with Image.open(safe_path(self.root, row["image"]["path"])) as original:
+        with Image.open(dataset_asset_path(self.root, self.collection, row["image"]["path"])) as original:
             if original.size != (width, height):
                 raise ValueError("RGB dimensions changed since collection preparation.")
             image = original.convert("RGB").resize((hw[1], hw[0]), Image.Resampling.BILINEAR)
@@ -303,7 +308,8 @@ class OmniDataset(Dataset[dict[str, Any]]):
             ValueError: If dtypes or recorded geometry no longer match the collection.
         """
         reference = row["targets"]["depth"]
-        with np.load(safe_path(self.root, reference["asset"]["path"]), allow_pickle=False) as arrays:
+        path = dataset_asset_path(self.root, self.collection, reference["asset"]["path"])
+        with np.load(path, allow_pickle=False) as arrays:
             if arrays["valid_mask"].dtype != bool or arrays["inverse_depth"].dtype not in (
                 np.dtype("float16"),
                 np.dtype("float32"),
@@ -359,14 +365,14 @@ def _validate_options(
     Raises:
         ValueError: If any option is out of range or inconsistent with the splits.
     """
-    if not splits or set(splits) - {"train", "val", "extra"}:
-        raise ValueError("split must be train, val, extra or a combination of them.")
+    if not splits or set(splits) - {"train", "valid", "test"}:
+        raise ValueError("split must be train, valid or test.")
     selected = frozenset(tasks)
     if not selected or selected - {"boxes", "masks", "pose", "depth"}:
         raise ValueError("Choose one or more tasks from boxes, masks, pose, depth.")
     if not math.isfinite(horizontal_flip) or not 0 <= horizontal_flip <= 1:
         raise ValueError("horizontal_flip must be a probability in [0,1].")
-    if "val" in splits and horizontal_flip:
+    if set(splits) & {"valid", "test"} and horizontal_flip:
         raise ValueError("Validation augmentation is disabled; use horizontal_flip=0.")
     if isinstance(image_size, int):
         image_size = (image_size, image_size)
@@ -416,6 +422,8 @@ def _load_taxonomy(
     """
     taxonomy_path = verify_record(root, collection["files"]["taxonomy"], checked)
     taxonomy: dict[str, Any] = json.loads(taxonomy_path.read_text())
+    if taxonomy is None:
+        return {}, {}
     category_map = {int(key): value for key, value in taxonomy["category_id_to_contiguous"].items()}
     return taxonomy, category_map
 
@@ -446,7 +454,9 @@ def _load_annotations(
     if "pose" in tasks:
         kinds.add("pose")
     for kind in sorted(kinds):
-        name = f"coco_{split}_{kind}"
+        name = f"coco_{'val' if split == 'valid' else split}_{kind}"
+        if name not in collection["annotation_sets"]:
+            raise ValueError(f"{split} has no {kind} annotations; it is depth-only.")
         annotation_path = verify_record(root, collection["annotation_sets"][name], checked)
         _, indexed = index_annotations(json.loads(annotation_path.read_text()))
         annotations[name] = indexed
@@ -488,7 +498,7 @@ def _collection_path(collection: str | Path) -> Path:
         The resolved ``collection.json`` path.
     """
     path = Path(collection).expanduser().resolve()
-    return path / "collection.json" if path.is_dir() else path
+    return path / "dataset.json" if path.is_dir() else path
 
 
 def collection_partitions(collection: str | Path) -> tuple[str, ...]:
@@ -501,7 +511,37 @@ def collection_partitions(collection: str | Path) -> tuple[str, ...]:
         The subset of ``train``, ``val`` and ``extra`` present in the collection.
     """
     files = json.loads(_collection_path(collection).read_text()).get("files", {})
-    return tuple(name for name in ("train", "val", "extra") if name in files)
+    return tuple(name for name in ("train", "valid", "test") if name in files)
+
+
+def dataset_asset_path(root: Path, collection: dict[str, Any], relative: str) -> Path:
+    """Resolve a split-local asset, restricting symlinks to the enclosing data root."""
+    from pathlib import PurePosixPath
+
+    parts = PurePosixPath(relative)
+    if parts.is_absolute() or ".." in parts.parts or "\\" in relative or not parts.parts:
+        raise ValueError(f"Unsafe dataset asset path: {relative!r}")
+    path = root.joinpath(*parts.parts)
+    allowed = root
+    if collection.get("storage") == "symlink":
+        if root.parent.name != "depth" or root.parent.parent.name != "datasets":
+            raise ValueError("Symlink datasets must remain under their data root.")
+        allowed = root.parents[2]
+    if not path.resolve().is_relative_to(allowed.resolve()):
+        raise ValueError(f"Dataset asset escapes its permitted root: {relative}")
+    if not path.is_file():
+        raise ValueError(f"Missing dataset asset: {relative}")
+    return path
+
+
+def verify_dataset_asset(root: Path, collection: dict[str, Any], record: dict[str, Any]) -> Path:
+    """Verify a dataset asset receipt, including approved symlink targets."""
+    from omni.depth_training.core.storage import sha256
+
+    path = dataset_asset_path(root, collection, record["path"])
+    if path.stat().st_size != record["bytes"] or sha256(path) != record["sha256"]:
+        raise ValueError(f"Dataset asset checksum mismatch: {path}")
+    return path
 
 
 def _pose_flip(taxonomy: dict[str, Any]) -> list[int]:

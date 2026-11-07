@@ -60,7 +60,15 @@ class MatchingTest(unittest.TestCase):
             torch.zeros((0, 4)), torch.tensor([[0.0, 0.0, 1.0, 1.0]]), torch.tensor([0]), 2
         )
         self.assertEqual(tuple(target.shape), (0, 2))
-        self.assertEqual(stats, {"matched_gt": 0, "unmatched_gt": 0, "matched_queries": 0, "background_queries": 0})
+        self.assertEqual(stats, {"matched_gt": 0, "unmatched_gt": 1, "matched_queries": 0, "background_queries": 0})
+
+    def test_matched_background_and_ignored_queries_together(self) -> None:
+        boxes = torch.tensor(
+            [[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 0.4], [2.0, 2.0, 3.0, 3.0]]
+        )
+        target, stats = match_queries(boxes, boxes[:1], torch.tensor([1]), 2)
+        torch.testing.assert_close(target, torch.tensor([[0.0, 1.0], [-1.0, -1.0], [0.0, 0.0]]))
+        self.assertEqual(stats, {"matched_gt": 1, "unmatched_gt": 0, "matched_queries": 1, "background_queries": 1})
 
     def test_threshold_validation(self) -> None:
         boxes = torch.tensor([[0.0, 0.0, 1.0, 1.0]])

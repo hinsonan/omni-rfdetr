@@ -166,9 +166,14 @@ def _resolve_collection(config: EvalConfig, root: Path) -> tuple[Path, ...] | No
             f"or {root / COLLECTIONS_DIR}/<name>."
         )
     collection = json.loads(collection_path.read_text())
-    if collection.get("kind") != "omni-training-collection" or collection.get("schema") != 1:
-        raise ValueError("Expected an Omni collection with a pinned evaluation.json bundle.")
-    bundle_path = verify_record(root, collection["files"]["evaluation"], {})
+    if collection.get("schema") != 1 or collection.get("kind") not in {
+        "omni-training-collection", "omni-depth-dataset"
+    }:
+        raise ValueError("Expected an Omni depth dataset with a pinned evaluation bundle.")
+    if "evaluation" not in collection.get("files", {}):
+        raise ValueError("No pinned benchmark bundle; provide --manifest or prepare with --eval-selection.")
+    bundle_root = collection_path.parent if collection["kind"] == "omni-depth-dataset" else root
+    bundle_path = verify_record(bundle_root, collection["files"]["evaluation"], {})
     bundle = json.loads(bundle_path.read_text())
     if bundle.get("schema") != 1 or bundle.get("kind") != "omni-held-out-depth" or bundle.get("role") != "eval":
         raise ValueError("Invalid held-out evaluation bundle.")
@@ -189,7 +194,9 @@ def _collection_document(value: Path, root: Path) -> Path:
     if not path.exists():
         return resolve_dataset(root, value)
     path = path.resolve()
-    return path / "collection.json" if path.is_dir() else path
+    if path.is_dir():
+        return path / ("dataset.json" if (path / "dataset.json").is_file() else "collection.json")
+    return path
 
 
 def _resolved_input(path: Path | None, label: str) -> Path | None:

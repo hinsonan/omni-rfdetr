@@ -58,7 +58,7 @@ class LayerPathTest(unittest.TestCase):
         self.assertEqual(resolve_label_set(self.root, "pilot-v3"), manifest)
 
     def test_resolve_dataset_uses_the_task_file_name(self) -> None:
-        depth = dataset_dir(self.root, "depth", "pilot-v3") / "collection.json"
+        depth = dataset_dir(self.root, "depth", "pilot-v3") / "dataset.json"
         depth.parent.mkdir(parents=True)
         depth.write_text("{}")
         self.assertEqual(resolve_dataset(self.root, "pilot-v3"), depth)

@@ -14,22 +14,21 @@ omni.depth_training.eval.compare / gates                 coverage-aware teacher-
 
 See [../README.md](../README.md) for the
 preparation workflow and Python dataset API. The package is `omni.depth_training`. Benchmark images never enter a correctly prepared
-training collection, and checkpoints are never
-selected on NYUv2, KITTI, DA-2K or DIODE. `omni data prepare` already rejects
-train/val overlap with the pinned held-out bundle, including identical RGB bytes
-under a different image key.
+training dataset, and checkpoints are never selected on NYUv2, KITTI, DA-2K or
+DIODE. Held-out benchmark manifests are evaluated separately and are never
+eligible for DA3 pseudo-labeling.
 
 ## Quick start
 
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 
-# 1. Build labels and the depth collection
-omni data prepare --root "$OMNI_DATA_HOME" --kind depth --name pilot-v3 --auto-label \
+# 1. Build labels and the depth dataset
+omni data prepare depth --root "$OMNI_DATA_HOME" --name pilot-v3 --auto-label \
   --train-selection coco/train-3500-seed42 \
   --val-selection   coco/dev-300-seed42 \
   --extra-selection openimages/train-5000-seed42 \
-  --eval-selection  da2k/eval-full diode/eval-full kitti/eval-full nyuv2/eval-full
+  --eval-selection nyuv2/eval-full
 
 # 2. Check the collection and recipe without loading a model
 omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 --dry-run
@@ -39,15 +38,34 @@ omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
   --output "$OMNI_DATA_HOME/runs/depth/pilot-v3" \
   --variant seg-nano --epochs 20 --batch-size 4 --accumulation 4 --precision auto
 
-# 4. Evaluate the pinned held-out bundle
+# 4. Evaluate the pinned, separate held-out benchmark selection
 omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
+  --benchmarks nyuv2 \
   --checkpoint "$OMNI_DATA_HOME/runs/depth/pilot-v3/depth_head.pt" \
   --variant seg-nano --output "$OMNI_DATA_HOME/runs/eval/pilot-v3"
 ```
 
 `--collection` accepts a bare name (`pilot-v3`), a directory, or a
-`collection.json`. A bare name needs `--root`. `--dry-run` reads metadata only;
+`dataset.json`. A bare name needs `--root`. `--dry-run` reads metadata only;
 `--self-check` runs synthetic loss/loop probes with no model or dataset.
+
+Depth datasets contain `train/depth.jsonl` and `valid/depth.jsonl`, RGB files,
+and `depth/*.npz` labels. Each JSONL row records dataset-relative image and
+label receipts, geometry, validity fraction, source identity and teacher target
+conventions. Optional `--test-selection` adds a separate ordinary-source test
+split; it is never used for checkpoint selection. Alternatively,
+`--val-fraction 0.1 --seed 42` deterministically partitions the train selection.
+Extra Open Images selections are train-only and omitted from COCO image lists:
+their missing annotations must not be interpreted as negative examples. COCO
+annotations therefore cover only annotated source images, not every depth row.
+Relative symlinks are the default; `--storage copy` makes the dataset portable
+without source manifests or the original data root. A pre-existing complete,
+matching cache can be joined using `--label-set NAME` instead of `--auto-label`.
+Standalone `omni data label-depth` remains available for configurable and
+resumable label generation. `--eval-selection` pins separate benchmark metadata
+after checking for key and byte overlap with all dataset splits; evaluation may
+also use explicit `--manifest` inputs. Benchmark files are not included in copied
+training datasets and remain under the original data root.
 
 ## How training works
 
@@ -65,7 +83,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A["collection.json<br/>train + extra + val"] --> B["OmniDataset<br/>RGB [0,1] + inverse depth"]
+    A["dataset.json<br/>train + valid"] --> B["OmniDataset<br/>RGB [0,1] + inverse depth"]
     B --> C["Frozen RF-DETR encoder<br/>no gradients"]
     C --> D["Transferred DPT decoder<br/>adapter projections + preserved head"]
     D --> E["Loss<br/>trimmed SSI + gradients + ranking + guard"]
@@ -82,7 +100,7 @@ flowchart TD
 
 Per epoch:
 
-1. Train on `train + extra`; validate on the COCO dev partition.
+1. Train on the published `train` split, including any extra images; validate on `valid`.
 2. Epoch 0 trains adapter projections only; later epochs train the full decoder.
 3. Validation uses EMA weights; `depth_head.pt` keeps the best EMA state.
 4. The base fingerprint is checked before and after the run.
@@ -122,16 +140,16 @@ normalizes. Training resizes to the variant's native square size (`seg-nano` 312
 `seg-small` 384, `seg-medium` 432, `seg-large` 504, `seg-xlarge` 624,
 `seg-2xlarge` 768). Each size needs its own head.
 
-When a collection carries a depth-only `extra` partition (from
-`omni data prepare --extra-selection`), the training split is `train` + `extra`
-concatenated, and validation stays the COCO dev partition. `val_loss` will look
-worse than `train_loss` by construction once the corpora differ; selection is
-still made on the COCO dev partition because that is the deployment-like domain.
+`omni data prepare depth --extra-selection` includes depth-only images in the
+published `train` split. Validation remains the separately supplied or seeded
+`valid` split, and checkpoint selection uses only its validation loss. Training
+and validation losses may differ when the source corpora differ.
 
-When that `extra` selection was labeled by a multi-GPU `omni data label-depth`
-run, pass the merged `labels/depth/<name>/manifest.json` to
-`--extra-selection`. The per-rank `manifest.part<rank>.json` files are transient
-and must not be passed to `prepare`.
+For labels produced by a multi-GPU `omni data label-depth` run, pass the source
+selection to `--extra-selection` and the complete merged cache name to
+`--label-set`. That cache must cover all selected train, valid, optional test and
+extra images. Per-rank `manifest.part<rank>.json` files are transient and cannot
+be used as the label set.
 
 ## Loss
 
@@ -139,8 +157,9 @@ Defaults follow [depth/configs/da-adapt.yaml](depth/configs/da-adapt.yaml):
 
 - **Trimmed scale-shift-invariant L1** on inverse depth. A positive-scale
   centered OLS fit is computed per image, the largest 20% residuals are dropped,
-  and the fit is recomputed. Alignment parameters are detached, so gradients
-  reach the prediction, not the fit.
+  and the fit is recomputed. Ties at the cutoff are resolved in row-major order
+  to keep the requested number of pixels. Alignment parameters are detached, so
+  gradients reach the prediction, not the fit.
 - **Multi-scale gradient matching** at four scales, masked at both endpoints.
   It is computed on the aligned prediction and only where the trimmed mask is
   valid. The default weight is `2.0`, i.e. the 1:2 SSI:gradient ratio of Depth
@@ -152,12 +171,16 @@ Defaults follow [depth/configs/da-adapt.yaml](depth/configs/da-adapt.yaml):
 - **Positive-scale guard** mirroring evaluation: negative scales, constant maps
   and negative correlations are penalized instead of silently accepted.
 - **Native-grid term** at quarter weight so the stride-4 output stays honest.
+  Its target uses bilinear interpolation; a cell is supervised only when its
+  entire area has valid source pixels.
 - Images with fewer than 16 valid pixels are skipped, matching the evaluator's
   floor. Skips are counted and reported, never silently filtered.
 
 `space: inverse` (default) matches Omni labels and evaluation. `space: depth`
 converts both maps with a positive floor before the same alignment; this is a
-different objective, not a new normalization. Test representation changes as
+different objective, not a new normalization. A penalty below the prediction
+floor supplies a corrective gradient to the loss input, although a head whose
+own activation is saturated may still block it. Test representation changes as
 separate ablations.
 
 ## Optimizer and schedule
@@ -205,6 +228,9 @@ variant, device and precision are selected separately on the CLI.
 | `ema_decay` | `0.999` | Exponential moving-average decay. Collection validation and the saved best checkpoint use EMA weights. |
 | `seed` | `42` | Seed for training order, augmentation and supported RNGs. It does not make the documented resume path fully reproducible. |
 
+The CLI constructs the model before applying the training seed, so `--seed`
+does not determine the initial weights of a `--random-head` run.
+
 ### Training augmentation
 
 | Key | Default | Meaning |
@@ -247,8 +273,9 @@ depth-head adaptation.
 ## Resume
 
 **Experimental; not reproducible or integrity-safe yet.** The state stores the raw
-head, EMA, optimizer, schedule position, Python RNG and CPU Torch RNG. It does not
-bind the original base, collection or precision, and does not restore CUDA RNG,
+head, EMA, optimizer, schedule position, Python RNG and CPU Torch RNG. Resume checks
+the variant and base fingerprint against `depth_head.pt`, but does not bind the original
+collection or precision, and does not restore CUDA RNG,
 NumPy RNG or the FP16 scaler. Do not rely on resume for a real experiment.
 The syntax currently requires the collection and the original arguments again:
 
@@ -309,8 +336,8 @@ The `parts` dictionaries can contain:
 | `gradient` | Multi-scale gradient difference after alignment. |
 | `ranking` | Sampled ordinal-ordering penalty from teacher pseudo-label pixels. |
 | `penalty` | Positive-scale/order and non-degenerate-map guard. |
-| `negative` | Penalty on negative predictions when training in inverse-depth space; zero in `depth` space. |
-| `native` | Auxiliary objective on the native stride-4 output, before multiplying by `stride_weight`. It includes inverse-depth nonnegativity when `space: inverse`, but not ranking or the order penalty. |
+| `negative` | Penalty on negative inverse-depth predictions, or predictions below the positive floor in `depth` space. |
+| `native` | Auxiliary objective on the native stride-4 output, before multiplying by `stride_weight`. It includes the prediction-floor penalty, but not ranking or the order penalty. |
 
 The total upsampled loss is `ssi + gradient_weight*gradient + ranking_weight*ranking + order_penalty*penalty + negative`;
 when present, `stride_weight*native` is added. Terms absent for a particular pass
@@ -419,7 +446,7 @@ and resume. It does not measure NYUv2 or DA-2K.
 - Base fingerprints are checked only after checkpoint writes. A failed run can
   leave artifacts behind; do not use them if training did not finish successfully.
 - `omni train depth --dry-run` checks collection metadata only. For full preflight
-  use `omni data prepare --dry-run` and/or `verify_datasets` as documented in the
+  use `omni data prepare depth --dry-run` and/or `verify_datasets` as documented in the
   depth-training README.
 - No real optimization, T4 memory test, or trained benchmark quality has been
   established by the synthetic tests. Source image rights remain unresolved.

@@ -22,6 +22,7 @@ from omni.depth_training.core.storage import sha256
 from omni.depth_training.eval.report import write_json
 from omni.zero_shot.checkpoint import load_zero_shot_head
 from omni.zero_shot.eval_config import ZeroShotEvalConfig
+from omni.zero_shot.index import read_published_classes, read_published_partition, validate_published_splits
 
 if TYPE_CHECKING:
     from omni.prompts import PromptSupport
@@ -196,6 +197,7 @@ def evaluate_detection(config: ZeroShotEvalConfig) -> int:
         config = _validated_config(config)
         if config.dry_run:
             return _dry_run(config)
+        _dry_run(config, preflight=True)
         if config.mode == "fsod":
             from omni.zero_shot.fsod import evaluate_fsod
 
@@ -290,7 +292,7 @@ def _existing_file(path: Path, label: str) -> Path:
     return resolved
 
 
-def _dry_run(config: ZeroShotEvalConfig) -> int:
+def _dry_run(config: ZeroShotEvalConfig, *, preflight: bool = False) -> int:
     """Verify dataset metadata and image paths without importing torch.
 
     Args:
@@ -304,7 +306,10 @@ def _dry_run(config: ZeroShotEvalConfig) -> int:
             missing.
     """
     document = json.loads(config.dataset.read_text())
-    classes = json.loads(_classes_path(config, document).read_text())
+    validated_rows = validate_published_splits(config.dataset, document)
+    if config.generalized and not document.get("annotation_coverage", {}).get("generalized_test", False):
+        raise ValueError("Generalized evaluation requires COCO test annotations with base boxes and no crowd boxes.")
+    classes = read_published_classes(config.dataset, document)
     partitions = _partition_names(document)
     required = _required_partitions(config.mode)
     missing = [name for name in required if name not in partitions]
@@ -316,7 +321,7 @@ def _dry_run(config: ZeroShotEvalConfig) -> int:
     print("partitions: " + ", ".join(f"{name}={counts.get(name, '?')}" for name in partitions))
     print("classes: " + ", ".join(f"{name}={len(classes[name])}" for name in class_names))
     for name in partitions:
-        rows = _read_rows(config.dataset.parent / f"{name}.jsonl")
+        rows = validated_rows[name]
         expected = counts.get(name)
         if expected is not None and int(expected) != len(rows):
             raise ValueError(f"{name}.jsonl has {len(rows)} rows; dataset.json declares {expected}.")
@@ -324,12 +329,13 @@ def _dry_run(config: ZeroShotEvalConfig) -> int:
         missing_images = [
             str(row["image"]["path"])
             for row in image_rows
-            if not (config.root / str(row["image"]["path"])).is_file()
+            if not (config.dataset.parent / str(row["image"]["path"])).is_file()
         ]
         if missing_images:
             raise ValueError(f"{len(missing_images)} image(s) missing from {name}; first: {missing_images[0]}")
         print(f"{name}: {len(rows)} rows, {len(image_rows)} image paths verified")
-    print("Dry run complete: dataset paths verified; no model import and no output writes.")
+    if not preflight:
+        print("Dry run complete: dataset paths verified; no model import and no output writes.")
     return 0
 
 
@@ -345,7 +351,7 @@ def _partition_names(document: dict[str, Any]) -> list[str]:
     """
     files = document.get("files")
     if isinstance(files, dict) and files:
-        return sorted(str(name).removesuffix(".jsonl") for name in files if str(name).endswith(".jsonl"))
+        return sorted(name for name in ("train", "valid", "test", "support", "query") if f"{name}.jsonl" in files)
     counts = document.get("counts")
     return sorted(str(name) for name in counts) if isinstance(counts, dict) else []
 
@@ -359,7 +365,7 @@ def _required_partitions(mode: str) -> tuple[str, ...]:
     Returns:
         Partition names required by that protocol.
     """
-    return {"zsd": ("novel",), "fsod": ("support", "query"), "standard": ("base",)}.get(mode, ())
+    return {"zsd": ("test",), "fsod": ("test", "support", "query"), "standard": ("valid",)}.get(mode, ())
 
 
 def _required_classes(config: ZeroShotEvalConfig, classes: dict[str, Any]) -> list[str]:
@@ -385,29 +391,6 @@ def _required_classes(config: ZeroShotEvalConfig, classes: dict[str, Any]) -> li
     return required
 
 
-def _read_rows(path: Path) -> list[dict[str, Any]]:
-    """Read one JSONL partition without importing torch.
-
-    Args:
-        path: Partition file to read.
-
-    Returns:
-        Parsed object rows in file order.
-
-    Raises:
-        ValueError: If a line is not a JSON object.
-    """
-    rows: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                value = json.loads(line)
-                if not isinstance(value, dict):
-                    raise ValueError(f"Partition row is not an object: {path}")
-                rows.append(value)
-    return rows
-
-
 def _evaluate(config: ZeroShotEvalConfig) -> int:
     """Load the adapter, score every requested job and write run artifacts.
 
@@ -424,7 +407,7 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
     model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
     checkpoint = load_zero_shot_head(model, config.checkpoint)
     document = json.loads(config.dataset.read_text())
-    classes = json.loads(_classes_path(config, document).read_text())
+    classes = read_published_classes(config.dataset, document)
     jobs = _jobs(config, model, classes, device)
     protocol = _protocol(config, checkpoint)
     output = config.output
@@ -486,7 +469,7 @@ def _jobs(
 
     if config.mode == "zsd":
         novel = tuple(str(name) for name in classes["novel"])
-        rows = _limited_rows(config, "novel")
+        rows = _limited_rows(config, "test")
         novel_bank = build_text_bank(novel, config.template, device=device)
         jobs = [_BenchmarkJob("novel", rows, {"text": novel_bank.support(model)}, novel)]
         if config.generalized:
@@ -495,7 +478,7 @@ def _jobs(
             jobs.append(_BenchmarkJob("generalized", rows, {"text": combined_bank.support(model)}, combined))
         return jobs
     base = tuple(str(name) for name in classes["base"])
-    rows = _limited_rows(config, "base")
+    rows = _limited_rows(config, "valid")
     base_bank = build_text_bank(base, config.template, device=device)
     return [_BenchmarkJob("base", rows, {"text": base_bank.support(model)}, base)]
 
@@ -510,7 +493,8 @@ def _limited_rows(config: ZeroShotEvalConfig, partition: str) -> list[dict[str, 
     Returns:
         The first ``limit_samples`` rows, or every row when no cap is set.
     """
-    rows = _read_rows(config.dataset.parent / f"{partition}.jsonl")
+    document = json.loads(config.dataset.read_text())
+    rows = read_published_partition(config.dataset, document, partition)
     return rows[: config.limit_samples] if config.limit_samples is not None else rows
 
 
@@ -552,7 +536,7 @@ def _score_jobs(
                         threshold=config.threshold,
                         nms_iou=config.nms_iou,
                         top_k=config.top_k,
-                        root=config.root,
+                        root=config.dataset.parent,
                     )
                 except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
                     failures.append(
@@ -568,7 +552,7 @@ def _score_jobs(
                 for record in row_records:
                     stream.write(json.dumps({"benchmark": job.name, **record}, sort_keys=True, allow_nan=False) + "\n")
                 if previews > 0:
-                    image_path = config.root / str(row["image"]["path"])
+                    image_path = config.dataset.parent / str(row["image"]["path"])
                     _write_preview(
                         output / "previews" / f"{job.name}-{index:04d}.jpg",
                         image_path,
@@ -712,6 +696,8 @@ def _run_document(
         "classes_sha256": sha256(classes_path),
         "checkpoint": checkpoint,
         "configuration": _configuration(config),
+        "annotation_coverage": document.get("annotation_coverage"),
+        "evaluation_split": "valid (checkpoint-selection set)" if config.mode == "standard" else "test",
         "runtime": runtime_metadata(device, precision, seed=0, cpu_threads=1),
         "base_fingerprint": checkpoint["base_fingerprint"],
     }

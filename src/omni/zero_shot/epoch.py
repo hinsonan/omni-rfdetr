@@ -52,8 +52,8 @@ class EpochSummary:
     """Training or validation totals for one epoch.
 
     Training fills ``steps``, ``samples`` and the matching counts; validation
-    fills ``map50``, ``map50_95`` and ``images``. ``loss`` is the per-image mean
-    focal loss in both passes.
+    fills ``map50``, ``map50_95`` and ``images``. ``loss`` is the image-count
+    weighted mean of the per-batch focal losses in both passes.
     """
 
     loss: float
@@ -120,7 +120,7 @@ def train_epoch(
         epoch: Zero-based epoch index used to seed shuffling and workers.
 
     Returns:
-        The per-image mean loss, applied step count, sample count and matching
+        The image-count weighted mean batch loss, step count, sample count and matching
         totals for the pass.
 
     Raises:
@@ -167,7 +167,7 @@ def train_epoch(
             pending = 0
         _set_postfix(progress, total_loss, total_images, unmatched)
     if pending:
-        _opt_step(head, optimizer, scheduler, ema, scaler)
+        _opt_step(head, optimizer, scheduler, ema, scaler, gradient_factor=recipe.accumulation / pending)
         steps += 1
     return EpochSummary(
         loss=total_loss / total_images if total_images else float("nan"),
@@ -187,6 +187,8 @@ def validate_epoch(
     recipe: ZeroShotRecipe,
     device: torch.device,
     precision: str,
+    *,
+    scale: Tensor | None = None,
 ) -> EpochSummary:
     """Score the installed adapter on the held-out base split.
 
@@ -201,9 +203,10 @@ def validate_epoch(
         recipe: Batch, matching and limit settings.
         device: Device the batch and autocast context use.
         precision: ``fp32``, ``fp16`` or ``bf16``; autocast is enabled on CUDA only.
+        scale: Installed log-temperature for focal loss; ``None`` retains unscaled loss.
 
     Returns:
-        Per-image mean focal loss plus mAP50 and mAP50-95 over the base classes.
+        Image-count weighted mean batch focal loss plus mAP50 and mAP50-95.
 
     Raises:
         ValueError: If the dataset class order differs from the text bank.
@@ -228,7 +231,7 @@ def validate_epoch(
             boxes, scores = _query_embeddings(model, image_tensor, text, device, precision)
             targets, stats = _targets(boxes, batch, len(classes), recipe, device)
             result = focal_alignment_loss(
-                scores,
+                scores if scale is None else scale.exp() * scores,
                 targets,
                 alpha=recipe.focal_alpha,
                 gamma=recipe.focal_gamma,
@@ -507,6 +510,8 @@ def _opt_step(
     scheduler: WarmupCosine,
     ema: ModelEMA,
     scaler: torch.amp.GradScaler,
+    *,
+    gradient_factor: float = 1.0,
 ) -> None:
     """Apply one accumulated optimizer step with clipping, schedule and EMA.
 
@@ -516,9 +521,14 @@ def _opt_step(
         scheduler: Warmup/cosine schedule advanced once per applied step.
         ema: Shadow weights refreshed after a successful step.
         scaler: AMP gradient scaler; on overflow the step, schedule and EMA are skipped.
+        gradient_factor: Correction for a final, incomplete accumulation group.
     """
     if scaler.is_enabled():
         scaler.unscale_(optimizer)
+    if gradient_factor != 1.0:
+        for parameter in trainable(head):
+            if parameter.grad is not None:
+                parameter.grad.mul_(gradient_factor)
     torch.nn.utils.clip_grad_norm_(tuple(trainable(head)), 1.0)
     if scaler.is_enabled():
         previous_scale = scaler.get_scale()
@@ -530,10 +540,10 @@ def _opt_step(
     else:
         optimizer.step()
     scheduler.step()
-    ema.update(head)
     scale = _logit_scale(head)
     with torch.no_grad():
-        scale.clamp_(1.0, 100.0)
+        scale.clamp_(1.0, math.log(100.0))
+    ema.update(head)
     optimizer.zero_grad(set_to_none=True)
 
 

@@ -62,6 +62,7 @@ def match_queries(
         "background_queries": len(queries),
     }
     if len(queries) == 0 or len(targets) == 0:
+        stats["unmatched_gt"] = len(targets)
         return target, stats
     ious = iou_matrix(targets, queries)
     areas = (targets[:, 2] - targets[:, 0]).clamp(min=0) * (targets[:, 3] - targets[:, 1]).clamp(min=0)
@@ -74,8 +75,7 @@ def match_queries(
             used[best] = True
             stats["matched_gt"] += 1
     best_per_query = ious.max(dim=0).values
-    for query in (~used).nonzero().flatten().tolist():
-        target[query].fill_(0.0 if float(best_per_query[query]) < ignore_iou else -1.0)
+    target[(~used) & ~(best_per_query < ignore_iou)] = -1.0
     stats["matched_queries"] = int(used.sum())
     stats["unmatched_gt"] = len(targets) - stats["matched_gt"]
     stats["background_queries"] = int((best_per_query[~used] < ignore_iou).sum())

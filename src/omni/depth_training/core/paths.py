@@ -80,8 +80,7 @@ def resolve_dataset(root: Path, value: str | Path, task: str = "depth") -> Path:
         root: Data root holding the ``datasets/`` layer.
         value: Existing file or directory, or a dataset name such as
             ``pilot-v3``.
-        task: Task layer to search; ``depth`` expects ``collection.json`` and
-            other tasks expect ``dataset.json``.
+        task: Task layer to search; every split-folder dataset uses ``dataset.json``.
 
     Returns:
         The dataset's top-level JSON path.
@@ -89,8 +88,7 @@ def resolve_dataset(root: Path, value: str | Path, task: str = "depth") -> Path:
     Raises:
         ValueError: If the name is unsafe or no matching dataset exists.
     """
-    filename = "collection.json" if task == "depth" else "dataset.json"
-    return _resolve(root, value, f"datasets/{task}", filename, "dataset")
+    return _resolve(root, value, f"datasets/{task}", "dataset.json", "dataset")
 
 
 def data_root(path: Path) -> Path:

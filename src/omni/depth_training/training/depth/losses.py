@@ -56,8 +56,8 @@ def adaptation_loss(
 
     ``prediction``/``target`` are ``[B,H,W]`` (``[B,1,H,W]`` and ``[H,W]`` are also
     accepted). ``valid`` is boolean. ``native`` is the stride-4 prediction when it
-    differs from the upsampled map; its target is area-downsampled and only fully
-    valid cells are supervised.
+    differs from the upsampled map; its target is bilinearly downsampled and only
+    cells with fully valid area coverage are supervised.
     """
     prediction, target, valid, native = _prepare_inputs(prediction, target, valid, native)
     totals: list[Tensor] = []
@@ -231,11 +231,16 @@ def _image_terms(
     """
     if int(valid.sum()) < recipe.min_valid_pixels:
         return None
-    prediction, target = _space(prediction.float(), target.float(), recipe.space)
+    inverse_prediction = prediction.float()
+    prediction, target = _space(inverse_prediction, target.float(), recipe.space)
     aligned, kept, stats = _align(prediction, target, valid, recipe.ssi_trim, recipe.min_valid_pixels)
     ssi = (aligned - target).abs()[kept].mean()
     gradient = _multiscale_gradient(aligned, target, kept, recipe.gradient_scales)
-    negative = F.relu(-prediction)[valid].mean() if recipe.space == "inverse" else prediction.new_zeros(())
+    negative = (
+        F.relu(-prediction)[valid].mean()
+        if recipe.space == "inverse"
+        else F.relu(EPS - inverse_prediction)[valid].mean()
+    )
     terms: dict[str, Tensor] = {"ssi": ssi, "gradient": gradient, "negative": negative}
     total = ssi + recipe.gradient_weight * gradient + negative
     if include_penalty:
@@ -303,6 +308,7 @@ def _align(
     """Positive-scale centered OLS, optionally refit after dropping large residuals.
 
     The fit is refit once on the trimmed pixels, so the returned scale is not the raw OLS slope.
+    Ties at the cutoff are retained in row-major order until the exact count is reached.
 
     Args:
         prediction: Prediction in the target's space, shaped ``[B,H,W]``.
@@ -327,12 +333,14 @@ def _align(
         drop = int(values.numel() * trim)
         if drop > 0 and values.numel() - drop >= min_pixels:
             threshold = torch.topk(values, drop, largest=True).values.min()
-            candidate = valid & (residual < threshold)
-            if int(candidate.sum()) >= min_pixels:
-                kept = candidate.detach()
-                raw_scale, variance, covariance, mean_x, mean_y = _ols(prediction, target, kept)
-                scale = raw_scale.clamp_min(ALIGNMENT_FLOOR)
-                aligned = scale.detach() * prediction + (mean_y - scale * mean_x).detach()
+            below = valid & (residual < threshold)
+            ties = valid & (residual == threshold)
+            remaining = values.numel() - drop - int(below.sum())
+            tie_order = ties.reshape(-1).cumsum(0).reshape_as(ties)
+            kept = (below | (ties & (tie_order <= remaining))).detach()
+            raw_scale, variance, covariance, mean_x, mean_y = _ols(prediction, target, kept)
+            scale = raw_scale.clamp_min(ALIGNMENT_FLOOR)
+            aligned = scale.detach() * prediction + (mean_y - scale * mean_x).detach()
     return (
         aligned,
         kept,
@@ -556,12 +564,16 @@ def _local_pairs(
     choice = torch.randint(0, offsets.shape[0], (pair_count,), device=device, generator=generator)
     candidate = index[base] + offsets[choice]
     height, width = prediction.shape
+    in_bounds = (
+        (candidate[:, 0] >= 0) & (candidate[:, 0] < height)
+        & (candidate[:, 1] >= 0) & (candidate[:, 1] < width)
+    )
     rows = candidate[:, 0].clamp(0, height - 1)
     columns = candidate[:, 1].clamp(0, width - 1)
     lookup = torch.full((height * width,), -1, dtype=torch.long, device=device)
     lookup[index[:, 0] * width + index[:, 1]] = torch.arange(count, device=device)
     neighbours = lookup[rows * width + columns]
-    keep = neighbours >= 0
+    keep = in_bounds & (neighbours >= 0)
     return base[keep], neighbours[keep]
 
 def _downsample(target: Tensor, valid: Tensor, size: tuple[int, int]) -> tuple[Tensor, Tensor]:
@@ -575,10 +587,14 @@ def _downsample(target: Tensor, valid: Tensor, size: tuple[int, int]) -> tuple[T
     Returns:
         A tuple of:
             target: Resized inverse depth, zero where the mask is False.
-            valid: Boolean cells whose coverage is essentially complete and whose pooled value is finite and positive.
+            valid: Boolean cells with complete area coverage and a finite positive interpolated value.
     """
+    invalid_source = (~valid).float()[None, None]
+    invalid = F.adaptive_max_pool2d(invalid_source, output_size=size)[0, 0]
+    sampled_invalid = F.interpolate(invalid_source, size=size, mode="bilinear", align_corners=False)[0, 0]
     weights = F.interpolate(valid.float()[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
-    pooled = F.interpolate((target * valid.float())[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
+    masked_target = torch.where(valid, target, torch.zeros_like(target))
+    pooled = F.interpolate(masked_target[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
     inverse = pooled / weights.clamp_min(EPS)
-    mask = (weights > 0.999) & torch.isfinite(inverse) & (inverse > 0)
+    mask = (invalid == 0) & (sampled_invalid == 0) & torch.isfinite(inverse) & (inverse > 0)
     return torch.where(mask, inverse, torch.zeros_like(inverse)), mask

@@ -149,29 +149,52 @@ class SupportPrototypesTest(unittest.TestCase):
             support_prototypes(_StubModel(), rows, ("cat",), 1, 42)
 
 
+def _published_fsod(root: Path) -> Path:
+    """Write a minimal explicit support/query dataset with real split-local images."""
+    dataset = root / "datasets/detection/demo"
+    dataset.mkdir(parents=True)
+    rows = {
+        "train": [_row("train", ("person",), ((0.0, 0.0, 10.0, 10.0),))],
+        "valid": [_row("valid", ("person",), ((0.0, 0.0, 10.0, 10.0),))],
+        "test": [_row("cat-image", ("cat",), ((0.0, 0.0, 10.0, 10.0),)),
+                 _row("dog-image", ("dog",), ((0.0, 0.0, 10.0, 10.0),)),
+                 _row("query-1", ("cat",), ((0.0, 0.0, 50.0, 25.0),))],
+    }
+    for index, (split, entries) in enumerate(rows.items()):
+        for number, row in enumerate(entries):
+            image = dataset / split / f"{number}.png"
+            image.parent.mkdir(exist_ok=True)
+            Image.new("RGB", (100, 50), (index * 40, number * 40, 0)).save(image)
+            row["image"] = {"path": f"{split}/{number}.png", "width": 100, "height": 50,
+                            "sha256": hashlib.sha256(image.read_bytes()).hexdigest()}
+            for box in row["targets"]["detection"]["boxes"]:
+                box["class_id"] = {"person": 0, "cat": 1, "dog": 2}[box["class"]]
+        (dataset / f"{split}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in entries))
+    (dataset / "support.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows["test"][:2]))
+    (dataset / "query.jsonl").write_text(json.dumps(rows["test"][2]) + "\n")
+    (dataset / "classes.json").write_text(json.dumps({"base": ["person"], "novel": ["cat", "dog"]}))
+    files = {path.name: {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                         "bytes": path.stat().st_size} for path in dataset.iterdir() if path.is_file()}
+    (dataset / "dataset.json").write_text(json.dumps({"schema": 2, "kind": "omni-detection-dataset", "name": "demo",
+        "protocol": "fsod", "storage": "copy", "shots": 1, "seed": 42,
+        "counts": {"train": 1, "valid": 1, "test": 3, "support": 2, "query": 1}, "files": files}))
+    return dataset
+
+
 class EvaluateFsodLeakTest(unittest.TestCase):
     def test_shared_sample_id_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            dataset_dir = root / "datasets/detection/demo"
-            dataset_dir.mkdir(parents=True)
-            shared = _row("demo:1", ("cat",), ((0.0, 0.0, 10.0, 10.0),))
-            (dataset_dir / "support.jsonl").write_text(json.dumps(shared) + "\n")
-            (dataset_dir / "query.jsonl").write_text(json.dumps(shared) + "\n")
-            (dataset_dir / "classes.json").write_text(json.dumps({"schema": 1, "base": [], "novel": ["cat"]}))
-            (dataset_dir / "dataset.json").write_text(
-                json.dumps(
-                    {
-                        "schema": 1,
-                        "name": "demo",
-                        "protocol": "fsod",
-                        "shots": 1,
-                        "seed": 42,
-                        "class_split": "classes.json",
-                        "counts": {"support": 1, "query": 1},
-                    }
-                )
+            dataset_dir = _published_fsod(root)
+            shared = json.loads((dataset_dir / "support.jsonl").read_text().splitlines()[0])
+            query_path = dataset_dir / "query.jsonl"
+            query_path.write_text(json.dumps(shared) + "\n")
+            document_path = dataset_dir / "dataset.json"
+            document = json.loads(document_path.read_text())
+            document["files"]["query.jsonl"].update(
+                sha256=hashlib.sha256(query_path.read_bytes()).hexdigest(), bytes=query_path.stat().st_size
             )
+            document_path.write_text(json.dumps(document))
             output = root / "runs/eval/demo"
             config = ZeroShotEvalConfig(
                 root=root,
@@ -188,7 +211,7 @@ class EvaluateFsodLeakTest(unittest.TestCase):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
                 self.assertEqual(evaluate_fsod(config), 1)
-            self.assertIn("share", stderr.getvalue())
+            self.assertIn("overlapping", stderr.getvalue())
             self.assertFalse(output.exists())
 
 
@@ -220,35 +243,7 @@ class EvaluateFsodArtifactsTest(unittest.TestCase):
     def test_run_writes_nested_shot_blocks_and_protocol(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            dataset_dir = root / "datasets/detection/demo"
-            dataset_dir.mkdir(parents=True)
-            support = [
-                _row("cat-image", ("cat",), ((0.0, 0.0, 10.0, 10.0),)),
-                _row("dog-image", ("dog",), ((0.0, 0.0, 10.0, 10.0),)),
-            ]
-            query = {
-                "sample_id": "query-1",
-                "image": {"path": "raw/query.png", "width": 100, "height": 50},
-                "targets": {"detection": {"boxes": [{"class": "cat", "bbox": [0.0, 0.0, 50.0, 25.0]}]}},
-            }
-            (dataset_dir / "support.jsonl").write_text("".join(json.dumps(row) + "\n" for row in support))
-            (dataset_dir / "query.jsonl").write_text(json.dumps(query) + "\n")
-            (dataset_dir / "classes.json").write_text(
-                json.dumps({"schema": 1, "base": [], "novel": ["cat", "dog"]})
-            )
-            (dataset_dir / "dataset.json").write_text(
-                json.dumps(
-                    {
-                        "schema": 1,
-                        "name": "demo",
-                        "protocol": "fsod",
-                        "shots": 1,
-                        "seed": 42,
-                        "class_split": "classes.json",
-                        "counts": {"support": 2, "query": 1},
-                    }
-                )
-            )
+            dataset_dir = _published_fsod(root)
             output = root / "runs/eval/demo"
             config = ZeroShotEvalConfig(
                 root=root,

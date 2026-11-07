@@ -10,12 +10,13 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 
 - `raw/` holds every upstream byte once, verified and immutable.
 - `selections/` records deterministic image subsets.
-- `labels/` holds per-image targets: teacher pseudo-depth or native detection boxes.
-- `datasets/` assembles depth collections and zero/few-shot detection datasets.
+- `labels/` holds resumable teacher pseudo-depth targets and optional derived labels.
+- `datasets/` holds standard detection, depth, and zero/few-shot detection datasets.
 - `runs/` holds training and evaluation outputs.
 
-The same COCO and Open Images bytes and selections serve both the depth and
-detection pipelines: no second download and no copied images.
+The same COCO and Open Images sources and selections serve the depth and detection
+pipelines. Dataset assets are relative symlinks by default; `--storage copy` makes
+physical copies instead.
 
 ```text
 omni data fetch / label-depth / prepare / migrate     (CLI: ../data_cli.py)
@@ -48,13 +49,15 @@ imports torch, OpenCV, h5py or scipy.
 | `prepare.py` | Resolves depth selections and chains `--auto-label` before collection build |
 | `collection.py` | Joins COCO annotations, labels and held-out manifests; publishes `datasets/depth/` |
 | `collection_rows.py` | Per-row join of COCO annotations with pseudo-depth labels |
-| `detection.py` | Extracts normalized native boxes into `labels/detection/` |
+| `detection.py` | Extracts normalized native detection boxes |
+| `standard.py` | Builds supervised COCO-format split datasets |
+| `layout.py` | Publishes split assets and integrity receipts atomically |
 | `taxonomy.py` | Open Images -> COCO synonyms, blocklist and class split |
 | `fsod.py` | Builds zero-shot (`zsd`) and few-shot (`fsod`) detection datasets |
 | `migrate.py` | One-time legacy-root relocation and path rewrite |
 
 Loading and verifying a collection for training is in
-[`../training/depth_dataset.py`](../training/depth_dataset.py) (`build_datasets`, `verify_datasets`); see
+[`../training/depth/build.py`](../training/depth/build.py) (`build_datasets`, `verify_datasets`); see
 [the depth-training README](../README.md#load-and-verify).
 
 ## Quick start
@@ -79,7 +82,7 @@ omni data list
    omni data fetch coco --split train --role train --max-images 3500 --seed 42 --accept-terms
    omni data fetch coco --split train --role dev --max-images 300 --seed 42 \
      --exclude-selection coco/train-train-3500-seed42 --accept-terms
-   omni data fetch openimages --split train --max-images 5000 --seed 42 --accept-terms
+   omni data fetch openimages --split train --role train --max-images 5000 --seed 42 --accept-terms
    omni data status
    ```
 
@@ -91,20 +94,18 @@ omni data list
 2. **Build the depth dataset with `--auto-label`.** It computes the union of the
    train, val and extra selections, hashes the recipe, reuses
    `labels/depth/pilot-v3/` when it matches, and otherwise runs the teacher. The
-   labels and collection are written only after every check passes.
+   incomplete label caches can be resumed. The final dataset is published only
+   after preparation checks pass.
 
    ```bash
-   omni data prepare --kind depth --name pilot-v3 --auto-label \
+   omni data prepare depth --name pilot-v3 --auto-label \
      --train-selection coco/train-train-3500-seed42 \
      --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
-     --extra-selection openimages/train-train-5000-seed42 \
-     --eval-selection eval/da2k-full eval/diode-full \
-                       eval/kitti-eigen_benchmark-full eval/nyuv2-full
+     --extra-selection openimages/train-train-5000-seed42
    omni data verify
    ```
 
-   `--label-set NAME` joins an existing label set under another dataset name.
-   `--depth-manifest PATH` remains as a legacy explicit override.
+   `--label-set NAME` joins an existing matching label set under another dataset name.
 
 3. **Train** with `omni train depth --collection pilot-v3` (see the
    [training guide](../training/README.md)).
@@ -112,26 +113,32 @@ omni data list
 Detection datasets reuse the same selections and never load a teacher:
 
 ```bash
+# Standard supervised COCO-format dataset; validation is explicit here.
+omni data prepare standard --name coco-detection \
+  --train-selection coco/train-train-3500-seed42 \
+  --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
+  --storage symlink
+
 # Targeted novel-class selection.
-omni data fetch openimages --split train --max-images 2000 --seed 42 \
+omni data fetch openimages --split train --role train --max-images 2000 --seed 42 \
   --name train-novel-2000-seed42 \
   --require-classes configs/novel-classes.txt --accept-terms
 
 # Zero-shot dataset.
-omni data prepare --kind detection --protocol zsd --name oi-coco-zsd \
+omni data prepare detection --protocol zsd --name oi-coco-zsd \
   --base-selection coco/train-train-3500-seed42 \
   --novel-selection openimages/train-novel-2000-seed42 \
   --min-instances 20
 
 # Few-shot datasets share the same boxes; only the shot count differs.
-omni data prepare --kind detection --protocol fsod --name oi-coco-5shot \
+omni data prepare detection --protocol fsod --name oi-coco-5shot \
   --base-selection coco/train-train-3500-seed42 \
   --novel-selection openimages/train-novel-2000-seed42 \
   --min-instances 20 --shots 5 --seed 42
 ```
 
-Detection preparation extracts boxes once into
-`labels/detection/<selection>/` and writes `datasets/detection/<name>/`. It
+Detection preparation reads source annotations and writes
+`datasets/detection/<name>/`. Few-shot preparation
 enforces exactly `K` support images per novel class and disjoint support/query
 images.
 
@@ -176,15 +183,22 @@ $OMNI_DATA_HOME/
 ├── labels/depth/<name>/recipe.json         content hash, inputs and teacher
 ├── labels/depth/<name>/labels/*.npz        per-image labels
 ├── labels/detection/<selection>/           boxes.jsonl + classes.json
-├── datasets/depth/<name>/                  collection.json, train/val/extra.jsonl,
-│                                           evaluation.json, taxonomy.json, report.json
-├── datasets/detection/<name>/              dataset.json, classes.json, base.jsonl,
-│                                           novel.jsonl, support/query/episodes.jsonl
+├── datasets/<task>/<name>/                 dataset.json and asset receipt
+│   ├── train/                              images and COCO annotations when available
+│   ├── valid/                              validation images and annotations
+│   └── test/                               optional test images and annotations
 └── runs/<task>/<name>/                     checkpoints and history
 ```
 
-Datasets and collections are indexes only: no image or label file is copied,
-moved or resplit. Existing names are never overwritten with different content.
+RF-DETR calls its validation folder `valid/` and expects
+`_annotations.coco.json` inside each annotated split. Depth targets and zero-shot
+protocol metadata are Omni extensions. Linked datasets depend on their source
+files; copied datasets contain independent assets. Existing outputs are never
+overwritten.
+
+For `--storage copy`, preparation reports the estimated physical payload and checks
+available filesystem space, but does not reserve it or apply a separate dataset-copy
+quota. DA3 label-generation storage limits apply to the label cache independently.
 
 ## Migrating a legacy root
 
@@ -193,6 +207,10 @@ moved or resplit. Existing names are never overwritten with different content.
 layers and rewrites root-relative path values in selection and label manifests,
 `collection.json`, `train/val/extra.jsonl`, `evaluation.json` and `.omni.json`
 receipts. Manifest keys and numeric recipes do not change.
+
+This command moves the old layered records; it does **not** convert an old
+index-only collection or detection dataset to the current split-folder format.
+Create a new dataset from the migrated selections and labels instead.
 
 ```bash
 # Inspect every move and rewrite first; nothing is changed.
@@ -404,7 +422,7 @@ omni data fetch coco --split train --max-images 2000 --role train \
 
 This is exact image-key exclusion, **not** near-duplicate detection. Class-disjoint
 zero/few-shot detection datasets are built separately with
-`omni data prepare --kind detection`. Smoke subsets check pipeline correctness;
+`omni data prepare detection`. Smoke subsets check pipeline correctness;
 do not tune on them and then claim independent full-benchmark evaluation.
 Selecting a dataset does not remove exposure already present in pretrained
 base/teacher checkpoints.
@@ -456,7 +474,7 @@ omni data label-depth --name pilot-v3 --manifest \
   --dry-run
 
 # First test 20 training images.
-omni data label-depth --name pilot-v3 --manifest \
+omni data label-depth --name pilot-smoke --manifest \
   "$OMNI_DATA_HOME"/selections/coco/train-train-3500-seed42/manifest.json \
   --max-images 20 --batch-size 2 --workers 4
 
@@ -470,7 +488,7 @@ omni data label-depth --name pilot-v3 --manifest \
 omni data verify
 ```
 
-Only completed **COCO/LVIS `train` source splits with `train`/`dev` roles** are
+Only completed **COCO/LVIS/Open Images `train` source splits with `train`/`dev` roles** are
 accepted. Overlapping image keys across input manifests are rejected. DA-2K,
 DIODE validation, NYUv2 test and KITTI Eigen are never relabeled by this command.
 Original source manifests, pixels and benchmark ground truth remain unchanged.
@@ -538,21 +556,19 @@ with additional quantization. `--max-storage-gb` / `--reserve-gb` protect the da
 root as in downloads. Teacher weights (~1.4 GB) use the separate Hugging Face cache,
 outside that root budget, and are downloaded only when uncached inference is needed.
 
-## Unified train/validation collection
+## Depth dataset preparation
 
-After generating depth labels, `omni data prepare` joins existing COCO images,
-instance annotations, person keypoints and DA3 targets by **image identity**, not
-file order. It writes indexes only: no images/labels are copied, moved, relabeled
-or split again. The existing 3,500-image training selection remains training; the
-300-image development selection becomes validation. Native depth benchmarks stay
-outside both partitions.
+`omni data prepare depth` joins source images, available COCO annotations and DA3
+targets by **image identity**, not file order. Explicit train and development
+selections become `train/` and `valid/`; alternatively `--val-fraction` creates
+a seeded split from the train selection. Native depth benchmarks stay separate.
 
 From the repository root, for the current pilot:
 
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 
-omni data prepare --kind depth --name omni-pilot-v1 \
+omni data prepare depth --name omni-pilot-v1 \
   --train-selection coco/train-train-3500-seed42 \
   --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
   --label-set pilot-v3 --dry-run
@@ -566,29 +582,28 @@ teacher recipes. You can pass `--root ./omni-depth-pilot` instead of setting
 
 ```text
 datasets/depth/omni-pilot-v1/
-├── collection.json     # Version, conventions, pinned input hashes and teacher recipe
-├── taxonomy.json       # Original COCO categories, contiguous label mapping, pose skeleton
-├── train.jsonl         # One joined record per training image
-├── val.jsonl           # One joined record per validation image
-├── extra.jsonl         # Present only with --extra-selection: depth-only rows
-├── evaluation.json     # Present only with --eval-selection: pinned held-out benchmarks
-└── report.json         # Coverage, overlap checks and low-depth-coverage warnings
+├── dataset.json        # Task, split counts, DA3 recipe and references
+├── _omni_assets.json   # Asset checksums and storage mode
+├── taxonomy.json       # Original COCO taxonomy when available
+├── train/              # Images, depth.jsonl, depth/*.npz and available COCO annotations
+├── valid/              # Validation images and labels
+├── test/               # Optional explicit non-benchmark test selection
+├── evaluation.json     # Optional separate pinned held-out benchmark bundle
+└── report.json         # Coverage and overlap report
 ```
 
-Paths in these files are relative to the **data root**, not the collection directory.
-You can move the entire root to Kaggle without editing paths. Native COCO JSON
-annotations remain authoritative and usable by official evaluators; image records
-reference their image IDs and annotation sets. Stable annotation IDs also link
-person pose to the corresponding box/mask. Category IDs are kept in the COCO
-namespace; the contiguous model-label mapping is explicitly recorded, not silently
-substituted for upstream RF-DETR's own label convention.
+Dataset asset paths are relative to the dataset directory. Relative symlinks work
+when the entire data root is moved together; `--storage copy` makes the dataset's
+training assets independent of the source root. Optional pinned benchmark manifests
+remain separate from the dataset. Extra depth-only training images are excluded
+from the COCO image list, so unknown annotations are not treated as negatives.
 
 ### Open Images as an extra corpus
 
 ```bash
 omni data fetch openimages --split train --max-images 25000 --role train \
   --name openimages-depth-25000 --accept-terms --max-transfer-gb 40
-omni data prepare --kind depth --name omni-pilot-v3 --auto-label \
+omni data prepare depth --name omni-pilot-v3 --auto-label \
   --train-selection coco/train-train-3500-seed42 \
   --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
   --extra-selection openimages/openimages-depth-25000
@@ -607,17 +622,16 @@ omni data prepare --kind depth --name omni-pilot-v3 --auto-label \
 
 ### Detection datasets (zero-shot and few-shot)
 
-Detection preparation reads the same selections and raw CSVs, extracts normalized
-native boxes once into `labels/detection/<dataset>-<version>-<selection>/`, and
-assembles `datasets/detection/<name>/`. It never loads the depth teacher.
+Detection preparation reads the same selections and raw CSVs, normalizes native
+boxes, and assembles `datasets/detection/<name>/`. It never loads the depth teacher.
 
 ```bash
-omni data prepare --kind detection --protocol zsd --name oi-coco-zsd \
+omni data prepare detection --protocol zsd --name oi-coco-zsd \
   --base-selection coco/train-train-3500-seed42 \
   --novel-selection openimages/train-novel-2000-seed42 \
   --min-instances 20
 
-omni data prepare --kind detection --protocol fsod --name oi-coco-5shot \
+omni data prepare detection --protocol fsod --name oi-coco-5shot \
   --base-selection coco/train-train-3500-seed42 \
   --novel-selection openimages/train-novel-2000-seed42 \
   --min-instances 20 --shots 5 --seed 42
@@ -625,10 +639,10 @@ omni data prepare --kind detection --protocol fsod --name oi-coco-5shot \
 
 `--class-split auto` derives the base/novel split from the novel selection,
 `--min-instances` and the curated synonym/blocklist taxonomy. Pass a JSON file to
-pin a split. `zsd` writes `base.jsonl` and `novel.jsonl`; `fsod` adds
-`support.jsonl`, `query.jsonl` and optional `episodes.jsonl`. The builder enforces
-exactly `K` support images per novel class, disjoint support/query keys and RGB
-digests, base-only boxes in base rows and novel-only boxes in query rows.
+pin a split. Base data supplies train and validation; novel data is reserved for
+evaluation. Few-shot datasets additionally record disjoint support/query subsets.
+Use the Omni evaluator for novel classes: an ordinary RF-DETR COCO test loader
+uses the training-class mapping and cannot evaluate an unseen class bank.
 
 ### Scaling out
 
@@ -730,7 +744,7 @@ omni data label-depth --name openimages-depth-25000 \
   --storage-dtype float16 --max-storage-gb 60
 
 # 3. Collection, then train. Auto-label reuses the full label set.
-omni data prepare --kind depth --name omni-pilot-v3 --auto-label \
+omni data prepare depth --name omni-pilot-v3 --auto-label \
   --train-selection coco/train-train-3500-seed42 \
   --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
   --extra-selection openimages/openimages-depth-25000
@@ -752,11 +766,10 @@ roles, benchmarks, overlapping image keys, and identical RGB bytes across train/
 Extra unused teacher labels are counted in the report. Images with less than 10%
 valid depth are listed but **retained**, not silently filtered or replaced.
 
-Publication is atomic. Repeating an identical preparation verifies and reuses the
-existing files; changed inputs, builder code or existing output contents require
-a different `--name`. No force-overwrite option is provided. `omni data status`
-lists collections and `omni data verify` verifies collection indexes, pinned inputs,
-annotations and referenced assets alongside downloaded data.
+Publication is atomic and requires a new dataset name; existing dataset directories
+are never overwritten. DA3 label caches are independently resumable and can be
+reused. `omni data status` lists datasets and `omni data verify` rehashes their
+published assets alongside downloaded data.
 
 ### Pin the full held-out suite separately
 
@@ -765,7 +778,7 @@ training/validation selections and a separate evaluation bundle:
 
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
-omni data prepare --kind depth --name omni-pilot-v2 \
+omni data prepare depth --name omni-pilot-v2 \
   --train-selection coco/train-train-3500-seed42 \
   --val-selection coco/train-dev-300-seed42-excl-bbb0bbf6 \
   --label-set pilot-v3 \

@@ -51,7 +51,7 @@ from omni.zero_shot.epoch import (
     validate_epoch,
 )
 from omni.zero_shot.recipe import ZeroShotHead, ZeroShotRecipe
-from omni.zero_shot.text import TextBank, save_text_bank
+from omni.zero_shot.text import TextBank, load_text_bank, save_text_bank
 
 Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
 
@@ -104,6 +104,8 @@ def train_zero_shot(
     if run.start_epoch >= recipe.epochs:
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
     base_fingerprint = _freeze_base(model)
+    if run.state is not None:
+        _validate_resume_inputs(run.output, base_fingerprint, getattr(model, "variant", None), text)
     model.to(device)
     head.to(device)
     _seed(recipe.seed)
@@ -195,6 +197,43 @@ def _freeze_base(model: nn.Module) -> str | None:
     if any(parameter.requires_grad for parameter in base.parameters()):
         raise RuntimeError("Frozen base still exposes trainable parameters.")
     return base_fingerprint
+
+
+def _validate_resume_inputs(output: Path, expected: str | None, variant: str | None, text: TextBank) -> None:
+    """Check the existing checkpoint and text bank before resuming or replacing them.
+
+    Args:
+        output: Original run directory containing the best checkpoint and text bank.
+        expected: Fingerprint of the base supplied for this resume.
+        variant: Variant supplied for this resume.
+        text: Text bank supplied for the new epochs.
+
+    Raises:
+        ValueError: If the base, variant or text bank cannot be verified or differs.
+    """
+    checkpoint_path = output / "detection_head.pt"
+    bank_path = output / "text_bank.pt"
+    if expected is None or not checkpoint_path.is_file() or not bank_path.is_file():
+        raise ValueError("Cannot verify the original base and text bank for this detection resume.")
+    with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if (
+        not isinstance(checkpoint, dict)
+        or checkpoint.get("schema") != 1
+        or checkpoint.get("kind") != "omni-zero-shot-head"
+        or checkpoint.get("variant") != variant
+        or checkpoint.get("base_fingerprint") != expected
+    ):
+        raise ValueError("Detection resume checkpoint belongs to a different or unidentified base.")
+    saved = load_text_bank(bank_path)
+    if (
+        saved.names != text.names
+        or saved.template != text.template
+        or saved.model != text.model
+        or saved.dim != text.dim
+        or not torch.equal(saved.embeddings, text.embeddings.detach().cpu())
+    ):
+        raise ValueError("Detection resume text bank differs from the original run.")
 
 
 def _submodule(model: nn.Module, name: str) -> nn.Module:
@@ -436,7 +475,7 @@ def _run_epoch(
             epoch,
             validation.map50,
         )
-    row = _epoch_row(recipe, run, train_stats, validation, objects.optimizer, epoch, improved, started)
+    row = _epoch_row(run, train_stats, validation, objects.optimizer, epoch, improved, started)
     run.history.append(row)
     append_history(run, row)
     _log_epoch(recipe, row, train_stats, validation)
@@ -502,8 +541,8 @@ def _train_and_validate(
     )
     if not math.isfinite(train_stats.loss):
         raise ValueError("Training produced no supervised images; refusing to select a checkpoint.")
-    with torch.no_grad(), using_state(head, objects.ema.state_dict()):
-        validation = validate_epoch(model, val_data, text, recipe, device, precision)
+    with torch.no_grad(), using_state(head, objects.ema.shadow):
+        validation = validate_epoch(model, val_data, text, recipe, device, precision, scale=_logit_scale(head))
     if not math.isfinite(validation.loss):
         raise ValueError("Validation produced no supervised images; refusing to fall back to training loss.")
     return train_stats, validation
@@ -531,7 +570,7 @@ def _checkpoint(
         epoch: Zero-based index of the epoch that improved mAP50.
         val_map50: Validation mAP50 of the epoch.
     """
-    state = ema.state_dict()
+    state = ema.shadow
     adapter = {
         name.removeprefix("prompt_head."): value
         for name, value in state.items()
@@ -557,7 +596,6 @@ def _checkpoint(
 
 
 def _epoch_row(
-    recipe: ZeroShotRecipe,
     run: RunState,
     train_stats: EpochSummary,
     validation: EpochSummary,
@@ -569,7 +607,6 @@ def _epoch_row(
     """Assemble the history record written for one epoch.
 
     Args:
-        recipe: Unused; kept so every per-epoch call takes the same arguments.
         run: Run state supplying the best value and best epoch.
         train_stats: Training summary for the epoch.
         validation: Validation summary for the epoch.
@@ -581,7 +618,6 @@ def _epoch_row(
     Returns:
         The row appended to ``history.jsonl``.
     """
-    del recipe
     return {
         "epoch": epoch,
         "train_loss": train_stats.loss,

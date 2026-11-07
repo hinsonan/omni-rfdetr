@@ -125,6 +125,8 @@ def split_rows(
         used_keys.add(key)
         row = collection_row(root, split, role, sample, data, depth_rows, depth, checked)
         rows.append(row)
+        if row["image"]["sha256"] in hashes:
+            raise ValueError(f"Duplicate RGB bytes in {split}: {key}")
         hashes.add(row["image"]["sha256"])
         fraction = row["targets"]["depth"]["valid_fraction"]
         if fraction < LOW_COVERAGE_FRACTION:
@@ -197,6 +199,8 @@ def extra_rows(
             root, depth_rows, depth, checked, key, sample["id"], source["role"], rgb, source_input["path"], wh
         )
         rows.append(_extra_row(key, source, source_input, sample, rgb, wh, label, depth_asset, fraction))
+        if rgb["sha256"] in hashes:
+            raise ValueError(f"Duplicate RGB bytes in extra: {key}")
         hashes.add(rgb["sha256"])
         if fraction < LOW_COVERAGE_FRACTION:
             low_coverage.append({"sample_id": key, "valid_fraction": fraction})

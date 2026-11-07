@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from omni.depth_training.core.paths import data_root, resolve_dataset
+from omni.depth_training.core.paths import resolve_dataset
 from omni.depth_training.core.storage import safe_path
 from omni.depth_training.training.common.resolution import NATIVE_RESOLUTION
 from omni.depth_training.training.common.run_paths import resolve_run_output
@@ -35,7 +35,9 @@ def add_parser(subparsers: Any) -> None:
         default=Path(os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")),
         help="Data root used to resolve a bare --collection name",
     )
-    depth.add_argument("--collection", type=Path, help="Dataset name, directory or collection.json")
+    depth.add_argument(
+        "--collection", "--dataset", dest="collection", type=Path, help="Depth dataset name, directory or dataset.json"
+    )
     depth.add_argument("--output", type=Path, help="New run directory (or the resumed run directory)")
     depth.add_argument("--resume", type=Path, help="Continue a run from training_state.pt")
     depth.add_argument(
@@ -157,7 +159,7 @@ def _collection_path(collection: str | Path, root: Path) -> Path:
     path = Path(collection).expanduser()
     if path.exists():
         path = path.resolve()
-        return path / "collection.json" if path.is_dir() else path
+        return path / "dataset.json" if path.is_dir() else path
     return resolve_dataset(root.expanduser().resolve(), collection)
 
 
@@ -204,7 +206,10 @@ def _provenance(collection: Path, variant: str) -> dict[str, Any]:
             "taxonomy": files.get("taxonomy"),
             "held_out_bundle_pinned": "evaluation" in files,
         },
-        "data": _data_provenance(data_root(collection), payload.get("inputs", [])),
+        "data": {
+            "inputs": payload.get("inputs", []), "teacher": payload.get("teacher"),
+            "recipe": payload.get("depth_recipe"),
+        },
         "variant": variant,
         "python": platform.python_version(),
         "torch": str(torch.__version__),
@@ -261,18 +266,18 @@ def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:
         raise ValueError("Dry-run requires --collection.")
     path = _collection_path(args.collection, args.root)
     payload = json.loads(path.read_text())
-    if payload.get("schema") != 1 or payload.get("kind") != "omni-training-collection":
-        raise ValueError("Expected an Omni schema-1 training collection.")
+    if payload.get("schema") != 1 or payload.get("kind") != "omni-depth-dataset":
+        raise ValueError("Expected an Omni schema-1 depth dataset.")
     counts = payload.get("counts", {})
     files = payload.get("files", {})
-    if not {"train", "val", "taxonomy"} <= set(files):
+    if not {"train", "valid", "taxonomy"} <= set(files) or not counts.get("train") or not counts.get("valid"):
         raise ValueError("Collection is missing train/val/taxonomy indexes.")
     evaluation = "evaluation" in files
     extra = counts.get("extra") or 0
     print(f"recipe={recipe.name} variant={args.variant} native={NATIVE_RESOLUTION[args.variant]}")
     print(
         f"collection={path} train={(counts.get('train') or 0) + extra} "
-        f"val={counts.get('val')} extra={extra}"
+        f"val={counts.get('valid')} extra={extra}"
     )
     print(
         f"space={recipe.space} effective_batch={recipe.effective_batch_size} "

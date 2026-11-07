@@ -25,9 +25,9 @@ from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptSupport, encode_siglip_
 class TextBank:
     """Ordered class names and their L2-normalized SigLIP 2 embeddings.
 
-    ``names`` index the prompt outputs, not COCO ids. ``sha256`` covers the
-    model id, rendered templates and sorted class names, so a bank that was
-    rebuilt with a different recipe is detectable before evaluation.
+    ``names`` index the prompt outputs, not COCO ids. Newly built banks hash
+    their ordered names, rendered prompts, provenance and resulting embeddings.
+    Older saved banks retain their original digest when loaded.
     """
 
     names: tuple[str, ...]
@@ -96,7 +96,7 @@ def build_text_bank(
         embeddings=pooled.to(device),
         template=template,
         model=SIGLIP_MODEL,
-        sha256=_bank_digest(SIGLIP_MODEL, rendered, classes),
+        sha256=_bank_digest(SIGLIP_MODEL, template, rendered, classes, prompts, spans, pooled),
         dim=SIGLIP_DIM,
     )
 
@@ -140,7 +140,37 @@ def load_text_bank(path: Path) -> TextBank:
     )
 
 
-def _bank_digest(model: str, templates: Sequence[str], names: Sequence[str]) -> str:
-    """Hash the provenance that determines a bank's vectors."""
-    payload = {"model": model, "templates": list(templates), "names": sorted(names)}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+def _bank_digest(
+    model: str,
+    template: str,
+    templates: Sequence[str],
+    names: Sequence[str],
+    prompts: Sequence[str],
+    spans: Sequence[tuple[int, int]],
+    embeddings: Tensor,
+) -> str:
+    """Hash ordered prompt provenance and the resulting float32 embeddings.
+
+    Args:
+        model: Text encoder identifier.
+        template: Template recorded in the bank.
+        templates: Templates actually used to render prompts.
+        names: Class names in embedding order.
+        prompts: Rendered prompts in encoding order.
+        spans: Prompt ranges pooled for each class.
+        embeddings: Pooled class vectors in name order.
+
+    Returns:
+        SHA-256 digest of the provenance and tensor bytes.
+    """
+    payload = {
+        "model": model,
+        "template": template,
+        "templates": list(templates),
+        "names": list(names),
+        "prompts": list(prompts),
+        "spans": list(spans),
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
+    digest.update(embeddings.detach().cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()

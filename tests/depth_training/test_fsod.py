@@ -84,15 +84,14 @@ class DetectionDatasetTest(unittest.TestCase):
         output = self.root / "datasets/detection/zsd"
         self.assertEqual(
             {path.name for path in output.iterdir()},
-            {"dataset.json", "classes.json", "base.jsonl", "novel.jsonl"},
+            {"dataset.json", "classes.json", "train.jsonl", "valid.jsonl", "test.jsonl",
+             "train", "valid", "test", "_omni_assets.json"},
         )
         dataset = json.loads((output / "dataset.json").read_text())
         self.assertEqual(dataset["protocol"], "zsd")
-        self.assertEqual(dataset["counts"], {"base": 2, "novel": 5})
-        self.assertEqual(dataset["base"]["selection"], "coco/base")
-        self.assertEqual(dataset["novel"]["selection"], "openimages/novel")
-        self.assertEqual(dataset["base"]["classes"], 80)
-        self.assertEqual(dataset["novel"]["classes"], 2)
+        self.assertEqual(dataset["counts"], {"train": 1, "valid": 1, "test": 5})
+        self.assertEqual(dataset["sources"]["base"]["selection"], "coco/base")
+        self.assertEqual(dataset["sources"]["novel"]["selection"], "openimages/novel")
         self.assertIn("classes.json", dataset["files"])
 
         classes = json.loads((output / "classes.json").read_text())
@@ -100,12 +99,12 @@ class DetectionDatasetTest(unittest.TestCase):
         self.assertIn("furniture", classes["excluded"])
         self.assertIn("car", classes["base"])
 
-        base_rows = self.rows(output / "base.jsonl")
-        novel_rows = self.rows(output / "novel.jsonl")
+        base_rows = self.rows(output / "train.jsonl") + self.rows(output / "valid.jsonl")
+        novel_rows = self.rows(output / "test.jsonl")
         self.assertEqual(len(base_rows), 2)
         self.assertEqual(len(novel_rows), 5)
-        self.assertEqual({row["partition"] for row in base_rows}, {"base"})
-        self.assertEqual({row["partition"] for row in novel_rows}, {"novel"})
+        self.assertEqual({row["partition"] for row in base_rows}, {"train", "valid"})
+        self.assertEqual({row["partition"] for row in novel_rows}, {"test"})
         self.assertTrue(
             all(
                 box["class"] in classes["base"]
@@ -122,22 +121,24 @@ class DetectionDatasetTest(unittest.TestCase):
         )
         self.assertEqual(base_rows[0]["image"]["width"], 8)
         self.assertEqual(base_rows[0]["image"]["height"], 6)
-        self.assertEqual(base_rows[0]["targets"]["detection"]["boxes"][0]["bbox"], [1.0, 1.0, 3.0, 4.0])
+        person = next(row for row in base_rows if row["source"]["image_id"] == 1)
+        self.assertEqual(person["targets"]["detection"]["boxes"][0]["bbox"], [1.0, 1.0, 3.0, 4.0])
 
     def test_fsod_samples_exact_shots_and_disjoint_query(self) -> None:
         self.assertEqual(prepare_detection(self.config("fsod", "fsod", shots=2)), 0)
         output = self.root / "datasets/detection/fsod"
         self.assertEqual(
             {path.name for path in output.iterdir()},
-            {"dataset.json", "classes.json", "base.jsonl", "novel.jsonl", "support.jsonl", "query.jsonl"},
+            {"dataset.json", "classes.json", "train.jsonl", "valid.jsonl", "test.jsonl",
+             "support.jsonl", "query.jsonl", "train", "valid", "test", "_omni_assets.json"},
         )
         dataset = json.loads((output / "dataset.json").read_text())
         support = self.rows(output / "support.jsonl")
         query = self.rows(output / "query.jsonl")
         self.assertEqual(dataset["counts"]["support"], len(support))
         self.assertEqual(dataset["counts"]["query"], len(query))
-        self.assertEqual(dataset["counts"]["base"], 2)
-        self.assertEqual(dataset["counts"]["novel"], 5)
+        self.assertEqual(dataset["counts"]["train"] + dataset["counts"]["valid"], 2)
+        self.assertEqual(dataset["counts"]["test"], 5)
         self.assertEqual({row["partition"] for row in support}, {"support"})
         self.assertEqual({row["partition"] for row in query}, {"query"})
 
@@ -158,7 +159,7 @@ class DetectionDatasetTest(unittest.TestCase):
         self.assertFalse(support_keys & query_keys)
         self.assertFalse(support_digests & query_digests)
         self.assertTrue(all(row["targets"]["detection"]["boxes"] for row in query))
-        self.assertTrue(support_keys | query_keys == {row["sample_id"] for row in self.rows(output / "novel.jsonl")})
+        self.assertTrue(support_keys | query_keys == {row["sample_id"] for row in self.rows(output / "test.jsonl")})
 
     def test_fsod_episodes_are_optional_and_deterministic(self) -> None:
         self.assertEqual(
@@ -175,9 +176,10 @@ class DetectionDatasetTest(unittest.TestCase):
         config = self.config("repeat", "fsod", shots=2)
         self.assertEqual(prepare_detection(config), 0)
         output = self.root / "datasets/detection/repeat"
-        before = {path.name: path.read_bytes() for path in output.iterdir()}
-        self.assertEqual(prepare_detection(config), 0)
-        self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()}, before)
+        before = (output / "dataset.json").read_bytes()
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            prepare_detection(config)
+        self.assertEqual((output / "dataset.json").read_bytes(), before)
 
         dry = self.config("dry", "fsod", shots=2, dry_run=True)
         self.assertEqual(prepare_detection(dry), 0)
@@ -187,7 +189,7 @@ class DetectionDatasetTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Not enough images"):
             prepare_detection(self.config("too-few", "fsod", shots=5))
         self.assertEqual(prepare_detection(self.config("same", "zsd")), 0)
-        with self.assertRaisesRegex(ValueError, "differs"):
+        with self.assertRaisesRegex(ValueError, "already exists"):
             prepare_detection(self.config("same", "fsod", shots=2))
 
     def test_cli_dispatches_detection_prepare(self) -> None:
@@ -198,10 +200,9 @@ class DetectionDatasetTest(unittest.TestCase):
                 [
                     "data",
                     "prepare",
+                    "detection",
                     "--root",
                     str(self.root),
-                    "--kind",
-                    "detection",
                     "--protocol",
                     "zsd",
                     "--name",

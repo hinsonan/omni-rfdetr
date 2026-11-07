@@ -19,7 +19,7 @@ from omni.depth_training.core.runtime import resolve_device_precision
 from omni.depth_training.training.common.resolution import NATIVE_RESOLUTION
 from omni.depth_training.training.common.run_paths import resolve_run_output
 from omni.zero_shot.eval_config import ZeroShotEvalConfig
-from omni.zero_shot.index import deterministic_split, read_partition
+from omni.zero_shot.index import read_published_classes, validate_published_splits
 
 if TYPE_CHECKING:
     from omni.zero_shot.recipe import ZeroShotRecipe
@@ -34,7 +34,6 @@ _DETECT_BANNER_DEFAULTS: dict[str, Any] = {
     "batch_size": 8,
     "accumulation": 1,
     "template": "a photo of a {class}",
-    "val_fraction": 0.1,
 }
 
 #: ``omni train detect`` flags that override a recipe field when supplied.
@@ -55,7 +54,6 @@ _DETECT_RECIPE_FLAGS = (
     "ignore_iou",
     "focal_alpha",
     "focal_gamma",
-    "val_fraction",
     "patience",
     "proto_weight",
     "ways",
@@ -89,7 +87,7 @@ def _add_train_detect_parser(commands: Any) -> None:
         default=Path(os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")),
         help="Data root used to resolve a bare --dataset name",
     )
-    detect.add_argument("--dataset", required=True, help="Dataset name, directory or dataset.json")
+    detect.add_argument("--dataset", help="Dataset name, directory or dataset.json (required except for --self-check)")
     detect.add_argument("--output", type=Path, help="New run directory (or the resumed run directory)")
     detect.add_argument("--resume", type=Path, help="Continue a run from training_state.pt")
     detect.add_argument("--config", type=Path, help="Recipe YAML or JSON; defaults match the zsd-adapt recipe")
@@ -118,7 +116,6 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--ignore-iou", type=float)
     detect.add_argument("--focal-alpha", type=float)
     detect.add_argument("--focal-gamma", type=float)
-    detect.add_argument("--val-fraction", type=float)
     detect.add_argument("--patience", type=int)
     detect.add_argument("--proto-weight", type=float, help="Reserved episodic loss weight; keep zero")
     detect.add_argument("--ways", type=int)
@@ -138,23 +135,13 @@ def run_train(args: argparse.Namespace) -> int:
     Returns:
         ``0`` on success, otherwise ``1``; ``--self-check`` returns its own code.
     """
-    return _run_train_detect(args)
-
-
-def _run_train_detect(args: argparse.Namespace) -> int:
-    """Run, dry-run or self-check ``omni train detect``.
-
-    Args:
-        args: Parsed ``omni train detect`` flags.
-
-    Returns:
-        ``0`` on success, otherwise ``1``; ``--self-check`` returns its own code.
-    """
     try:
         if args.self_check:
             from omni.zero_shot.self_check import self_check
 
             return self_check()
+        if not args.dataset:
+            raise ValueError("--dataset is required unless --self-check is specified.")
         dataset = _detect_dataset(args)
         if args.dry_run:
             return _detect_dry_run(dataset, _detect_banner(args))
@@ -166,15 +153,12 @@ def _run_train_detect(args: argparse.Namespace) -> int:
         from omni.zero_shot.train import train_zero_shot
 
         device, precision = resolve_device_precision(args.device, args.precision, purpose="zero-shot training")
-        document, classes, rows = _detect_inputs(dataset)
+        document, classes, train_rows, val_rows = _detect_inputs(dataset)
         base_classes = _base_classes(classes)
-        train_rows, val_rows = deterministic_split(rows, recipe.val_fraction)
-        if not train_rows or not val_rows:
-            raise ValueError("The base split produced an empty train or validation partition.")
         model = OmniRFDETR(args.variant, weights=args.base_weights, device=device, prompts=True)
         synonyms = classes.get("synonyms") if recipe.use_synonyms else None
         text = build_text_bank(base_classes, recipe.template, synonyms=synonyms, device=device)
-        root = Path(args.root).expanduser().resolve()
+        root = dataset.parent
         train_data = DetectionDataset(
             train_rows,
             base_classes,
@@ -258,7 +242,7 @@ def _detect_dataset(args: argparse.Namespace) -> Path:
     return resolve_dataset(root, args.dataset, task="detection")
 
 
-def _detect_inputs(dataset: Path) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+def _detect_inputs(dataset: Path) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Read the dataset document, class split and base partition.
 
     Args:
@@ -268,8 +252,9 @@ def _detect_inputs(dataset: Path) -> tuple[dict[str, Any], dict[str, Any], list[
         The parsed document, the parsed class split and the base rows in file order.
     """
     document = json.loads(dataset.read_text())
-    classes = json.loads(_detect_classes_path(dataset, document).read_text())
-    return document, classes, read_partition(dataset.parent / "base.jsonl")
+    partitions = validate_published_splits(dataset, document)
+    classes = read_published_classes(dataset, document)
+    return document, classes, partitions["train"], partitions["valid"]
 
 
 def _detect_dry_run(dataset: Path, banner: dict[str, Any]) -> int:
@@ -287,19 +272,12 @@ def _detect_dry_run(dataset: Path, banner: dict[str, Any]) -> int:
     Raises:
         ValueError: If the base partition, class list or declared counts disagree.
     """
-    document, classes, rows = _detect_inputs(dataset)
+    document, classes, train_rows, val_rows = _detect_inputs(dataset)
     base_classes = _base_classes(classes)
-    declared = (document.get("counts") or {}).get("base")
-    if declared is not None and int(declared) != len(rows):
-        raise ValueError(f"base.jsonl has {len(rows)} rows; dataset.json declares {declared}.")
-    train_rows, val_rows = deterministic_split(rows, float(banner["val_fraction"]))
     batch = int(banner["batch_size"]) * int(banner["accumulation"])
     print(f"dataset={_detect_name(dataset, document)} protocol={document.get('protocol')}")
-    print(f"base: images={len(rows)} classes={len(base_classes)}")
-    print(
-        f"split: train={len(train_rows)} val={len(val_rows)} "
-        f"val_fraction={float(banner['val_fraction']):g}"
-    )
+    print(f"base: images={len(train_rows) + len(val_rows)} classes={len(base_classes)}")
+    print(f"published split: train={len(train_rows)} valid={len(val_rows)}")
     print(
         f"recipe: template={banner['template']!r} epochs={banner['epochs']} "
         f"batch={banner['batch_size']} accumulation={banner['accumulation']} "
@@ -333,8 +311,6 @@ def _detect_banner(args: argparse.Namespace) -> dict[str, Any]:
     for name in ("epochs", "batch_size", "accumulation"):
         if int(payload[name]) < 1:
             raise ValueError(f"{name} must be positive.")
-    if not 0 <= float(payload["val_fraction"]) < 1:
-        raise ValueError("val_fraction must lie in [0, 1).")
     if "{class}" not in str(payload["template"]):
         raise ValueError("template must contain a {class} placeholder.")
     return payload

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import torch
 from factories import pattern
@@ -90,6 +91,16 @@ class LossTest(unittest.TestCase):
         self.assertTrue(bool(torch.isfinite(prediction.grad).all()))
         self.assertGreater(float(loss.detach()), 0.0)
 
+    def test_depth_space_below_floor_has_corrective_gradient(self) -> None:
+        recipe = DepthRecipe(space="depth", ranking_pairs=16)
+        for value in (-1.0, 0.5e-6):
+            with self.subTest(value=value):
+                prediction = torch.full_like(self.target, value, requires_grad=True)
+                result = adaptation_loss(prediction, self.target, self.valid, recipe)
+                gradient = torch.autograd.grad(result.total, prediction)[0]
+                self.assertTrue(bool(torch.isfinite(gradient).all()))
+                self.assertTrue(bool((gradient < 0).all()))
+
     def test_trimming_improves_a_contaminated_scale_estimate(self) -> None:
         heavy = (2.0 * self.target).clone()
         heavy.view(-1)[: heavy.numel() // 10] = 0.0
@@ -98,6 +109,38 @@ class LossTest(unittest.TestCase):
         self.assertEqual(int(plain_kept.sum()), self.valid.numel())
         self.assertLess(int(trimmed_kept.sum()), self.valid.numel())
         self.assertLess(abs(trimmed["scale"] - 2.0), abs(plain["scale"] - 2.0))
+
+    def test_trimming_keeps_exact_count_with_deterministic_ties(self) -> None:
+        prediction = torch.ones((10, 10))
+        target = torch.cat((torch.ones(60), torch.full((40,), 2.0))).reshape(10, 10)
+        valid = torch.ones_like(target, dtype=torch.bool)
+        _, kept, _ = align_positive_scale(prediction, target, valid, trim=0.2)
+        expected = torch.arange(100).reshape(10, 10) < 80
+        self.assertTrue(torch.equal(kept, expected))
+
+        # Ties at the cutoff must not bypass trimming at the minimum pixel floor.
+        valid.view(-1)[20:] = False
+        _, kept, _ = align_positive_scale(prediction, target, valid, trim=0.2)
+        self.assertTrue(torch.equal(kept, torch.arange(100).reshape(10, 10) < 16))
+
+    def test_local_pairs_reject_out_of_bounds_without_changing_draws(self) -> None:
+        from omni.depth_training.training.depth.losses import _local_pairs
+
+        valid = torch.ones((4, 4), dtype=torch.bool)
+        index = valid.nonzero(as_tuple=False)
+        generator = torch.Generator().manual_seed(7)
+        first, second = _local_pairs(index, valid.float(), len(index), 200, generator)
+        next_draw = torch.rand((), generator=generator)
+
+        reference = torch.Generator().manual_seed(7)
+        bases = torch.randint(0, len(index), (200,), generator=reference)
+        choices = torch.randint(0, 8, (200,), generator=reference)
+        offsets = torch.tensor([[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [-1, 1], [1, -1], [1, 1]])
+        candidates = index[bases] + offsets[choices]
+        in_bounds = ((candidates >= 0) & (candidates < 4)).all(dim=1)
+        self.assertTrue(torch.equal(first, bases[in_bounds]))
+        self.assertTrue(torch.equal(index[second], candidates[in_bounds]))
+        torch.testing.assert_close(next_draw, torch.rand((), generator=reference))
 
     def test_native_term_is_accepted(self) -> None:
         recipe = DepthRecipe(stride_weight=0.25, ranking_pairs=64)
@@ -113,3 +156,61 @@ class LossTest(unittest.TestCase):
         self.assertEqual(result.supervised, 1)
         self.assertTrue(bool(torch.isfinite(result.total)))
         self.assertIn("native", result.parts)
+
+    def test_native_downsample_requires_full_coverage_and_preserves_bilinear_values(self) -> None:
+        from omni.depth_training.training.depth.losses import _downsample
+
+        target = torch.arange(1, 257, dtype=torch.float32).reshape(16, 16)
+        valid = torch.ones_like(target, dtype=torch.bool)
+        expected = F.interpolate(target[None, None], size=(4, 4), mode="bilinear", align_corners=False)[0, 0]
+        pooled, mask = _downsample(target, valid, (4, 4))
+        torch.testing.assert_close(pooled, expected)
+        self.assertTrue(bool(mask.all()))
+
+        # This hole is outside the bilinear sampling footprint but inside the cell.
+        valid[0, 0] = False
+        target[0, 0] = 0
+        pooled, mask = _downsample(target, valid, (4, 4))
+        self.assertFalse(bool(mask[0, 0]))
+        self.assertEqual(int(mask.sum()), 15)
+        torch.testing.assert_close(pooled[mask], expected[mask])
+
+    def test_native_downsample_rejects_one_invalid_pixel_in_large_cell(self) -> None:
+        from omni.depth_training.training.depth.losses import _downsample
+
+        target = torch.ones((128, 128))
+        valid = torch.ones_like(target, dtype=torch.bool)
+        valid[0, 0] = False
+        # An approximate mean-coverage threshold would incorrectly accept this cell.
+        coverage = F.interpolate(valid.float()[None, None], size=(1, 1), mode="area")
+        self.assertGreater(float(coverage.item()), 0.999)
+        pooled, mask = _downsample(target, valid, (1, 1))
+        self.assertFalse(bool(mask.item()))
+        self.assertEqual(float(pooled.item()), 0.0)
+
+    def test_native_downsample_sanitizes_invalid_nan_before_interpolation(self) -> None:
+        from omni.depth_training.training.depth.losses import _downsample
+
+        target = torch.arange(1, 257, dtype=torch.float32).reshape(16, 16)
+        valid = torch.ones_like(target, dtype=torch.bool)
+        valid[1, 1] = False
+        target[1, 1] = float("nan")
+        expected_target = torch.where(valid, target, torch.zeros_like(target))
+        expected, expected_mask = _downsample(expected_target, valid, (4, 4))
+        with patch.object(F, "interpolate", wraps=F.interpolate) as interpolate:
+            pooled, mask = _downsample(target, valid, (4, 4))
+        # Both the validity weights and the source sent to interpolation are finite.
+        self.assertTrue(all(bool(torch.isfinite(call.args[0]).all()) for call in interpolate.call_args_list))
+        self.assertTrue(torch.equal(mask, expected_mask))
+        torch.testing.assert_close(pooled, expected)
+
+    def test_native_resize_rejects_small_bilinear_invalid_contributions(self) -> None:
+        from omni.depth_training.training.depth.losses import _downsample
+
+        valid = torch.tensor([[True, False], [True, True]])
+        target = torch.ones((2, 2))
+        weights = F.interpolate(valid.float()[None, None], size=(2, 2000), mode="bilinear", align_corners=False)
+        self.assertGreater(float(weights[0, 0, 0, 500]), 0.999)
+        self.assertLess(float(weights[0, 0, 0, 500]), 1.0)
+        _, mask = _downsample(target, valid, (2, 2000))
+        self.assertFalse(bool(mask[0, 500]))

@@ -160,6 +160,7 @@ def _coco_labels(
                 "IsGroupOf": bool(annotation.get("iscrowd", 0)),
                 "IsDepiction": False,
                 "IsInside": False,
+                "source_annotation": annotation,
             }
         )
     rows.sort(key=lambda row: (row["ImageID"], row["LabelName"], row["XMin"], row["YMin"]))

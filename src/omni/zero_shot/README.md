@@ -13,8 +13,7 @@ replace the text vectors, with no second training run.
 ```mermaid
 flowchart LR
     R["raw/"] --> S["selections/"]
-    S --> L["labels/detection/&lt;selection&gt;/"]
-    L --> D["datasets/detection/&lt;name&gt;/"]
+    S --> D["datasets/detection/&lt;name&gt;/"]
     D --> T["runs/detection/&lt;name&gt;/"]
     D --> E["runs/eval/&lt;name&gt;/"]
 ```
@@ -24,7 +23,7 @@ flowchart LR
 | Module | Role |
 |---|---|
 | `recipe.py` | `ZeroShotRecipe`, `ZeroShotHead`, YAML/JSON loading and validation |
-| `dataset.py` | `DetectionDataset` and collation over `base.jsonl` |
+| `dataset.py` | `DetectionDataset` and collation over published split indexes |
 | `index.py` | torch-free `read_partition`, `deterministic_split`, `image_key` |
 | `text.py` | `TextBank`, `build_text_bank`, prompt templates and synonyms |
 | `matching.py` | `iou_matrix`, greedy `match_queries` |
@@ -41,19 +40,22 @@ flowchart LR
 
 ## Prerequisites
 
-Build detection datasets first. `oi-coco-zsd` supplies `base.jsonl` and
-`novel.jsonl`; `oi-coco-10shot` adds `support.jsonl` and `query.jsonl`.
+Build detection datasets first. Each has disjoint base-only `train/` and `valid/`
+and their JSONL indexes. An optional `test/` contains novel images; FSOD also
+publishes `support.jsonl` and `query.jsonl` referencing test image and annotation
+IDs. Assets are relative symlinks by default; `--storage copy` makes a dataset
+usable after moving it away from its source root.
 
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 
-omni data prepare --root "$OMNI_DATA_HOME" --kind detection --protocol zsd \
+omni data prepare detection --root "$OMNI_DATA_HOME" --protocol zsd \
   --name oi-coco-zsd \
   --base-selection  coco/train-3500-seed42 \
   --novel-selection openimages/train-5000-seed42 \
-  --min-instances 20
+  --min-instances 20 --val-fraction 0.1 --seed 42
 
-omni data prepare --root "$OMNI_DATA_HOME" --kind detection --protocol fsod \
+omni data prepare detection --root "$OMNI_DATA_HOME" --protocol fsod \
   --name oi-coco-10shot --shots 10 \
   --base-selection  coco/train-3500-seed42 \
   --novel-selection openimages/train-5000-seed42 \
@@ -85,10 +87,10 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--use-synonyms` | Render each class's synonyms as extra prompts |
 | `--match-iou`, `--ignore-iou` | Greedy query-assignment band |
 | `--focal-alpha`, `--focal-gamma` | Sigmoid focal loss |
-| `--val-fraction`, `--patience` | Deterministic base holdout and early stopping |
+| `--patience` | Early stopping on the published base validation split |
 | `--proto-weight`, `--ways`, `--shots` | Reserved episodic settings; keep `proto-weight` at 0 |
 | `--limit-samples`, `--limit-batches` | Smoke limits |
-| `--dry-run` | Read dataset metadata only; no torch, model or writes |
+| `--dry-run` | Validate indexes and rehash images; model-free and write-free, but may read all assets |
 | `--self-check` | Synthetic CPU loss/loop probe; no RF-DETR or dataset |
 
 ```bash
@@ -109,11 +111,6 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
   --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/detection_head.pt" \
   --mode zsd --output "$OMNI_DATA_HOME/runs/eval/zsd"
 
-# Zero-shot: also report the base plus novel bank
-omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
-  --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/detection_head.pt" \
-  --mode zsd --generalized --output "$OMNI_DATA_HOME/runs/eval/zsd-generalized"
-
 # Base sanity check: did alignment preserve COCO accuracy?
 omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
   --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/detection_head.pt" \
@@ -126,6 +123,11 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
   --output "$OMNI_DATA_HOME/runs/eval/fsod"
 ```
 
+`--generalized` is not available for the Open Images test selection above.
+It requires a separately prepared dataset with a fully annotated COCO novel
+test selection containing base boxes and no crowd boxes; see the limitations
+below. Use a class split and checkpoint appropriate to that dataset.
+
 | Flag | Meaning |
 |---|---|
 | `--mode {zsd,fsod,standard}` | Which partition and class bank to score |
@@ -136,7 +138,7 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 | `--threshold` | Minimum cosine score; **not** a probability |
 | `--nms-iou`, `--top-k` | Per-class NMS and cap |
 | `--previews` | Detection preview panels; `0` disables |
-| `--dry-run` | Validate dataset paths; no model or writes |
+| `--dry-run` | Validate indexes and rehash images; model-free and write-free, but may read all assets |
 
 ## How training works
 
@@ -146,7 +148,7 @@ head like `depth_head.pt`.
 
 ```mermaid
 flowchart TD
-    A["base.jsonl<br/>COCO base images + boxes"] --> B["DetectionDataset<br/>square resize + normalize"]
+    A["train.jsonl<br/>base images + boxes"] --> B["DetectionDataset<br/>square resize + normalize"]
     B --> C["Frozen RF-DETR<br/>encode_queries"]
     C --> D["Q query boxes<br/>+ pooled 384-d features"]
     D --> E["PromptHead adapter<br/>384 -> 512 -> 768"]
@@ -155,7 +157,7 @@ flowchart TD
     G --> H["greedy IoU matching<br/>+ sigmoid focal loss"]
     H --> I["AdamW + warmup/cosine"]
     I --> J["EMA adapter"]
-    J --> K["validate on 10% base holdout<br/>mAP50"]
+    J --> K["validate on published valid split<br/>mAP50"]
     K --> L{"best mAP50?"}
     L -- yes --> M["write detection_head.pt"]
     L -- no --> N{"patience reached?"}
@@ -166,7 +168,7 @@ flowchart TD
 
 Per step:
 
-1. `DetectionDataset` reads `base.jsonl`, resizes to the variant's native square
+1. `DetectionDataset` reads `train.jsonl`, resizes to the variant's native square
    resolution, normalizes with the checkpoint's `means`/`stds`, and converts
    native xywh boxes to normalized xyxy.
 2. `model.encode_queries(images)` runs the frozen detector once and returns the
@@ -177,8 +179,8 @@ Per step:
 6. `focal_alignment_loss` trains the cosine scores with positives, background and
    an ignore band.
 7. AdamW updates the adapter; warmup/cosine drives the LR; EMA shadows it.
-8. After each epoch the EMA adapter is scored on a deterministic 10% base
-   holdout. The best `mAP50` wins.
+8. After each epoch the EMA adapter is scored on the published base validation
+   split. The best `mAP50` wins.
 
 ### Frozen-base contract
 
@@ -212,19 +214,36 @@ loss = sum(pos * a * (1-p)^g * -log(p)
 
 Defaults `alpha=0.25`, `gamma=2.0`. Ignore entries contribute nothing. There is
 no box-regression term: boxes always come from the frozen detector.
+Each microbatch is normalized by its own positive count before gradient
+accumulation. Consequently, an accumulated update is not generally equivalent
+to a single larger batch normalized by its combined positive count, especially
+when positive counts differ or a microbatch has no positives. This is the
+established training objective, not a global-positive normalization.
+An incomplete final accumulation group is averaged over its actual number of
+microbatches. Reported loss is the image-count-weighted mean of batch losses,
+not an average of individually normalized per-image losses.
 
 ### Text bank
 
 `build_text_bank` renders the template, encodes it with the frozen SigLIP 2 text
 tower, averages templates/synonyms per class, and L2-normalizes. The bank is
 cached in the run directory as `text_bank.pt` and never under `labels/`.
+Newly built bank digests include ordered class names, rendered prompts and
+embedding bytes. Loading an older bank preserves its original digest.
 
 ### Validation and selection
 
-`--val-fraction 0.1` holds out base images by a stable SHA-256 bucket, so the
-split is independent of RNG and worker order. Selection is highest validation
+Preparation fixes validation membership using `--val-fraction` and `--seed`, or
+an explicit `--val-selection`; training never repartitions it. Selection is highest validation
 mAP50; internally the shared run state stores `-mAP50` because it minimizes its
 objective. Novel classes never enter training or selection.
+
+Validation keeps each query's best class only when its cosine score is above
+zero, without NMS or a detection cap. Evaluation instead uses its configured
+threshold, filters invalid boxes, applies per-class NMS and caps detections.
+Validation mAP and evaluation mAP therefore need not agree even on the same
+images and classes; changing validation postprocessing would change checkpoint
+selection.
 
 ## Evaluation modes
 
@@ -243,9 +262,9 @@ flowchart TD
 
 | Mode | Partition | Class vectors | What it answers |
 |---|---|---|---|
-| `zsd` | `novel.jsonl` | novel text bank | can the adapter name unseen classes? |
-| `zsd --generalized` | `novel.jsonl` | base ∪ novel text bank | does the base still work alongside novel names? |
-| `standard` | `base.jsonl` | base text bank | did alignment preserve base accuracy? |
+| `zsd` | `test.jsonl` | novel text bank | can the adapter name unseen classes? |
+| `zsd --generalized` | `test.jsonl` | base ∪ novel text bank | base and novel accuracy where both are fully annotated |
+| `standard` | `valid.jsonl` | base text bank | base sanity check on the checkpoint-selection set, not an independent test |
 | `fsod` | `query.jsonl` | support prototypes (+ text) | how well does K-shot adaptation work? |
 
 `detect_open_vocab` runs one frozen forward, scores every bank, blends with
@@ -261,7 +280,7 @@ and per-class NMS.
   `encode_support(..., space="siglip2", aggregate="per_image")`, so boxes inside
   one image are averaged before images are averaged.
 - Support and query are disjoint by `sample_id` and RGB digest; the evaluator
-  re-checks the `sample_id` sets.
+  re-checks identities, digests and their references to the test index.
 - `alpha=1` is zero-shot, `alpha=0` is pure prototypes, and intermediate values
   shrink toward the text prior.
 
@@ -331,8 +350,28 @@ All demos live in the top-level `notebooks/` directory:
 - The base is frozen, so there is no box regression and no backbone fine-tuning.
 - Novel classes come from the dataset's class split; broad Open Images classes
   (`wheel`, `tire`, `table`) produce noisy per-class AP until curated.
+- Open Images annotations are partial. Its positive-only novel test metrics can
+  penalize detections of unlabeled instances and are not exhaustive COCO AP;
+  generalized evaluation is rejected for these test sets. Base images may also
+  contain unlabeled novel objects. COCO's train-derived class map cannot support
+  upstream RF-DETR novel evaluation; use Omni's evaluator.
+- Known novel-class boxes in base source selections are counted in dataset
+  metadata but filtered out of base targets. Validation warns when that count is
+  nonzero: the affected objects may be treated as background. This is not a
+  closed-world safety guarantee, even when the recorded count is zero.
+- Generalized evaluation additionally requires base boxes on the COCO novel test
+  images and no crowd boxes: the Omni AP implementation does not model COCO crowd
+  ignore regions. Other evaluation modes on data containing crowds have the same
+  limitation and should not be treated as official COCO AP.
 - Validation uses a base-class holdout from the same selection; it can contain
   near-duplicate images. Prefer a separate COCO dev selection for stricter
   model selection when one is available.
+- The CLI constructs the randomly initialized prompt adapter before the trainer
+  applies the recipe seed. The seed alone therefore does not reproduce the
+  adapter's initial weights.
+- Resume validates the recipe, variant, base fingerprint and saved text-bank
+  embeddings before rewriting `text_bank.pt`. It cannot verify the original
+  dataset/split or precision, and CUDA gradient-scaler state is not restored.
+  Resume remains experimental; use exactly the same data and settings.
 - `omni/zero_shot` still imports shared helpers from `omni.depth_training.core`
   and `omni.depth_training.training.common`.
