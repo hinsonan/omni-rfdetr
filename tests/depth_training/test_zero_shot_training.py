@@ -1,0 +1,191 @@
+"""Zero-shot recipe, epoch planning and one-epoch run artifacts on CPU."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from factories import REPO_ROOT
+from torch import nn
+from torch.nn import functional as F  # noqa: N812
+
+from omni.depth_training.core.zero_shot_checkpoint import load_zero_shot_head
+from omni.depth_training.training.zero_shot.epoch import plan_epoch
+from omni.depth_training.training.zero_shot.recipe import ZeroShotRecipe, load_recipe
+from omni.depth_training.training.zero_shot.self_check import self_check
+from omni.depth_training.training.zero_shot.text import TextBank, load_text_bank
+from omni.depth_training.training.zero_shot.train import train_zero_shot
+from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead, fingerprint
+
+QUERIES = 4
+HISTORY_KEYS = {"epoch", "train_loss", "val_map50", "lr", "unmatched_gt", "matched_queries", "seconds"}
+
+
+def _query_boxes(count: int) -> torch.Tensor:
+    """Return deterministic normalized xyxy query boxes."""
+    index = torch.arange(count, dtype=torch.float32)
+    left = 0.05 + 0.05 * index
+    return torch.stack(
+        [left, torch.full_like(left, 0.2), left + 0.4, torch.full_like(left, 0.6)],
+        dim=-1,
+    ).clamp(0.0, 1.0)
+
+
+def _text_bank(names: tuple[str, ...]) -> TextBank:
+    """Build a deterministic synthetic text bank without loading SigLIP."""
+    generator = torch.Generator().manual_seed(0)
+    embeddings = F.normalize(torch.randn(len(names), SIGLIP_DIM, generator=generator), dim=-1)
+    return TextBank(
+        names=names,
+        embeddings=embeddings,
+        template="a photo of a {class}",
+        model=SIGLIP_MODEL,
+        sha256="0" * 64,
+    )
+
+
+def _sample(index: int) -> dict[str, object]:
+    """Build one synthetic detection sample accepted by ``collate``."""
+    boxes = _query_boxes(QUERIES)
+    return {
+        "image": torch.full((3, 32, 32), (index + 1) / 8.0),
+        "boxes": boxes[:2].clone(),
+        "labels": torch.tensor([0, 1]),
+        "image_key": f"probe:{index}",
+    }
+
+
+def _recipe(**changes: object) -> ZeroShotRecipe:
+    """Return a tiny single-epoch CPU recipe."""
+    payload: dict[str, object] = {
+        "epochs": 1,
+        "batch_size": 2,
+        "accumulation": 1,
+        "workers": 0,
+        "lr": 1e-2,
+        "patience": 1,
+        "val_fraction": 0.0,
+    }
+    payload.update(changes)
+    return ZeroShotRecipe.from_dict(payload)
+
+
+class _ProbeModel(nn.Module):
+    """Stand-in with the attributes the zero-shot loop and checkpoint require."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.variant = "seg-nano"
+        self.base = nn.Linear(3, 3)
+        for parameter in self.base.parameters():
+            parameter.requires_grad_(False)
+        self.prompt_head = PromptHead()
+        self.means = (0.485, 0.456, 0.406)
+        self.stds = (0.229, 0.224, 0.225)
+
+    @torch.no_grad()
+    def encode_queries(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return deterministic query boxes and pooled regions for the batch."""
+        batch = images.shape[0]
+        boxes = _query_boxes(QUERIES).to(images.device).unsqueeze(0).expand(batch, -1, -1)
+        summary = images.mean(dim=(2, 3))
+        pooled = torch.zeros(batch, QUERIES, 384, device=images.device, dtype=images.dtype)
+        pooled[..., :3] = summary[:, None, :]
+        pooled[..., 3] = torch.arange(QUERIES, device=images.device, dtype=images.dtype)[None, :]
+        return boxes, pooled.reshape(batch * QUERIES, -1)
+
+
+class RecipeTest(unittest.TestCase):
+    def test_defaults_round_trip_and_config_file_matches(self) -> None:
+        recipe = ZeroShotRecipe()
+        self.assertEqual(recipe.to_dict()["name"], "zsd-adapt")
+        self.assertEqual(ZeroShotRecipe.from_dict(recipe.to_dict()), recipe)
+        loaded = load_recipe(
+            REPO_ROOT / "src/omni/depth_training/training/zero_shot/configs/zsd-adapt.yaml"
+        )
+        self.assertEqual(loaded, recipe)
+
+    def test_load_recipe_accepts_json_and_rejects_unknown_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recipe.json"
+            path.write_text(json.dumps({"epochs": 2}))
+            self.assertEqual(load_recipe(path).epochs, 2)
+        with self.assertRaises(ValueError):
+            ZeroShotRecipe.from_dict({"unknown": 1})
+
+    def test_validation_rejects_bad_ranges(self) -> None:
+        with self.assertRaises(ValueError):
+            _recipe(warmup_fraction=0.0)
+        with self.assertRaises(ValueError):
+            _recipe(match_iou=0.2, ignore_iou=0.3)
+        with self.assertRaises(ValueError):
+            _recipe(val_fraction=1.0)
+        with self.assertRaises(ValueError):
+            _recipe(proto_weight=-1.0)
+
+
+class PlanTest(unittest.TestCase):
+    def test_limits_and_accumulation_shape_the_epoch(self) -> None:
+        plan = plan_epoch(list(range(10)), _recipe(limit_samples=6, limit_batches=2, accumulation=2), epochs=3)
+        self.assertEqual(plan.samples, 6)
+        self.assertEqual(plan.batches, 2)
+        self.assertEqual(plan.steps, 3)
+
+
+class TrainingTest(unittest.TestCase):
+    def test_one_epoch_writes_auditable_artifacts(self) -> None:
+        model = _ProbeModel()
+        text = _text_bank(("cat", "dog"))
+        before = fingerprint(model.base)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            result = train_zero_shot(
+                model,
+                [_sample(index) for index in range(4)],
+                [_sample(index) for index in range(2)],
+                text,
+                _recipe(),
+                output,
+                device=torch.device("cpu"),
+            )
+            for name in ("recipe.json", "history.jsonl", "detection_head.pt", "training_state.pt", "text_bank.pt"):
+                self.assertTrue((output / name).is_file(), name)
+            rows = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["epoch"], 0)
+            self.assertTrue(HISTORY_KEYS <= set(rows[0]))
+            self.assertTrue(0.0 <= rows[0]["val_map50"] <= 1.0)
+            self.assertTrue(result["base_unchanged"])
+            self.assertEqual(result["base_fingerprint"], before)
+            self.assertEqual(fingerprint(model.base), before)
+
+            payload = torch.load(output / "detection_head.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(payload["schema"], 1)
+            self.assertEqual(payload["kind"], "omni-zero-shot-head")
+            self.assertEqual(payload["variant"], "seg-nano")
+            self.assertEqual(payload["training_status"], "trained")
+            self.assertEqual(set(payload["text"]), {"model", "template", "dim"})
+            self.assertIn("adapter.0.weight", payload["adapter_state_dict"])
+            self.assertEqual(
+                payload["metadata"]["best_val_map50"],
+                result["best_val_map50"],
+            )
+
+            state = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            self.assertIn("prompt_head.adapter.0.weight", state["head"])
+            self.assertIn("logit_scale", state["head"])
+
+            loaded = load_zero_shot_head(model, output / "detection_head.pt")
+            self.assertEqual(loaded["training_status"], "trained")
+            self.assertEqual(loaded["text"]["dim"], SIGLIP_DIM)
+            self.assertEqual(load_text_bank(output / "text_bank.pt").names, text.names)
+
+    def test_self_check_passes(self) -> None:
+        self.assertEqual(self_check(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

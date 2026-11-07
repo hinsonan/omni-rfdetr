@@ -92,7 +92,7 @@ SHA256 still match.
 | `--collection` | Prepared collection directory or `collection.json` |
 | `--output` | Fresh run directory, or the resumed run directory |
 | `--resume` | Continue from `training_state.pt` |
-| `--config` | Recipe YAML; defaults to `training/configs/da-adapt.yaml` |
+| `--config` | Recipe YAML; defaults to `training/depth/configs/da-adapt.yaml` |
 | `--variant` | RF-DETR Seg variant; selects the native square size |
 | `--space` | `inverse` (default) or `depth` objective |
 | `--limit-samples`, `--limit-batches` | Deterministic smoke limits |
@@ -127,10 +127,10 @@ subset; `publication_ready` also requires complete full-benchmark coverage.
 ## Python API
 
 ```python
-from omni.depth_training.training.dataset import OmniDataset
-from omni.depth_training.training.depth_dataset import DepthDataset, build_datasets
-from omni.depth_training.training.recipe import DepthRecipe
-from omni.depth_training.training.train import train_depth
+from omni.depth_training.training.depth.dataset import OmniDataset
+from omni.depth_training.training.depth.build import DepthDataset, build_datasets
+from omni.depth_training.training.depth.recipe import DepthRecipe
+from omni.depth_training.training.depth.train import train_depth
 
 train, val = build_datasets("/data/collections/pilot", image_size=312, horizontal_flip=0.5)
 sample = train[0]

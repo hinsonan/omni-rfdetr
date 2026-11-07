@@ -1,0 +1,159 @@
+"""Schema-1 zero-shot detection-head checkpoint save/load.
+
+The payload holds only the trainable prompt adapter, its log-temperature, the
+text-bank provenance and the frozen-base fingerprint. It never copies the base
+and never unpickles arbitrary Python objects.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from omni.depth_training.core.storage import sha256
+
+
+def save_zero_shot_head(
+    model: Any,
+    *,
+    logit_scale: Any,
+    text: Any,
+    trained: bool,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construct the compact format accepted by zero-shot evaluation.
+
+    Args:
+        model: Detector exposing ``prompt_head``, ``variant`` and ``base``.
+        logit_scale: Raw log-temperature parameter (not its exponential).
+        text: Text bank or mapping supplying ``model``, ``template`` and ``dim``.
+        trained: Whether the adapter came from a completed adaptation run.
+        metadata: JSON-safe run metadata stored beside the adapter.
+
+    Returns:
+        The schema-1 checkpoint payload.
+
+    Raises:
+        ValueError: If the model has no prompt head or metadata is not JSON-safe.
+    """
+    from omni.prompts import fingerprint
+
+    if model.prompt_head is None:
+        raise ValueError("Model has no prompt head.")
+    json.dumps(metadata or {}, allow_nan=False)
+    return {
+        "schema": 1,
+        "kind": "omni-zero-shot-head",
+        "variant": model.variant,
+        "base_fingerprint": fingerprint(model.base),
+        "training_status": "trained" if trained else "untrained",
+        "adapter_state_dict": {k: v.detach().cpu().clone() for k, v in model.prompt_head.state_dict().items()},
+        "logit_scale": _scalar(logit_scale),
+        "text": _text_provenance(text),
+        "metadata": metadata or {},
+    }
+
+
+def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False) -> dict[str, Any]:
+    """Strictly load adapter-only tensors; never deserialize arbitrary objects.
+
+    Args:
+        model: Detector whose ``prompt_head`` receives the adapter state.
+        path: ``detection_head.pt`` to read.
+        allow_untrained: Permit a checkpoint whose ``training_status`` is
+            ``"untrained"``; intended only for an explicit baseline.
+
+    Returns:
+        Checkpoint path, digest, status, base fingerprint and metadata.
+
+    Raises:
+        ValueError: If the schema, kind, variant, fingerprint, status or adapter
+            layout does not match this model.
+    """
+    import torch
+
+    from omni.prompts import fingerprint
+
+    with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if (
+        not isinstance(checkpoint, dict)
+        or checkpoint.get("schema") != 1
+        or checkpoint.get("kind") != "omni-zero-shot-head"
+        or checkpoint.get("variant") != model.variant
+        or model.prompt_head is None
+    ):
+        raise ValueError("Incompatible zero-shot checkpoint schema/kind/variant/head.")
+    if checkpoint.get("base_fingerprint") != fingerprint(model.base):
+        raise ValueError("Zero-shot checkpoint belongs to different RF-DETR base parameters/buffers.")
+    status = checkpoint.get("training_status")
+    if status not in {"trained", "untrained"} or (status == "untrained" and not allow_untrained):
+        raise ValueError("Checkpoint is untrained/unspecified; use --allow-untrained only for an explicit baseline.")
+    text = checkpoint.get("text")
+    if (
+        not isinstance(text, dict)
+        or not {"model", "template", "dim"} <= set(text)
+        or not isinstance(text["dim"], int)
+    ):
+        raise ValueError("Zero-shot checkpoint has malformed text-bank provenance.")
+    if not isinstance(checkpoint.get("adapter_state_dict"), dict) or "logit_scale" not in checkpoint:
+        raise ValueError("Zero-shot checkpoint is missing adapter state or logit_scale.")
+    json.dumps(checkpoint.get("metadata", {}), allow_nan=False)
+    model.prompt_head.load_state_dict(checkpoint["adapter_state_dict"], strict=True)
+    return {
+        "checkpoint": str(Path(path).resolve()),
+        "sha256": sha256(path),
+        "training_status": status,
+        "base_fingerprint": checkpoint["base_fingerprint"],
+        "logit_scale": float(checkpoint["logit_scale"]),
+        "text": text,
+        "metadata": checkpoint.get("metadata", {}),
+    }
+
+
+def _scalar(value: Any) -> float:
+    """Return a finite Python float from a scalar tensor or number.
+
+    Args:
+        value: Scalar tensor, Python number, or one-element sequence.
+
+    Returns:
+        The scalar as a Python float.
+
+    Raises:
+        ValueError: If the value is not finite.
+    """
+    import math
+
+    result = float(value.detach().cpu()) if hasattr(value, "detach") else float(value)
+    if not math.isfinite(result):
+        raise ValueError("logit_scale must be finite.")
+    return result
+
+
+def _text_provenance(text: Any) -> dict[str, Any]:
+    """Extract the model id, template and width from a bank or mapping.
+
+    Args:
+        text: ``TextBank``-like object or mapping with ``model``, ``template``
+            and ``dim`` entries.
+
+    Returns:
+        A JSON-safe provenance mapping with the three documented keys.
+
+    Raises:
+        ValueError: If any required field is missing.
+    """
+    if isinstance(text, Mapping):
+        source: Mapping[str, Any] = text
+    else:
+        source = {
+            "model": getattr(text, "model", None),
+            "template": getattr(text, "template", None),
+            "dim": getattr(text, "dim", None),
+        }
+    if not {"model", "template", "dim"} <= set(source):
+        raise ValueError("Text bank provenance must supply model, template and dim.")
+    return {"model": str(source["model"]), "template": str(source["template"]), "dim": int(source["dim"])}

@@ -6,8 +6,8 @@ Three jobs stay separate:
 omni.depth_training.data.sources / transfer / fetch     sources, transfer and fetching
 omni.depth_training.data.pseudo_labels                  DA3 pseudo-label generation
 omni.depth_training.data.collection                     immutable collection indexes
-omni.depth_training.training.depth_dataset              depth-only RGB and inverse-depth view
-omni.depth_training.training.train / epoch           depth adaptation
+omni.depth_training.training.depth.build              depth-only RGB and inverse-depth view
+omni.depth_training.training.depth.train / epoch           depth adaptation
 omni.depth_training.eval.run / preflight / report       held-out protocol, checkpoints, failures
 omni.depth_training.eval.compare / gates                 coverage-aware teacher-gap report
 ```
@@ -58,7 +58,7 @@ and must not be passed to `prepare`.
 
 ## Loss
 
-Defaults follow [configs/da-adapt.yaml](configs/da-adapt.yaml):
+Defaults follow [depth/configs/da-adapt.yaml](depth/configs/da-adapt.yaml):
 
 - **Trimmed scale-shift-invariant L1** on inverse depth. A positive-scale
   centered OLS fit is computed per image, the largest 20% residuals are dropped,
@@ -106,7 +106,7 @@ divided once by the window's total. This includes the final partial window.
 
 ## `da-adapt.yaml` reference
 
-The checked-in [recipe](configs/da-adapt.yaml) is an experimental starting point,
+The checked-in [recipe](depth/configs/da-adapt.yaml) is an experimental starting point,
 not a tuned optimum. These values describe the training objective and loop;
 variant, device and precision are selected separately on the CLI.
 
@@ -177,7 +177,7 @@ The syntax currently requires the collection and the original arguments again:
 
 ```bash
 omni train depth --collection "$OMNI_DATA_HOME/collections/omni-pilot-v2" \
-  --resume runs/depth-nano --config src/omni/depth_training/training/configs/da-adapt.yaml
+  --resume runs/depth-nano --config src/omni/depth_training/training/depth/configs/da-adapt.yaml
 ```
 
 Changing recipe parameters is refused except increasing `--epochs`. Changing that

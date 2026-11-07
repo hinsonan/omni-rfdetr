@@ -16,7 +16,6 @@ training objects, then the per-epoch loop.
 
 from __future__ import annotations
 
-import json
 import math
 import random
 import time
@@ -30,17 +29,26 @@ from torch import nn
 from torch.utils.data import Dataset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
+from omni.depth_training.core.checkpoint import save_depth_head
 from omni.depth_training.core.diagnostics import pseudo_label_diagnostics
-from omni.depth_training.training.epoch import (
+from omni.depth_training.core.storage import atomic_torch
+from omni.depth_training.training.common.optim import ModelEMA, WarmupCosine
+from omni.depth_training.training.common.run_state import (
+    RunState,
+    append_history,
+    open_run,
+    save_training_state,
+    using_state,
+)
+from omni.depth_training.training.depth.epoch import (
     BatchPlan,
     EpochSummary,
     plan_epoch,
     train_epoch,
     validate_epoch,
 )
-from omni.depth_training.training.optim import ModelEMA, WarmupCosine, adamw, set_adaptation_stage
-from omni.depth_training.training.recipe import DepthRecipe
-from omni.depth_training.training.run_state import RunState, RunWriter, using_state
+from omni.depth_training.training.depth.optim import adamw, set_adaptation_stage
+from omni.depth_training.training.depth.recipe import DepthRecipe
 
 
 def train_depth(
@@ -63,7 +71,7 @@ def train_depth(
     """
     _validate_fit_args(device, precision)
     head = _submodule(model, "depth_head")
-    run = _open_run(output, recipe, resume)
+    run = open_run(output, resume, recipe)
     if run.start_epoch >= recipe.epochs:
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
     base_fingerprint = _freeze_base(model)
@@ -71,9 +79,8 @@ def train_depth(
     _seed(recipe.seed)
     plan = plan_epoch(train_data, recipe, recipe.epochs)
     objects = _build_training(head, recipe, plan, device, precision, run)
-    writer = RunWriter(run, recipe, provenance)
     _log_start(run, recipe, plan, val_data, device, precision, provenance)
-    _run_epochs(model, head, train_data, val_data, recipe, run, objects, writer, device, precision)
+    _run_epochs(model, head, train_data, val_data, recipe, run, objects, provenance, device, precision)
     if not (run.output / "depth_head.pt").is_file():
         raise ValueError("Training produced no supervised images and no checkpoint.")
     _assert_base_unchanged(model, base_fingerprint)
@@ -102,132 +109,6 @@ def _validate_fit_args(device: torch.device, precision: str) -> None:
         raise ValueError("precision must be fp32, fp16 or bf16.")
     if device.type == "cpu" and precision != "fp32":
         raise ValueError("CPU training supports fp32 only.")
-
-
-def _open_run(output: Path, recipe: DepthRecipe, resume: Path | None) -> RunState:
-    """Create a fresh run directory or reopen an existing one.
-
-    Args:
-        output: Run directory to create, or the directory being resumed.
-        recipe: Recipe recorded with the run.
-        resume: Previous run directory or its ``training_state.pt``; ``None`` starts fresh.
-
-    Returns:
-        Run state positioned at the first epoch still to be trained.
-    """
-    if resume is None:
-        return _fresh_run(output, recipe)
-    return _resume_run(output, recipe, resume)
-
-
-def _fresh_run(output: Path, recipe: DepthRecipe) -> RunState:
-    """Create the run directory and persist the recipe before training starts.
-
-    Args:
-        output: Directory to create; it must not exist yet.
-        recipe: Recipe written to ``recipe.json``.
-
-    Returns:
-        Run state at epoch 0 with no best checkpoint yet.
-
-    Raises:
-        ValueError: If the directory already exists.
-    """
-    output = output.expanduser().resolve()
-    if output.exists():
-        raise ValueError(f"Output already exists; choose a fresh directory: {output}")
-    output.mkdir(parents=True)
-    (output / "recipe.json").write_text(json.dumps(recipe.to_dict(), indent=2, sort_keys=True) + "\n")
-    return RunState(output=output, start_epoch=0, best=float("inf"), best_epoch=0)
-
-
-def _resume_run(output: Path, recipe: DepthRecipe, resume: Path) -> RunState:
-    """Restore run state from ``training_state.pt`` of a previous run.
-
-    Args:
-        output: Run directory to continue; must be the directory holding the state file.
-        recipe: Recipe the saved state must still agree with.
-        resume: Previous run directory or its ``training_state.pt``.
-
-    Returns:
-        Run state positioned after the last finished epoch, with the best loss and history loaded.
-
-    Raises:
-        FileNotFoundError: If the state file is missing.
-        ValueError: If ``output`` is not that run's directory or the recipe no longer matches.
-    """
-    state_path = _state_path(resume)
-    if not state_path.is_file():
-        raise FileNotFoundError(state_path)
-    output = output.expanduser().resolve()
-    if output != state_path.parent:
-        raise ValueError("When resuming, --output must be the run directory containing training_state.pt.")
-    state = torch.load(state_path, map_location="cpu", weights_only=True)
-    _validate_state(state, recipe)
-    return RunState(
-        output=output,
-        start_epoch=int(state["epoch"]) + 1,
-        best=float(state["best_loss"]),
-        best_epoch=int(state["best_epoch"]),
-        history=_read_history(output),
-        state=state,
-        state_path=state_path,
-    )
-
-
-def _state_path(resume: Path) -> Path:
-    """Resolve the ``training_state.pt`` path for a resume argument.
-
-    Args:
-        resume: Run directory, or a path already naming the state file.
-
-    Returns:
-        The state file path, whether or not it exists yet.
-    """
-    path = resume.expanduser().resolve()
-    return path if path.suffix == ".pt" else path / "training_state.pt"
-
-
-def _validate_state(state: dict[str, Any], recipe: DepthRecipe) -> None:
-    """Check that a saved state still describes the run being started.
-
-    Extending the epoch horizon is allowed; changing the objective or optimizer is not.
-
-    Args:
-        state: Document loaded from ``training_state.pt``.
-        recipe: Recipe of the run that is about to continue.
-
-    Raises:
-        ValueError: If the schema is unknown, the recipe is missing or it no longer matches.
-    """
-    if state.get("schema") != 1:
-        raise ValueError("training_state.pt has an unsupported schema.")
-    saved = state.get("recipe")
-    if not isinstance(saved, dict):
-        raise ValueError("training_state.pt is missing its recipe.")
-    current = recipe.to_dict()
-    if saved == current:
-        return
-    saved_plan = {key: value for key, value in saved.items() if key != "epochs"}
-    current_plan = {key: value for key, value in current.items() if key != "epochs"}
-    # Extending the epoch horizon is allowed; changing the objective or optimizer is not.
-    if saved_plan != current_plan or recipe.epochs < int(saved.get("epochs", 0)):
-        raise ValueError("training_state.pt recipe does not match this run.")
-
-
-def _read_history(output: Path) -> list[dict[str, Any]]:
-    """Load previously written history rows so a resumed run keeps one log.
-
-    Args:
-        output: Run directory holding ``history.jsonl``.
-
-    Returns:
-        Parsed rows in file order, or an empty list when the file does not exist.
-    """
-    path = output / "history.jsonl"
-    if not path.is_file():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def _seed(seed: int) -> None:
@@ -381,7 +262,7 @@ def _run_epochs(
     recipe: DepthRecipe,
     run: RunState,
     objects: _TrainingObjects,
-    writer: RunWriter,
+    provenance: dict[str, Any] | None,
     device: torch.device,
     precision: str,
 ) -> None:
@@ -395,13 +276,56 @@ def _run_epochs(
         recipe: Adaptation recipe.
         run: Run state updated in place after every epoch.
         objects: Optimizer, schedule, EMA and scaler for the run.
-        writer: Writer for checkpoints, history and state.
+        provenance: Optional run metadata recorded in the checkpoint.
         device: Device training runs on.
         precision: Requested arithmetic mode.
     """
     for epoch in range(run.start_epoch, recipe.epochs):
-        if _run_epoch(model, head, train_data, val_data, recipe, run, objects, writer, device, precision, epoch):
+        if _run_epoch(
+            model, head, train_data, val_data, recipe, run, objects, provenance, device, precision, epoch
+        ):
             break
+
+
+def _checkpoint(
+    output: Path,
+    recipe: DepthRecipe,
+    provenance: dict[str, Any] | None,
+    model: nn.Module,
+    head: nn.Module,
+    ema: ModelEMA,
+    epoch: int,
+    best: float,
+    stage: str,
+    diagnostics: dict[str, float],
+) -> None:
+    """Write the EMA head as the schema-1 depth checkpoint.
+
+    Args:
+        output: Run directory that receives ``depth_head.pt``.
+        recipe: Recipe recorded in the checkpoint metadata.
+        provenance: Optional run metadata recorded in the checkpoint metadata.
+        model: Detector the checkpoint schema is built from.
+        head: Depth head whose EMA shadow is written.
+        ema: EMA shadow installed for the save and always restored.
+        epoch: Zero-based index of the epoch that improved the best loss.
+        best: Best collection-validation loss so far.
+        stage: Adaptation stage name for the epoch.
+        diagnostics: Teacher-label diagnostics for the epoch.
+    """
+    metadata = {
+        "recipe": recipe.to_dict(),
+        "epoch": epoch,
+        "best_val_loss": best,
+        "stage": stage,
+        "selection": "EMA collection validation loss; never NYUv2, KITTI, DA-2K or DIODE",
+        "weights": "ema",
+        "diagnostics": diagnostics,
+        "provenance": provenance or {},
+    }
+    with using_state(head, ema.state_dict()):
+        payload = save_depth_head(model, trained=True, metadata=metadata)
+    atomic_torch(output / "depth_head.pt", payload)
 
 
 def _run_epoch(
@@ -412,7 +336,7 @@ def _run_epoch(
     recipe: DepthRecipe,
     run: RunState,
     objects: _TrainingObjects,
-    writer: RunWriter,
+    provenance: dict[str, Any] | None,
     device: torch.device,
     precision: str,
     epoch: int,
@@ -427,7 +351,7 @@ def _run_epoch(
         recipe: Adaptation recipe.
         run: Run state updated in place: best loss, best epoch and history.
         objects: Optimizer, schedule, EMA and scaler for the run.
-        writer: Writer for checkpoints, history and state.
+        provenance: Optional run metadata recorded in the checkpoint.
         device: Device training runs on.
         precision: Requested arithmetic mode.
         epoch: Zero-based index of the epoch to run.
@@ -444,17 +368,36 @@ def _run_epoch(
     improved = validation.loss < run.best
     if improved:
         run.best, run.best_epoch = validation.loss, epoch
-        writer.checkpoint(model, head, objects.ema, epoch, run.best, stage, diagnostics)
+        _checkpoint(
+            run.output,
+            recipe,
+            provenance,
+            model,
+            head,
+            objects.ema,
+            epoch,
+            run.best,
+            stage,
+            diagnostics,
+        )
     row = _epoch_row(
         recipe, run, train_stats, validation, diagnostics, objects.optimizer, stage, epoch, improved, started
     )
     run.history.append(row)
-    writer.append_history(row)
+    append_history(run, row)
     _log_epoch(
         recipe, row, train_stats, validation, diagnostics, row["lr"], row["lr_preserve"], row["elapsed_seconds"]
     )
-    writer.state_checkpoint(
-        head, objects.ema, objects.optimizer, objects.scheduler, epoch, run.best, run.best_epoch
+    save_training_state(
+        run.output,
+        recipe,
+        head,
+        objects.ema,
+        objects.optimizer,
+        objects.scheduler,
+        epoch=epoch,
+        best_loss=run.best,
+        best_epoch=run.best_epoch,
     )
     return _should_stop(recipe, run, epoch)
 

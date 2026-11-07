@@ -15,7 +15,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.training.recipe import DepthRecipe
+from omni.depth_training.training.depth.recipe import DepthRecipe
 
 
 def pattern(height: int = 16, width: int = 16) -> torch.Tensor:

@@ -1,0 +1,83 @@
+"""Synthetic text banks: support wrapping, provenance and strict round-trip."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from torch.nn import functional as F  # noqa: N812
+
+from omni.depth_training.training.zero_shot.text import (
+    TextBank,
+    build_text_bank,
+    load_text_bank,
+    save_text_bank,
+)
+from omni.prompts import SIGLIP_MODEL
+
+
+class _StubModel:
+    """Stand-in exposing only the public feature key."""
+
+    def __init__(self, feature_key: str) -> None:
+        self.feature_key = feature_key
+
+    @property
+    def _feature_key(self) -> str:
+        raise AssertionError("support must read the public feature_key")
+
+
+class TextBankTest(unittest.TestCase):
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+        embeddings = F.normalize(torch.randn(3, 768), dim=-1)
+        self.bank = TextBank(
+            names=("cat", "dog", "bird"),
+            embeddings=embeddings,
+            template="a photo of a {class}",
+            model=SIGLIP_MODEL,
+            sha256="a" * 64,
+        )
+
+    def test_support_exposes_labels_space_and_public_key(self) -> None:
+        support = self.bank.support(_StubModel("seg-nano:312:deadbeef"))
+        self.assertEqual(support.labels, ("cat", "dog", "bird"))
+        self.assertEqual(support.space, "siglip2")
+        self.assertEqual(support.feature_key, "seg-nano:312:deadbeef")
+        self.assertEqual(support.source, SIGLIP_MODEL)
+        self.assertEqual(support.embeddings.device.type, "cpu")
+        torch.testing.assert_close(support.embeddings, self.bank.embeddings)
+
+    def test_save_load_round_trips_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "text_bank.pt"
+            save_text_bank(self.bank, path)
+            loaded = load_text_bank(path)
+        self.assertEqual(loaded.names, self.bank.names)
+        self.assertEqual(loaded.template, self.bank.template)
+        self.assertEqual(loaded.model, self.bank.model)
+        self.assertEqual(loaded.sha256, self.bank.sha256)
+        self.assertEqual(loaded.dim, self.bank.dim)
+        torch.testing.assert_close(loaded.embeddings, self.bank.embeddings)
+
+    def test_bank_rejects_wrong_shape(self) -> None:
+        with self.assertRaises(ValueError):
+            TextBank(
+                names=("cat", "dog"),
+                embeddings=torch.zeros(3, 768),
+                template="a photo of a {class}",
+                model=SIGLIP_MODEL,
+                sha256="b" * 64,
+            )
+
+    def test_build_rejects_bad_recipe_before_encoding(self) -> None:
+        with self.assertRaises(ValueError):
+            build_text_bank(("cat",), "no placeholder")
+        with self.assertRaises(ValueError):
+            build_text_bank(("cat", "cat"))
+
+
+if __name__ == "__main__":
+    unittest.main()

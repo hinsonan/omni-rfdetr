@@ -1,8 +1,9 @@
-"""Discriminative optimizer, schedule and EMA for the transferred DPT decoder.
+"""Shared schedule, EMA and parameter filtering for the task heads.
 
-Adapter projections (the reassembly and neck convolutions that see RF-DETR's
-feature distribution) learn faster than the preserved fusion/head weights. Bias
-and normalization parameters never receive weight decay. EMA state stays on the
+Adapter projections learn faster than preserved weights, but that split belongs
+to each task. This module only keeps what every trainer needs: the recipe shape
+the warmup/cosine schedule reads, the EMA shadow and the decay filter. Bias and
+normalization parameters never receive weight decay. EMA state stays on the
 training device; only checkpoint serialization clones to CPU.
 """
 
@@ -10,69 +11,40 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
-from typing import Any
+from typing import Protocol
 
 import torch
 from torch import nn
 from torch.nn import Parameter
 
-from omni.depth_training.training.recipe import DepthRecipe
 
+class ScheduleRecipe(Protocol):
+    """Recipe fields the warmup/cosine schedule reads.
 
-def adapter_parameter(name: str) -> bool:
-    """True for projections that adapt RF-DETR maps into the DA-V2 decoder."""
-    return "reassemble" in name or ".convs." in name or name.startswith("neck.convs")
+    Any task recipe exposing a peak rate, an absolute floor and a warmup share
+    satisfies this protocol; the numbers stay task-specific.
+    """
 
+    @property
+    def lr(self) -> float:
+        """Peak learning rate of the reference parameter group."""
+        ...
 
-def decay_parameter(name: str, parameter: Parameter) -> bool:
-    if parameter.ndim <= 1 or name.endswith(".bias"):
-        return False
-    lowered = name.lower()
-    return "norm" not in lowered and not lowered.endswith(".bn.weight")
+    @property
+    def min_lr(self) -> float:
+        """Absolute learning-rate floor shared by every parameter group."""
+        ...
 
-
-def parameter_groups(module: nn.Module, recipe: DepthRecipe) -> list[dict[str, Any]]:
-    """Adapter/preserved crossed with decay/no-decay, in deterministic order."""
-    peaks = {"adapter": recipe.lr, "preserve": recipe.lr_preserve}
-    buckets: dict[tuple[str, bool], list[Parameter]] = {
-        (kind, decay): [] for kind in peaks for decay in (True, False)
-    }
-    for name, parameter in module.named_parameters():
-        kind = "adapter" if adapter_parameter(name) else "preserve"
-        buckets[(kind, decay_parameter(name, parameter))].append(parameter)
-    groups: list[dict[str, Any]] = []
-    for (kind, decay), parameters in buckets.items():
-        if not parameters:
-            continue
-        groups.append(
-            {
-                "params": parameters,
-                "lr": peaks[kind],
-                "weight_decay": recipe.weight_decay if decay else 0.0,
-                "name": f"{kind}_{'decay' if decay else 'no_decay'}",
-            }
-        )
-    if not groups:
-        raise ValueError("Depth head has no parameters.")
-    return groups
-
-
-def set_adaptation_stage(module: nn.Module, epoch: int, recipe: DepthRecipe) -> str:
-    """Train only adapter projections first, then the full decoder."""
-    adapters_only = epoch < recipe.adapt_only_epochs
-    trainable_count = 0
-    for name, parameter in module.named_parameters():
-        parameter.requires_grad = adapter_parameter(name) if adapters_only else True
-        trainable_count += int(parameter.requires_grad)
-    if trainable_count == 0:
-        raise ValueError("Adaptation stage selected no trainable depth-head parameters.")
-    return "adapter" if adapters_only else "decoder"
+    @property
+    def warmup_fraction(self) -> float:
+        """Fraction of optimizer steps spent in linear warmup."""
+        ...
 
 
 class WarmupCosine:
     """Shared warmup/cosine shape applied to each parameter group's own peak rate."""
 
-    def __init__(self, optimizer: torch.optim.Optimizer, total_steps: int, recipe: DepthRecipe) -> None:
+    def __init__(self, optimizer: torch.optim.Optimizer, total_steps: int, recipe: ScheduleRecipe) -> None:
         if total_steps < 1:
             raise ValueError("Scheduler needs at least one step.")
         self.optimizer = optimizer
@@ -146,13 +118,18 @@ class ModelEMA:
 
     def load_state_dict(self, state: dict[str, torch.Tensor]) -> None:
         if state.keys() != self.shadow.keys():
-            raise ValueError("EMA checkpoint does not match the depth head.")
+            raise ValueError("EMA checkpoint does not match the module.")
         self.shadow = {name: value.detach().to(self.device).clone() for name, value in state.items()}
 
 
-def adamw(module: nn.Module, recipe: DepthRecipe) -> torch.optim.AdamW:
-    return torch.optim.AdamW(parameter_groups(module, recipe))
+def decay_parameter(name: str, parameter: Parameter) -> bool:
+    """Whether a parameter is a matrix that may receive weight decay."""
+    if parameter.ndim <= 1 or name.endswith(".bias"):
+        return False
+    lowered = name.lower()
+    return "norm" not in lowered and not lowered.endswith(".bn.weight")
 
 
 def trainable(module: nn.Module) -> Iterator[Parameter]:
+    """Yield the parameters that currently require a gradient."""
     return (parameter for parameter in module.parameters() if parameter.requires_grad)

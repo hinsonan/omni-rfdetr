@@ -3,7 +3,7 @@
 import warnings
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from PIL import Image
@@ -155,6 +155,11 @@ class OmniRFDETR(nn.Module):
             variant, weights=weights, device=device, depth=depth, depth_pretrained=depth_pretrained, prompts=prompts
         )
 
+    @property
+    def feature_key(self) -> str:
+        """Return the base/variant/resolution fingerprint required by PromptSupport."""
+        return self._feature_key
+
     @torch.no_grad()
     def encode_support(
         self,
@@ -163,6 +168,7 @@ class OmniRFDETR(nn.Module):
         labels: Sequence[Sequence[str]],
         *,
         space: str = "raw",
+        aggregate: Literal["per_box", "per_image"] = "per_box",
     ) -> PromptSupport:
         """Cache boxed visual examples; boxes are original-image pixel xyxy.
 
@@ -170,11 +176,25 @@ class OmniRFDETR(nn.Module):
         examples per class are averaged. ``raw`` requires no adapter training;
         ``siglip2`` exercises the random adapter and has no validated alignment.
         Only the base encoder runs on supports, never its detector/mask heads.
+
+        Args:
+            images: Original-image inputs accepted by ``_prepare_image``.
+            boxes: Per-image ``[Ni,4]`` boxes in original-image pixel xyxy.
+            labels: Per-image nonempty string labels, one per box.
+            space: ``raw`` for pooled regions, ``siglip2`` for adapted vectors.
+            aggregate: ``per_box`` averages every region equally; ``per_image``
+                averages regions within each image per class first, so a support
+                image with many boxes cannot outvote one with a single box.
+
+        Returns:
+            CPU prototypes whose labels follow first-appearance order.
         """
         if self.prompt_head is None:
             raise ValueError("Construct the model with prompts=True to encode supports.")
         if space not in {"raw", "siglip2"}:
             raise ValueError("Support space must be 'raw' or 'siglip2'.")
+        if aggregate not in {"per_box", "per_image"}:
+            raise ValueError("Support aggregate must be 'per_box' or 'per_image'.")
         if not images or len(images) != len(boxes) or len(images) != len(labels):
             raise ValueError("Provide equally sized, nonempty images, boxes and labels sequences.")
         vectors: list[Tensor] = []
@@ -200,9 +220,25 @@ class OmniRFDETR(nn.Module):
             pooled = self.prompt_head.pool_regions(feature, [regions])
             vectors.append(F.normalize(pooled, dim=-1) if space == "raw" else self.prompt_head(pooled))
             names.extend(region_labels)
-        features = torch.cat(vectors)
         classes = tuple(dict.fromkeys(names))
-        prototypes = torch.stack([features[[name == label for name in names]].mean(0) for label in classes])
+        if aggregate == "per_image":
+            # Collapse each image's boxes per class before averaging across images.
+            # The adapter (if any) was already applied per region above, so this
+            # only changes weighting, never the embedding space.
+            per_image: list[dict[str, Tensor]] = []
+            for vector, region_labels in zip(vectors, labels, strict=True):
+                per_image.append(
+                    {
+                        label: vector[[name == label for name in region_labels]].mean(0)
+                        for label in dict.fromkeys(region_labels)
+                    }
+                )
+            prototypes = torch.stack(
+                [torch.stack([means[label] for means in per_image if label in means]).mean(0) for label in classes]
+            )
+        else:
+            features = torch.cat(vectors)
+            prototypes = torch.stack([features[[name == label for name in names]].mean(0) for label in classes])
         if space == "siglip2":
             warnings.warn("The region adapter is randomly initialized unless you loaded trained weights.", stacklevel=2)
         return PromptSupport(
@@ -257,6 +293,35 @@ class OmniRFDETR(nn.Module):
             and support.adapter_key != fingerprint(self.prompt_head)
         ):
             raise ValueError("Adapter weights changed; re-encode cached prompts.")
+
+    @torch.no_grad()
+    def encode_queries(self, images: Tensor) -> tuple[Tensor, Tensor]:
+        """Return normalized xyxy query boxes [B,Q,4] and pooled 384-d regions [B*Q,384].
+
+        Boxes come from the frozen detector and are not regressed here. Regions are
+        pooled from the finest raw encoder map in batch-then-query order, so callers
+        can reshape them to ``[B,Q,384]`` when they need per-image structure.
+
+        Args:
+            images: Normalized ``[B,3,S,S]`` batch; ``S`` must equal ``config.resolution``.
+
+        Returns:
+            A tuple ``(boxes, pooled)``: ``boxes`` is ``[B,Q,4]`` normalized xyxy
+            clamped to ``[0,1]``; ``pooled`` is ``[B*Q,384]``.
+
+        Raises:
+            ValueError: If prompts are disabled or the image batch has the wrong shape.
+        """
+        if self.prompt_head is None:
+            raise ValueError("Construct the model with prompts=True to encode queries.")
+        size = self.config.resolution
+        if images.ndim != 4 or images.shape[1:] != (3, size, size):
+            raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
+        out, raw_features = self._frozen_forward(images, {"det"})
+        center, extent = out["pred_boxes"].chunk(2, dim=-1)
+        boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
+        pooled = self.prompt_head.pool_regions(raw_features[-1], list(boxes))
+        return boxes, pooled
 
     def train(self, mode: bool = True) -> "OmniRFDETR":
         """Keep the pretrained base in evaluation mode during sibling-head training."""
@@ -471,6 +536,10 @@ class OmniRFDETR(nn.Module):
                 align_corners=False,
             )[0, 0].cpu()
         return result
+
+    def prepare_image(self, image: Image.Image | str | Path) -> tuple[Image.Image, Tensor]:
+        """Prepare one image exactly as inference does; return the PIL image and normalized tensor."""
+        return self._prepare_image(image)
 
     def _prepare_image(self, image: Image.Image | str | Path) -> tuple[Image.Image, Tensor]:
         """Use identical image loading/geometry/normalization for support and query."""

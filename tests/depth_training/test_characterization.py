@@ -17,7 +17,7 @@ from factories import ProbeModel, make_collection_root, make_eval_root, probe_re
 
 from omni import main
 from omni.depth_training.data.collection import CollectionConfig, prepare_collection
-from omni.depth_training.training.train import train_depth
+from omni.depth_training.training.depth.train import train_depth
 
 HISTORY_KEYS = {
     "epoch",

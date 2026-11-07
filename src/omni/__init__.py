@@ -32,7 +32,7 @@ def __getattr__(name: str) -> type:
 
         return PromptSupport
     if name == "OmniDataset":
-        from omni.depth_training.training.dataset import OmniDataset
+        from omni.depth_training.training.depth.dataset import OmniDataset
 
         return OmniDataset
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

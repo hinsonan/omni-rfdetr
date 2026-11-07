@@ -20,24 +20,28 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
-    if name in {"DepthRecipe", "NATIVE_RESOLUTION"}:
-        from omni.depth_training.training import recipe
+    if name == "DepthRecipe":
+        from omni.depth_training.training.depth.recipe import DepthRecipe
 
-        return getattr(recipe, name)
+        return DepthRecipe
+    if name == "NATIVE_RESOLUTION":
+        from omni.depth_training.training.common.resolution import NATIVE_RESOLUTION
+
+        return NATIVE_RESOLUTION
     if name == "OmniDataset":
-        from omni.depth_training.training.dataset import OmniDataset
+        from omni.depth_training.training.depth.dataset import OmniDataset
 
         return OmniDataset
     if name in {"DepthDataset", "build_datasets", "verify_datasets"}:
-        from omni.depth_training.training import depth_dataset
+        from omni.depth_training.training.depth import build
 
-        return getattr(depth_dataset, name)
+        return getattr(build, name)
     if name == "train_depth":
-        from omni.depth_training.training.train import train_depth
+        from omni.depth_training.training.depth.train import train_depth
 
         return train_depth
     if name == "adaptation_loss":
-        from omni.depth_training.training.losses import adaptation_loss
+        from omni.depth_training.training.depth.losses import adaptation_loss
 
         return adaptation_loss
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -8,8 +8,8 @@ import torch
 from factories import pattern
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.training.losses import adaptation_loss, align_positive_scale
-from omni.depth_training.training.recipe import DepthRecipe
+from omni.depth_training.training.depth.losses import adaptation_loss, align_positive_scale
+from omni.depth_training.training.depth.recipe import DepthRecipe
 
 
 class LossTest(unittest.TestCase):
@@ -38,7 +38,7 @@ class LossTest(unittest.TestCase):
         self.assertGreater(float(reversed_loss), float(reference))
 
     def test_order_guard_has_gradient_for_reversed_prediction(self) -> None:
-        from omni.depth_training.training.losses import _align, _alignment_penalty
+        from omni.depth_training.training.depth.losses import _align, _alignment_penalty
 
         prediction = (self.target.max() + self.target.min() - self.target).requires_grad_()
         _, _, stats = _align(prediction, self.target, self.valid, 0.0, 16)

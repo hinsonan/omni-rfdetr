@@ -1,0 +1,25 @@
+# zsd-adapt: frozen RF-DETR base, trainable prompt adapter, frozen SigLIP 2 text bank.
+# Hardware (device, precision, variant) is chosen on the CLI, never here.
+# Novel classes and held-out benchmark images never enter training or selection.
+name: zsd-adapt
+epochs: 10
+batch_size: 8
+accumulation: 1
+workers: 2
+lr: 0.001
+weight_decay: 0.0001
+warmup_fraction: 0.05
+min_lr: 0.000001
+ema_decay: 0.999
+seed: 42
+template: "a photo of a {class}"
+use_synonyms: false
+match_iou: 0.5
+ignore_iou: 0.3
+focal_alpha: 0.25
+focal_gamma: 2.0
+val_fraction: 0.1
+patience: 3
+proto_weight: 0.0
+ways: 8
+shots: 5

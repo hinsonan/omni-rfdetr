@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.depth_training.core.storage import verify_record
-from omni.depth_training.training.dataset import OmniDataset, collection_partitions
+from omni.depth_training.training.depth.dataset import OmniDataset, collection_partitions
 
 
 class DepthDataset(OmniDataset):

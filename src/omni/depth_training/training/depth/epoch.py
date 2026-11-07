@@ -17,9 +17,9 @@ from torchvision.transforms import functional as tvf  # type: ignore[import-unty
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from omni.depth_training.core.diagnostics import DiagnosticSample
-from omni.depth_training.training.losses import LossResult, adaptation_loss
-from omni.depth_training.training.optim import ModelEMA, WarmupCosine, trainable
-from omni.depth_training.training.recipe import DepthRecipe
+from omni.depth_training.training.common.optim import ModelEMA, WarmupCosine, trainable
+from omni.depth_training.training.depth.losses import LossResult, adaptation_loss
+from omni.depth_training.training.depth.recipe import DepthRecipe
 
 Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
 

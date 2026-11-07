@@ -15,15 +15,14 @@ from factories import REPO_ROOT, NamedHead, ProbeModel, probe_recipe, sample
 from torch import nn
 
 from omni import main
-from omni.depth_training.training.optim import (
-    ModelEMA,
-    WarmupCosine,
+from omni.depth_training.training.common.optim import ModelEMA, WarmupCosine
+from omni.depth_training.training.depth.optim import (
     adapter_parameter,
     parameter_groups,
     set_adaptation_stage,
 )
-from omni.depth_training.training.recipe import DepthRecipe
-from omni.depth_training.training.train import train_depth
+from omni.depth_training.training.depth.recipe import DepthRecipe
+from omni.depth_training.training.depth.train import train_depth
 
 ROOT = REPO_ROOT
 
@@ -70,7 +69,7 @@ class OptimizerTest(unittest.TestCase):
 
 class LoopTest(unittest.TestCase):
     def test_all_invalid_batch_is_counted_as_skipped(self) -> None:
-        from omni.depth_training.training.epoch import validate_epoch
+        from omni.depth_training.training.depth.epoch import validate_epoch
 
         model = ProbeModel()
         row = sample(0)

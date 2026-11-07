@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader
 
 from omni import main
 from omni.depth_training.data.teacher import PreparedImage
-from omni.depth_training.training.dataset import OmniDataset
+from omni.depth_training.training.depth.dataset import OmniDataset
 
 
 class FakeTeacher:
@@ -58,7 +58,7 @@ class CollectionTest(unittest.TestCase):
 
     def test_extra_partition_trains_beyond_coco(self) -> None:
         from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
-        from omni.depth_training.training.depth_dataset import build_datasets, verify_datasets
+        from omni.depth_training.training.depth.build import build_datasets, verify_datasets
 
         extra = add_openimages(self.root, self.paths["depth"])
         self.assertEqual(generate_labels(LabelConfig(root=self.root, manifests=(extra,), dry_run=True)), 0)
@@ -78,7 +78,7 @@ class CollectionTest(unittest.TestCase):
 
         from omni.depth_training.data.collection import CollectionConfig, prepare_collection
         from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
-        from omni.depth_training.training.depth_dataset import build_datasets, verify_datasets
+        from omni.depth_training.training.depth.build import build_datasets, verify_datasets
 
         labels = LabelConfig(root=self.root, manifests=(self.paths["train"], self.paths["val"]), dry_run=True)
         self.assertEqual(generate_labels(labels), 0)
@@ -149,14 +149,14 @@ class CollectionTest(unittest.TestCase):
             self.assertEqual(main(command), 0)
 
     def test_depth_dataset_rejects_validation_augmentation(self) -> None:
-        from omni.depth_training.training.depth_dataset import DepthDataset
+        from omni.depth_training.training.depth.build import DepthDataset
 
         self.prepare()
         with self.assertRaises(ValueError):
             DepthDataset(self.output, "val", horizontal_flip=0.5)
 
     def test_depth_verification_rejects_duplicate_rgb_across_splits(self) -> None:
-        from omni.depth_training.training.depth_dataset import build_datasets, verify_datasets
+        from omni.depth_training.training.depth.build import build_datasets, verify_datasets
 
         self.prepare()
         train, val = build_datasets(self.output, image_size=8)

@@ -14,16 +14,15 @@ import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.training.losses import adaptation_loss, align_positive_scale
-from omni.depth_training.training.optim import (
-    ModelEMA,
-    WarmupCosine,
+from omni.depth_training.training.common.optim import ModelEMA, WarmupCosine
+from omni.depth_training.training.depth.losses import adaptation_loss, align_positive_scale
+from omni.depth_training.training.depth.optim import (
     adapter_parameter,
     parameter_groups,
     set_adaptation_stage,
 )
-from omni.depth_training.training.recipe import DepthRecipe
-from omni.depth_training.training.train import train_depth
+from omni.depth_training.training.depth.recipe import DepthRecipe
+from omni.depth_training.training.depth.train import train_depth
 
 
 def self_check() -> int:

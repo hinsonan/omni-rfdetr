@@ -1,0 +1,213 @@
+"""Validated hyperparameters for the open-vocabulary detection adapter.
+
+Defaults match the documented ``zsd-adapt`` recipe: frozen RF-DETR base, a
+trainable ``PromptHead.adapter`` projected into the frozen SigLIP 2 text space,
+and a learned log-temperature. Hardware (device, precision, variant) is not part
+of the recipe because it never changes the numerical objective.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any, cast
+
+import torch
+from torch import nn
+
+__all__ = ["ZeroShotHead", "ZeroShotRecipe", "load_recipe"]
+
+SCHEMA = 1
+
+
+@dataclass(frozen=True)
+class ZeroShotRecipe:
+    """JSON/YAML-safe zero-shot adaptation configuration.
+
+    ``match_iou`` and ``ignore_iou`` define the greedy query assignment band.
+    ``proto_weight`` is reserved for episodic prototype training and must stay
+    zero until that phase is implemented.
+    """
+
+    # Identity and run length.
+    name: str = "zsd-adapt"
+    epochs: int = 10
+    batch_size: int = 8
+    accumulation: int = 1
+    workers: int = 2
+    # Optimizer, schedule and EMA.
+    lr: float = 1e-3
+    weight_decay: float = 1e-4
+    warmup_fraction: float = 0.05
+    min_lr: float = 1e-6
+    ema_decay: float = 0.999
+    seed: int = 42
+    # Text and matching.
+    template: str = "a photo of a {class}"
+    use_synonyms: bool = False
+    match_iou: float = 0.5
+    ignore_iou: float = 0.3
+    # Focal alignment.
+    focal_alpha: float = 0.25
+    focal_gamma: float = 2.0
+    # Validation, selection and optional episodes.
+    val_fraction: float = 0.1
+    patience: int = 3
+    proto_weight: float = 0.0
+    ways: int = 8
+    shots: int = 5
+    limit_samples: int | None = None
+    limit_batches: int | None = None
+
+    def __post_init__(self) -> None:
+        self._validate_scalars()
+        self._validate_training()
+        self._validate_matching()
+        self._validate_limits()
+
+    def _validate_scalars(self) -> None:
+        """Reject non-finite scalars, an empty name or a template without a placeholder.
+
+        Raises:
+            ValueError: If a scalar is non-finite, the name is empty, or the
+                template lacks ``{class}``.
+        """
+        numeric = (
+            self.lr,
+            self.weight_decay,
+            self.warmup_fraction,
+            self.min_lr,
+            self.ema_decay,
+            self.match_iou,
+            self.ignore_iou,
+            self.focal_alpha,
+            self.focal_gamma,
+            self.val_fraction,
+            self.proto_weight,
+        )
+        if not all(math.isfinite(value) for value in numeric):
+            raise ValueError("Recipe scalar values must be finite.")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("Recipe name must be a non-empty string.")
+        if not isinstance(self.template, str) or "{class}" not in self.template:
+            raise ValueError("Recipe template must be a string containing {class}.")
+
+    def _validate_training(self) -> None:
+        """Check run length, learning rates, schedule, EMA and episode bounds.
+
+        Raises:
+            ValueError: If a count is not positive, a rate is out of range, or a
+                probability lies outside its documented interval.
+        """
+        if self.epochs < 1 or self.batch_size < 1 or self.accumulation < 1 or self.workers < 0:
+            raise ValueError("epochs, batch_size and accumulation must be positive; workers must be >= 0.")
+        if not self.lr > 0 or not 0 <= self.min_lr < self.lr:
+            raise ValueError("lr must be positive and min_lr must lie in [0, lr).")
+        if not 0 < self.warmup_fraction < 1:
+            raise ValueError("warmup_fraction must be in (0, 1).")
+        if self.weight_decay < 0 or not 0 <= self.ema_decay < 1:
+            raise ValueError("weight_decay must be nonnegative and ema_decay in [0, 1).")
+        if not 0 <= self.val_fraction < 1:
+            raise ValueError("val_fraction must lie in [0, 1).")
+        if self.patience < 1 or self.ways < 1 or self.shots < 1:
+            raise ValueError("patience, ways and shots must be positive.")
+        if self.proto_weight < 0:
+            raise ValueError("proto_weight must be nonnegative.")
+
+    def _validate_matching(self) -> None:
+        """Check the assignment band and focal parameters.
+
+        Raises:
+            ValueError: If IoU thresholds are unordered or focal parameters are
+                outside their documented ranges.
+        """
+        if not 0 <= self.ignore_iou <= self.match_iou <= 1:
+            raise ValueError("Require 0 <= ignore_iou <= match_iou <= 1.")
+        if not 0 <= self.focal_alpha <= 1 or self.focal_gamma < 0:
+            raise ValueError("focal_alpha must lie in [0, 1] and focal_gamma must be nonnegative.")
+
+    def _validate_limits(self) -> None:
+        """Allow the sample and batch caps to be omitted but not set below one.
+
+        Raises:
+            ValueError: If a limit is present and not positive.
+        """
+        for name in ("limit_samples", "limit_batches"):
+            value = getattr(self, name)
+            if value is not None and value < 1:
+                raise ValueError(f"{name} must be positive or omitted.")
+
+    @property
+    def effective_batch_size(self) -> int:
+        """Micro-batch size multiplied by the accumulation count."""
+        return self.batch_size * self.accumulation
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON-safe recipe payload."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> ZeroShotRecipe:
+        """Build a recipe from a payload, rejecting unknown keys.
+
+        Args:
+            payload: Mapping of recipe fields to override the defaults.
+
+        Returns:
+            The validated recipe.
+
+        Raises:
+            ValueError: If the payload contains keys this recipe does not define.
+        """
+        known = {item.name for item in fields(cls)}
+        unknown = set(payload) - known
+        if unknown:
+            raise ValueError(f"Unknown recipe keys: {sorted(unknown)}.")
+        values = asdict(cls())
+        values.update(payload)
+        return cls(**values)
+
+
+def load_recipe(path: str | Path) -> ZeroShotRecipe:
+    """Read a recipe from a YAML or JSON file.
+
+    Args:
+        path: File ending in ``.yaml``/``.yml`` for YAML, otherwise JSON.
+
+    Returns:
+        The validated recipe.
+
+    Raises:
+        ValueError: If the document is not a mapping or carries unknown keys.
+    """
+    target = Path(path)
+    text = target.read_text(encoding="utf-8")
+    if target.suffix.lower() in {".yaml", ".yml"}:
+        import yaml  # type: ignore[import-untyped]
+
+        payload = yaml.safe_load(text)
+    else:
+        payload = json.loads(text)
+    if not isinstance(payload, dict):
+        raise ValueError("Recipe file must contain a mapping.")
+    return ZeroShotRecipe.from_dict(cast(dict[str, Any], payload))
+
+
+class ZeroShotHead(nn.Module):
+    """Prompt adapter plus the learnable log-temperature trained together.
+
+    Wrapping both in one module gives ``training_state.pt`` and the EMA a single
+    state dict. The adapter is shared with ``OmniRFDETR.prompt_head``; only the
+    scale lives solely here.
+    """
+
+    def __init__(self, prompt_head: nn.Module, logit_scale: nn.Parameter | None = None) -> None:
+        super().__init__()
+        self.prompt_head = prompt_head
+        self.logit_scale = (
+            logit_scale
+            if logit_scale is not None
+            else nn.Parameter(torch.tensor(math.log(1.0 / 0.07), dtype=torch.float32))
+        )

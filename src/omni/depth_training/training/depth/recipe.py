@@ -13,14 +13,9 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Literal, cast
 
-NATIVE_RESOLUTION = {
-    "seg-nano": 312,
-    "seg-small": 384,
-    "seg-medium": 432,
-    "seg-large": 504,
-    "seg-xlarge": 624,
-    "seg-2xlarge": 768,
-}
+from omni.depth_training.training.common.resolution import NATIVE_RESOLUTION
+
+__all__ = ["NATIVE_RESOLUTION", "DepthRecipe"]
 
 SCHEMA = 1
 

@@ -1,0 +1,264 @@
+"""Shared run state: open or resume a run and write its generic artifacts.
+
+Every task trainer owns the same directory contract: ``recipe.json`` before the
+first epoch, one JSON object per line in ``history.jsonl``, and a
+``training_state.pt`` holding the raw head, EMA, optimizer, schedule and RNG.
+The task-specific checkpoint is written by each trainer; this module never
+imports a task head.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol, cast
+
+import torch
+from torch import Tensor, nn
+
+from omni.depth_training.core.storage import atomic_torch
+from omni.depth_training.training.common.optim import ModelEMA, WarmupCosine
+
+
+class RunRecipe(Protocol):
+    """Recipe fields the shared run state persists and compares on resume."""
+
+    @property
+    def epochs(self) -> int:
+        """Epoch horizon recorded with the run."""
+        ...
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON-safe recipe payload."""
+        ...
+
+
+@dataclass
+class RunState:
+    output: Path
+    start_epoch: int
+    best: float
+    best_epoch: int
+    history: list[dict[str, Any]] = field(default_factory=list)
+    state: dict[str, Any] | None = None
+    state_path: Path | None = None
+
+
+def load_training_state(path: Path) -> dict[str, Any]:
+    """Load a schema-1 training state document without unpickling objects.
+
+    Args:
+        path: ``training_state.pt`` to read.
+
+    Returns:
+        The validated state document.
+
+    Raises:
+        ValueError: If the document is not a schema-1 mapping.
+    """
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(state, dict) or state.get("schema") != 1:
+        raise ValueError("training_state.pt has an unsupported schema.")
+    return cast(dict[str, Any], state)
+
+
+def open_run(output: Path, resume: Path | None, recipe: RunRecipe) -> RunState:
+    """Create a fresh run directory or reopen an existing one.
+
+    Args:
+        output: Run directory to create, or the directory being resumed.
+        resume: Previous run directory or its ``training_state.pt``; ``None`` starts fresh.
+        recipe: Recipe recorded with the run.
+
+    Returns:
+        Run state positioned at the first epoch still to be trained.
+    """
+    if resume is None:
+        return _fresh_run(output, recipe)
+    return _resume_run(output, resume, recipe)
+
+
+def _fresh_run(output: Path, recipe: RunRecipe) -> RunState:
+    """Create the run directory and persist the recipe before training starts.
+
+    Args:
+        output: Directory to create; it must not exist yet.
+        recipe: Recipe written to ``recipe.json``.
+
+    Returns:
+        Run state at epoch 0 with no best checkpoint yet.
+
+    Raises:
+        ValueError: If the directory already exists.
+    """
+    output = output.expanduser().resolve()
+    if output.exists():
+        raise ValueError(f"Output already exists; choose a fresh directory: {output}")
+    output.mkdir(parents=True)
+    (output / "recipe.json").write_text(json.dumps(recipe.to_dict(), indent=2, sort_keys=True) + "\n")
+    return RunState(output=output, start_epoch=0, best=float("inf"), best_epoch=0)
+
+
+def _resume_run(output: Path, resume: Path, recipe: RunRecipe) -> RunState:
+    """Restore run state from ``training_state.pt`` of a previous run.
+
+    Args:
+        output: Run directory to continue; must be the directory holding the state file.
+        resume: Previous run directory or its ``training_state.pt``.
+        recipe: Recipe the saved state must still agree with.
+
+    Returns:
+        Run state positioned after the last finished epoch, with the best loss and history loaded.
+
+    Raises:
+        FileNotFoundError: If the state file is missing.
+        ValueError: If ``output`` is not that run's directory or the recipe no longer matches.
+    """
+    state_path = _state_path(resume)
+    if not state_path.is_file():
+        raise FileNotFoundError(state_path)
+    output = output.expanduser().resolve()
+    if output != state_path.parent:
+        raise ValueError("When resuming, --output must be the run directory containing training_state.pt.")
+    state = load_training_state(state_path)
+    _validate_state(state, recipe)
+    return RunState(
+        output=output,
+        start_epoch=int(state["epoch"]) + 1,
+        best=float(state["best_loss"]),
+        best_epoch=int(state["best_epoch"]),
+        history=_read_history(output),
+        state=state,
+        state_path=state_path,
+    )
+
+
+def _state_path(resume: Path) -> Path:
+    """Resolve the ``training_state.pt`` path for a resume argument.
+
+    Args:
+        resume: Run directory, or a path already naming the state file.
+
+    Returns:
+        The state file path, whether or not it exists yet.
+    """
+    path = resume.expanduser().resolve()
+    return path if path.suffix == ".pt" else path / "training_state.pt"
+
+
+def _validate_state(state: dict[str, Any], recipe: RunRecipe) -> None:
+    """Check that a saved state still describes the run being started.
+
+    Extending the epoch horizon is allowed; changing the objective or optimizer is not.
+
+    Args:
+        state: Document loaded from ``training_state.pt``.
+        recipe: Recipe of the run that is about to continue.
+
+    Raises:
+        ValueError: If the recipe is missing or it no longer matches.
+    """
+    saved = state.get("recipe")
+    if not isinstance(saved, dict):
+        raise ValueError("training_state.pt is missing its recipe.")
+    current = recipe.to_dict()
+    if saved == current:
+        return
+    saved_plan = {key: value for key, value in saved.items() if key != "epochs"}
+    current_plan = {key: value for key, value in current.items() if key != "epochs"}
+    # Extending the epoch horizon is allowed; changing the objective or optimizer is not.
+    if saved_plan != current_plan or recipe.epochs < int(saved.get("epochs", 0)):
+        raise ValueError("training_state.pt recipe does not match this run.")
+
+
+def _read_history(output: Path) -> list[dict[str, Any]]:
+    """Load previously written history rows so a resumed run keeps one log.
+
+    Args:
+        output: Run directory holding ``history.jsonl``.
+
+    Returns:
+        Parsed rows in file order, or an empty list when the file does not exist.
+    """
+    path = output / "history.jsonl"
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def append_history(state: RunState, row: dict[str, Any]) -> None:
+    """Append one JSON history row to the run directory.
+
+    Args:
+        state: Run state naming the output directory.
+        row: JSON-safe record for one finished epoch.
+    """
+    with (state.output / "history.jsonl").open("a") as stream:
+        stream.write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+
+
+def save_training_state(
+    output: Path,
+    recipe: RunRecipe,
+    head: nn.Module,
+    ema: ModelEMA,
+    optimizer: torch.optim.Optimizer,
+    scheduler: WarmupCosine,
+    *,
+    epoch: int,
+    best_loss: float,
+    best_epoch: int,
+) -> None:
+    """Write the resumable state: head, EMA, optimizer, schedule and RNG.
+
+    Args:
+        output: Run directory that receives ``training_state.pt``.
+        recipe: Recipe recorded with the state.
+        head: Raw task head being trained.
+        ema: EMA shadow of the head.
+        optimizer: Optimizer whose moments are saved.
+        scheduler: Warmup/cosine schedule position.
+        epoch: Zero-based index of the epoch just finished.
+        best_loss: Best validation loss so far.
+        best_epoch: Zero-based epoch of the best validation loss.
+    """
+    atomic_torch(
+        output / "training_state.pt",
+        {
+            "schema": 1,
+            "epoch": epoch,
+            "best_loss": best_loss,
+            "best_epoch": best_epoch,
+            "recipe": recipe.to_dict(),
+            "head": {name: value.detach().cpu().clone() for name, value in head.state_dict().items()},
+            "ema": ema.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "python_random": random.getstate(),
+            "torch_rng": torch.get_rng_state(),
+        },
+    )
+
+
+@contextmanager
+def using_state(module: nn.Module, state: dict[str, Tensor]) -> Iterator[None]:
+    """Temporarily install a shadow state (for example EMA) and always restore it.
+
+    Args:
+        module: Module whose parameters and buffers are swapped.
+        state: State dict loaded with ``strict=True``; a key or shape mismatch propagates
+            from ``load_state_dict``.
+
+    Yields:
+        Nothing; the shadow state is active only inside the ``with`` block.
+    """
+    original = {name: value.detach().clone() for name, value in module.state_dict().items()}
+    module.load_state_dict(state, strict=True)
+    try:
+        yield
+    finally:
+        module.load_state_dict(original, strict=True)
