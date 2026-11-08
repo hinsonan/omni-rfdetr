@@ -1,0 +1,291 @@
+"""Run artifacts shared by every task trainer: manifest, atomic JSON, memory counters and retention.
+
+Nothing here touches the model. ``torch`` is imported lazily, so the manifest and
+retention helpers stay usable from the CPU-only report worker.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import subprocess
+import sys
+from collections.abc import Iterable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+MANIFEST = "run.json"
+CHECKPOINT_DIR = "checkpoints"
+
+
+def write_json(path: Path, payload: Any) -> None:
+    """Write JSON atomically: temporary file, fsync, then rename.
+
+    Args:
+        path: Destination file.
+        payload: JSON-safe value; NaN and infinity are rejected.
+    """
+    temporary = path.with_name(path.name + ".tmp")
+    text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    temporary.parent.mkdir(parents=True, exist_ok=True)
+    with temporary.open("w") as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def read_json(path: Path) -> Any:
+    """Read a JSON document written by ``write_json``.
+
+    Args:
+        path: File to read.
+
+    Returns:
+        The parsed value.
+    """
+    return json.loads(path.read_text())
+
+
+def digest(payload: Any) -> str:
+    """Return the SHA-256 of a canonical JSON encoding.
+
+    Args:
+        payload: JSON-serializable value; ``default=str`` renders paths and enums.
+
+    Returns:
+        Hex digest that is stable across key order.
+    """
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def run_identity(
+    *, variant: str | None, precision: str, recipe: dict[str, Any], provenance: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Describe what a run was trained on, for resume checks.
+
+    The collection path is excluded: the same data mounted elsewhere, for example
+    on a different RunPod volume, is still the same collection.
+
+    Args:
+        variant: Native-resolution variant being trained.
+        precision: Requested arithmetic mode.
+        recipe: JSON-safe recipe payload.
+        provenance: Collection provenance block recorded by the CLI, or ``None``.
+
+    Returns:
+        Identity fields compared on resume.
+    """
+    collection = dict((provenance or {}).get("collection") or {})
+    collection.pop("path", None)
+    plan = {key: value for key, value in recipe.items() if key != "epochs"}
+    return {
+        "variant": variant,
+        "precision": precision,
+        "recipe_sha256": digest(plan),
+        "collection_sha256": digest({"collection": collection, "data": (provenance or {}).get("data")}),
+    }
+
+
+def environment_state(device: Any) -> dict[str, Any]:
+    """Record the software and hardware a run executed on.
+
+    Args:
+        device: Torch device used for training.
+
+    Returns:
+        Versions, device name and memory, and CPU count.
+    """
+    import torch
+
+    cuda = device.type == "cuda"
+    properties = torch.cuda.get_device_properties(device) if cuda else None
+    return {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "torch": str(torch.__version__),
+        "cuda_runtime": torch.version.cuda,
+        "device": str(device),
+        "gpu_name": properties.name if properties is not None else None,
+        "gpu_memory_mb": properties.total_memory // 2**20 if properties is not None else None,
+        "cpu_count": os.cpu_count(),
+    }
+
+
+def git_state(directory: Path) -> dict[str, Any]:
+    """Record the repository commit and whether the working tree is dirty.
+
+    Args:
+        directory: Directory inside the repository to inspect.
+
+    Returns:
+        Commit, dirty flag and modified paths (capped), or ``available: false`` outside git.
+    """
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "HEAD"], capture_output=True, text=True, check=True, timeout=10
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "-C", str(directory), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return {"available": False}
+    return {
+        "available": True,
+        "commit": commit,
+        "dirty": bool(status),
+        "modified": [line[3:] for line in status[:200]],
+    }
+
+
+def start_manifest(output: Path, *, identity: dict[str, Any], environment: dict[str, Any]) -> None:
+    """Write ``run.json`` once, when a fresh run starts.
+
+    Args:
+        output: Fresh run directory.
+        identity: Identity fields from ``run_identity``.
+        environment: Hardware and software block from ``environment_state``.
+    """
+    write_json(
+        output / MANIFEST,
+        {
+            "schema": 1,
+            "status": "running",
+            "created_utc": _now(),
+            "command": sys.argv,
+            "git": git_state(Path.cwd()),
+            "identity": identity,
+            "identity_sha256": digest(identity),
+            "environment": environment,
+            "resume_overrides": [],
+        },
+    )
+
+
+def update_manifest(output: Path, **fields: Any) -> None:
+    """Update top-level fields of ``run.json``.
+
+    Args:
+        output: Run directory holding ``run.json``.
+        **fields: JSON-safe values to set.
+    """
+    path = output / MANIFEST
+    payload = read_json(path)
+    payload.update(fields)
+    write_json(path, payload)
+
+
+def verify_resume(output: Path, identity: dict[str, Any], *, allow_mismatch: bool) -> None:
+    """Refuse to resume a run whose recorded identity differs, unless explicitly allowed.
+
+    Args:
+        output: Run directory being resumed.
+        identity: Identity of the resume request.
+        allow_mismatch: Permit differences; each one is recorded in ``resume_overrides``.
+
+    Raises:
+        ValueError: If ``run.json`` is missing or the identity differs without ``allow_mismatch``.
+    """
+    path = output / MANIFEST
+    if not path.is_file():
+        raise ValueError("Cannot verify this run's provenance: run.json is missing.")
+    manifest = read_json(path)
+    recorded = manifest.get("identity", {})
+    differences = {
+        key: {"recorded": recorded.get(key), "requested": identity.get(key)}
+        for key in sorted(set(recorded) | set(identity))
+        if recorded.get(key) != identity.get(key)
+    }
+    if not differences:
+        return
+    if not allow_mismatch:
+        raise ValueError(f"Resume identity differs from the original run: {', '.join(differences)}.")
+    manifest["resume_overrides"].append({"utc": _now(), "command": sys.argv, "differences": differences})
+    write_json(path, manifest)
+
+
+def checkpoint_path(output: Path, epoch: int) -> Path:
+    """Path of the immutable per-epoch checkpoint.
+
+    Args:
+        output: Run directory.
+        epoch: Zero-based epoch index.
+
+    Returns:
+        ``checkpoints/epoch-NNNN.pt``.
+    """
+    return output / CHECKPOINT_DIR / f"epoch-{epoch:04d}.pt"
+
+
+def prune_checkpoints(output: Path, *, keep_last: int, protected: Iterable[int]) -> list[int]:
+    """Delete periodic checkpoints beyond the newest ``keep_last``, keeping protected epochs.
+
+    Args:
+        output: Run directory.
+        keep_last: Number of newest checkpoints to keep; must be at least 1.
+        protected: Epochs never removed (for example the best epoch).
+
+    Returns:
+        Epochs whose checkpoint files were removed, ascending.
+
+    Raises:
+        ValueError: If ``keep_last`` is below 1.
+    """
+    if keep_last < 1:
+        raise ValueError("keep_last must be at least 1.")
+    directory = output / CHECKPOINT_DIR
+    if not directory.is_dir():
+        return []
+    epochs = sorted(int(path.stem.split("-")[1]) for path in directory.glob("epoch-*.pt"))
+    keep = set(epochs[-keep_last:]) | set(protected)
+    removed = [epoch for epoch in epochs if epoch not in keep]
+    for epoch in removed:
+        checkpoint_path(output, epoch).unlink()
+    return removed
+
+
+def memory_peak(device: Any) -> dict[str, float]:
+    """Peak CUDA memory since the last reset, in MiB. Empty on CPU.
+
+    Args:
+        device: Torch device the epoch ran on.
+
+    Returns:
+        ``peak_gpu_allocated_mb`` and ``peak_gpu_reserved_mb`` on CUDA, else ``{}``.
+    """
+    import torch
+
+    if device.type != "cuda":
+        return {}
+    return {
+        "peak_gpu_allocated_mb": torch.cuda.max_memory_allocated(device) / 2**20,
+        "peak_gpu_reserved_mb": torch.cuda.max_memory_reserved(device) / 2**20,
+    }
+
+
+def reset_memory_peak(device: Any) -> None:
+    """Reset CUDA peak counters so the next epoch reports its own peak.
+
+    Args:
+        device: Torch device the epoch will run on; a no-op on CPU.
+    """
+    import torch
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def _now() -> str:
+    """UTC timestamp in ISO-8601 with a Z suffix.
+
+    Returns:
+        The current time.
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

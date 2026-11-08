@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 
@@ -212,8 +213,9 @@ def save_training_state(
     epoch: int,
     best_loss: float,
     best_epoch: int,
+    scaler: torch.amp.GradScaler | None = None,
 ) -> None:
-    """Write the resumable state: head, EMA, optimizer, schedule and RNG.
+    """Write the resumable state: head, EMA, optimizer, schedule, scaler and RNG.
 
     Args:
         output: Run directory that receives ``training_state.pt``.
@@ -225,6 +227,7 @@ def save_training_state(
         epoch: Zero-based index of the epoch just finished.
         best_loss: Best validation loss so far.
         best_epoch: Zero-based epoch of the best validation loss.
+        scaler: FP16 gradient scaler; its state is saved only when it is enabled.
     """
     atomic_torch(
         output / "training_state.pt",
@@ -238,15 +241,68 @@ def save_training_state(
             "ema": ema.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict() if scaler is not None and scaler.is_enabled() else {},
             "python_random": random.getstate(),
+            "numpy_rng": _pack_numpy_rng(np.random.get_state()),
             "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
         },
     )
+
+
+def restore_rng(state: dict[str, Any]) -> None:
+    """Restore Python, NumPy, CPU and CUDA RNG streams saved by ``save_training_state``.
+
+    Args:
+        state: Document loaded from ``training_state.pt``. Missing streams are skipped
+            so states written before these fields existed still load.
+    """
+    random.setstate(state["python_random"])
+    if "numpy_rng" in state:
+        np.random.set_state(_unpack_numpy_rng(state["numpy_rng"]))
+    torch.set_rng_state(state["torch_rng"])
+    if state.get("cuda_rng") and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda_rng"])
+
+
+def _pack_numpy_rng(state: Any) -> dict[str, Any]:
+    """Convert NumPy's legacy RNG tuple into weights-only-loadable values.
+
+    Args:
+        state: Legacy tuple returned by ``numpy.random.get_state``.
+
+    Returns:
+        A mapping of plain lists and scalars.
+    """
+    name, keys, position, has_gauss, cached = state
+    return {
+        "name": str(name),
+        "keys": [int(key) for key in keys],
+        "position": int(position),
+        "has_gauss": int(has_gauss),
+        "cached_gaussian": float(cached),
+    }
+
+
+def _unpack_numpy_rng(packed: dict[str, Any]) -> tuple[Any, ...]:
+    """Rebuild the tuple accepted by ``numpy.random.set_state``.
+
+    Args:
+        packed: Mapping produced by ``_pack_numpy_rng``.
+
+    Returns:
+        The legacy RNG state tuple.
+    """
+    keys = np.asarray(packed["keys"], dtype=np.uint32)
+    return (packed["name"], keys, packed["position"], packed["has_gauss"], packed["cached_gaussian"])
+
 
 
 @contextmanager
 def using_state(module: nn.Module, state: dict[str, Tensor]) -> Iterator[None]:
     """Temporarily install a shadow state (for example EMA) and always restore it.
+
+    The original tensors are kept on CPU, so the swap adds no GPU memory.
 
     Args:
         module: Module whose parameters and buffers are swapped.
@@ -256,7 +312,7 @@ def using_state(module: nn.Module, state: dict[str, Tensor]) -> Iterator[None]:
     Yields:
         Nothing; the shadow state is active only inside the ``with`` block.
     """
-    original = {name: value.detach().clone() for name, value in module.state_dict().items()}
+    original = {name: value.detach().to("cpu", copy=True) for name, value in module.state_dict().items()}
     module.load_state_dict(state, strict=True)
     try:
         yield

@@ -34,14 +34,27 @@ from torch.utils.data import Dataset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from omni.core.storage import atomic_torch
+from omni.training.common.artifacts import (
+    CHECKPOINT_DIR,
+    checkpoint_path,
+    environment_state,
+    memory_peak,
+    reset_memory_peak,
+    run_identity,
+    start_manifest,
+    verify_resume,
+)
 from omni.training.common.optim import ModelEMA, WarmupCosine, decay_parameter
+from omni.training.common.publish import EpochPublisher
 from omni.training.common.run_state import (
     RunState,
     append_history,
     open_run,
+    restore_rng,
     save_training_state,
     using_state,
 )
+from omni.training.common.worker import ReportWorker
 from omni.zero_shot.core.checkpoint import save_zero_shot_head
 from omni.zero_shot.core.text import TextBank, load_text_bank, save_text_bank
 from omni.zero_shot.training.epoch import (
@@ -68,6 +81,9 @@ def train_zero_shot(
     precision: str = "fp32",
     resume: Path | None = None,
     provenance: dict[str, Any] | None = None,
+    keep_checkpoints: int = 3,
+    report: bool = True,
+    allow_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Adapt ``model.prompt_head`` and return the run summary.
 
@@ -86,6 +102,9 @@ def train_zero_shot(
         precision: ``fp32``, ``fp16`` or ``bf16``; non-fp32 requires CUDA.
         resume: Previous run directory or its ``training_state.pt``.
         provenance: Optional JSON-safe run metadata.
+        keep_checkpoints: Newest periodic checkpoints to keep; the best is always kept.
+        report: Whether to run the background plot worker.
+        allow_mismatch: Resume even when the recorded identity differs; recorded in ``run.json``.
 
     Returns:
         History, best validation mAP50, output path, resume source, base
@@ -106,19 +125,43 @@ def train_zero_shot(
     base_fingerprint = _freeze_base(model)
     if run.state is not None:
         _validate_resume_inputs(run.output, base_fingerprint, getattr(model, "variant", None), text)
+    identity = run_identity(
+        variant=getattr(model, "variant", None), precision=precision, recipe=recipe.to_dict(), provenance=provenance
+    )
+    if run.state is None:
+        start_manifest(run.output, identity=identity, environment=environment_state(device))
+    else:
+        verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
+    (run.output / CHECKPOINT_DIR).mkdir(exist_ok=True)
     model.to(device)
     head.to(device)
     _seed(recipe.seed)
     save_text_bank(text, run.output / "text_bank.pt")
     plan = plan_epoch(train_data, recipe, recipe.epochs)
-    objects = _build_training(head, recipe, plan, device, precision, run)
-    _log_start(run, recipe, plan, val_data, text, device, precision, provenance)
-    _run_epochs(
-        model, head, train_data, val_data, text, recipe, run, objects, provenance, device, precision
-    )
-    if not (run.output / "detection_head.pt").is_file():
-        raise ValueError("Training produced no supervised images and no checkpoint.")
-    _assert_base_unchanged(model, base_fingerprint)
+    reporter = ReportWorker(run.output) if report else None
+    publisher = EpochPublisher(run.output, keep_checkpoints=keep_checkpoints, reporter=reporter)
+    objects = _build_training(head, recipe, plan, device, precision, run, publisher)
+    status = "failed"
+    if reporter is not None:
+        reporter.start()
+    try:
+        _log_start(run, recipe, plan, val_data, text, device, precision, provenance)
+        _run_epochs(
+            model, head, train_data, val_data, text, recipe, run, objects, provenance, device, precision
+        )
+        if not (run.output / "detection_head.pt").is_file():
+            raise ValueError("Training produced no supervised images and no checkpoint.")
+        _assert_base_unchanged(model, base_fingerprint)
+        status = "completed"
+    except KeyboardInterrupt:
+        status = "interrupted"
+        raise
+    finally:
+        publisher.finish(
+            status=status,
+            final_epoch=run.history[-1]["epoch"] if run.history else None,
+            best_epoch=run.best_epoch if run.history else None,
+        )
     return {
         "history": run.history,
         "best_val_map50": -run.best,
@@ -129,6 +172,7 @@ def train_zero_shot(
         "base_fingerprint": base_fingerprint,
         "base_unchanged": True,
     }
+
 
 
 def _validate_fit_args(device: torch.device, precision: str) -> None:
@@ -289,6 +333,7 @@ class _TrainingObjects:
     scheduler: WarmupCosine
     ema: ModelEMA
     scaler: torch.amp.GradScaler
+    publisher: EpochPublisher
 
 
 def _build_training(
@@ -298,6 +343,7 @@ def _build_training(
     device: torch.device,
     precision: str,
     run: RunState,
+    publisher: EpochPublisher,
 ) -> _TrainingObjects:
     """Build the optimizer, schedule, EMA and scaler, restoring them when resuming.
 
@@ -309,9 +355,10 @@ def _build_training(
         device: Device training runs on.
         precision: Requested arithmetic mode; fp16 on CUDA enables the scaler.
         run: Run state whose saved artifacts are restored when it carries a state.
+        publisher: Per-epoch commit point carried with the objects.
 
     Returns:
-        The four training objects for this run.
+        The training objects for this run.
     """
     optimizer = _adamw(head, recipe)
     scheduler = WarmupCosine(optimizer, plan.steps, recipe)
@@ -322,9 +369,10 @@ def _build_training(
         ema.load_state_dict(run.state["ema"])
         optimizer.load_state_dict(run.state["optimizer"])
         scheduler.load_state_dict(run.state["scheduler"])
-        random.setstate(run.state["python_random"])
-        torch.set_rng_state(run.state["torch_rng"])
-    return _TrainingObjects(optimizer, scheduler, ema, scaler)
+        if scaler.is_enabled() and run.state.get("scaler"):
+            scaler.load_state_dict(run.state["scaler"])
+        restore_rng(run.state)
+    return _TrainingObjects(optimizer, scheduler, ema, scaler, publisher)
 
 
 def _adamw(head: nn.Module, recipe: ZeroShotRecipe) -> torch.optim.AdamW:
@@ -438,7 +486,7 @@ def _run_epoch(
     precision: str,
     epoch: int,
 ) -> bool:
-    """Train and validate one epoch, checkpointing only on mAP50 improvement.
+    """Train and validate one epoch; the best mAP50 checkpoint and the epoch snapshot are written.
 
     Args:
         model: Detector with the frozen base and the prompt adapter.
@@ -458,24 +506,21 @@ def _run_epoch(
         Whether early stopping asked to end the run after this epoch.
     """
     started = time.perf_counter()
+    reset_memory_peak(device)
     train_stats, validation = _train_and_validate(
         model, head, train_data, val_data, text, recipe, objects, device, precision, epoch
     )
+    memory = memory_peak(device)
     candidate = -validation.map50
     improved = candidate < run.best
     if improved:
         run.best, run.best_epoch = candidate, epoch
-        _checkpoint(
-            run.output,
-            recipe,
-            provenance,
-            model,
-            objects.ema,
-            text,
-            epoch,
-            validation.map50,
-        )
+    payload = _head_payload(recipe, provenance, model, objects.ema, text, epoch, validation.map50)
+    if improved:
+        atomic_torch(run.output / "detection_head.pt", payload)
+    atomic_torch(checkpoint_path(run.output, epoch), payload)
     row = _epoch_row(run, train_stats, validation, objects.optimizer, epoch, improved, started)
+    row.update(memory)
     run.history.append(row)
     append_history(run, row)
     _log_epoch(recipe, row, train_stats, validation)
@@ -489,7 +534,9 @@ def _run_epoch(
         epoch=epoch,
         best_loss=run.best,
         best_epoch=run.best_epoch,
+        scaler=objects.scaler,
     )
+    objects.publisher.commit(epoch, history_rows=len(run.history), best_epoch=run.best_epoch)
     return _should_stop(recipe, run, epoch)
 
 
@@ -548,8 +595,7 @@ def _train_and_validate(
     return train_stats, validation
 
 
-def _checkpoint(
-    output: Path,
+def _head_payload(
     recipe: ZeroShotRecipe,
     provenance: dict[str, Any] | None,
     model: nn.Module,
@@ -557,18 +603,20 @@ def _checkpoint(
     text: TextBank,
     epoch: int,
     val_map50: float,
-) -> None:
-    """Write the EMA adapter as the schema-1 zero-shot checkpoint.
+) -> dict[str, Any]:
+    """Build the schema-1 zero-shot checkpoint payload from the EMA adapter.
 
     Args:
-        output: Run directory that receives ``detection_head.pt``.
         recipe: Recipe recorded in the checkpoint metadata.
         provenance: Optional run metadata recorded in the checkpoint metadata.
         model: Detector the checkpoint schema is built from.
         ema: EMA shadow of the adapter and log-temperature.
         text: Frozen base class bank whose provenance is recorded.
-        epoch: Zero-based index of the epoch that improved mAP50.
+        epoch: Zero-based index of the epoch the snapshot describes.
         val_map50: Validation mAP50 of the epoch.
+
+    Returns:
+        The payload, ready for ``atomic_torch``.
     """
     state = ema.shadow
     adapter = {
@@ -585,14 +633,13 @@ def _checkpoint(
         "provenance": provenance or {},
     }
     with using_state(_submodule(model, "prompt_head"), adapter):
-        payload = save_zero_shot_head(
+        return save_zero_shot_head(
             model,
             logit_scale=state["logit_scale"],
             text=text,
             trained=True,
             metadata=metadata,
         )
-    atomic_torch(output / "detection_head.pt", payload)
 
 
 def _epoch_row(

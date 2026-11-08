@@ -24,7 +24,39 @@ class DiagnosticSample:
     valid: NDArray[np.bool_]
 
 
+def image_diagnostics(sample: DiagnosticSample) -> dict[str, float] | None:
+    """Evaluator-style metrics for one validation image, or ``None`` when it cannot be scored.
+
+    Args:
+        sample: Prediction, teacher inverse-depth target and validity mask.
+
+    Returns:
+        Per-image metric values, or ``None`` when the mask is too small or the fit fails.
+    """
+    inverse = np.asarray(sample.prediction, dtype=np.float64)
+    # ``sample.target`` stores inverse depth; ``aligned_metrics`` expects metric
+    # depth, so invert it here and let the metric routine invert it back.
+    target_inverse = np.asarray(sample.target, dtype=np.float64)
+    mask = np.asarray(sample.valid, dtype=bool) & np.isfinite(target_inverse) & (target_inverse > 0)
+    if int(mask.sum()) < MIN_VALID_PIXELS:
+        return None
+    pseudo_depth = 1.0 / np.clip(target_inverse, 1e-6, None)
+    try:
+        metrics, _, _ = aligned_metrics(inverse, pseudo_depth, mask, (1e-4, 1e6))
+    except EvaluationError:
+        return None
+    return {key: float(value) for key, value in metrics.items()}
+
+
 def pseudo_label_diagnostics(samples: Sequence[DiagnosticSample]) -> dict[str, float]:
+    """Mean per-image diagnostics over the scored images, with a failure count.
+
+    Args:
+        samples: Validation prediction, target and mask triples.
+
+    Returns:
+        ``images`` and ``failures`` counts plus the mean of every metric; empty without samples.
+    """
     if not samples:
         return {}
 
@@ -32,18 +64,8 @@ def pseudo_label_diagnostics(samples: Sequence[DiagnosticSample]) -> dict[str, f
     counted = 0
     failures = 0
     for sample in samples:
-        inverse = np.asarray(sample.prediction, dtype=np.float64)
-        # ``sample.target`` stores inverse depth; ``aligned_metrics`` expects metric
-        # depth, so invert it here and let the metric routine invert it back.
-        target_inverse = np.asarray(sample.target, dtype=np.float64)
-        mask = np.asarray(sample.valid, dtype=bool) & np.isfinite(target_inverse) & (target_inverse > 0)
-        if int(mask.sum()) < MIN_VALID_PIXELS:
-            failures += 1
-            continue
-        pseudo_depth = 1.0 / np.clip(target_inverse, 1e-6, None)
-        try:
-            metrics, _, _ = aligned_metrics(inverse, pseudo_depth, mask, (1e-4, 1e6))
-        except EvaluationError:
+        metrics = image_diagnostics(sample)
+        if metrics is None:
             failures += 1
             continue
         for key, value in metrics.items():

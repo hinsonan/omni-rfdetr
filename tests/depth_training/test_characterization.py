@@ -101,7 +101,17 @@ class TrainingArtifactTest(unittest.TestCase):
             )
             self.assertEqual(
                 {path.name for path in output.iterdir()},
-                {"recipe.json", "history.jsonl", "depth_head.pt", "training_state.pt"},
+                {
+                    "recipe.json",
+                    "history.jsonl",
+                    "depth_head.pt",
+                    "training_state.pt",
+                    "run.json",
+                    "checkpoints",
+                    "jobs",
+                    "reports",
+                    "plots",
+                },
             )
             row = json.loads((output / "history.jsonl").read_text().splitlines()[0])
             self.assertTrue(HISTORY_KEYS <= set(row))

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from omni.core.paths import resolve_dataset
 from omni.core.runtime import resolve_device_precision
+from omni.training.common.cli import add_artifact_arguments, artifact_options
 from omni.training.common.resolution import NATIVE_RESOLUTION
 from omni.training.common.run_paths import resolve_run_output
 from omni.zero_shot.core.index import read_published_classes, validate_published_splits
@@ -124,6 +125,7 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--limit-batches", type=int)
     detect.add_argument("--self-check", action="store_true", help="Synthetic loss/loop probe; no RF-DETR or dataset")
     detect.add_argument("--dry-run", action="store_true", help="Validate dataset metadata; no model download")
+    add_artifact_arguments(detect)
 
 
 def run_train(args: argparse.Namespace) -> int:
@@ -186,6 +188,7 @@ def run_train(args: argparse.Namespace) -> int:
             precision=precision,
             resume=args.resume,
             provenance=_detect_provenance(args, dataset, document, classes, text),
+            **artifact_options(args),
         )
         print(f"Best base-val mAP50 {result['best_val_map50']:.4f} at epoch {result['best_epoch'] + 1}.")
         print(f"Checkpoint: {output / 'detection_head.pt'}")

@@ -97,6 +97,7 @@ def _loop_probe() -> None:
             _probe_recipe(),
             output,
             device=torch.device("cpu"),
+            report=False,
         )
         _check_artifacts(model, text, output, result)
 

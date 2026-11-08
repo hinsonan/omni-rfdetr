@@ -74,12 +74,14 @@ train = [
     "pycocotools>=2.0.7",
     "scipy>=1.11",
     "tensorboard>=2.16",
+    "torchmetrics>=1.4",
 ]
 # Evaluation-only installs (CI, review machines) skip the training extras.
 eval = [
     "pycocotools>=2.0.7",
     "scipy>=1.11",
     "pandas>=2.1",
+    "torchmetrics>=1.4",
 ]
 # Pseudo-label generation with Depth Anything V2 Small. transformers is already a core
 # rfdetr dependency; it is repeated here so the teacher pin is explicit.

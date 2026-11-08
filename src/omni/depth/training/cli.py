@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from omni.core.paths import resolve_dataset
 from omni.core.storage import safe_path
 from omni.depth.training.recipe import DepthRecipe
+from omni.training.common.cli import add_artifact_arguments, artifact_options
 from omni.training.common.resolution import NATIVE_RESOLUTION
 from omni.training.common.run_paths import resolve_run_output
 
@@ -59,6 +60,7 @@ def add_parser(subparsers: Any) -> None:
     depth.add_argument("--limit-batches", type=int)
     depth.add_argument("--self-check", action="store_true", help="Synthetic loss/loop probe; no RF-DETR or dataset")
     depth.add_argument("--dry-run", action="store_true", help="Validate the collection and recipe; no model download")
+    add_artifact_arguments(depth)
     from omni.zero_shot.cli import add_train_parser
 
     add_train_parser(commands)
@@ -107,6 +109,7 @@ def run(args: argparse.Namespace) -> int:
             precision=precision,
             resume=args.resume,
             provenance=_provenance(collection, args.variant),
+            **artifact_options(args),
         )
         print(f"Best collection-val loss {result['best_loss']:.5f} at epoch {result['best_epoch'] + 1}.")
         print(f"Checkpoint: {output / 'depth_head.pt'}")

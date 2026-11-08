@@ -24,10 +24,10 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import DataLoader, Dataset, Subset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
+from omni.metrics.detection import detection_map
 from omni.training.common.optim import ModelEMA, WarmupCosine, trainable
 from omni.zero_shot.core.dataset import collate
 from omni.zero_shot.core.matching import match_queries
-from omni.zero_shot.core.metrics import detection_metrics
 from omni.zero_shot.core.text import TextBank
 from omni.zero_shot.training.losses import (
     focal_alignment_loss,
@@ -52,8 +52,8 @@ class EpochSummary:
     """Training or validation totals for one epoch.
 
     Training fills ``steps``, ``samples`` and the matching counts; validation
-    fills ``map50``, ``map50_95`` and ``images``. ``loss`` is the image-count
-    weighted mean of the per-batch focal losses in both passes.
+    fills ``map50``, ``map50_95`` (torchmetrics COCO mAP) and ``images``. ``loss`` is
+    the image-count weighted mean of the per-batch focal losses in both passes.
     """
 
     loss: float
@@ -242,15 +242,15 @@ def validate_epoch(
             matched += stats["matched_queries"]
             _collect_detections(boxes, scores, batch, classes, detections, ground_truth)
             _set_postfix(progress, total_loss, images, unmatched)
-    metrics = detection_metrics(detections, ground_truth, classes)
+    coco = detection_map(detections, ground_truth, classes)
     return EpochSummary(
         loss=total_loss / images if images else float("nan"),
         samples=images,
         unmatched_gt=unmatched,
         matched_queries=matched,
         seconds=time.perf_counter() - started,
-        map50=float(metrics["mAP50"]),
-        map50_95=float(metrics["mAP50_95"]),
+        map50=coco["mAP50"],
+        map50_95=coco["mAP50_95"],
         images=images,
     )
 
