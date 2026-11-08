@@ -36,6 +36,10 @@ def add_parser(subparsers: Any) -> None:
     for command in ("status", "verify"):
         sub = commands.add_parser(command, help=f"{command.title()} recorded subsets")
         sub.add_argument("--root", type=Path, default=Path(default_root))
+    audit = commands.add_parser("audit", help="Recheck a detection dataset for image and box leakage")
+    audit.add_argument("--root", type=Path, default=Path(default_root))
+    audit.add_argument("--name", required=True, help="Published detection dataset name")
+    audit.add_argument("--held-out", type=Path, help="Held-out registry JSON, as passed to prepare")
     _add_fetch_parser(commands, default_root)
     _add_label_parser(commands, default_root)
     _add_prepare_parser(commands, default_root)
@@ -64,6 +68,14 @@ def run(args: argparse.Namespace) -> int:
             return generate_labels(_label_config(args))
         if args.data_command == "list":
             return _list_datasets()
+        if args.data_command == "audit":
+            from omni.data.leakage import run_audit
+
+            return run_audit(
+                args.root.expanduser().resolve(),
+                args.name,
+                args.held_out.expanduser().resolve() if args.held_out else None,
+            )
         if args.data_command in {"status", "verify"}:
             return _status(args.root.expanduser().resolve(), args.data_command == "verify")
         if args.data_command == "fetch":

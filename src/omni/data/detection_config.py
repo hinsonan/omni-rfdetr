@@ -24,3 +24,4 @@ class DetectionConfig:
     val_manifest: Path | None = None
     val_fraction: float | None = None
     storage: str = "symlink"
+    held_out: Path | None = None

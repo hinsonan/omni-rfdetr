@@ -26,6 +26,7 @@ from omni.core.storage import (
 from omni.data.collection_rows import read_manifest
 from omni.data.detection import detection_labels
 from omni.data.detection_config import DetectionConfig
+from omni.data.leakage import load_held_out
 from omni.data.taxonomy import DEFAULT_SYNONYMS, build_class_split, canonical_name
 
 #: Detection datasets index metadata only; generated files never hit a real cap.
@@ -44,6 +45,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--min-instances", type=int, default=20)
     parser.add_argument("--shots", type=int, default=5)
     parser.add_argument("--episodes", type=int)
+    parser.add_argument(
+        "--held-out", type=Path,
+        help="Registry of images that base train/valid selections must never contain",
+    )
 
 
 def run_prepare(args: argparse.Namespace) -> int:
@@ -57,6 +62,7 @@ def run_prepare(args: argparse.Namespace) -> int:
         val_fraction=args.val_fraction, seed=args.seed, class_split=args.class_split,
         min_instances=args.min_instances, shots=args.shots, episodes=args.episodes,
         storage=args.storage, dry_run=args.dry_run,
+        held_out=args.held_out.expanduser().resolve() if args.held_out else None,
     ))
 
 
@@ -127,11 +133,12 @@ class DetectionBuilder:
         self.ids = {name: index for index, name in enumerate(self.base_classes + self.novel_classes)}
 
     def _check_sources(self) -> None:
-        """Reject duplicate keys and content across all source selections."""
+        """Reject duplicate keys, content and held-out images across source selections."""
+        held_out = load_held_out(self.config.held_out) if self.config.held_out else None
         keys: set[str] = set()
         digests: set[str] = set()
         source_ids: set[tuple[str, str, str, str]] = set()
-        for manifest, _, _, _ in self.sources.values():
+        for role, (manifest, _, _, _) in self.sources.items():
             for sample in manifest["samples"]:
                 key, source_id = str(sample["image_key"]), str(sample["id"])
                 identity = (str(manifest["dataset"]), str(manifest["version"]), str(manifest["split"]), source_id)
@@ -145,6 +152,10 @@ class DetectionBuilder:
                 if digest in digests:
                     raise ValueError(f"Duplicate/overlapping image bytes: {key}")
                 digests.add(digest)
+                if held_out is not None and role in {"base", "valid"} and held_out.contains(
+                    str(manifest["dataset"]), source_id, digest
+                ):
+                    raise ValueError(f"Held-out image used for training or selection: {key}")
 
     def _rows(self, role: str, classes: list[str]) -> list[dict[str, Any]]:
         """Build rows from one source restricted to the supplied class namespace."""
