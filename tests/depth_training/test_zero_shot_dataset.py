@@ -13,7 +13,7 @@ import torch
 from PIL import Image
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
-from omni.zero_shot.dataset import (
+from omni.zero_shot.core.dataset import (
     DetectionDataset,
     collate,
     deterministic_split,

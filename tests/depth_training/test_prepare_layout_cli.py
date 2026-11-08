@@ -15,8 +15,8 @@ from factories import make_collection_root
 from test_standard_builder import coco_selection
 
 from omni import main
-from omni.depth_training.data.collection import CollectionConfig, prepare_collection
-from omni.depth_training.data.fsod import prepare_detection
+from omni.data.collection import CollectionConfig, prepare_collection
+from omni.data.fsod import prepare_detection
 
 
 class PrepareLayoutHelpTest(unittest.TestCase):

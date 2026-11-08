@@ -13,7 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from omni.depth_training.data import layout
+from omni.data import layout
 
 
 @pytest.mark.parametrize("storage", ["copy", "symlink"])

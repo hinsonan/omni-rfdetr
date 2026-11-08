@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from omni.depth_training.core.storage import Budget, sha256
-from omni.depth_training.data.openimages import fetch_openimages, openimages_rows
-from omni.depth_training.data.subset import FetchJob, SubsetWriter
+from omni.core.storage import Budget, sha256
+from omni.data.openimages import fetch_openimages, openimages_rows
+from omni.data.subset import FetchJob, SubsetWriter
 
 BY = "https://creativecommons.org/licenses/by/4.0/"
 BY_NC = "https://creativecommons.org/licenses/by-nc/4.0/"
@@ -97,8 +97,8 @@ class OpenImagesFetchTest(unittest.TestCase):
         job = FetchJob(
             "openimages", "train", count, 42, "train", frozenset(), required_classes=required_classes
         )
-        with patch("omni.depth_training.data.openimages.download", _fake_download), patch(
-            "omni.depth_training.data.openimages.fetch_images"
+        with patch("omni.data.openimages.download", _fake_download), patch(
+            "omni.data.openimages.fetch_images"
         ):
             fetch_openimages(job, self.writer)
 

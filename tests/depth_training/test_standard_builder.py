@@ -10,9 +10,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from omni.depth_training.core.storage import file_record
-from omni.depth_training.data import standard
-from omni.depth_training.data.sources import OPENIMAGES_BOXES, OPENIMAGES_CLASSES
+from omni.core.storage import file_record
+from omni.data import standard
+from omni.data.sources import OPENIMAGES_BOXES, OPENIMAGES_CLASSES
 
 
 def write_file(root: Path, relative: str, data: bytes) -> dict:
@@ -174,7 +174,7 @@ def test_standard_import_does_not_import_torch() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; import omni.depth_training.data.standard; assert 'torch' not in sys.modules",
+            "import sys; import omni.data.standard; assert 'torch' not in sys.modules",
         ],
         check=False,
         capture_output=True,

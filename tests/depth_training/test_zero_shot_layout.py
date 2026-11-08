@@ -16,10 +16,10 @@ from test_zero_shot_training import _ProbeModel as ProbeModel
 from test_zero_shot_training import _recipe as recipe
 from test_zero_shot_training import _text_bank as text_bank
 
-from omni.depth_training.data.fsod import prepare_detection
+from omni.data.fsod import prepare_detection
 from omni.zero_shot.cli import _detect_inputs
-from omni.zero_shot.eval import evaluate_detection
-from omni.zero_shot.eval_config import ZeroShotEvalConfig
+from omni.zero_shot.eval.eval import evaluate_detection
+from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
 
 
 @pytest.fixture
@@ -116,9 +116,9 @@ def test_optional_novel_and_explicit_validation(selections: test_fsod.DetectionD
 def test_published_layout_one_epoch_and_few_shot_evaluation(
     selections: test_fsod.DetectionDatasetTest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omni.zero_shot.dataset import DetectionDataset
-    from omni.zero_shot.fsod import evaluate_fsod
-    from omni.zero_shot.train import train_zero_shot
+    from omni.zero_shot.core.dataset import DetectionDataset
+    from omni.zero_shot.eval.fsod import evaluate_fsod
+    from omni.zero_shot.training.train import train_zero_shot
 
     assert prepare_detection(replace(selections.config("fit", "fsod", shots=1), storage="copy")) == 0
     dataset = selections.root / "datasets/detection/fit"
@@ -138,7 +138,7 @@ def test_published_layout_one_epoch_and_few_shot_evaluation(
                                 device="cpu", precision="fp32")
     vectors = {"tennis ball": torch.tensor([1.0, 0.0]), "wheelchair": torch.tensor([0.0, 1.0])}
     fake = StubModel(vectors)
-    monkeypatch.setattr("omni.zero_shot.text.build_text_bank", fake_build_text_bank)
+    monkeypatch.setattr("omni.zero_shot.core.text.build_text_bank", fake_build_text_bank)
     assert evaluate_fsod(config, fake) == 0
     summary = json.loads((config.output / "summary.json").read_text())
     assert summary["benchmarks"]["fsod-1shot"]["num_images"] == len(

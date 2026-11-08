@@ -11,7 +11,7 @@ import torch
 from torch.nn import functional as F  # noqa: N812
 
 from omni.prompts import SIGLIP_MODEL
-from omni.zero_shot.text import (
+from omni.zero_shot.core.text import (
     TextBank,
     build_text_bank,
     load_text_bank,
@@ -88,12 +88,14 @@ class TextBankTest(unittest.TestCase):
             build_text_bank(("cat", "cat"))
 
     def test_digest_tracks_order_synonyms_and_embeddings(self) -> None:
-        with patch("omni.zero_shot.text.encode_siglip_text", side_effect=_encode_prompts):
+        with patch("omni.zero_shot.core.text.encode_siglip_text", side_effect=_encode_prompts):
             original = build_text_bank(("cat", "dog"))
             repeated = build_text_bank(("cat", "dog"))
             reordered = build_text_bank(("dog", "cat"))
             synonym = build_text_bank(("cat", "dog"), synonyms={"kitten": "cat"})
-        with patch("omni.zero_shot.text.encode_siglip_text", side_effect=lambda prompts: -_encode_prompts(prompts)):
+        with patch(
+            "omni.zero_shot.core.text.encode_siglip_text", side_effect=lambda prompts: -_encode_prompts(prompts)
+        ):
             changed_vectors = build_text_bank(("cat", "dog"))
         self.assertEqual(original.sha256, repeated.sha256)
         self.assertEqual(len({original.sha256, reordered.sha256, synonym.sha256, changed_vectors.sha256}), 4)

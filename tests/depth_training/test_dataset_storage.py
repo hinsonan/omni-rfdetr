@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from omni.depth_training.core.storage import used_bytes
-from omni.depth_training.data_cli import _layer_bytes, _report_layout
+from omni.core.storage import used_bytes
+from omni.data.cli import _layer_bytes, _report_layout
 
 
 class StorageAccountingTest(unittest.TestCase):

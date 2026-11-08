@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from omni.depth_training.core.storage import Budget
-from omni.depth_training.data.subset import SubsetWriter, fetch_images
+from omni.core.storage import Budget
+from omni.data.subset import SubsetWriter, fetch_images
 
 
 def _samples() -> list[dict[str, Any]]:
@@ -88,7 +88,7 @@ class FetchImagesTest(unittest.TestCase):
     def test_parallel_fetch_publishes_the_same_manifest_as_sequential(self) -> None:
         sequential = _writer(self.root / "sequential", _samples())
         parallel = _writer(self.root / "parallel", _samples())
-        with patch("omni.depth_training.data.subset.download", _stub_download):
+        with patch("omni.data.subset.download", _stub_download):
             fetch_images(sequential, workers=1)
             fetch_images(parallel, workers=4)
 
@@ -99,7 +99,7 @@ class FetchImagesTest(unittest.TestCase):
 
     def test_checkpoints_publish_completed_samples_to_disk(self) -> None:
         writer = _writer(self.root, _samples()[:4])
-        with patch("omni.depth_training.data.subset.download", _stub_download):
+        with patch("omni.data.subset.download", _stub_download):
             fetch_images(writer, workers=2, checkpoint_every=2)
 
         self.assertTrue(writer.path.is_file())
@@ -117,7 +117,7 @@ class FetchImagesTest(unittest.TestCase):
             raise OSError("boom")
 
         writer = _writer(self.root, _samples()[:4])
-        with patch("omni.depth_training.data.subset.download", failing_download):
+        with patch("omni.data.subset.download", failing_download):
             with self.assertRaises(OSError):
                 fetch_images(writer, workers=2)
 

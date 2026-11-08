@@ -12,8 +12,8 @@ from unittest.mock import patch
 import pytest
 from factories import add_openimages, make_collection_root, make_eval_root
 
-from omni.depth_training.data.collection import CollectionConfig, prepare_collection
-from omni.depth_training.training.depth.build import build_datasets, verify_datasets
+from omni.data.collection import CollectionConfig, prepare_collection
+from omni.depth.training.build import build_datasets, verify_datasets
 
 
 @pytest.mark.parametrize("storage", ["copy", "symlink"])
@@ -62,7 +62,7 @@ def test_seeded_depth_split(tmp_path: Path) -> None:
     train, valid = build_datasets(tmp_path / "datasets/depth/seeded", image_size=8)
     assert (len(train), len(valid)) == (1, 1)
     assert train.rows[0]["sample_id"] != valid.rows[0]["sample_id"]
-    from omni.depth_training.training.depth.build import DepthDataset
+    from omni.depth.training.build import DepthDataset
 
     test = DepthDataset(tmp_path / "datasets/depth/seeded", "test", image_size=8)
     assert len(test) == 1
@@ -85,11 +85,11 @@ def test_auto_label_dry_run_and_reuse(tmp_path: Path) -> None:
     assert main([*command, "--dry-run"]) == 0
     assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     with (
-        patch("omni.depth_training.data.label_session.Teacher", FakeTeacher),
-        patch("omni.depth_training.data.label_session._prepare_row", fake_prepare),
+        patch("omni.data.label_session.Teacher", FakeTeacher),
+        patch("omni.data.label_session._prepare_row", fake_prepare),
     ):
         assert main(command) == 0
-    with patch("omni.depth_training.data.label_session.Teacher", side_effect=AssertionError("no inference")):
+    with patch("omni.data.label_session.Teacher", side_effect=AssertionError("no inference")):
         assert main([
             "data", "prepare", "depth", "--root", str(tmp_path), "--name", "reuse",
             "--train-selection", str(fixture.paths["train"]), "--val-selection", str(fixture.paths["val"]),
@@ -134,8 +134,8 @@ raise SystemExit(main(sys.argv[1:]))
 
 def test_pinned_benchmarks_remain_separate(tmp_path: Path) -> None:
     """Pinned benchmark selections resolve separately and never enter depth indexes."""
-    from omni.depth_training.eval.config import EvalConfig
-    from omni.depth_training.eval.run import _resolve_collection
+    from omni.depth.eval.config import EvalConfig
+    from omni.depth.eval.run import _resolve_collection
 
     fixture = make_collection_root(tmp_path)
     benchmarks = make_eval_root(tmp_path)
@@ -157,8 +157,8 @@ def test_auto_label_resumes_incomplete_cache(tmp_path: Path) -> None:
     from test_collection import FakeTeacher, fake_prepare
 
     from omni import main
-    from omni.depth_training.data.label_config import LabelConfig
-    from omni.depth_training.data.pseudo_labels import generate_labels
+    from omni.data.label_config import LabelConfig
+    from omni.data.pseudo_labels import generate_labels
 
     fixture = make_collection_root(tmp_path)
     options = LabelConfig(
@@ -166,8 +166,8 @@ def test_auto_label_resumes_incomplete_cache(tmp_path: Path) -> None:
         device="cpu", process_res=28, label_size=4,
     )
     with (
-        patch("omni.depth_training.data.label_session.Teacher", FakeTeacher),
-        patch("omni.depth_training.data.label_session._prepare_row", fake_prepare),
+        patch("omni.data.label_session.Teacher", FakeTeacher),
+        patch("omni.data.label_session._prepare_row", fake_prepare),
     ):
         assert generate_labels(options) == 0
     manifest_path = tmp_path / "labels/depth/resume/manifest.json"
@@ -179,7 +179,7 @@ def test_auto_label_resumes_incomplete_cache(tmp_path: Path) -> None:
         "--train-selection", str(fixture.paths["train"]), "--val-selection", str(fixture.paths["val"]),
         "--auto-label", "--process-res", "28", "--label-size", "4", "--device", "cpu",
     ]
-    with patch("omni.depth_training.data.label_session.Teacher", side_effect=AssertionError("all labels cached")):
+    with patch("omni.data.label_session.Teacher", side_effect=AssertionError("all labels cached")):
         assert main(command) == 0
     assert json.loads(manifest_path.read_text())["status"] == "complete"
 
@@ -189,7 +189,7 @@ def test_one_epoch_trains_from_layout(tmp_path: Path) -> None:
     import torch
     from factories import ProbeModel, probe_recipe
 
-    from omni.depth_training.training.depth.train import train_depth
+    from omni.depth.training.train import train_depth
 
     fixture = make_collection_root(tmp_path)
     config = CollectionConfig(

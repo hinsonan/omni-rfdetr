@@ -16,9 +16,9 @@ import numpy as np
 from factories import manifest_asset_record
 from PIL import Image
 
-from omni.depth_training.core.storage import Budget
-from omni.depth_training.data.diode import diode_archive_rows, fetch_diode
-from omni.depth_training.data.kitti import (
+from omni.core.storage import Budget
+from omni.data.diode import diode_archive_rows, fetch_diode
+from omni.data.kitti import (
     KITTI_ANNOTATED_URL,
     KITTI_RAW_BASE_URL,
     decode_improved_depth,
@@ -26,8 +26,8 @@ from omni.depth_training.data.kitti import (
     improved_member,
     kitti_rows,
 )
-from omni.depth_training.data.sources import DIODE, Source
-from omni.depth_training.data.subset import FetchJob, SubsetWriter
+from omni.data.sources import DIODE, Source
+from omni.data.subset import FetchJob, SubsetWriter
 
 
 def array_bytes(array: Any) -> bytes:
@@ -78,8 +78,8 @@ class FullBenchmarkTest(unittest.TestCase):
         def download(source: Source, relative: str, budget: Budget) -> dict[str, Any]:
             return manifest_asset_record(self.root, archive if source == DIODE else index)
 
-        with patch("omni.depth_training.data.fetch.download", side_effect=download), patch(
-            "omni.depth_training.data.diode.download", side_effect=download
+        with patch("omni.data.fetch.download", side_effect=download), patch(
+            "omni.data.diode.download", side_effect=download
         ):
             job = FetchJob("diode", "val", None, 42, "smoke", frozenset())
             fetch_diode(job, SubsetWriter(self.root, "selections/full-diode", manifest, budget))
@@ -89,8 +89,8 @@ class FullBenchmarkTest(unittest.TestCase):
         self.assertEqual(manifest["benchmark"]["unindexed_archive_images"], 159)
         full_keys = {s["image_key"] for s in manifest["samples"]}
         subset: dict[str, Any] = {"sources": [], "samples": [], "annotations": []}
-        with patch("omni.depth_training.data.fetch.download", side_effect=download), patch(
-            "omni.depth_training.data.diode.download", side_effect=download
+        with patch("omni.data.fetch.download", side_effect=download), patch(
+            "omni.data.diode.download", side_effect=download
         ):
             job = FetchJob("diode", "val", 50, 42, "smoke", frozenset())
             fetch_diode(job, SubsetWriter(self.root, "selections/subset-diode", subset, budget))
@@ -143,10 +143,10 @@ class FullBenchmarkTest(unittest.TestCase):
         for _ in range(2):
             manifest: dict[str, Any] = {"split": "eigen_benchmark", "sources": [], "samples": [], "annotations": []}
             with (
-                patch("omni.depth_training.data.kitti.RangeReader", FixtureReader),
-                patch("omni.depth_training.data.kitti.KITTI_ANNOTATED_SIZE", len(target_body)),
-                patch("omni.depth_training.data.fetch.download", side_effect=download),
-                patch("omni.depth_training.data.kitti.download", side_effect=download),
+                patch("omni.data.kitti.RangeReader", FixtureReader),
+                patch("omni.data.kitti.KITTI_ANNOTATED_SIZE", len(target_body)),
+                patch("omni.data.fetch.download", side_effect=download),
+                patch("omni.data.kitti.download", side_effect=download),
             ):
                 job = FetchJob("kitti", "eigen_benchmark", 2, 42, "smoke", frozenset())
                 fetch_kitti_improved(job, SubsetWriter(self.root, "selections/improved", manifest, budget))

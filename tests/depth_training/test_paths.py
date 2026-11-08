@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from omni.depth_training.core.paths import (
+from omni.core.paths import (
     data_root,
     dataset_dir,
     label_set_dir,

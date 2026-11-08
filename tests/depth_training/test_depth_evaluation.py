@@ -14,9 +14,9 @@ import torch
 from factories import make_eval_root, write_json
 
 from omni import main
-from omni.depth_training.core.checkpoint import load_depth_head, save_depth_head
-from omni.depth_training.core.metrics import EvaluationError, aligned_metrics, native_mask, pairwise_metrics, protocol
-from omni.depth_training.eval.report import aggregate_dataset
+from omni.depth.core.checkpoint import load_depth_head, save_depth_head
+from omni.depth.core.metrics import EvaluationError, aligned_metrics, native_mask, pairwise_metrics, protocol
+from omni.depth.eval.report import aggregate_dataset
 
 
 class MetricTest(unittest.TestCase):
@@ -131,13 +131,13 @@ class EvaluatorTest(unittest.TestCase):
 
     def run_mock(self, arguments: list[str] | None = None) -> int:
         with patch(
-            "omni.depth_training.eval.predictors.load_predictor", return_value=(self.predictor, {"model": "fixture"})
+            "omni.depth.eval.predictors.load_predictor", return_value=(self.predictor, {"model": "fixture"})
         ):
             return main(self.command + (arguments or []))
 
     def test_dry_run_and_complete_reporting(self) -> None:
         with patch(
-            "omni.depth_training.eval.predictors.load_predictor", side_effect=AssertionError("No model during dry-run")
+            "omni.depth.eval.predictors.load_predictor", side_effect=AssertionError("No model during dry-run")
         ):
             self.assertEqual(main([*self.command, "--dry-run"]), 0)
         self.assertFalse(self.output.exists())
@@ -183,7 +183,7 @@ class EvaluatorTest(unittest.TestCase):
         def interrupted(path: Path, row: dict[str, Any]) -> Any:
             raise KeyboardInterrupt("fixture interruption")
 
-        target = "omni.depth_training.eval.predictors.load_predictor"
+        target = "omni.depth.eval.predictors.load_predictor"
         with patch(target, return_value=(interrupted, {"model": "fixture"})):
             with self.assertRaises(KeyboardInterrupt):
                 main(self.command)

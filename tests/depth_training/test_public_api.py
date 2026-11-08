@@ -10,7 +10,7 @@ from pathlib import Path
 from factories import run_stub_fetch
 
 from omni import main
-from omni.depth_training.core.storage import atomic_json, file_record, safe_path, verify_record
+from omni.core.storage import atomic_json, file_record, safe_path, verify_record
 
 
 class StorageTest(unittest.TestCase):

@@ -14,16 +14,16 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from omni.depth_training.core.paths import resolve_dataset
-from omni.depth_training.core.runtime import resolve_device_precision
-from omni.depth_training.training.common.resolution import NATIVE_RESOLUTION
-from omni.depth_training.training.common.run_paths import resolve_run_output
-from omni.zero_shot.eval_config import ZeroShotEvalConfig
-from omni.zero_shot.index import read_published_classes, validate_published_splits
+from omni.core.paths import resolve_dataset
+from omni.core.runtime import resolve_device_precision
+from omni.training.common.resolution import NATIVE_RESOLUTION
+from omni.training.common.run_paths import resolve_run_output
+from omni.zero_shot.core.index import read_published_classes, validate_published_splits
+from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
 
 if TYPE_CHECKING:
-    from omni.zero_shot.recipe import ZeroShotRecipe
-    from omni.zero_shot.text import TextBank
+    from omni.zero_shot.core.text import TextBank
+    from omni.zero_shot.training.recipe import ZeroShotRecipe
 
 __all__ = ["add_eval_parser", "add_train_parser", "run_eval", "run_train"]
 
@@ -137,7 +137,7 @@ def run_train(args: argparse.Namespace) -> int:
     """
     try:
         if args.self_check:
-            from omni.zero_shot.self_check import self_check
+            from omni.zero_shot.training.self_check import self_check
 
             return self_check()
         if not args.dataset:
@@ -148,9 +148,9 @@ def run_train(args: argparse.Namespace) -> int:
         recipe = _detect_recipe(args)
         output = resolve_run_output(args.output, args.resume)
         from omni.model import OmniRFDETR
-        from omni.zero_shot.dataset import DetectionDataset
-        from omni.zero_shot.text import build_text_bank
-        from omni.zero_shot.train import train_zero_shot
+        from omni.zero_shot.core.dataset import DetectionDataset
+        from omni.zero_shot.core.text import build_text_bank
+        from omni.zero_shot.training.train import train_zero_shot
 
         device, precision = resolve_device_precision(args.device, args.precision, purpose="zero-shot training")
         document, classes, train_rows, val_rows = _detect_inputs(dataset)
@@ -204,7 +204,7 @@ def _detect_recipe(args: argparse.Namespace) -> ZeroShotRecipe:
     Returns:
         The rebuilt recipe; the documented defaults apply when ``--config`` is absent.
     """
-    from omni.zero_shot.recipe import ZeroShotRecipe, load_recipe
+    from omni.zero_shot.training.recipe import ZeroShotRecipe, load_recipe
 
     recipe = load_recipe(args.config) if args.config else ZeroShotRecipe()
     return replace(recipe, **_detect_overrides(args))
@@ -290,7 +290,7 @@ def _detect_dry_run(dataset: Path, banner: dict[str, Any]) -> int:
 def _detect_banner(args: argparse.Namespace) -> dict[str, Any]:
     """Resolve the recipe values the dry run prints without importing torch.
 
-    ``omni.zero_shot.recipe`` imports torch, so the dry run merges the
+    ``omni.zero_shot.training.recipe`` imports torch, so the dry run merges the
     documented defaults, the ``--config`` document and the explicit flags here.
 
     Args:
@@ -408,7 +408,7 @@ def _detect_provenance(
         Dataset name and digest, class split digest, text bank digest, variant
         and the local base weights path when supplied.
     """
-    from omni.depth_training.core.storage import sha256
+    from omni.core.storage import sha256
 
     classes_path = _detect_classes_path(dataset, document)
     return {
@@ -507,7 +507,7 @@ def _detect_config(args: argparse.Namespace) -> ZeroShotEvalConfig:
         args: Namespace produced by ``_add_eval_detect_parser``.
 
     Returns:
-        The config handed to ``omni.zero_shot.eval.evaluate_detection``; no path
+        The config handed to ``omni.zero_shot.eval.eval.evaluate_detection``; no path
         is resolved here.
     """
     return ZeroShotEvalConfig(
@@ -543,6 +543,6 @@ def _run_eval_detect(config: ZeroShotEvalConfig) -> int:
     Returns:
         ``0`` when every requested benchmark completed, otherwise ``1``.
     """
-    from omni.zero_shot.eval import evaluate_detection
+    from omni.zero_shot.eval.eval import evaluate_detection
 
     return evaluate_detection(config)

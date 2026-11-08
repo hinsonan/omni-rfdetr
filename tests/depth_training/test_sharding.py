@@ -17,11 +17,11 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from omni.depth_training.core.storage import Budget, extract_stream, sha256
-from omni.depth_training.data.label_config import LabelConfig
-from omni.depth_training.data.label_session import LabelSession, shard_of
-from omni.depth_training.data.pseudo_labels import _child_command, generate_labels
-from omni.depth_training.data.teacher import PreparedImage
+from omni.core.storage import Budget, extract_stream, sha256
+from omni.data.label_config import LabelConfig
+from omni.data.label_session import LabelSession, shard_of
+from omni.data.pseudo_labels import _child_command, generate_labels
+from omni.data.teacher import PreparedImage
 
 BASE = "labels/depth/test"
 SOURCE = "omni-depth-labels:test"
@@ -134,7 +134,7 @@ class PrepareRowTest(unittest.TestCase):
     def test_prepare_row_keeps_the_label_row_and_reads_the_image(self) -> None:
         from PIL import Image
 
-        from omni.depth_training.data.label_session import _prepare_row
+        from omni.data.label_session import _prepare_row
 
         with tempfile.TemporaryDirectory(prefix="omni-prepare-row-") as temporary:
             root = Path(temporary)
@@ -241,8 +241,8 @@ class ShardedRunTest(unittest.TestCase):
             name="sharded",
         )
         with (
-            patch("omni.depth_training.data.label_session.Teacher", _FakeTeacher),
-            patch("omni.depth_training.data.label_session._prepare_row", _fake_prepare),
+            patch("omni.data.label_session.Teacher", _FakeTeacher),
+            patch("omni.data.label_session._prepare_row", _fake_prepare),
         ):
             for rank in range(2):
                 self.assertEqual(generate_labels(replace(config, shard_rank=rank)), 0)
@@ -277,8 +277,8 @@ class NamedLabelSetTest(unittest.TestCase):
 
     def test_named_label_set_writes_manifest_and_recipe(self) -> None:
         with (
-            patch("omni.depth_training.data.label_session.Teacher", _FakeTeacher),
-            patch("omni.depth_training.data.label_session._prepare_row", _fake_prepare),
+            patch("omni.data.label_session.Teacher", _FakeTeacher),
+            patch("omni.data.label_session._prepare_row", _fake_prepare),
         ):
             self.assertEqual(generate_labels(self.config), 0)
 
@@ -296,8 +296,8 @@ class NamedLabelSetTest(unittest.TestCase):
 
     def test_named_label_set_refuses_a_changed_recipe(self) -> None:
         with (
-            patch("omni.depth_training.data.label_session.Teacher", _FakeTeacher),
-            patch("omni.depth_training.data.label_session._prepare_row", _fake_prepare),
+            patch("omni.data.label_session.Teacher", _FakeTeacher),
+            patch("omni.data.label_session._prepare_row", _fake_prepare),
         ):
             self.assertEqual(generate_labels(self.config), 0)
             with self.assertRaises(ValueError) as caught:
@@ -322,11 +322,11 @@ class FanOutTest(unittest.TestCase):
 
         with (
             patch(
-                "omni.depth_training.data.pseudo_labels.resolve_device_precision",
+                "omni.data.pseudo_labels.resolve_device_precision",
                 return_value=(torch.device("cuda"), "fp32"),
             ),
-            patch("omni.depth_training.data.pseudo_labels._launch", new=fake_launch),
-            patch("omni.depth_training.data.pseudo_labels.download_teacher_files"),
+            patch("omni.data.pseudo_labels._launch", new=fake_launch),
+            patch("omni.data.pseudo_labels.download_teacher_files"),
         ):
             with self.assertRaises(ValueError) as caught:
                 generate_labels(config)

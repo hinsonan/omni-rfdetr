@@ -13,7 +13,7 @@ from typing import Any
 
 from factories import write_json
 
-from omni.depth_training.data.migrate import migrate_layout
+from omni.data.migrate import migrate_layout
 
 LABEL_HASH = "abc1234567890def"
 LABEL_NAME = "pilot"

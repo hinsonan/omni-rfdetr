@@ -16,8 +16,8 @@ import torch
 from factories import ProbeModel, make_collection_root, make_eval_root, probe_recipe, run_stub_fetch, sample
 
 from omni import main
-from omni.depth_training.data.collection import CollectionConfig, prepare_collection
-from omni.depth_training.training.depth.train import train_depth
+from omni.data.collection import CollectionConfig, prepare_collection
+from omni.depth.training.train import train_depth
 
 HISTORY_KEYS = {
     "epoch",
@@ -142,7 +142,7 @@ class EvaluationArtifactTest(unittest.TestCase):
             fixture = make_eval_root(Path(directory))
             predictor = lambda _path, row: fixture.predictions[row["image_key"]]  # noqa: E731
             with patch(
-                "omni.depth_training.eval.predictors.load_predictor",
+                "omni.depth.eval.predictors.load_predictor",
                 return_value=(predictor, {"model": "fixture"}),
             ):
                 self.assertEqual(main(fixture.command), 0)

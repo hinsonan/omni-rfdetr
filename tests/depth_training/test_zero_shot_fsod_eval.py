@@ -16,9 +16,9 @@ import torch
 from PIL import Image
 
 from omni.prompts import SIGLIP_MODEL, PromptSupport
-from omni.zero_shot.eval import detect_open_vocab
-from omni.zero_shot.eval_config import ZeroShotEvalConfig
-from omni.zero_shot.fsod import (
+from omni.zero_shot.eval.eval import detect_open_vocab
+from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
+from omni.zero_shot.eval.fsod import (
     _check_disjoint,
     evaluate_fsod,
     nested_support_rows,
@@ -259,7 +259,7 @@ class EvaluateFsodArtifactsTest(unittest.TestCase):
             )
             model = _StubModel({"cat": torch.tensor([0.0, 1.0]), "dog": torch.tensor([1.0, 0.0])})
             with patch(
-                "omni.zero_shot.text.build_text_bank",
+                "omni.zero_shot.core.text.build_text_bank",
                 new=_fake_build_text_bank,
             ):
                 self.assertEqual(evaluate_fsod(config, model), 0)

@@ -19,9 +19,9 @@ from PIL import Image
 from torch.utils.data import DataLoader
 
 from omni import main
-from omni.depth_training.data.collection import CollectionConfig, prepare_collection
-from omni.depth_training.data.teacher import PreparedImage
-from omni.depth_training.training.depth.dataset import OmniDataset
+from omni.data.collection import CollectionConfig, prepare_collection
+from omni.data.teacher import PreparedImage
+from omni.depth.training.dataset import OmniDataset
 
 
 class FakeTeacher:
@@ -65,8 +65,8 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(prepare_collection(self.config), 0)
 
     def test_extra_partition_trains_beyond_coco(self) -> None:
-        from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
-        from omni.depth_training.training.depth.build import build_datasets, verify_datasets
+        from omni.data.pseudo_labels import LabelConfig, generate_labels
+        from omni.depth.training.build import build_datasets, verify_datasets
 
         extra = add_openimages(self.root, self.paths["depth"])
         self.assertEqual(generate_labels(LabelConfig(root=self.root, manifests=(extra,), dry_run=True)), 0)
@@ -85,8 +85,8 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(verify_datasets(train, val)["train"]["images"], 4)
 
     def test_depth_training_dataset_and_preparation_api(self) -> None:
-        from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
-        from omni.depth_training.training.depth.build import build_datasets, verify_datasets
+        from omni.data.pseudo_labels import LabelConfig, generate_labels
+        from omni.depth.training.build import build_datasets, verify_datasets
 
         labels = LabelConfig(root=self.root, manifests=(self.paths["train"], self.paths["val"]), dry_run=True)
         self.assertEqual(generate_labels(labels), 0)
@@ -131,8 +131,8 @@ class CollectionTest(unittest.TestCase):
         self.assertTrue((self.root / "datasets/depth/named/dataset.json").is_file())
 
     def test_auto_label_prepare_builds_and_reuses_a_complete_label_set(self) -> None:
-        from omni.depth_training.data.label_config import LabelConfig
-        from omni.depth_training.data.prepare import prepare_depth
+        from omni.data.label_config import LabelConfig
+        from omni.data.prepare import prepare_depth
 
         command = [
             "data", "prepare", "depth", "--root", str(self.root), "--name", "auto",
@@ -141,8 +141,8 @@ class CollectionTest(unittest.TestCase):
             "--auto-label", "--label-size", "4", "--process-res", "28",
         ]
         with (
-            patch("omni.depth_training.data.label_session.Teacher", FakeTeacher),
-            patch("omni.depth_training.data.label_session._prepare_row", fake_prepare),
+            patch("omni.data.label_session.Teacher", FakeTeacher),
+            patch("omni.data.label_session._prepare_row", fake_prepare),
         ):
             self.assertEqual(main(command), 0)
         output = self.root / "datasets/depth/auto"
@@ -153,7 +153,7 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(json.loads((labels / "manifest.json").read_text())["status"], "complete")
         cache_before = {path.name: path.read_bytes() for path in (labels / "manifest.json", labels / "recipe.json")}
         with patch(
-            "omni.depth_training.data.label_session.Teacher",
+            "omni.data.label_session.Teacher",
             side_effect=AssertionError("a complete label set must be reused"),
         ):
             self.assertEqual(main([
@@ -177,14 +177,14 @@ class CollectionTest(unittest.TestCase):
         self.assertFalse((self.root / "datasets/depth/stale").exists())
 
     def test_depth_dataset_rejects_validation_augmentation(self) -> None:
-        from omni.depth_training.training.depth.build import DepthDataset
+        from omni.depth.training.build import DepthDataset
 
         self.prepare()
         with self.assertRaises(ValueError):
             DepthDataset(self.output, "valid", horizontal_flip=0.5)
 
     def test_depth_verification_rejects_duplicate_rgb_across_splits(self) -> None:
-        from omni.depth_training.training.depth.build import build_datasets, verify_datasets
+        from omni.depth.training.build import build_datasets, verify_datasets
 
         self.prepare()
         train, val = build_datasets(self.output, image_size=8)
@@ -379,7 +379,7 @@ class CollectionTest(unittest.TestCase):
             relocated.rename(self.root)
 
     def test_pinned_held_out_bundle_stays_out_of_training(self) -> None:
-        from omni.depth_training.data.pseudo_labels import LabelConfig, generate_labels
+        from omni.data.pseudo_labels import LabelConfig, generate_labels
 
         image_path = self.root / "raw/da2k/528f83c/image.png"
         image_path.parent.mkdir(parents=True)
@@ -412,8 +412,8 @@ class CollectionTest(unittest.TestCase):
             label_size=4, process_res=28,
         )
         with (
-            patch("omni.depth_training.data.label_session.Teacher", FakeTeacher),
-            patch("omni.depth_training.data.label_session._prepare_row", fake_prepare),
+            patch("omni.data.label_session.Teacher", FakeTeacher),
+            patch("omni.data.label_session._prepare_row", fake_prepare),
         ):
             self.assertEqual(generate_labels(label_config), 0)
         label_manifest = json.loads((self.root / "labels/depth/pinned/manifest.json").read_text())
@@ -430,7 +430,7 @@ class CollectionTest(unittest.TestCase):
         self.assertFalse(bundle["benchmarks"]["da2k"]["full_benchmark"])
         self.assertEqual(len(OmniDataset(self.output, tasks=("depth",))), 2)
         with patch(
-            "omni.depth_training.eval.predictors.load_predictor", side_effect=AssertionError("No model during dry-run")
+            "omni.depth.eval.predictors.load_predictor", side_effect=AssertionError("No model during dry-run")
         ):
             self.assertEqual(
                 main(

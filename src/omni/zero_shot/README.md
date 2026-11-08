@@ -22,21 +22,23 @@ flowchart LR
 
 | Module | Role |
 |---|---|
-| `recipe.py` | `ZeroShotRecipe`, `ZeroShotHead`, YAML/JSON loading and validation |
-| `dataset.py` | `DetectionDataset` and collation over published split indexes |
-| `index.py` | torch-free `read_partition`, `deterministic_split`, `image_key` |
-| `text.py` | `TextBank`, `build_text_bank`, prompt templates and synonyms |
-| `matching.py` | `iou_matrix`, greedy `match_queries` |
-| `losses.py` | sigmoid `focal_alignment_loss` |
-| `epoch.py` | one train/validation epoch and its summary |
-| `train.py` | `train_zero_shot`: frozen base, optimizer, EMA, selection |
-| `checkpoint.py` | `save_zero_shot_head` / `load_zero_shot_head` |
-| `metrics.py` | `detection_metrics`, `average_precision`, `iou_matrix` |
-| `eval.py` | `detect_open_vocab`, `score_rows`, `evaluate_detection` |
-| `eval_config.py` | `ZeroShotEvalConfig` |
-| `fsod.py` | `evaluate_fsod`, `support_prototypes`, `nested_support_rows` |
+| `core/index.py` | torch-free `read_partition`, `deterministic_split`, `image_key` |
+| `core/dataset.py` | `DetectionDataset` and collation over published split indexes |
+| `core/text.py` | `TextBank`, `build_text_bank`, prompt templates and synonyms |
+| `core/matching.py` | `iou_matrix`, greedy `match_queries` |
+| `core/metrics.py` | `detection_metrics`, `average_precision`, `iou_matrix` |
+| `core/checkpoint.py` | `save_zero_shot_head` / `load_zero_shot_head` |
+| `training/recipe.py` | `ZeroShotRecipe`, `ZeroShotHead`, YAML/JSON loading and validation |
+| `training/losses.py` | sigmoid `focal_alignment_loss` |
+| `training/epoch.py` | one train/validation epoch and its summary |
+| `training/train.py` | `train_zero_shot`: frozen base, optimizer, EMA, selection |
+| `training/self_check.py` | synthetic probe of the zero-shot training wiring |
+| `eval/eval.py` | `detect_open_vocab`, `score_rows`, `evaluate_detection` |
+| `eval/eval_config.py` | `ZeroShotEvalConfig` |
+| `eval/fsod.py` | `evaluate_fsod`, `support_prototypes`, `nested_support_rows` |
 | `cli.py` | `omni train detect` and `omni eval detect` |
-| `configs/zsd-adapt.yaml` | default recipe |
+
+| `training/configs/zsd-adapt.yaml` | default recipe |
 
 ## Prerequisites
 
@@ -79,7 +81,7 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 |---|---|
 | `--dataset` | Detection dataset name, directory or `dataset.json` |
 | `--output` | Fresh run directory; required unless `--resume` pins it |
-| `--config` | Recipe YAML or JSON; defaults match `configs/zsd-adapt.yaml` |
+| `--config` | Recipe YAML or JSON; defaults match `training/configs/zsd-adapt.yaml` |
 | `--variant` | RF-DETR Seg variant; the frozen base must match the checkpoint |
 | `--epochs`, `--batch-size`, `--accumulation` | Run length and effective batch |
 | `--lr`, `--weight-decay`, `--warmup-fraction`, `--min-lr`, `--ema-decay` | Optimizer and schedule |
@@ -373,5 +375,5 @@ All demos live in the top-level `notebooks/` directory:
   embeddings before rewriting `text_bank.pt`. It cannot verify the original
   dataset/split or precision, and CUDA gradient-scaler state is not restored.
   Resume remains experimental; use exactly the same data and settings.
-- `omni/zero_shot` still imports shared helpers from `omni.depth_training.core`
-  and `omni.depth_training.training.common`.
+- `omni/zero_shot` still imports shared helpers from `omni.core`
+  and `omni.training.common`.

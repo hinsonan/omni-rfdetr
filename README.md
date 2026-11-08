@@ -31,7 +31,7 @@ returns final query embeddings.
 
 ## Experimental depth (all Seg sizes)
 
-See [depth-inference notebook](src/omni/depth_training/notebooks/depth-inference.ipynb) for downloading
+See [depth-inference notebook](notebooks/depth-inference.ipynb) for downloading
 an image and displaying native/resized depth-head outputs before adaptation training.
 
 ```python
@@ -64,10 +64,12 @@ architecture does not establish that an adapted decoder transfers across sizes.
 Values are relative inverse depth (**larger = nearer**), not meters; resizing does
 not recover fine detail. No per-image min/max normalization is applied.
 
-The experimental `omni.depth_training` package contains the depth dataset and trainer;
-see its [README](src/omni/depth_training/README.md) for preparation and Python APIs.
+The experimental `omni.depth` package contains the depth dataset and trainer;
+see its [README](src/omni/depth/README.md) for preparation and Python APIs.
+For full COCO download, DA3 pseudo-labeling and all four held-out evaluations,
+see the [full depth runbook](src/omni/depth/training/FULL_RUN.md).
 The trainer is not yet validated for a full training run; see the
-[review limitations](src/omni/depth_training/TRAINING.md#review-limitations) before using its results.
+[review limitations](src/omni/depth/training/README.md#review-limitations) before using its results.
 `omni train depth` optimizes only `model.depth_head` while the
 entire base stays frozen and in eval mode. The default `da-adapt` recipe combines a
 trimmed scale-shift-invariant loss, multi-scale gradient matching, a sampled ordinal
@@ -78,16 +80,16 @@ checkpoint.
 
 ```bash
 omni train depth --self-check
-omni train depth --dry-run --collection "$OMNI_DATA_HOME/collections/omni-pilot-v2"
-omni train depth --collection "$OMNI_DATA_HOME/collections/omni-pilot-v2" \
-  --output runs/depth-nano --config src/omni/depth_training/configs/da-adapt.yaml
+omni train depth --root "$OMNI_DATA_HOME" --dataset my-depth-dataset --dry-run
+omni train depth --root "$OMNI_DATA_HOME" --dataset my-depth-dataset \
+  --output "$OMNI_DATA_HOME/runs/depth/depth-nano"
 omni eval compare --student runs/depth-nano-eval --teacher runs/da3-teacher-eval \
   --output runs/teacher-gap.json
 ```
 
 The experimental trainer includes EMA checkpoints and validation diagnostics. Resume
 and teacher-gap comparison have important limitations described in
-[training guide](src/omni/depth_training/TRAINING.md). See that document for the protocol,
+[training guide](src/omni/depth/training/README.md). See that document for the protocol,
 loss semantics, T4 memory guidance and verification. Decoder weights can also be
 saved/loaded with `model.depth_head.state_dict()` / `load_state_dict()`; the base
 `weights=` argument still loads only an RF-DETR Seg checkpoint.
@@ -144,7 +146,7 @@ self-match example only verifies wiring, not few-shot generalization.
 ## Dataset generation
 
 Download, pseudo-label and collection generation live in
-[`src/omni/depth_training/data`](src/omni/depth_training/data/README.md),
+[`src/omni/data`](src/omni/data/README.md),
 including the `omni data` commands, the DA3 teacher and the Python API. Start there.
 
 ## Held-out depth evaluation
@@ -175,15 +177,15 @@ omni eval depth --root ./omni-depth-pilot --variant seg-nano \
 omni eval depth --root ./omni-depth-pilot --model da3 \
   --precision fp32 --device cuda --output ./runs/depth-teacher-da3-fp32-v1
 
-# Future trained head: use its matching base variant/checkpoint.
+# Trained head: use its matching base variant/checkpoint.
 omni eval depth --root ./omni-depth-pilot --variant seg-nano \
-  --checkpoint ./runs/depth-pilot/best.pt \
+  --checkpoint ./runs/depth-pilot/depth_head.pt \
   --output ./runs/depth-trained-evaluation-v1
 ```
 
 All six Seg variants are accepted. `--random-head --allow-untrained` is an explicit
 random-decoder ablation. Neither random nor transferred initialization is a head
-trained on RF-DETR features. No trained checkpoint or training loop is supplied yet.
+trained on RF-DETR features. Train a head before evaluating an adapted checkpoint.
 
 `--benchmarks da2k nyuv2` selects tasks; `--manifest path1 path2` disambiguates roots
 with multiple selections of a requested benchmark. Without an explicit selection,
@@ -196,8 +198,8 @@ existing runs are not overwritten or resumed.
 
 ### Pinned evaluation protocol
 
-The default saved protocol is **`omni-relative-depth-v2-improved-kitti`**. The
-legacy `--kitti-split eigen` track retains `omni-relative-depth-v1`. These are
+The default saved protocol is **`omni-relative-depth-v3-improved-kitti`**. The
+legacy `--kitti-split eigen` track uses `omni-relative-depth-v3`. These are
 explicit project protocols, not a claim of reproducing every published setting.
 
 - **DA-2K:** zero-based native `[row,column]` point indices; larger inverse depth
@@ -208,7 +210,8 @@ explicit project protocols, not a claim of reproducing every published setting.
   bilinear interpolation with `align_corners=False`. Compute masks from **GT only**:
   native validity, finite depth, declared depth range and crop. Never drop pixels
   because the model considers them sky/low confidence.
-- Fit **per-image affine inverse depth** in float64 using centered least squares:
+- Fit **per-image affine inverse depth** in float64 using centered least squares
+  followed by up to three robust residual-trimming refits:
   `scale * predicted_inverse + shift` fits `1 / gt_depth`. At least 16 GT-valid
   pixels and a positive scale are required. Constant/near-constant or reversed-order
   fits fail explicitly. Clip aligned inverse to `[1/max_depth, 1/min_depth]`, then
@@ -268,7 +271,7 @@ The evaluator accepts compact head-only checkpoints constructed by:
 
 ```python
 import torch
-from omni.depth_training.core.checkpoint import save_depth_head
+from omni.depth.core.checkpoint import save_depth_head
 
 # Only mark trained=True after an actual training run; metadata must be JSON-safe.
 payload = save_depth_head(model, trained=True, metadata={"collection": "omni-pilot-v1"})

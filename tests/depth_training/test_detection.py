@@ -8,9 +8,9 @@ from pathlib import Path
 
 from factories import manifest_asset_record, write_json
 
-from omni.depth_training.core.storage import Budget
-from omni.depth_training.data.detection import detection_label_set, detection_labels
-from omni.depth_training.data.taxonomy import (
+from omni.core.storage import Budget
+from omni.data.detection import detection_label_set, detection_labels
+from omni.data.taxonomy import (
     COCO_CLASSES,
     DEFAULT_BLOCKLIST,
     DEFAULT_SYNONYMS,

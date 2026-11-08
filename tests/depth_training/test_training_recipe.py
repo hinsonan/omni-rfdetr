@@ -8,14 +8,14 @@ import unittest
 import yaml
 from factories import REPO_ROOT
 
-from omni.depth_training.training.common.resolution import NATIVE_RESOLUTION
-from omni.depth_training.training.depth.recipe import DepthRecipe
+from omni.depth.training.recipe import DepthRecipe
+from omni.training.common.resolution import NATIVE_RESOLUTION
 
 
 class RecipeTest(unittest.TestCase):
     def test_packaged_yaml_matches_defaults(self) -> None:
         payload = yaml.safe_load(
-            (REPO_ROOT / "src/omni/depth_training/training/depth/configs/da-adapt.yaml").read_text()
+            (REPO_ROOT / "src/omni/depth/training/configs/da-adapt.yaml").read_text()
         )
         self.assertIsInstance(payload, dict)
         # Optional smoke limits default to None and are intentionally left out.

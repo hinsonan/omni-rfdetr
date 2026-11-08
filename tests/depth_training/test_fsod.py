@@ -11,8 +11,8 @@ from typing import Any
 from factories import manifest_asset_record, write_json
 from PIL import Image
 
-from omni.depth_training.data.detection_config import DetectionConfig
-from omni.depth_training.data.fsod import prepare_detection
+from omni.data.detection_config import DetectionConfig
+from omni.data.fsod import prepare_detection
 
 BY = "https://creativecommons.org/licenses/by/4.0/"
 

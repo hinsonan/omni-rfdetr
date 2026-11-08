@@ -1,0 +1,197 @@
+"""Validated hyperparameters for adapting the transferred depth decoder.
+
+Defaults intentionally match the documented ``da-adapt`` recipe: frozen RF-DETR
+encoder, transferred Depth Anything V2 Small DPT, and inverse-depth labels from
+the pinned DA3MONO-LARGE teacher. Hardware (device, precision, variant) is not
+part of the recipe because it never changes the numerical objective.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any, Literal, cast
+
+from omni.training.common.resolution import NATIVE_RESOLUTION
+
+__all__ = ["NATIVE_RESOLUTION", "DepthRecipe"]
+
+SCHEMA = 1
+
+
+@dataclass(frozen=True)
+class DepthRecipe:
+    """JSON/YAML-safe training configuration.
+
+    ``space`` selects where the scale-shift-invariant objective is applied.
+    ``inverse`` matches Omni's stored labels and evaluator; ``depth`` converts both
+    maps with a positive floor before alignment. They are different objectives, not
+    interchangeable normalizations.
+    """
+
+    # Identity and run length.
+    name: str = "da-adapt"
+    epochs: int = 20
+    batch_size: int = 4
+    accumulation: int = 4
+    workers: int = 2
+    # Optimizer: adapter rate, preserved-decoder rate, schedule and EMA.
+    lr: float = 1e-4
+    lr_preserve: float = 5e-6
+    weight_decay: float = 0.01
+    warmup_fraction: float = 0.05
+    min_lr: float = 1e-6
+    grad_clip: float = 1.0
+    ema_decay: float = 0.999
+    # Input augmentation; `photometric` jitters only when enabled.
+    seed: int = 42
+    horizontal_flip: float = 0.5
+    photometric: bool = True
+    brightness: float = 0.2
+    contrast: float = 0.2
+    saturation: float = 0.2
+    hue: float = 0.02
+    # Loss terms. `ssi_trim` drops the largest residuals once before refitting.
+    # `gradient_weight` follows the Depth Anything V2 ratio of 1:2 against SSI.
+    space: Literal["inverse", "depth"] = "inverse"
+    ssi_trim: float = 0.2
+    gradient_weight: float = 2.0
+    gradient_scales: int = 4
+    ranking_weight: float = 0.1
+    ranking_pairs: int = 2048
+    ranking_temperature: float = 1.0
+    ranking_local_fraction: float = 0.5
+    stride_weight: float = 0.25
+    order_penalty: float = 0.1
+    # Staging and bookkeeping. `adapt_only_epochs` trains adapter projections only.
+    adapt_only_epochs: int = 1
+    patience: int = 5
+    min_valid_pixels: int = 16
+    val_diagnostics: int = 64
+    limit_samples: int | None = None
+    limit_batches: int | None = None
+
+    def __post_init__(self) -> None:
+        self._validate_scalars()
+        self._validate_training()
+        self._validate_loss()
+        self._validate_limits()
+
+    def _validate_scalars(self) -> None:
+        """Reject non-finite scalars, an empty name and out-of-range probabilities or spans.
+
+        Raises:
+            ValueError: If a scalar is non-finite or outside its documented interval.
+        """
+        numeric = (
+            self.lr,
+            self.lr_preserve,
+            self.weight_decay,
+            self.warmup_fraction,
+            self.min_lr,
+            self.grad_clip,
+            self.ema_decay,
+            self.horizontal_flip,
+            self.brightness,
+            self.contrast,
+            self.saturation,
+            self.hue,
+            self.ssi_trim,
+            self.gradient_weight,
+            self.ranking_weight,
+            self.ranking_temperature,
+            self.ranking_local_fraction,
+            self.stride_weight,
+            self.order_penalty,
+        )
+        if not all(math.isfinite(value) for value in numeric):
+            raise ValueError("Recipe scalar values must be finite.")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("Recipe name must be a non-empty string.")
+        if not 0 <= self.warmup_fraction <= 0.5 or not 0 <= self.ema_decay < 1:
+            raise ValueError("warmup_fraction must be in [0, 0.5] and ema_decay in [0, 1).")
+        if not 0 <= self.horizontal_flip <= 1:
+            raise ValueError("horizontal_flip must be a probability in [0, 1].")
+        if any(not 0 <= value <= 1 for value in (self.brightness, self.contrast, self.saturation, self.hue)):
+            raise ValueError("Photometric spans must be in [0, 1].")
+
+    def _validate_training(self) -> None:
+        """Check run length, learning rates, decay and staging bounds.
+
+        Raises:
+            ValueError: If a count is not positive, ``min_lr`` is not below both peaks, or a bound is violated.
+        """
+        if self.epochs < 1 or self.batch_size < 1 or self.accumulation < 1 or self.workers < 0:
+            raise ValueError("epochs, batch_size and accumulation must be positive; workers must be >= 0.")
+        if not self.lr > 0 or not self.lr_preserve > 0 or not 0 <= self.min_lr < min(self.lr, self.lr_preserve):
+            raise ValueError("Learning rates must be positive and min_lr below both peak rates.")
+        if self.weight_decay < 0 or not self.grad_clip > 0:
+            raise ValueError("weight_decay must be nonnegative and grad_clip positive.")
+        if self.adapt_only_epochs < 0 or self.patience < 1:
+            raise ValueError("adapt_only_epochs must be >= 0 and patience >= 1.")
+
+    def _validate_loss(self) -> None:
+        """Check the alignment space and every loss weight, trim fraction and pair count.
+
+        Raises:
+            ValueError: If a loss field is outside its documented range.
+        """
+        if self.space not in {"inverse", "depth"}:
+            raise ValueError("space must be 'inverse' or 'depth'.")
+        if not 0 <= self.ssi_trim < 0.9:
+            raise ValueError("ssi_trim must be in [0, 0.9).")
+        if any(value < 0 for value in (self.gradient_weight, self.ranking_weight, self.stride_weight)):
+            raise ValueError("Loss weights must be nonnegative.")
+        if self.order_penalty < 0:
+            raise ValueError("order_penalty must be nonnegative.")
+        if self.gradient_scales < 1 or self.ranking_pairs < 1 or not self.ranking_temperature > 0:
+            raise ValueError("gradient_scales and ranking_pairs must be positive; ranking_temperature > 0.")
+        if not 0 <= self.ranking_local_fraction <= 1:
+            raise ValueError("ranking_local_fraction must be in [0, 1].")
+        if self.min_valid_pixels < 16:
+            raise ValueError("min_valid_pixels must be at least 16, matching the evaluator floor.")
+        if self.val_diagnostics < 0:
+            raise ValueError("val_diagnostics must be nonnegative (0 disables metric diagnostics).")
+
+    def _validate_limits(self) -> None:
+        """Allow the sample and batch caps to be omitted but not set below one.
+
+        Raises:
+            ValueError: If a limit is present and not positive.
+        """
+        for name in ("limit_samples", "limit_batches"):
+            value = getattr(self, name)
+            if value is not None and value < 1:
+                raise ValueError(f"{name} must be positive or omitted.")
+
+    @property
+    def effective_batch_size(self) -> int:
+        return self.batch_size * self.accumulation
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> DepthRecipe:
+        known = {item.name for item in fields(cls)}
+        unknown = set(payload) - known
+        if unknown:
+            raise ValueError(f"Unknown recipe keys: {sorted(unknown)}.")
+        values = asdict(cls())
+        values.update(payload)
+        return cls(**values)
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> DepthRecipe:
+        import yaml  # type: ignore[import-untyped]
+
+        payload = cast(dict[str, Any] | None, yaml.safe_load(Path(path).read_text()))
+        if not isinstance(payload, dict):
+            raise ValueError("Recipe YAML must be a mapping.")
+        return cls.from_dict(payload)
+
+    def replace(self, **changes: Any) -> DepthRecipe:
+        values = self.to_dict()
+        values.update(changes)
+        return DepthRecipe.from_dict(values)

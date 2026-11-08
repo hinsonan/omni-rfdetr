@@ -6,7 +6,7 @@ import unittest
 
 import torch
 
-from omni.zero_shot.losses import (
+from omni.zero_shot.training.losses import (
     focal_alignment_loss,
     prototype_alignment_loss,
 )

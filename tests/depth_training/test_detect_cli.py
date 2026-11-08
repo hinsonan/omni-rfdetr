@@ -25,7 +25,7 @@ from factories import REPO_ROOT
 from PIL import Image
 
 from omni import main
-from omni.depth_training.cli import add_parser
+from omni.cli import add_parser
 
 BASE_CLASSES = ["person", "cat", "dog"]
 ROWS = 20
@@ -156,7 +156,7 @@ class HelpTest(unittest.TestCase):
             import sys
 
             from omni import main
-            from omni.depth_training.cli import add_parser  # noqa: F401
+            from omni.cli import add_parser  # noqa: F401
 
             for argv in (["train", "detect", "--help"], ["eval", "detect", "--help"]):
                 try:

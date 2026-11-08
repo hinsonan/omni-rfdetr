@@ -16,14 +16,14 @@ from factories import REPO_ROOT, NamedHead, ProbeModel, probe_recipe, sample
 from torch import nn
 
 from omni import main
-from omni.depth_training.training.common.optim import ModelEMA, WarmupCosine
-from omni.depth_training.training.depth.optim import (
+from omni.depth.training.optim import (
     adapter_parameter,
     parameter_groups,
     set_adaptation_stage,
 )
-from omni.depth_training.training.depth.recipe import DepthRecipe
-from omni.depth_training.training.depth.train import train_depth
+from omni.depth.training.recipe import DepthRecipe
+from omni.depth.training.train import train_depth
+from omni.training.common.optim import ModelEMA, WarmupCosine
 
 ROOT = REPO_ROOT
 
@@ -88,7 +88,7 @@ class LoopTest(unittest.TestCase):
             self.assertTrue(all(value.device.type == "cpu" for value in state["ema"].values()))
 
     def test_all_invalid_batch_is_counted_as_skipped(self) -> None:
-        from omni.depth_training.training.depth.epoch import validate_epoch
+        from omni.depth.training.epoch import validate_epoch
 
         model = ProbeModel()
         row = sample(0)
@@ -116,7 +116,7 @@ class LoopTest(unittest.TestCase):
             self.assertEqual([row["epoch"] for row in history], [0, 1])
             self.assertTrue(all(row["train_images"] == 6 for row in history))
             self.assertTrue(all("val_parts" in row and "lr_preserve" in row for row in history))
-            from omni.depth_training.core.checkpoint import load_depth_head
+            from omni.depth.core.checkpoint import load_depth_head
 
             loaded = load_depth_head(model, output / "depth_head.pt")
             self.assertEqual(loaded["training_status"], "trained")

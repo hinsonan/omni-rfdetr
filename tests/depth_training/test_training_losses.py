@@ -9,8 +9,8 @@ import torch
 from factories import pattern
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.training.depth.losses import adaptation_loss, align_positive_scale
-from omni.depth_training.training.depth.recipe import DepthRecipe
+from omni.depth.training.losses import adaptation_loss, align_positive_scale
+from omni.depth.training.recipe import DepthRecipe
 
 
 class LossTest(unittest.TestCase):
@@ -39,7 +39,7 @@ class LossTest(unittest.TestCase):
         self.assertGreater(float(reversed_loss), float(reference))
 
     def test_order_guard_has_gradient_for_reversed_prediction(self) -> None:
-        from omni.depth_training.training.depth.losses import _align, _alignment_penalty
+        from omni.depth.training.losses import _align, _alignment_penalty
 
         prediction = (self.target.max() + self.target.min() - self.target).requires_grad_()
         _, _, stats = _align(prediction, self.target, self.valid, 0.0, 16)
@@ -124,7 +124,7 @@ class LossTest(unittest.TestCase):
         self.assertTrue(torch.equal(kept, torch.arange(100).reshape(10, 10) < 16))
 
     def test_local_pairs_reject_out_of_bounds_without_changing_draws(self) -> None:
-        from omni.depth_training.training.depth.losses import _local_pairs
+        from omni.depth.training.losses import _local_pairs
 
         valid = torch.ones((4, 4), dtype=torch.bool)
         index = valid.nonzero(as_tuple=False)
@@ -158,7 +158,7 @@ class LossTest(unittest.TestCase):
         self.assertIn("native", result.parts)
 
     def test_native_downsample_requires_full_coverage_and_preserves_bilinear_values(self) -> None:
-        from omni.depth_training.training.depth.losses import _downsample
+        from omni.depth.training.losses import _downsample
 
         target = torch.arange(1, 257, dtype=torch.float32).reshape(16, 16)
         valid = torch.ones_like(target, dtype=torch.bool)
@@ -176,7 +176,7 @@ class LossTest(unittest.TestCase):
         torch.testing.assert_close(pooled[mask], expected[mask])
 
     def test_native_downsample_rejects_one_invalid_pixel_in_large_cell(self) -> None:
-        from omni.depth_training.training.depth.losses import _downsample
+        from omni.depth.training.losses import _downsample
 
         target = torch.ones((128, 128))
         valid = torch.ones_like(target, dtype=torch.bool)
@@ -189,7 +189,7 @@ class LossTest(unittest.TestCase):
         self.assertEqual(float(pooled.item()), 0.0)
 
     def test_native_downsample_sanitizes_invalid_nan_before_interpolation(self) -> None:
-        from omni.depth_training.training.depth.losses import _downsample
+        from omni.depth.training.losses import _downsample
 
         target = torch.arange(1, 257, dtype=torch.float32).reshape(16, 16)
         valid = torch.ones_like(target, dtype=torch.bool)
@@ -205,7 +205,7 @@ class LossTest(unittest.TestCase):
         torch.testing.assert_close(pooled, expected)
 
     def test_native_resize_rejects_small_bilinear_invalid_contributions(self) -> None:
-        from omni.depth_training.training.depth.losses import _downsample
+        from omni.depth.training.losses import _downsample
 
         valid = torch.tensor([[True, False], [True, True]])
         target = torch.ones((2, 2))

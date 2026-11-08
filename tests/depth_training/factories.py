@@ -15,7 +15,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth_training.training.depth.recipe import DepthRecipe
+from omni.depth.training.recipe import DepthRecipe
 
 
 def pattern(height: int = 16, width: int = 16) -> torch.Tensor:
@@ -429,9 +429,9 @@ def make_eval_root(root: Path) -> EvalFixture:
 
 def run_stub_fetch(root: Path) -> int:
     """Run ``fetch()`` with a stub DA-2K fetcher that publishes one sample."""
-    import omni.depth_training.data.fetch as fetch_module
-    from omni.depth_training.data.fetch import FetchConfig
-    from omni.depth_training.data.subset import FetchJob
+    import omni.data.fetch as fetch_module
+    from omni.data.fetch import FetchConfig
+    from omni.data.subset import FetchJob
 
     def fake_fetcher(_job: FetchJob, writer: Any) -> None:
         writer.manifest["samples"] = [{"id": "x", "image_key": "da2k:x", "status": "complete"}]

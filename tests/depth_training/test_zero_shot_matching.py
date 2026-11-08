@@ -6,7 +6,7 @@ import unittest
 
 import torch
 
-from omni.zero_shot.matching import iou_matrix, match_queries
+from omni.zero_shot.core.matching import iou_matrix, match_queries
 
 
 class MatchingTest(unittest.TestCase):

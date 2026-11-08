@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from omni.depth_training.data.catalog import read_catalog, record_source
+from omni.data.catalog import read_catalog, record_source
 
 
 class CatalogTest(unittest.TestCase):
