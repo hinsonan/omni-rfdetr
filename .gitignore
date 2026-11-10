@@ -224,3 +224,4 @@ rf-detr/
 
 # Optional local dataset root; the downloader defaults outside the repository.
 /data/
+omni-depth-pilot/
