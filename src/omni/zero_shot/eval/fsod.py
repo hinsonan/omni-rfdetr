@@ -22,12 +22,11 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from PIL import Image
-
 from omni.core.paths import resolve_dataset
 from omni.core.storage import sha256
 from omni.depth.eval.report import write_json
 from omni.zero_shot.core.index import read_published_classes, read_published_partition, validate_published_splits
+from omni.zero_shot.eval.common import benchmark_block, classes_path, dataset_name, sample_id, write_preview
 from omni.zero_shot.eval.eval import score_rows, summarize
 from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
 
@@ -95,7 +94,7 @@ def evaluate_fsod(config: ZeroShotEvalConfig, model: Any | None = None) -> int:
         summary = {
             "schema": 1,
             "kind": "omni-fsod-eval",
-            "dataset": _dataset_name(dataset, document),
+            "dataset": dataset_name(dataset, document),
             "mode": "fsod",
             "status": status,
             "benchmarks": benchmarks,
@@ -262,46 +261,6 @@ def _load_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def _classes_path(dataset: Path, document: dict[str, Any]) -> Path:
-    """Return the class-split document referenced by ``dataset.json``.
-
-    Args:
-        dataset: Path to ``dataset.json``.
-        document: Parsed ``dataset.json``.
-
-    Returns:
-        Absolute path to ``classes.json``.
-    """
-    return dataset.parent / str(document.get("class_split", "classes.json"))
-
-
-def _dataset_name(dataset: Path, document: dict[str, Any]) -> str:
-    """Return the dataset name, falling back to the directory name.
-
-    Args:
-        dataset: Path to ``dataset.json``.
-        document: Parsed ``dataset.json``.
-
-    Returns:
-        The recorded name, or the containing directory name.
-    """
-    name = document.get("name")
-    return str(name) if name else dataset.parent.name
-
-
-def _sample_id(row: dict[str, Any]) -> str:
-    """Return the stable sample identity recorded for one partition row.
-
-    Args:
-        row: Detection partition row.
-
-    Returns:
-        The ``sample_id`` when present, otherwise the relative image path.
-    """
-    sample_id = row.get("sample_id")
-    return str(sample_id) if sample_id else str(row["image"]["path"])
-
-
 def _check_disjoint(support_rows: Sequence[dict[str, Any]], query_rows: Sequence[dict[str, Any]]) -> None:
     """Reject support and query partitions that share a sample id.
 
@@ -312,8 +271,8 @@ def _check_disjoint(support_rows: Sequence[dict[str, Any]], query_rows: Sequence
     Raises:
         ValueError: If any ``sample_id`` appears in both partitions.
     """
-    support_ids = {_sample_id(row) for row in support_rows}
-    query_ids = {_sample_id(row) for row in query_rows}
+    support_ids = {sample_id(row) for row in support_rows}
+    query_ids = {sample_id(row) for row in query_rows}
     shared = sorted(support_ids & query_ids)
     if shared:
         raise ValueError(f"Support and query partitions share {len(shared)} sample_id(s); first: {shared[0]}")
@@ -553,18 +512,18 @@ def _run_document(
     """
     from omni.core.runtime import runtime_metadata
 
-    classes_path = _classes_path(dataset, document)
+    classes_file = classes_path(dataset, document)
     support_path = dataset.parent / "support.jsonl"
     query_path = dataset.parent / "query.jsonl"
     return {
         "schema": 1,
         "kind": "omni-fsod-eval-run",
-        "dataset": _dataset_name(dataset, document),
+        "dataset": dataset_name(dataset, document),
         "mode": "fsod",
         "dataset_path": str(dataset),
         "dataset_sha256": sha256(dataset),
-        "classes_path": str(classes_path),
-        "classes_sha256": sha256(classes_path),
+        "classes_path": str(classes_file),
+        "classes_sha256": sha256(classes_file),
         "support_path": str(support_path),
         "support_sha256": sha256(support_path),
         "query_path": str(query_path),
@@ -642,7 +601,7 @@ def _score_shots(
                         root=config.dataset.parent,
                     )
                 except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
-                    failures.append({"benchmark": name, "sample_id": _sample_id(row), "error": str(error)})
+                    failures.append({"benchmark": name, "sample_id": sample_id(row), "error": str(error)})
                     continue
                 detections.extend(row_detections)
                 ground_truth.extend(row_truth)
@@ -650,7 +609,7 @@ def _score_shots(
                     stream.write(json.dumps({"benchmark": name, **record}, sort_keys=True, allow_nan=False) + "\n")
                 if previews > 0:
                     image_path = config.dataset.parent / str(row["image"]["path"])
-                    _write_preview(
+                    write_preview(
                         output / "previews" / f"{name}-{index:04d}.jpg",
                         image_path,
                         row_truth[0],
@@ -660,30 +619,11 @@ def _score_shots(
             stream.flush()
             if rows and not detections:
                 continue
-            block = _benchmark_block(summarize(detections, ground_truth, classes))
+            block = benchmark_block(summarize(detections, ground_truth, classes))
             block["shots"] = shots
             block["support_images"] = _support_image_count(support_rows, classes, shots, seed)
             benchmarks[name] = block
     return benchmarks, failures
-
-
-def _benchmark_block(metrics: dict[str, Any]) -> dict[str, Any]:
-    """Select the documented metric keys for one summary benchmark block.
-
-    Args:
-        metrics: Raw output of ``detection_metrics``.
-
-    Returns:
-        The schema-1 benchmark block.
-    """
-    return {
-        "mAP50": float(metrics["mAP50"]),
-        "mAP50_95": float(metrics["mAP50_95"]),
-        "per_class_ap50": metrics["per_class_ap50"],
-        "num_images": int(metrics["num_images"]),
-        "num_gt": int(metrics["num_gt"]),
-        "num_detections": int(metrics["num_detections"]),
-    }
 
 
 def _support_image_count(
@@ -707,36 +647,3 @@ def _support_image_count(
     return len({str(row["sample_id"]) for chosen in selection.values() for row in chosen})
 
 
-def _write_preview(
-    path: Path,
-    image_path: Path,
-    ground_truth: dict[str, Any],
-    detection: dict[str, Any],
-) -> None:
-    """Draw ground truth in green and detections in red, then save a JPEG.
-
-    Args:
-        path: Destination JPEG path; parent directories are created.
-        image_path: Source RGB image.
-        ground_truth: Mapping with absolute xyxy ``boxes`` and ``labels``.
-        detection: Mapping with absolute xyxy ``boxes``, ``scores`` and
-            class-name ``labels``.
-    """
-    from PIL import ImageDraw
-
-    with Image.open(image_path) as source:
-        canvas = source.convert("RGB")
-    draw = ImageDraw.Draw(canvas)
-    for box, label in zip(ground_truth["boxes"].tolist(), ground_truth["labels"], strict=True):
-        draw.rectangle(box, outline=(0, 200, 0), width=2)
-        draw.text((box[0] + 2, box[1] + 2), str(label), fill=(0, 200, 0))
-    for box, score, label in zip(
-        detection["boxes"].tolist(),
-        detection["scores"].tolist(),
-        detection["labels"],
-        strict=True,
-    ):
-        draw.rectangle(box, outline=(220, 0, 0), width=2)
-        draw.text((box[0] + 2, box[1] + 2), f"{label} {score:.2f}", fill=(220, 0, 0))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(path, format="JPEG")

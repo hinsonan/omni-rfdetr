@@ -20,5 +20,3 @@ def code_fingerprint(paths: Sequence[Path]) -> str:
     return hashlib.sha256("\n".join(digests).encode()).hexdigest()
 
 
-def module_fingerprints(paths: Sequence[Path]) -> dict[str, str]:
-    return {Path(path).name: sha256(Path(path)) for path in sorted(paths, key=lambda item: str(item))}

@@ -14,11 +14,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from omni.core.cli import add_artifact_arguments, artifact_options
 from omni.core.paths import resolve_dataset
+from omni.core.resolution import NATIVE_RESOLUTION
+from omni.core.run_paths import resolve_run_output
 from omni.core.runtime import resolve_device_precision
-from omni.training.common.cli import add_artifact_arguments, artifact_options
-from omni.training.common.resolution import NATIVE_RESOLUTION
-from omni.training.common.run_paths import resolve_run_output
 from omni.zero_shot.core.index import read_published_classes, validate_published_splits
 from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
 
@@ -88,7 +88,7 @@ def _add_train_detect_parser(commands: Any) -> None:
         default=Path(os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")),
         help="Data root used to resolve a bare --dataset name",
     )
-    detect.add_argument("--dataset", help="Dataset name, directory or dataset.json (required except for --self-check)")
+    detect.add_argument("--dataset", help="Dataset name, directory or dataset.json (required)")
     detect.add_argument("--output", type=Path, help="New run directory (or the resumed run directory)")
     detect.add_argument("--resume", type=Path, help="Continue a run from training_state.pt")
     detect.add_argument("--config", type=Path, help="Recipe YAML or JSON; defaults match the zsd-adapt recipe")
@@ -123,27 +123,22 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--shots", type=int)
     detect.add_argument("--limit-samples", type=int)
     detect.add_argument("--limit-batches", type=int)
-    detect.add_argument("--self-check", action="store_true", help="Synthetic loss/loop probe; no RF-DETR or dataset")
     detect.add_argument("--dry-run", action="store_true", help="Validate dataset metadata; no model download")
     add_artifact_arguments(detect)
 
 
 def run_train(args: argparse.Namespace) -> int:
-    """Run, dry-run or self-check ``omni train detect``.
+    """Run or dry-run ``omni train detect``.
 
     Args:
         args: Parsed ``omni train detect`` flags.
 
     Returns:
-        ``0`` on success, otherwise ``1``; ``--self-check`` returns its own code.
+        ``0`` on success, otherwise ``1``.
     """
     try:
-        if args.self_check:
-            from omni.zero_shot.training.self_check import self_check
-
-            return self_check()
         if not args.dataset:
-            raise ValueError("--dataset is required unless --self-check is specified.")
+            raise ValueError("--dataset is required.")
         dataset = _detect_dataset(args)
         if args.dry_run:
             return _detect_dry_run(dataset, _detect_banner(args))

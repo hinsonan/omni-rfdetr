@@ -25,6 +25,7 @@ from omni.data.sources import (
     OPENIMAGES_CLASSES,
     OPENIMAGES_HOST,
     Source,
+    raw_location,
 )
 from omni.data.subset import (
     FetchJob,
@@ -67,7 +68,7 @@ def fetch_openimages(job: FetchJob, writer: SubsetWriter) -> None:
     writer.manifest["samples"] = sample_rows(rows, job.count, job.seed, job.excluded)
     writer.manifest["licenses"] = _license_counts(writer.manifest["samples"])
     writer.write()
-    raw = _raw_location(job.dataset)[1]
+    raw = raw_location(job.dataset)[1]
     for sample in writer.manifest["samples"]:
         sample["url"] = f"{OPENIMAGES_HOST}/{job.split}/{sample['id']}.jpg"
         sample["path"] = f"{raw}/{job.split}/{sample['id']}.jpg"
@@ -125,21 +126,6 @@ def openimages_rows(records: Iterable[dict[str, str]], split: str) -> list[dict[
     ]
 
 
-def _raw_location(dataset: str) -> tuple[str, str]:
-    """Return a dataset's short raw version and relative raw prefix.
-
-    Args:
-        dataset: Dataset name such as ``openimages``.
-
-    Returns:
-        A tuple of the short raw version and the ``raw/<dataset>/<version>``
-        prefix used for every downloaded file.
-    """
-    spec = DATASETS[dataset]
-    version = spec.raw_version or spec.version
-    return version, f"raw/{dataset}/{version}"
-
-
 def _download(source: Source, writer: SubsetWriter) -> dict[str, Any]:
     """Download one metadata file into ``raw/`` and record it in the catalog.
 
@@ -150,7 +136,7 @@ def _download(source: Source, writer: SubsetWriter) -> dict[str, Any]:
     Returns:
         The stored-file receipt.
     """
-    version, raw = _raw_location("openimages")
+    version, raw = raw_location("openimages")
     record = download(source, f"{raw}/{source.filename}", writer.budget)
     writer.manifest["sources"].append(record)
     record_source(writer.budget.root, "openimages", version, record)

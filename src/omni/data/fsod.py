@@ -562,28 +562,6 @@ def _check_gates(
             raise ValueError(f"Query row has no novel-class box: {row['sample_id']}")
 
 
-def _require_classes(
-    rows: list[dict[str, Any]], allowed: set[str], partition: str
-) -> None:
-    """Reject a partition row that carries a box outside its allowed classes.
-
-    Args:
-        rows: Partition rows.
-        allowed: Canonical classes the partition may carry.
-        partition: Partition name used in the error message.
-
-    Raises:
-        ValueError: If any box class is not in ``allowed``.
-    """
-    for row in rows:
-        for box in row["targets"]["detection"]["boxes"]:
-            if box["class"] not in allowed:
-                raise ValueError(
-                    f"{partition} row {row['sample_id']} carries non-{partition} class "
-                    f"{box['class']!r}."
-                )
-
-
 def _episodes(
     support: list[dict[str, Any]],
     classes: list[str],

@@ -18,8 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.depth.eval.bootstrap import bootstrap_dense, bootstrap_pairs
-from omni.depth.eval.gates import DENSE_METRICS, GATES, LITERATURE, MIN_TEACHER_MAGNITUDE, REPORTED
-from omni.depth.eval.types import Run
+from omni.depth.eval.config import DENSE_METRICS, GATES, LITERATURE, MIN_TEACHER_MAGNITUDE, REPORTED, Run
 
 
 def load_run(path: str | Path) -> Run:

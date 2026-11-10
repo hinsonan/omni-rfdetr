@@ -41,7 +41,6 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 | `taxonomy.py` | Open Images to COCO synonyms, blocklist, class split |
 | `fsod.py` | Zero-shot (`zsd`) and few-shot (`fsod`) detection datasets |
 | `leakage.py` | Held-out registry and leakage audit |
-| `migrate.py` | One-time legacy-root relocation |
 | `cli.py` | `omni data` subcommands |
 
 Loading and verifying a depth collection for training: `omni.depth.training.build`
@@ -152,7 +151,6 @@ fail the audit. Novel-class boxes dropped from base and validation are counted i
 | `audit` | Detection leakage audit |
 | `status` | Incomplete subsets and collections |
 | `verify` | Rehash every recorded artifact |
-| `migrate` | Move a legacy flat root into the layers |
 
 Download and listing commands never import torch or load weights. Only `label-depth` loads the teacher.
 
@@ -190,21 +188,6 @@ $OMNI_DATA_HOME/
 - The hash includes SHA-256 of `pseudo_labels.py` and `teacher.py`. Any edit to them, even a refactor, makes an existing name stale.
 - `prepare --auto-label` reuses a matching set. A stale one fails with a clear message. It is never reused silently.
 - Changing source selection, geometry, precision or generator code creates a new recipe directory.
-- Legacy pilot `da3mono-b122a666a414386a` becomes `pilot-v3` with `omni data migrate --label-map b122a666a414386a=pilot-v3`.
-
-## Migrating a legacy root
-
-```bash
-omni data migrate --root "$OMNI_DATA_HOME" --dry-run --label-map b122a666a414386a=pilot-v3
-omni data migrate --root "$OMNI_DATA_HOME" --label-map b122a666a414386a=pilot-v3
-omni data verify
-```
-
-- Moves `downloads/`, `images/`, `manifests/`, `derived/depth/`, `collections/`, `runs/<name>` into the layers.
-- Rewrites root-relative paths in manifests, collections and receipts. Numeric recipes are unchanged.
-- Originals are copied to `.migrate-backup-<utc>/`. Keep the backup until `verify` passes.
-- It does not convert old index-only collections or detection datasets. Rebuild those from migrated selections.
-- Absent sources are skipped. Non-empty destinations are never overwritten.
 
 ## Downloads
 

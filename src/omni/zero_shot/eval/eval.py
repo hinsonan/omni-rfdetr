@@ -22,6 +22,7 @@ from omni.core.storage import sha256
 from omni.depth.eval.report import write_json
 from omni.zero_shot.core.checkpoint import load_zero_shot_head
 from omni.zero_shot.core.index import read_published_classes, read_published_partition, validate_published_splits
+from omni.zero_shot.eval.common import benchmark_block, classes_path, dataset_name, sample_id, write_preview
 from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
 
 if TYPE_CHECKING:
@@ -317,7 +318,7 @@ def _dry_run(config: ZeroShotEvalConfig, *, preflight: bool = False) -> int:
         raise ValueError(f"Dataset has no {', '.join(missing)} partition for --mode {config.mode}.")
     class_names = _required_classes(config, classes)
     counts = document.get("counts") if isinstance(document.get("counts"), dict) else {}
-    print(f"dataset={_dataset_name(config, document)} mode={config.mode} protocol={document.get('protocol')}")
+    print(f"dataset={dataset_name(config.dataset, document)} mode={config.mode} protocol={document.get('protocol')}")
     print("partitions: " + ", ".join(f"{name}={counts.get(name, '?')}" for name in partitions))
     print("classes: " + ", ".join(f"{name}={len(classes[name])}" for name in class_names))
     for name in partitions:
@@ -419,7 +420,7 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
     summary = {
         "schema": 1,
         "kind": "omni-zero-shot-eval",
-        "dataset": _dataset_name(config, document),
+        "dataset": dataset_name(config.dataset, document),
         "mode": config.mode,
         "status": status,
         "benchmarks": benchmarks,
@@ -542,7 +543,7 @@ def _score_jobs(
                     failures.append(
                         {
                             "benchmark": job.name,
-                            "sample_id": _sample_id(row),
+                            "sample_id": sample_id(row),
                             "error": str(error),
                         }
                     )
@@ -553,7 +554,7 @@ def _score_jobs(
                     stream.write(json.dumps({"benchmark": job.name, **record}, sort_keys=True, allow_nan=False) + "\n")
                 if previews > 0:
                     image_path = config.dataset.parent / str(row["image"]["path"])
-                    _write_preview(
+                    write_preview(
                         output / "previews" / f"{job.name}-{index:04d}.jpg",
                         image_path,
                         row_truth[0],
@@ -563,75 +564,8 @@ def _score_jobs(
             stream.flush()
             if job.rows and not detections:
                 continue
-            benchmarks[job.name] = _benchmark_block(summarize(detections, ground_truth, job.classes))
+            benchmarks[job.name] = benchmark_block(summarize(detections, ground_truth, job.classes))
     return benchmarks, failures
-
-
-def _sample_id(row: dict[str, Any]) -> str:
-    """Return the stable sample identity recorded for one partition row.
-
-    Args:
-        row: Detection partition row.
-
-    Returns:
-        The ``sample_id`` when present, otherwise the relative image path.
-    """
-    sample_id = row.get("sample_id")
-    return str(sample_id) if sample_id else str(row["image"]["path"])
-
-
-def _benchmark_block(metrics: dict[str, Any]) -> dict[str, Any]:
-    """Select the documented metric keys for one summary benchmark block.
-
-    Args:
-        metrics: Raw output of ``detection_metrics``.
-
-    Returns:
-        The schema-1 benchmark block.
-    """
-    return {
-        "mAP50": float(metrics["mAP50"]),
-        "mAP50_95": float(metrics["mAP50_95"]),
-        "per_class_ap50": metrics["per_class_ap50"],
-        "num_images": int(metrics["num_images"]),
-        "num_gt": int(metrics["num_gt"]),
-        "num_detections": int(metrics["num_detections"]),
-    }
-
-
-def _write_preview(
-    path: Path,
-    image_path: Path,
-    ground_truth: dict[str, Any],
-    detection: dict[str, Any],
-) -> None:
-    """Draw ground truth in green and detections in red, then save a JPEG.
-
-    Args:
-        path: Destination JPEG path; parent directories are created.
-        image_path: Source RGB image.
-        ground_truth: Mapping with absolute xyxy ``boxes`` and ``labels``.
-        detection: Mapping with absolute xyxy ``boxes``, ``scores`` and
-            class-name ``labels``.
-    """
-    from PIL import ImageDraw
-
-    with Image.open(image_path) as source:
-        canvas = source.convert("RGB")
-    draw = ImageDraw.Draw(canvas)
-    for box, label in zip(ground_truth["boxes"].tolist(), ground_truth["labels"], strict=True):
-        draw.rectangle(box, outline=(0, 200, 0), width=2)
-        draw.text((box[0] + 2, box[1] + 2), str(label), fill=(0, 200, 0))
-    for box, score, label in zip(
-        detection["boxes"].tolist(),
-        detection["scores"].tolist(),
-        detection["labels"],
-        strict=True,
-    ):
-        draw.rectangle(box, outline=(220, 0, 0), width=2)
-        draw.text((box[0] + 2, box[1] + 2), f"{label} {score:.2f}", fill=(220, 0, 0))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(path, format="JPEG")
 
 
 def _protocol(config: ZeroShotEvalConfig, checkpoint: dict[str, Any]) -> dict[str, Any]:
@@ -684,16 +618,16 @@ def _run_document(
     """
     from omni.core.runtime import runtime_metadata
 
-    classes_path = _classes_path(config, document)
+    classes_file = classes_path(config.dataset, document)
     return {
         "schema": 1,
         "kind": "omni-zero-shot-eval-run",
-        "dataset": _dataset_name(config, document),
+        "dataset": dataset_name(config.dataset, document),
         "mode": config.mode,
         "dataset_path": str(config.dataset),
         "dataset_sha256": sha256(config.dataset),
-        "classes_path": str(classes_path),
-        "classes_sha256": sha256(classes_path),
+        "classes_path": str(classes_file),
+        "classes_sha256": sha256(classes_file),
         "checkpoint": checkpoint,
         "configuration": _configuration(config),
         "annotation_coverage": document.get("annotation_coverage"),
@@ -716,33 +650,6 @@ def _configuration(config: ZeroShotEvalConfig) -> dict[str, Any]:
         key: str(value) if isinstance(value, Path) else value
         for key, value in asdict(config).items()
     }
-
-
-def _dataset_name(config: ZeroShotEvalConfig, document: dict[str, Any]) -> str:
-    """Return the dataset name, falling back to the dataset directory name.
-
-    Args:
-        config: Validated evaluation config.
-        document: Parsed ``dataset.json``.
-
-    Returns:
-        The recorded name, or the containing directory name.
-    """
-    name = document.get("name")
-    return str(name) if name else config.dataset.parent.name
-
-
-def _classes_path(config: ZeroShotEvalConfig, document: dict[str, Any]) -> Path:
-    """Return the class-split document referenced by ``dataset.json``.
-
-    Args:
-        config: Validated evaluation config.
-        document: Parsed ``dataset.json``.
-
-    Returns:
-        Absolute path to ``classes.json``.
-    """
-    return config.dataset.parent / str(document.get("class_split", "classes.json"))
 
 
 def _blend_scores(
@@ -833,7 +740,7 @@ def _image_record(row: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]
         for name, score, box in zip(result["label_names"], scores, boxes, strict=True)
     ]
     return {
-        "sample_id": _sample_id(row),
+        "sample_id": sample_id(row),
         "num_detections": len(detections),
         "detections": detections,
     }

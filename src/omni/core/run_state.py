@@ -21,8 +21,8 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from omni.core.optim import ModelEMA, WarmupCosine
 from omni.core.storage import atomic_torch
-from omni.training.common.optim import ModelEMA, WarmupCosine
 
 
 class RunRecipe(Protocol):

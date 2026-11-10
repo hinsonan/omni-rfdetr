@@ -10,7 +10,6 @@ from typing import Any
 __all__ = [
     "DepthDataset",
     "DepthRecipe",
-    "NATIVE_RESOLUTION",
     "OmniDataset",
     "adaptation_loss",
     "build_datasets",
@@ -24,10 +23,6 @@ def __getattr__(name: str) -> Any:
         from omni.depth.training.recipe import DepthRecipe
 
         return DepthRecipe
-    if name == "NATIVE_RESOLUTION":
-        from omni.training.common.resolution import NATIVE_RESOLUTION
-
-        return NATIVE_RESOLUTION
     if name == "OmniDataset":
         from omni.depth.training.dataset import OmniDataset
 

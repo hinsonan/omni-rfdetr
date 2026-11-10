@@ -16,15 +16,14 @@ from factories import REPO_ROOT
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
+from omni.core.optim import ModelEMA, WarmupCosine
 from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead, fingerprint
-from omni.training.common.optim import ModelEMA, WarmupCosine
 from omni.zero_shot.core.checkpoint import load_zero_shot_head
 from omni.zero_shot.core.matching import match_queries
 from omni.zero_shot.core.text import TextBank, load_text_bank
 from omni.zero_shot.training.epoch import plan_epoch, train_epoch, validate_epoch
 from omni.zero_shot.training.losses import focal_alignment_loss
 from omni.zero_shot.training.recipe import ZeroShotHead, ZeroShotRecipe, load_recipe
-from omni.zero_shot.training.self_check import self_check
 from omni.zero_shot.training.train import train_zero_shot
 
 QUERIES = 4
@@ -327,9 +326,6 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(loaded["training_status"], "trained")
             self.assertEqual(loaded["text"]["dim"], SIGLIP_DIM)
             self.assertEqual(load_text_bank(output / "text_bank.pt").names, text.names)
-
-    def test_self_check_passes(self) -> None:
-        self.assertEqual(self_check(), 0)
 
 
 if __name__ == "__main__":

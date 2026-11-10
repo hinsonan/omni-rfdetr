@@ -31,9 +31,8 @@ from omni.data.collection_rows import (
     split_report,
     split_rows,
 )
-from omni.depth.eval.config import EvalConfig
+from omni.depth.eval.config import EvalConfig, Selection
 from omni.depth.eval.preflight import preflight
-from omni.depth.eval.types import Selection
 
 
 @dataclass(frozen=True)

@@ -21,7 +21,6 @@ build the training objects, then the per-epoch loop.
 from __future__ import annotations
 
 import math
-import random
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -33,8 +32,7 @@ from torch import nn
 from torch.utils.data import Dataset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
-from omni.core.storage import atomic_torch
-from omni.training.common.artifacts import (
+from omni.core.artifacts import (
     CHECKPOINT_DIR,
     checkpoint_path,
     environment_state,
@@ -44,9 +42,9 @@ from omni.training.common.artifacts import (
     start_manifest,
     verify_resume,
 )
-from omni.training.common.optim import ModelEMA, WarmupCosine, decay_parameter
-from omni.training.common.publish import EpochPublisher
-from omni.training.common.run_state import (
+from omni.core.optim import ModelEMA, WarmupCosine, decay_parameter
+from omni.core.publish import EpochPublisher
+from omni.core.run_state import (
     RunState,
     append_history,
     open_run,
@@ -54,11 +52,12 @@ from omni.training.common.run_state import (
     save_training_state,
     using_state,
 )
-from omni.training.common.worker import ReportWorker
+from omni.core.storage import atomic_torch
+from omni.core.trainer import BatchPlan, assert_base_unchanged, freeze_base, seed_all, submodule, validate_fit_args
+from omni.core.worker import ReportWorker
 from omni.zero_shot.core.checkpoint import save_zero_shot_head
 from omni.zero_shot.core.text import TextBank, load_text_bank, save_text_bank
 from omni.zero_shot.training.epoch import (
-    BatchPlan,
     EpochSummary,
     plan_epoch,
     train_epoch,
@@ -115,14 +114,14 @@ def train_zero_shot(
             horizon, or training produced no checkpoint.
         RuntimeError: If the frozen base changed during training.
     """
-    _validate_fit_args(device, precision)
-    prompt_head = _submodule(model, "prompt_head")
+    validate_fit_args(device, precision)
+    prompt_head = submodule(model, "prompt_head")
     _validate_text(train_data, text)
     head = ZeroShotHead(prompt_head)
     run = open_run(output, resume, recipe)
     if run.start_epoch >= recipe.epochs:
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
-    base_fingerprint = _freeze_base(model)
+    base_fingerprint = freeze_base(model)
     if run.state is not None:
         _validate_resume_inputs(run.output, base_fingerprint, getattr(model, "variant", None), text)
     identity = run_identity(
@@ -135,7 +134,7 @@ def train_zero_shot(
     (run.output / CHECKPOINT_DIR).mkdir(exist_ok=True)
     model.to(device)
     head.to(device)
-    _seed(recipe.seed)
+    seed_all(recipe.seed)
     save_text_bank(text, run.output / "text_bank.pt")
     plan = plan_epoch(train_data, recipe, recipe.epochs)
     reporter = ReportWorker(run.output) if report else None
@@ -151,7 +150,7 @@ def train_zero_shot(
         )
         if not (run.output / "detection_head.pt").is_file():
             raise ValueError("Training produced no supervised images and no checkpoint.")
-        _assert_base_unchanged(model, base_fingerprint)
+        assert_base_unchanged(model, base_fingerprint)
         status = "completed"
     except KeyboardInterrupt:
         status = "interrupted"
@@ -175,22 +174,6 @@ def train_zero_shot(
 
 
 
-def _validate_fit_args(device: torch.device, precision: str) -> None:
-    """Reject precision choices the training loop cannot honor.
-
-    Args:
-        device: Device training will run on.
-        precision: Requested arithmetic mode for the adapter.
-
-    Raises:
-        ValueError: If the precision is unknown, or a non-fp32 mode is asked for on CPU.
-    """
-    if precision not in {"fp32", "fp16", "bf16"}:
-        raise ValueError("precision must be fp32, fp16 or bf16.")
-    if device.type == "cpu" and precision != "fp32":
-        raise ValueError("CPU training supports fp32 only.")
-
-
 def _validate_text(train_data: Data, text: TextBank) -> None:
     """Require the text bank's class order to match a detection dataset.
 
@@ -204,43 +187,6 @@ def _validate_text(train_data: Data, text: TextBank) -> None:
     names = getattr(train_data, "classes", None)
     if names is not None and tuple(str(name) for name in names) != tuple(text.names):
         raise ValueError("Text bank names must match the training class order.")
-
-
-def _seed(seed: int) -> None:
-    """Seed the Python and Torch RNGs used by sampling and batching.
-
-    Args:
-        seed: Seed applied to ``random`` and to Torch's default CPU generator.
-    """
-    random.seed(seed)
-    torch.manual_seed(seed)
-
-
-def _freeze_base(model: nn.Module) -> str | None:
-    """Freeze the pretrained base in place and fingerprint it before training.
-
-    The fingerprint is compared every epoch so silent encoder drift fails loudly.
-
-    Args:
-        model: Detector whose ``base`` submodule must stay frozen.
-
-    Returns:
-        Fingerprint of the base as found, or ``None`` when the model has no base module.
-
-    Raises:
-        RuntimeError: If a base parameter is still trainable after freezing.
-    """
-    base = getattr(model, "base", None)
-    if not isinstance(base, nn.Module):
-        return None
-    from omni.prompts import fingerprint
-
-    base_fingerprint = fingerprint(base)
-    for parameter in base.parameters():
-        parameter.requires_grad_(False)
-    if any(parameter.requires_grad for parameter in base.parameters()):
-        raise RuntimeError("Frozen base still exposes trainable parameters.")
-    return base_fingerprint
 
 
 def _validate_resume_inputs(output: Path, expected: str | None, variant: str | None, text: TextBank) -> None:
@@ -280,14 +226,6 @@ def _validate_resume_inputs(output: Path, expected: str | None, variant: str | N
         raise ValueError("Detection resume text bank differs from the original run.")
 
 
-def _submodule(model: nn.Module, name: str) -> nn.Module:
-    """``nn.Module.__getattr__`` is untyped; require a real child module."""
-    value = getattr(model, name, None)
-    if not isinstance(value, nn.Module):
-        raise ValueError(f"Model has no {name.replace('_', ' ')}.")
-    return value
-
-
 def _logit_scale(head: nn.Module) -> nn.Parameter:
     """Return the learnable log-temperature stored on a zero-shot head.
 
@@ -304,27 +242,6 @@ def _logit_scale(head: nn.Module) -> nn.Parameter:
     if not isinstance(value, nn.Parameter):
         raise ValueError("Zero-shot head has no logit_scale parameter.")
     return value
-
-
-def _assert_base_unchanged(model: nn.Module, expected: str | None) -> None:
-    """Verify the frozen base still matches its pre-training fingerprint.
-
-    Args:
-        model: Detector whose ``base`` submodule was frozen.
-        expected: Fingerprint recorded by ``_freeze_base``; ``None`` skips the check.
-
-    Raises:
-        RuntimeError: If the base fingerprint changed during training.
-    """
-    if expected is None:
-        return
-    base = getattr(model, "base", None)
-    if not isinstance(base, nn.Module):
-        return
-    from omni.prompts import fingerprint
-
-    if fingerprint(base) != expected:
-        raise RuntimeError("Frozen base changed during training; checkpoint is invalid.")
 
 
 @dataclass
@@ -632,7 +549,7 @@ def _head_payload(
         "weights": "ema",
         "provenance": provenance or {},
     }
-    with using_state(_submodule(model, "prompt_head"), adapter):
+    with using_state(submodule(model, "prompt_head"), adapter):
         return save_zero_shot_head(
             model,
             logit_scale=state["logit_scale"],

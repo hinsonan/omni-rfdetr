@@ -179,3 +179,18 @@ PROFILES: dict[str, dict[str, int]] = {
     "depth-smoke": {"da2k": 50, "diode": 40, "nyuv2": 20, "kitti": 5},
     "depth-real": {"openimages": 25000},
 }
+
+
+def raw_location(dataset: str) -> tuple[str, str]:
+    """Return a dataset's short raw version and relative raw prefix.
+
+    Args:
+        dataset: Dataset name such as ``openimages``.
+
+    Returns:
+        A tuple of the short raw version and the ``raw/<dataset>/<version>``
+        prefix used for every downloaded file.
+    """
+    spec = DATASETS[dataset]
+    version = spec.raw_version or spec.version
+    return version, f"raw/{dataset}/{version}"

@@ -16,7 +16,6 @@ ROOTS = (
     REPO_ROOT / "src/omni/core",
     REPO_ROOT / "src/omni/data",
     REPO_ROOT / "src/omni/depth",
-    REPO_ROOT / "src/omni/training",
     REPO_ROOT / "src/omni/zero_shot",
 )
 MAX_SUMMARY_CHARS = 100

@@ -1,4 +1,4 @@
-"""``omni data`` CLI: list, fetch, label, prepare, migrate, status and verify.
+"""``omni data`` CLI: list, fetch, label, prepare, status and verify.
 
 Each subcommand builds a frozen config and delegates to the implementation module.
 Importing this module does not import torch or model code.
@@ -29,7 +29,7 @@ DEFAULT_MAX_IMAGES = 100
 
 def add_parser(subparsers: Any) -> None:
     """Register data commands without importing model/deep-learning dependencies."""
-    parser = subparsers.add_parser("data", help="Inspect, fetch, label, prepare and migrate datasets")
+    parser = subparsers.add_parser("data", help="Inspect, fetch, label and prepare datasets")
     commands = parser.add_subparsers(dest="data_command", required=True)
     commands.add_parser("list", help="List supported datasets")
     default_root = os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")
@@ -43,21 +43,11 @@ def add_parser(subparsers: Any) -> None:
     _add_fetch_parser(commands, default_root)
     _add_label_parser(commands, default_root)
     _add_prepare_parser(commands, default_root)
-    _add_migrate_parser(commands, default_root)
 
 
 def run(args: argparse.Namespace) -> int:
     """Execute a parsed data command, returning a process exit status."""
     try:
-        if args.data_command == "migrate":
-            from omni.data.migrate import migrate_layout
-
-            return migrate_layout(
-                args.root.expanduser().resolve(),
-                dry_run=args.dry_run,
-                backup_dir=args.backup_dir,
-                label_names=_label_map(args.label_map),
-            )
         if args.data_command == "prepare":
             module = import_module(_PREPARE_MODULES[args.kind])
             result: int = module.run_prepare(args)
@@ -837,48 +827,3 @@ def _add_prepare_parser(commands: Any, default_root: str) -> None:
         import_module(module_name).add_arguments(parser)
 
 
-def _add_migrate_parser(commands: Any, default_root: str) -> None:
-    """Register ``migrate`` for one-time legacy-root relocation.
-
-    Args:
-        commands: Subparser group owning the ``data`` subcommands.
-        default_root: Data root used when ``--root`` is omitted.
-    """
-    migrate = commands.add_parser(
-        "migrate", help="Move a legacy flat data root into the five-layer layout"
-    )
-    migrate.add_argument("--root", type=Path, default=Path(default_root))
-    migrate.add_argument("--dry-run", action="store_true", help="Print the move/rewrite plan; change nothing")
-    migrate.add_argument(
-        "--backup-dir",
-        type=Path,
-        help="Copy rewritten files here before changing them (default: <root>/.migrate-backup-<utc>)",
-    )
-    migrate.add_argument(
-        "--label-map",
-        action="append",
-        default=[],
-        metavar="HASH=NAME",
-        help="Map a legacy da3mono-<hash> label directory to a friendly name; repeatable",
-    )
-
-
-def _label_map(values: list[str]) -> dict[str, str]:
-    """Parse repeated ``HASH=NAME`` label-map flags into a dictionary.
-
-    Args:
-        values: Raw ``--label-map`` arguments.
-
-    Returns:
-        Legacy recipe hash to friendly label-set name.
-
-    Raises:
-        ValueError: If an entry is not ``HASH=NAME`` or names an empty value.
-    """
-    mapping: dict[str, str] = {}
-    for value in values:
-        digest, separator, name = value.partition("=")
-        if not separator or not digest or not name:
-            raise ValueError(f"Expected --label-map HASH=NAME, got {value!r}.")
-        mapping[digest] = name
-    return mapping

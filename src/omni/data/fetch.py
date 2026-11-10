@@ -23,7 +23,7 @@ from omni.core.storage import (
 from omni.data.catalog import record_source
 from omni.data.diode import fetch_diode
 from omni.data.openimages import fetch_openimages
-from omni.data.sources import DA2K, DATASETS, GB, Source
+from omni.data.sources import DA2K, DATASETS, GB, Source, raw_location
 from omni.data.subset import (
     FetchJob,
     SubsetWriter,
@@ -88,7 +88,7 @@ def fetch_one(job: FetchJob, budget: Budget) -> None:
 
 def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
     source: Source = DATASETS[job.dataset].sources[job.split]
-    version, raw = _raw_location(job.dataset)
+    version, raw = raw_location(job.dataset)
     record = download(source, f"{raw}/{source.filename}", writer.budget)
     writer.manifest["sources"].append(record)
     record_source(writer.budget.root, job.dataset, version, record)
@@ -118,7 +118,7 @@ def fetch_coco(job: FetchJob, writer: SubsetWriter) -> None:
 
 
 def fetch_da2k(job: FetchJob, writer: SubsetWriter) -> None:
-    version, raw = _raw_location("da2k")
+    version, raw = raw_location("da2k")
     record = download(DA2K, f"{raw}/{DA2K.filename}", writer.budget)
     writer.manifest["sources"].append(record)
     record_source(writer.budget.root, "da2k", version, record)
@@ -263,21 +263,6 @@ def _zip_member(archive: zipfile.ZipFile, name: str) -> zipfile.ZipInfo:
 def _exclusion_digest(excluded: frozenset[str]) -> str:
     """Stable digest of the excluded image keys, recorded in the manifest."""
     return hashlib.sha256("\n".join(sorted(excluded)).encode()).hexdigest()
-
-
-def _raw_location(dataset: str) -> tuple[str, str]:
-    """Return a dataset's short raw version and relative raw prefix.
-
-    Args:
-        dataset: Dataset name such as ``coco``.
-
-    Returns:
-        A tuple of the short raw version and the ``raw/<dataset>/<version>``
-        prefix used for every downloaded file.
-    """
-    spec = DATASETS[dataset]
-    version = spec.raw_version or spec.version
-    return version, f"raw/{dataset}/{version}"
 
 
 def _manifest_template(job: FetchJob) -> dict[str, Any]:

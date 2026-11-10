@@ -16,6 +16,7 @@ from factories import REPO_ROOT, NamedHead, ProbeModel, probe_recipe, sample
 from torch import nn
 
 from omni import main
+from omni.core.optim import ModelEMA, WarmupCosine
 from omni.depth.training.optim import (
     adapter_parameter,
     parameter_groups,
@@ -23,7 +24,6 @@ from omni.depth.training.optim import (
 )
 from omni.depth.training.recipe import DepthRecipe
 from omni.depth.training.train import train_depth
-from omni.training.common.optim import ModelEMA, WarmupCosine
 
 ROOT = REPO_ROOT
 
@@ -152,8 +152,7 @@ class LoopTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
-    def test_self_check_and_missing_collection(self) -> None:
-        self.assertEqual(main(["train", "depth", "--self-check"]), 0)
+    def test_dry_run_without_collection_fails(self) -> None:
         self.assertEqual(main(["train", "depth", "--dry-run"]), 1)
 
     def test_dry_run_validates_a_collection(self) -> None:

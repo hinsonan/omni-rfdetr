@@ -10,7 +10,6 @@ import threading
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +21,7 @@ from omni.core.storage import (
     atomic_json,
     safe_path,
     used_bytes,
+    utc_now,
     write_lock,
 )
 from omni.data.label_config import LabelConfig
@@ -209,13 +209,8 @@ def _recipe_record(
         "label_size": config.label_size,
         "storage_dtype": config.storage_dtype,
         "precision": precision,
-        "created_utc": _utc_now(),
+        "created_utc": utc_now(),
     }
-
-
-def _utc_now() -> str:
-    """Return the current UTC time in ISO 8601 form."""
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _per_rank_storage(config: LabelConfig, root: Path, shards: int) -> float:

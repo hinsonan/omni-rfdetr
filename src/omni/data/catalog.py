@@ -7,12 +7,11 @@ holds without trusting directory listings or receipts alone.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from omni.core.paths import raw_dir
-from omni.core.storage import atomic_json
+from omni.core.storage import atomic_json, utc_now
 
 
 def record_source(root: Path, dataset: str, version: str, record: dict[str, Any]) -> None:
@@ -34,7 +33,7 @@ def record_source(root: Path, dataset: str, version: str, record: dict[str, Any]
     filename = _source_filename(record)
     catalog = read_catalog(root, dataset, version)
     previous = catalog["sources"].get(filename, {})
-    created = previous.get("created_utc") or record.get("created_utc") or _utc_now()
+    created = previous.get("created_utc") or record.get("created_utc") or utc_now()
     catalog["sources"][filename] = {
         **record,
         "status": record.get("status", "complete"),
@@ -85,6 +84,3 @@ def _source_filename(record: dict[str, Any]) -> str:
     raise ValueError("A source record needs a 'filename' or 'path'.")
 
 
-def _utc_now() -> str:
-    """Return the current UTC time in ISO 8601 form."""
-    return datetime.now(timezone.utc).isoformat()

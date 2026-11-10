@@ -28,7 +28,6 @@ flowchart LR
 | `training/losses.py` | Sigmoid focal alignment loss |
 | `training/epoch.py` | One train or validation epoch |
 | `training/train.py` | `train_zero_shot`: frozen base, optimizer, EMA, selection |
-| `training/self_check.py` | Synthetic wiring probe |
 | `training/configs/zsd-adapt.yaml` | Default recipe |
 | `eval/eval.py` | `detect_open_vocab`, `score_rows`, `evaluate_detection` |
 | `eval/eval_config.py` | `ZeroShotEvalConfig` |
@@ -83,7 +82,6 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--proto-weight`, `--ways`, `--shots` | Reserved; keep `proto-weight` at 0 |
 | `--limit-samples`, `--limit-batches` | Smoke limits |
 | `--dry-run` | Validate indexes and rehash images; writes nothing, but reads all assets |
-| `--self-check` | Synthetic CPU probe |
 
 ```bash
 omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd --dry-run
@@ -281,4 +279,4 @@ In the top-level `notebooks/` directory:
 - Validation is a base-class holdout from the same selection. It can contain near-duplicates. Use a separate COCO dev selection for stricter selection when available.
 - The CLI builds the randomly initialized adapter before the trainer applies the recipe seed. The seed alone does not reproduce the initial weights.
 - Resume checks the recipe, variant, base fingerprint and saved text-bank embeddings. It cannot verify the original split or precision, and CUDA gradient-scaler state is not restored. Use identical data and settings. Experimental.
-- `omni/zero_shot` imports shared helpers from `omni.core` and `omni.training.common`.
+- `omni/zero_shot` imports shared helpers from `omni.core`.

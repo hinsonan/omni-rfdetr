@@ -24,8 +24,9 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import DataLoader, Dataset, Subset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
+from omni.core.optim import ModelEMA, WarmupCosine, trainable
+from omni.core.trainer import BatchPlan, require_finite, seed_worker, set_base_eval
 from omni.metrics.detection import detection_map
-from omni.training.common.optim import ModelEMA, WarmupCosine, trainable
 from omni.zero_shot.core.dataset import collate
 from omni.zero_shot.core.matching import match_queries
 from omni.zero_shot.core.text import TextBank
@@ -36,15 +37,6 @@ from omni.zero_shot.training.losses import (
 from omni.zero_shot.training.recipe import ZeroShotHead, ZeroShotRecipe
 
 Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
-
-
-@dataclass(frozen=True)
-class BatchPlan:
-    """Deterministic epoch shape: samples, batches per epoch, optimizer steps total."""
-
-    samples: int
-    batches: int
-    steps: int
 
 
 @dataclass
@@ -154,7 +146,7 @@ def train_epoch(
             alpha=recipe.focal_alpha,
             gamma=recipe.focal_gamma,
         )
-        _require_finite(result.loss, "training loss")
+        require_finite(result.loss, "training loss")
         scaler.scale(result.loss / recipe.accumulation).backward()  # type: ignore[no-untyped-call]
         total_loss += float(result.loss.detach()) * images.shape[0]
         total_images += images.shape[0]
@@ -491,7 +483,7 @@ def _iter_batches(
             num_workers=recipe.workers,
             collate_fn=collate,
             persistent_workers=False,
-            worker_init_fn=partial(_seed_worker, seed=recipe.seed + epoch) if recipe.workers else None,
+            worker_init_fn=partial(seed_worker, seed=recipe.seed + epoch) if recipe.workers else None,
             generator=torch.Generator().manual_seed(recipe.seed + epoch),
         )
     rows = list(data)
@@ -562,21 +554,6 @@ def _amp(device: torch.device, precision: str) -> tuple[bool, torch.dtype]:
     return enabled, dtype
 
 
-def _seed_worker(worker_id: int, *, seed: int) -> None:
-    """Seed Python, NumPy and torch in a data-loader worker from its id.
-
-    Args:
-        worker_id: Index assigned by the loader, added to the base seed.
-        seed: Base seed derived from the recipe seed and epoch.
-    """
-    import numpy as np
-
-    worker_seed = seed + worker_id
-    random.seed(worker_seed)
-    np.random.seed(worker_seed)
-    torch.manual_seed(worker_seed)
-
-
 def _progress(
     loader: Iterable[dict[str, Any]],
     data: Data,
@@ -624,22 +601,3 @@ def _set_postfix(progress: Any, total_loss: float, images: int, unmatched: int) 
     )
 
 
-def _require_finite(value: Tensor, label: str) -> None:
-    """Fail fast instead of training on a NaN or infinite loss.
-
-    Args:
-        value: Scalar tensor just produced by a loss.
-        label: Quantity name quoted in the error message.
-
-    Raises:
-        ValueError: If the value is not finite.
-    """
-    if not torch.isfinite(value):
-        raise ValueError(f"Non-finite {label}; refusing to continue.")
-
-
-def set_base_eval(model: nn.Module) -> None:
-    """Keep the frozen base in eval mode (BatchNorm/dropout off) every epoch."""
-    base = getattr(model, "base", None)
-    if isinstance(base, nn.Module):
-        base.eval()

@@ -1,7 +1,7 @@
 # Depth (`omni.depth`)
 
 Relative-depth data preparation, frozen-encoder adaptation and held-out evaluation.
-Shared code lives in `omni.core`, `omni.data` and `omni.training`.
+Shared code lives in `omni.core` and `omni.data`.
 
 - Data: [../data/README.md](../data/README.md)
 - Training and evaluation protocol: [training/README.md](training/README.md)
@@ -15,10 +15,9 @@ Shared code lives in `omni.core`, `omni.data` and `omni.training`.
 | `training/cli.py`, `eval/cli.py` | `omni train` / `omni eval`; detect commands delegate to `omni.zero_shot.cli` |
 | `core/` | Checkpoints, metrics, diagnostics, depth array contracts |
 | `training/` | Recipe, losses, optimizer, dataset, epochs, training run, `configs/da-adapt.yaml` |
-| `eval/` | Preflight, predictors, run, reports, previews, gates, teacher-gap compare |
-| `../core/` | Storage, runtime, provenance, paths, COCO indexing |
+| `eval/` | Preflight, predictors, run, reports, previews, teacher-gap compare |
+| `../core/` | Storage, runtime, provenance, paths, COCO indexing; shared training helpers (optimizer, schedule, run state, artifacts, plots, report worker, trainer helpers) |
 | `../data/` | Sources, transfer, fetching, DA3 labels, collections, leakage audit |
-| `../training/common/` | Optimizer, schedule, resolution, run state (shared with zero-shot) |
 
 ## Install
 
@@ -85,7 +84,6 @@ Every command that downloads, loads a model or writes files supports `--dry-run`
 | `--variant` | Seg variant; sets the native square size |
 | `--space` | `inverse` (default) or `depth` objective |
 | `--limit-samples`, `--limit-batches` | Deterministic smoke limits |
-| `--self-check` | Synthetic probe; no model or dataset |
 | `--dry-run` | Validate metadata and recipe only |
 
 Outputs: `recipe.json`, `history.jsonl`, `depth_head.pt` (best EMA), `training_state.pt`.

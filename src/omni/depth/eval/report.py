@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from omni.depth.eval.types import Selection
+from omni.depth.eval.config import Selection
 
 
 def write_json(path: Path, value: Any) -> None:

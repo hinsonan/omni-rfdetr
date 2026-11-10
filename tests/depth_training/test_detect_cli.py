@@ -437,12 +437,7 @@ class ParserDefaultsTest(unittest.TestCase):
         self.assertEqual(args.variant, "seg-nano")
         self.assertEqual(args.precision, "fp32")
         self.assertEqual(args.device, "auto")
-        self.assertFalse(args.self_check)
         self.assertFalse(args.dry_run)
-
-    def test_train_self_check_needs_no_dataset(self) -> None:
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(main(["train", "detect", "--self-check"]), 0)
 
     def test_eval_detect_requires_inputs_and_defaults_to_zsd(self) -> None:
         parser = _parser()

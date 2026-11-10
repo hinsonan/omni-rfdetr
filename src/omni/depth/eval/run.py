@@ -20,12 +20,11 @@ from omni.core.storage import file_record, safe_path, sha256, verify_record
 from omni.depth.core.metrics import DEPTH_RANGES_M, aligned_metrics, native_mask, pairwise_metrics, protocol
 from omni.depth.eval import predictors
 from omni.depth.eval.assets import asset_for_role, load_ground_truth
-from omni.depth.eval.config import EvalConfig
+from omni.depth.eval.config import EvalConfig, Selection
 from omni.depth.eval.predictors import Predictor
 from omni.depth.eval.preflight import preflight
 from omni.depth.eval.preview import write_preview
 from omni.depth.eval.report import summarize_run, write_json
-from omni.depth.eval.types import Selection
 
 #: Data-root subdirectories that hold source or derived assets; never write reports there.
 RESERVED_ASSET_DIRS = frozenset({"images", "datasets", "manifests", "derived", "downloads", "collections"})

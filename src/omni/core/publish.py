@@ -10,13 +10,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from omni.training.common.artifacts import (
+from omni.core.artifacts import (
     CHECKPOINT_DIR,
     prune_checkpoints,
     update_manifest,
     write_json,
 )
-from omni.training.common.worker import JOBS, ReportWorker
+from omni.core.worker import JOBS, ReportWorker
 
 
 class EpochPublisher:
@@ -77,12 +77,13 @@ class EpochPublisher:
             {"schema": 1, "status": status, "final_epoch": final_epoch, "best_epoch": best_epoch},
         )
         reports = self._reporter.close() if self._reporter is not None else {}
+        ordered = {str(epoch): value for epoch, value in sorted(reports.items())}
         if (self._output / "run.json").is_file():
             update_manifest(
                 self._output,
                 status=status,
                 final_epoch=final_epoch,
                 best_epoch=best_epoch,
-                report_statuses={str(epoch): value for epoch, value in sorted(reports.items())},
+                report_statuses=ordered,
             )
-        return {str(epoch): value for epoch, value in sorted(reports.items())}
+        return ordered

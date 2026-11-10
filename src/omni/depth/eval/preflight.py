@@ -13,8 +13,7 @@ from PIL import Image
 from omni.core.storage import file_record, verify_record
 from omni.depth.core.metrics import native_mask, pairwise_metrics
 from omni.depth.eval.assets import asset_for_role, load_ground_truth
-from omni.depth.eval.config import EvalConfig
-from omni.depth.eval.types import Selection
+from omni.depth.eval.config import EvalConfig, Selection
 
 #: Benchmark name -> manifest split. KITTI's split also depends on ``--kitti-split``.
 BENCHMARKS = {"da2k": "test", "diode": "val", "nyuv2": "test", "kitti": "eigen"}

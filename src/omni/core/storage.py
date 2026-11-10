@@ -14,6 +14,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
@@ -244,3 +245,8 @@ def write_lock(root: Path) -> Iterator[None]:
         yield
     finally:
         lock.unlink(missing_ok=True)
+
+
+def utc_now() -> str:
+    """Return the current UTC time in ISO 8601 form."""
+    return datetime.now(timezone.utc).isoformat()

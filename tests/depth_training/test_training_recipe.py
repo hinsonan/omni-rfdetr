@@ -8,8 +8,8 @@ import unittest
 import yaml
 from factories import REPO_ROOT
 
+from omni.core.resolution import NATIVE_RESOLUTION
 from omni.depth.training.recipe import DepthRecipe
-from omni.training.common.resolution import NATIVE_RESOLUTION
 
 
 class RecipeTest(unittest.TestCase):

@@ -14,9 +14,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from omni.core.resolution import NATIVE_RESOLUTION
 from omni.depth.eval.config import CompareConfig, EvalConfig
 from omni.depth.eval.preflight import BENCHMARKS
-from omni.training.common.resolution import NATIVE_RESOLUTION
 
 #: Same variants the trainer accepts, so the two commands cannot drift.
 VARIANTS = tuple(NATIVE_RESOLUTION)

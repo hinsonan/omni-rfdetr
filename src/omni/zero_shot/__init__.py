@@ -19,7 +19,6 @@ __all__ = [
     "match_queries",
     "read_partition",
     "save_text_bank",
-    "self_check",
     "train_zero_shot",
 ]
 
@@ -45,8 +44,4 @@ def __getattr__(name: str) -> Any:
         from omni.zero_shot.training.train import train_zero_shot
 
         return train_zero_shot
-    if name == "self_check":
-        from omni.zero_shot.training.self_check import self_check
-
-        return self_check
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

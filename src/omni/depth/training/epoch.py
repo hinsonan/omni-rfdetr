@@ -16,21 +16,13 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
+from omni.core.optim import ModelEMA, WarmupCosine, trainable
+from omni.core.trainer import BatchPlan, require_finite, seed_worker, set_base_eval
 from omni.depth.core.diagnostics import DiagnosticSample
 from omni.depth.training.losses import LossResult, adaptation_loss
 from omni.depth.training.recipe import DepthRecipe
-from omni.training.common.optim import ModelEMA, WarmupCosine, trainable
 
 Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
-
-
-@dataclass(frozen=True)
-class BatchPlan:
-    """Deterministic epoch shape: samples, batches per epoch, optimizer steps total."""
-
-    samples: int
-    batches: int
-    steps: int
 
 
 @dataclass
@@ -126,7 +118,7 @@ class _TrainAccumulator:
         self.skipped += output.result.skipped
         if not output.result.supervised:
             return
-        _require_finite(output.result.total, "depth loss")
+        require_finite(output.result.total, "depth loss")
         supervised = output.result.supervised
         self.total_loss += float(output.result.total.detach()) * supervised
         self.total_images += supervised
@@ -188,7 +180,7 @@ def validate_epoch(
         )
         skipped += output.result.skipped
         if output.result.supervised:
-            _require_finite(output.result.total, "validation loss")
+            require_finite(output.result.total, "validation loss")
             total_loss += float(output.result.total.detach()) * output.result.supervised
             total_images += output.result.supervised
             for key, value in output.result.parts.items():
@@ -322,7 +314,7 @@ def _iter_batches(data: Data, recipe: DepthRecipe, epoch: int, train: bool) -> I
             num_workers=recipe.workers,
             collate_fn=getattr(source, "collate_fn", _identity),
             persistent_workers=False,
-            worker_init_fn=partial(_seed_worker, seed=recipe.seed + epoch) if recipe.workers else None,
+            worker_init_fn=partial(seed_worker, seed=recipe.seed + epoch) if recipe.workers else None,
             generator=torch.Generator().manual_seed(recipe.seed + epoch),
         )
     rows = list(data)
@@ -334,21 +326,6 @@ def _iter_batches(data: Data, recipe: DepthRecipe, epoch: int, train: bool) -> I
         rows = [rows[index] for index in order]
     return (rows[start : start + recipe.batch_size] for start in range(0, len(rows), recipe.batch_size))
 
-
-
-def _seed_worker(worker_id: int, *, seed: int) -> None:
-    """Seed Python, NumPy and torch in a data-loader worker from its id.
-
-    Args:
-        worker_id: Index assigned by the loader, added to the base seed.
-        seed: Base seed derived from the recipe seed and epoch.
-    """
-    import numpy as np
-
-    worker_seed = seed + worker_id
-    random.seed(worker_seed)
-    np.random.seed(worker_seed)
-    torch.manual_seed(worker_seed)
 
 
 def _stack(batch: list[dict[str, Any]], device: torch.device) -> tuple[Tensor, Tensor, Tensor]:
@@ -504,27 +481,6 @@ def _summarize(
         {key: value / total_images for key, value in part_totals.items()},
         samples,
     )
-
-
-def _require_finite(value: Tensor, label: str) -> None:
-    """Fail fast instead of training on a NaN or infinite loss.
-
-    Args:
-        value: Scalar tensor just produced by a loss or metric.
-        label: Quantity name quoted in the error message.
-
-    Raises:
-        ValueError: If the value is not finite.
-    """
-    if not torch.isfinite(value):
-        raise ValueError(f"Non-finite {label}; refusing to continue.")
-
-
-def set_base_eval(model: nn.Module) -> None:
-    """Keep the frozen base in eval mode (BatchNorm/dropout off) every epoch."""
-    base = getattr(model, "base", None)
-    if isinstance(base, nn.Module):
-        base.eval()
 
 
 def as_batch_maps(value: Tensor) -> Tensor:

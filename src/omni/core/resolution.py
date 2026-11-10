@@ -16,16 +16,3 @@ NATIVE_RESOLUTION = {
 }
 
 
-def native_resolution(variant: str) -> int:
-    """Return the native square side length for a Seg variant.
-
-    Args:
-        variant: RF-DETR Seg variant name, for example ``"seg-nano"``.
-
-    Returns:
-        The native input side in pixels.
-
-    Raises:
-        KeyError: If the variant has no recorded native resolution.
-    """
-    return NATIVE_RESOLUTION[variant]

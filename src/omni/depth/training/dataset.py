@@ -483,8 +483,7 @@ def _data_root(collection_path: Path) -> Path:
         return collection_path.parents[2]
     raise ValueError(
         f"Expected <root>/datasets/depth/<name>/collection.json (or legacy "
-        f"<root>/collections/<name>/collection.json), got {collection_path}. "
-        "Move legacy collections with `omni data migrate`."
+        f"<root>/collections/<name>/collection.json), got {collection_path}."
     )
 
 

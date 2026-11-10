@@ -26,7 +26,7 @@ omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 --benchmarks nyuv
 ```
 
 - `--collection` accepts a bare name (needs `--root`), a directory, or `dataset.json`.
-- `--dry-run` reads metadata only. `--self-check` runs synthetic probes with no model or dataset.
+- `--dry-run` reads metadata only; no model or dataset is loaded.
 
 ## Dataset layout
 
@@ -189,7 +189,6 @@ omni eval compare --student "$OMNI_DATA_HOME/runs/eval/pilot-v3" \
 ## Verification
 
 ```bash
-python -m omni train depth --self-check
 python -m omni train depth --dry-run --collection <collection>
 python -m pytest tests/depth_training/test_training_recipe.py \
   tests/depth_training/test_training_losses.py \
@@ -197,9 +196,9 @@ python -m pytest tests/depth_training/test_training_recipe.py \
   tests/depth_training/test_eval_compare.py -q
 ```
 
-The self-check covers SSI invariance, trimming, skipped images, ordinal ordering,
+The loss and loop tests cover SSI invariance, trimming, skipped images, ordinal ordering,
 depth-space gradients, optimizer groups, warmup/cosine, EMA, checkpoint reload and
-resume. It does not measure NYUv2 or DA-2K.
+resume. They run on synthetic CPU fixtures and do not measure NYUv2 or DA-2K.
 
 ## Limitations
 

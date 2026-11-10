@@ -12,8 +12,7 @@ import torch
 from factories import ProbeModel, probe_recipe, sample
 from test_zero_shot_training import _ProbeModel, _recipe, _sample, _text_bank
 
-from omni.depth.training.train import train_depth
-from omni.training.common.artifacts import (
+from omni.core.artifacts import (
     checkpoint_path,
     prune_checkpoints,
     run_identity,
@@ -21,9 +20,10 @@ from omni.training.common.artifacts import (
     verify_resume,
     write_json,
 )
-from omni.training.common.plots import render_plots
-from omni.training.common.publish import EpochPublisher
-from omni.training.common.worker import TERMINAL, ReportWorker, plan_batch
+from omni.core.plots import render_plots
+from omni.core.publish import EpochPublisher
+from omni.core.worker import TERMINAL, ReportWorker, plan_batch
+from omni.depth.training.train import train_depth
 from omni.zero_shot.training.train import train_zero_shot
 
 CPU = torch.device("cpu")

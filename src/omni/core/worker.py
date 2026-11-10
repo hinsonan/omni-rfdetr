@@ -16,8 +16,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from omni.training.common.artifacts import read_json, write_json
-from omni.training.common.plots import render_plots
+from omni.core.artifacts import read_json, write_json
+from omni.core.plots import render_plots
 
 JOBS = "jobs"
 REPORTS = "reports"

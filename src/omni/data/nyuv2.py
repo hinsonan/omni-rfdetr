@@ -12,7 +12,7 @@ from PIL import Image
 from omni.core.provenance import code_fingerprint
 from omni.core.storage import cached_file, extract_stream, safe_path, save_npy_array
 from omni.data.catalog import record_source
-from omni.data.sources import DATASETS, NYUV2, NYUV2_SPLIT
+from omni.data.sources import NYUV2, NYUV2_SPLIT, raw_location
 from omni.data.subset import FetchJob, SubsetWriter, sample_rows
 from omni.data.transfer import RangeReader, download
 
@@ -25,7 +25,7 @@ def fetch_nyuv2(job: FetchJob, writer: SubsetWriter) -> None:
     except ImportError as error:
         raise ValueError('NYUv2 requires optional readers: python -m pip install -e ".[data]"') from error
 
-    version, raw = _raw_location()
+    version, raw = raw_location('nyuv2')
     split = download(NYUV2_SPLIT, f"{raw}/{NYUV2_SPLIT.filename}", writer.budget)
     writer.manifest["sources"].append(split)
     record_source(writer.budget.root, "nyuv2", version, split)
@@ -62,18 +62,6 @@ def fetch_nyuv2(job: FetchJob, writer: SubsetWriter) -> None:
     writer.write()
 
 
-def _raw_location() -> tuple[str, str]:
-    """Return NYUv2's short raw version and relative raw prefix.
-
-    Returns:
-        A tuple of the short raw version and the ``raw/nyuv2/<version>`` prefix
-        used for downloads and extracted assets.
-    """
-    spec = DATASETS["nyuv2"]
-    version = spec.raw_version or spec.version
-    return version, f"raw/nyuv2/{version}"
-
-
 def _extract_nyuv2_sample(
     sample: dict[str, Any], images: Any, depths: Any, reader: RangeReader, writer: SubsetWriter
 ) -> None:
@@ -92,7 +80,7 @@ def _extract_nyuv2_sample(
         ValueError: If the image or depth array has an unexpected dtype.
     """
     index = sample["id"] - 1
-    prefix = f"{_raw_location()[1]}/labeled/{sample['id']:04d}"
+    prefix = f"{raw_location('nyuv2')[1]}/labeled/{sample['id']:04d}"
     source = f"{NYUV2.url}#validator={reader.validator};matlab-index={sample['id']};transpose-v1"
     suffixes = ((".png", "rgb"), ("_depth.npy", "depth"), ("_valid.npy", "valid_mask"))
     cached = [

@@ -14,8 +14,8 @@ import torch
 from torch import nn
 from torch.nn import Parameter
 
+from omni.core.optim import decay_parameter
 from omni.depth.training.recipe import DepthRecipe
-from omni.training.common.optim import decay_parameter
 
 
 def adapter_parameter(name: str) -> bool:

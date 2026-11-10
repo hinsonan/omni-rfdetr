@@ -17,7 +17,6 @@ training objects, then the per-epoch loop.
 from __future__ import annotations
 
 import math
-import random
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -29,19 +28,7 @@ from torch import nn
 from torch.utils.data import Dataset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
-from omni.core.storage import atomic_torch
-from omni.depth.core.checkpoint import save_depth_head
-from omni.depth.training.epoch import (
-    BatchPlan,
-    EpochSummary,
-    plan_epoch,
-    train_epoch,
-    validate_epoch,
-)
-from omni.depth.training.optim import adamw, set_adaptation_stage
-from omni.depth.training.recipe import DepthRecipe
-from omni.metrics.depth import depth_diagnostics
-from omni.training.common.artifacts import (
+from omni.core.artifacts import (
     CHECKPOINT_DIR,
     checkpoint_path,
     environment_state,
@@ -51,9 +38,9 @@ from omni.training.common.artifacts import (
     start_manifest,
     verify_resume,
 )
-from omni.training.common.optim import ModelEMA, WarmupCosine
-from omni.training.common.publish import EpochPublisher
-from omni.training.common.run_state import (
+from omni.core.optim import ModelEMA, WarmupCosine
+from omni.core.publish import EpochPublisher
+from omni.core.run_state import (
     RunState,
     append_history,
     open_run,
@@ -61,7 +48,19 @@ from omni.training.common.run_state import (
     save_training_state,
     using_state,
 )
-from omni.training.common.worker import ReportWorker
+from omni.core.storage import atomic_torch
+from omni.core.trainer import BatchPlan, assert_base_unchanged, freeze_base, seed_all, submodule, validate_fit_args
+from omni.core.worker import ReportWorker
+from omni.depth.core.checkpoint import save_depth_head
+from omni.depth.training.epoch import (
+    EpochSummary,
+    plan_epoch,
+    train_epoch,
+    validate_epoch,
+)
+from omni.depth.training.optim import adamw, set_adaptation_stage
+from omni.depth.training.recipe import DepthRecipe
+from omni.metrics.depth import depth_diagnostics
 
 
 def train_depth(
@@ -102,12 +101,12 @@ def train_depth(
     Returns:
         History, best loss and epoch, output path, resume source, and base identity.
     """
-    _validate_fit_args(device, precision)
-    head = _submodule(model, "depth_head")
+    validate_fit_args(device, precision)
+    head = submodule(model, "depth_head")
     run = open_run(output, resume, recipe)
     if run.start_epoch >= recipe.epochs:
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
-    base_fingerprint = _freeze_base(model)
+    base_fingerprint = freeze_base(model)
     if run.state is not None:
         _validate_resume_base(run.output, base_fingerprint, getattr(model, "variant", None))
     identity = run_identity(
@@ -119,7 +118,7 @@ def train_depth(
         verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
     (run.output / CHECKPOINT_DIR).mkdir(exist_ok=True)
     model.to(device)
-    _seed(recipe.seed)
+    seed_all(recipe.seed)
     plan = plan_epoch(train_data, recipe, recipe.epochs)
     reporter = ReportWorker(run.output) if report else None
     publisher = EpochPublisher(run.output, keep_checkpoints=keep_checkpoints, reporter=reporter)
@@ -132,7 +131,7 @@ def train_depth(
         _run_epochs(model, head, train_data, val_data, recipe, run, objects, provenance, device, precision)
         if not (run.output / "depth_head.pt").is_file():
             raise ValueError("Training produced no supervised images and no checkpoint.")
-        _assert_base_unchanged(model, base_fingerprint)
+        assert_base_unchanged(model, base_fingerprint)
         status = "completed"
     except KeyboardInterrupt:
         status = "interrupted"
@@ -153,59 +152,6 @@ def train_depth(
         "base_unchanged": True,
     }
 
-
-
-def _validate_fit_args(device: torch.device, precision: str) -> None:
-    """Reject precision choices the training loop cannot honor.
-
-    Args:
-        device: Device training will run on.
-        precision: Requested arithmetic mode for the depth head.
-
-    Raises:
-        ValueError: If the precision is unknown, or a non-fp32 mode is asked for on CPU.
-    """
-    if precision not in {"fp32", "fp16", "bf16"}:
-        raise ValueError("precision must be fp32, fp16 or bf16.")
-    if device.type == "cpu" and precision != "fp32":
-        raise ValueError("CPU training supports fp32 only.")
-
-
-def _seed(seed: int) -> None:
-    """Seed the Python and Torch RNGs used by sampling and augmentation.
-
-    Args:
-        seed: Seed applied to ``random`` and to Torch's default CPU generator.
-    """
-    random.seed(seed)
-    torch.manual_seed(seed)
-
-
-def _freeze_base(model: nn.Module) -> str | None:
-    """Freeze the pretrained base in place and fingerprint it before training.
-
-    The fingerprint is compared every epoch so silent encoder drift fails loudly.
-
-    Args:
-        model: Detector whose ``base`` submodule must stay frozen.
-
-    Returns:
-        Fingerprint of the base as found, or ``None`` when the model has no base module.
-
-    Raises:
-        RuntimeError: If a base parameter is still trainable after freezing.
-    """
-    base = getattr(model, "base", None)
-    if not isinstance(base, nn.Module):
-        return None
-    from omni.prompts import fingerprint
-
-    base_fingerprint = fingerprint(base)
-    for parameter in base.parameters():
-        parameter.requires_grad_(False)
-    if any(parameter.requires_grad for parameter in base.parameters()):
-        raise RuntimeError("Frozen base still exposes trainable parameters.")
-    return base_fingerprint
 
 
 def _validate_resume_base(output: Path, expected: str | None, variant: str | None) -> None:
@@ -232,35 +178,6 @@ def _validate_resume_base(output: Path, expected: str | None, variant: str | Non
         or checkpoint.get("base_fingerprint") != expected
     ):
         raise ValueError("Depth resume checkpoint belongs to a different or unidentified base.")
-
-
-def _submodule(model: nn.Module, name: str) -> nn.Module:
-    """``nn.Module.__getattr__`` is untyped; require a real child module."""
-    value = getattr(model, name, None)
-    if not isinstance(value, nn.Module):
-        raise ValueError(f"Model has no {name.replace('_', ' ')}.")
-    return value
-
-
-def _assert_base_unchanged(model: nn.Module, expected: str | None) -> None:
-    """Verify the frozen base still matches its pre-training fingerprint.
-
-    Args:
-        model: Detector whose ``base`` submodule was frozen.
-        expected: Fingerprint recorded by ``_freeze_base``; ``None`` skips the check.
-
-    Raises:
-        RuntimeError: If the base fingerprint changed during training.
-    """
-    if expected is None:
-        return
-    base = getattr(model, "base", None)
-    if not isinstance(base, nn.Module):
-        return
-    from omni.prompts import fingerprint
-
-    if fingerprint(base) != expected:
-        raise RuntimeError("Frozen base changed during training; checkpoint is invalid.")
 
 
 @dataclass

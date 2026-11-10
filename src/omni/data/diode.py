@@ -10,7 +10,7 @@ from typing import Any
 
 from omni.core.storage import extract_stream, safe_path
 from omni.data.catalog import record_source
-from omni.data.sources import DATASETS, DIODE, DIODE_INDEX
+from omni.data.sources import DIODE, DIODE_INDEX, raw_location
 from omni.data.subset import FetchJob, SubsetWriter, sample_rows
 from omni.data.transfer import download
 
@@ -57,7 +57,7 @@ def diode_archive_rows(path: Path, root: Path) -> list[dict[str, Any]]:
 
 
 def fetch_diode(job: FetchJob, writer: SubsetWriter) -> None:
-    version, raw = _raw_location()
+    version, raw = raw_location('diode')
     index = download(DIODE_INDEX, f"{raw}/{DIODE_INDEX.filename}", writer.budget)
     writer.manifest["sources"].append(index)
     record_source(writer.budget.root, "diode", version, index)
@@ -75,18 +75,6 @@ def fetch_diode(job: FetchJob, writer: SubsetWriter) -> None:
     writer.manifest["sources"].append(archive_record)
     record_source(writer.budget.root, "diode", version, archive_record)
     _extract_diode(writer, archive_record, needed)
-
-
-def _raw_location() -> tuple[str, str]:
-    """Return DIODE's short raw version and relative raw prefix.
-
-    Returns:
-        A tuple of the short raw version and the ``raw/diode/<version>`` prefix
-        used for downloads and extracted assets.
-    """
-    spec = DATASETS["diode"]
-    version = spec.raw_version or spec.version
-    return version, f"raw/diode/{version}"
 
 
 def _diode_index_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
@@ -128,7 +116,7 @@ def _diode_full_inventory(
     Raises:
         ValueError: If the archive is not the official 325/446 split or lacks indexed ids.
     """
-    _, raw = _raw_location()
+    _, raw = raw_location('diode')
     archive_record = download(DIODE, f"{raw}/{DIODE.filename}", writer.budget)
     print("Indexing complete DIODE archive (the devkit index is incomplete).", flush=True)
     rows = diode_archive_rows(safe_path(writer.budget.root, archive_record["path"]), writer.budget.root)
@@ -234,7 +222,7 @@ def _extract_diode(
                 asset = extract_stream(
                     stream,
                     member.size,
-                    f"{_raw_location()[1]}/{key}",
+                    f"{raw_location('diode')[1]}/{key}",
                     f"{DIODE.url}#{key}",
                     writer.budget,
                 )
