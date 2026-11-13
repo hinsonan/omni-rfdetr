@@ -43,6 +43,7 @@ def add_parser(subparsers: Any) -> None:
     _add_fetch_parser(commands, default_root)
     _add_label_parser(commands, default_root)
     _add_prepare_parser(commands, default_root)
+    _add_view_parser(commands, default_root)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -70,6 +71,11 @@ def run(args: argparse.Namespace) -> int:
             return _status(args.root.expanduser().resolve(), args.data_command == "verify")
         if args.data_command == "fetch":
             return _run_fetch(args, args.root.expanduser().resolve())
+        if args.data_command == "view":
+            from omni.data.viewer.app import serve
+
+            root = args.root.expanduser() if args.root else find_view_root(args.name)
+            return serve(root, args.name, args.kind, args.port)
         raise ValueError(f"Unknown data command: {args.data_command!r}")
 
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, tarfile.TarError) as error:
@@ -804,6 +810,41 @@ _PREPARE_MODULES = {
     "depth": "omni.data.prepare",
     "detection": "omni.data.fsod",
 }
+
+
+def _add_view_parser(commands: Any, default_root: str) -> None:
+    """Register the read-only dataset viewer command.
+
+    Args:
+        commands: Subparser group owning the ``data`` subcommands.
+        default_root: Data root used when ``--root`` is omitted.
+    """
+    view = commands.add_parser("view", help="Browse a published depth or detection dataset in a local web viewer")
+    view.add_argument("--root", type=Path, help="Data root; by default the first root that holds --name is used")
+    view.add_argument("--name", required=True, help="Published dataset name under datasets/")
+    view.add_argument("--kind", choices=("depth", "detection"), help="Inferred from the dataset folder if omitted")
+    view.add_argument("--port", type=int, default=7860, help="Local port (default: 7860)")
+
+
+def find_view_root(name: str) -> Path:
+    """Return the first known data root that holds a dataset called ``name``.
+
+    Args:
+        name: Published dataset name.
+
+    Returns:
+        The resolved data root.
+
+    Raises:
+        ValueError: If no candidate root holds the dataset.
+    """
+    candidates = [Path(os.environ["OMNI_DATA_HOME"])] if os.environ.get("OMNI_DATA_HOME") else []
+    candidates += [Path("~/.cache/omni-rfdetr/data").expanduser(), Path("omni-depth-pilot"), Path("omni-depth-full")]
+    for root in candidates:
+        if any((root / "datasets" / kind / name).is_dir() for kind in ("depth", "detection")):
+            return root.resolve()
+    searched = ", ".join(str(root) for root in candidates)
+    raise ValueError(f"Dataset {name!r} not found under {searched}; pass --root.")
 
 
 def _add_prepare_parser(commands: Any, default_root: str) -> None:

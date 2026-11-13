@@ -151,8 +151,18 @@ fail the audit. Novel-class boxes dropped from base and validation are counted i
 | `audit` | Detection leakage audit |
 | `status` | Incomplete subsets and collections |
 | `verify` | Rehash every recorded artifact |
+| `view` | Browse a published depth or detection dataset in a local Gradio app |
 
 Download and listing commands never import torch or load weights. Only `label-depth` loads the teacher.
+
+### Dataset viewer
+
+`omni data view --name <dataset>` serves a read-only browser on `127.0.0.1:7860`. Without `--root` it searches `$OMNI_DATA_HOME`, `~/.cache/omni-rfdetr/data`, `./omni-depth-pilot` and `./omni-depth-full` in that order. Use `--port` to change the port and `--kind depth|detection` if the name exists under both. It needs the viewer extra: `pip install -e ".[viewer]"`.
+
+- Depth: RGB, colorized relative inverse depth at the image size, and a validity overlay (red = no label), with label geometry and valid fraction.
+- Detection: the image with ground-truth boxes, a class filter (novel classes are flagged), and a box table.
+- Split dropdown, sample slider, and exact `sample_id` search. Detection indexes are read through the checksum-verified reader; depth rows are read as plain JSONL.
+- The viewer never writes. Images are resolved against the data root, so symlinked images work.
 
 ## Outputs
 

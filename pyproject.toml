@@ -69,6 +69,10 @@ pseudo = [
     "addict>=2.4",
     "opencv-python-headless>=4.10",
 ]
+# Read-only Gradio browser for published depth and detection datasets (omni data view).
+viewer = [
+    "gradio>=4.44",
+]
 # Training the new heads and running COCO/depth/few-shot evaluation.
 train = [
     "pycocotools>=2.0.7",
@@ -189,6 +193,7 @@ overrides = [
         "pycocotools", "pycocotools.*",
         "tensorboard", "tensorboard.*",
         "matplotlib", "matplotlib.*",
+        "gradio", "gradio.*",
          "pandas", "pandas.*",
          "cv2", "cv2.*",
          "depth_anything_3", "depth_anything_3.*",
