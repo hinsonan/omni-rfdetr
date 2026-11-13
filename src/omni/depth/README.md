@@ -7,6 +7,33 @@ Shared code lives in `omni.core` and `omni.data`.
 - Training and evaluation protocol: [training/README.md](training/README.md)
 - Full COCO, DA3 and four-benchmark runbook: [training/FULL_RUN.md](training/FULL_RUN.md)
 
+## Pipeline
+
+```mermaid
+flowchart TD
+    subgraph Data["omni data: build once"]
+        F["fetch: COCO train selections<br/>raw/ + selections/"] --> L["label-depth: DA3MONO-LARGE<br/>labels/depth/&lt;name&gt;/*.npz"]
+        F --> P["prepare depth<br/>datasets/depth/&lt;name&gt;/collection.json"]
+        L --> P
+        H["Held-out benchmarks<br/>NYUv2, KITTI, DA-2K, DIODE"] -. "pinned in collection, never trained on" .-> P
+    end
+    subgraph Train["omni train depth --collection"]
+        P --> B["build_datasets<br/>train and val splits"]
+        B --> O["OmniDataset<br/>RGB and teacher inverse depth"]
+        O --> S["Frozen RF-DETR encoder<br/>trainable DPT decoder"]
+        S --> LO["Masked adaptation loss<br/>SSI, gradient, ranking, penalty"]
+        LO --> OP["AdamW, warmup/cosine, EMA"]
+        OP --> V["Validation loss on val split"]
+        V -->|best val loss| C["checkpoints/ + depth_head.pt"]
+        V --> J["history.jsonl, run.json, jobs/"]
+        J --> W["CPU worker: plots/ and reports/"]
+    end
+    C --> E["omni eval depth<br/>held-out benchmarks"]
+```
+
+Data is prepared once. Training reads only the collection's train and val splits.
+Test and eval manifests are pinned for `omni eval depth` and are never read by the trainer.
+
 ## Layout
 
 | Path | Contents |

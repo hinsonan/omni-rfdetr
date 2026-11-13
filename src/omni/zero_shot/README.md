@@ -7,12 +7,30 @@ needed. The same checkpoint serves few-shot evaluation: support prototypes repla
 text vectors, with no second training run.
 
 ```mermaid
-flowchart LR
-    R["raw/"] --> S["selections/"]
-    S --> D["datasets/detection/&lt;name&gt;/"]
-    D --> T["runs/detection/&lt;name&gt;/"]
-    D --> E["runs/eval/&lt;name&gt;/"]
+flowchart TD
+    subgraph Data["omni data: build once"]
+        F["fetch: COCO base classes and Open Images novel<br/>raw/ + selections/"] --> P["prepare detection<br/>datasets/detection/&lt;name&gt;/dataset.json"]
+        P --> SP["Published partitions<br/>base train, base valid, novel test, few-shot support and query"]
+    end
+    subgraph Train["omni train detect --dataset"]
+        SP --> IN["_detect_inputs<br/>validate splits and class split"]
+        IN --> TB["build_text_bank<br/>frozen SigLIP 2 vectors for base classes"]
+        IN --> DS["DetectionDataset<br/>base train and base valid rows"]
+        BASE["Frozen RF-DETR base"] --> Q["Query boxes and pooled region features"]
+        DS --> Q
+        Q --> M["match_queries<br/>greedy IoU matching"]
+        M --> L["Sigmoid focal alignment loss<br/>against the text bank"]
+        L --> OP["prompt_head adapter only<br/>AdamW, warmup/cosine, EMA"]
+        OP --> V["Validation on base valid<br/>torchmetrics mAP50 and mAP50-95"]
+        V -->|best mAP50| C["detection_head.pt + text_bank.pt"]
+        V --> J["history.jsonl, run.json, jobs/"]
+        J --> W["CPU worker: plots/ and reports/"]
+    end
+    C --> EV["omni eval detect<br/>novel text bank, base sanity, few-shot curve"]
+    TB --> EV
 ```
+
+Only the adapter trains. Novel classes enter only at evaluation, through a swapped text bank.
 
 ## Layout
 
