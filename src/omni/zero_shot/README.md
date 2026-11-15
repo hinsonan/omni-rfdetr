@@ -6,6 +6,9 @@ At evaluation the class bank is swapped for novel class names, so no novel image
 needed. The same checkpoint serves few-shot evaluation: support prototypes replace
 text vectors, with no second training run.
 
+- Data preparation & formats: [../data/README.md](../data/README.md#detection-datasets-zero-shot-and-few-shot)
+- Sibling depth head: [../depth/README.md](../depth/README.md) ([training/README.md](../depth/training/README.md))
+
 ```mermaid
 flowchart TD
     subgraph Data["omni data: build once"]
@@ -75,6 +78,26 @@ omni data prepare detection --root "$OMNI_DATA_HOME" --protocol fsod --name oi-c
 ```
 
 Build the few-shot dataset once at the largest shot count. 1, 2, 5 and 10 shots are nested subsets of one deterministic ordering.
+
+## Dataset format
+
+`omni train detect` and `omni eval detect` read an immutable detection dataset published by `omni data prepare detection` (see [data README](../data/README.md#dataset-formats-for-training)):
+
+```text
+datasets/detection/<name>/
+├── dataset.json                 # schema: 2, kind: "omni-detection-dataset", splits, counts, file hashes
+├── classes.json                 # base[], novel[], synonyms{}, category_ids{}
+├── train.jsonl                  # base train rows (novel-class boxes stripped)
+├── valid.jsonl                  # base valid rows (novel-class boxes stripped)
+├── test.jsonl                   # optional novel test rows
+├── support.jsonl / query.jsonl  # fsod only: disjoint K-shot support and query partitions
+├── episodes.jsonl               # optional fsod episodes
+└── train/ valid/ test/          # <sha256>.<ext> RGB images + _annotations.coco.json
+```
+
+- **Row format (`*.jsonl`):** each line has `sample_id`, `partition`, `source`, `image` (`path`, `sha256`, `width`, `height`), and `targets.detection.boxes[]` (`class`, `class_id`, `bbox`, `iscrowd`).
+- **Box formatting requirements:** `bbox` is **native-pixel `[x, y, width, height]`** with `width > 0`, `height > 0`, and `x + width <= image_width`, `y + height <= image_height`. `train.jsonl` and `valid.jsonl` must contain base classes only; `classes.json` defines the `base` and `novel` split.
+- **Training loader contract (`DetectionDataset`):** converts RGB images to `[3, R, R]` float32 tensors (square-resized to the variant's native resolution without aspect-preserving padding and ImageNet-normalized) and maps `xywh` boxes to normalized, clipped `[0, 1]` `xyxy` tensors with `int64` class IDs.
 
 ## Train
 

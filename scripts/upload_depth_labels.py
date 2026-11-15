@@ -61,6 +61,7 @@ def _patterns(name: str) -> list[str]:
         "selections/*/*/manifest.json",
         f"datasets/depth/{name}/*.json",
         f"datasets/depth/{name}/*.jsonl",
+        f"datasets/depth/{name}/DATACARD.md",
     ]
 
 
@@ -131,8 +132,8 @@ def _check_inputs(root: Path, name: str) -> None:
         SystemExit: If required directories or files are absent.
     """
     labels = root / "labels" / "depth" / name
-    collection = root / "datasets" / "depth" / name / "collection.json"
-    required = (labels / "recipe.json", labels / "manifest.json", labels / "labels", collection)
+    dataset_doc = root / "datasets" / "depth" / name / "dataset.json"
+    required = (labels / "recipe.json", labels / "manifest.json", labels / "labels", dataset_doc)
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise SystemExit(

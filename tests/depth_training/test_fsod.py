@@ -84,7 +84,7 @@ class DetectionDatasetTest(unittest.TestCase):
         output = self.root / "datasets/detection/zsd"
         self.assertEqual(
             {path.name for path in output.iterdir()},
-            {"dataset.json", "classes.json", "train.jsonl", "valid.jsonl", "test.jsonl",
+            {"dataset.json", "classes.json", "DATACARD.md", "train.jsonl", "valid.jsonl", "test.jsonl",
              "train", "valid", "test", "_omni_assets.json"},
         )
         dataset = json.loads((output / "dataset.json").read_text())
@@ -129,7 +129,7 @@ class DetectionDatasetTest(unittest.TestCase):
         output = self.root / "datasets/detection/fsod"
         self.assertEqual(
             {path.name for path in output.iterdir()},
-            {"dataset.json", "classes.json", "train.jsonl", "valid.jsonl", "test.jsonl",
+            {"dataset.json", "classes.json", "DATACARD.md", "train.jsonl", "valid.jsonl", "test.jsonl",
              "support.jsonl", "query.jsonl", "train", "valid", "test", "_omni_assets.json"},
         )
         dataset = json.loads((output / "dataset.json").read_text())

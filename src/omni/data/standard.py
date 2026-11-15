@@ -61,8 +61,11 @@ def run_prepare(args: argparse.Namespace) -> int:
         selected[split] = rows
         provenance.append({"split": split, **record, "dataset": manifest["dataset"]})
     splits = _assign_splits(selected, recipe)
+    from omni.data.datacard import standard_datacard
+
     files, metadata = _build(splits, categories, provenance, recipe, args.storage)
     files["dataset.json"] = json_bytes(metadata)
+    files["DATACARD.md"] = standard_datacard(name, metadata, categories=len(categories))
     destination = root / "datasets" / "standard" / name
     size = publish_layout(root, destination, files, storage=args.storage, dry_run=args.dry_run)
     print(f"{'Would publish' if args.dry_run else 'Published'} {destination} ({size} payload bytes)")

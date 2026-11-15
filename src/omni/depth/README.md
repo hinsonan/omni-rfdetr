@@ -3,9 +3,10 @@
 Relative-depth data preparation, frozen-encoder adaptation and held-out evaluation.
 Shared code lives in `omni.core` and `omni.data`.
 
-- Data: [../data/README.md](../data/README.md)
+- Data preparation & formats: [../data/README.md](../data/README.md)
 - Training and evaluation protocol: [training/README.md](training/README.md)
 - Full COCO, DA3 and four-benchmark runbook: [training/FULL_RUN.md](training/FULL_RUN.md)
+- Zero-shot / few-shot detection sibling head: [../zero_shot/README.md](../zero_shot/README.md)
 
 ## Pipeline
 
@@ -13,7 +14,7 @@ Shared code lives in `omni.core` and `omni.data`.
 flowchart TD
     subgraph Data["omni data: build once"]
         F["fetch: COCO train selections<br/>raw/ + selections/"] --> L["label-depth: DA3MONO-LARGE<br/>labels/depth/&lt;name&gt;/*.npz"]
-        F --> P["prepare depth<br/>datasets/depth/&lt;name&gt;/collection.json"]
+        F --> P["prepare depth<br/>datasets/depth/&lt;name&gt;/dataset.json"]
         L --> P
         H["Held-out benchmarks<br/>NYUv2, KITTI, DA-2K, DIODE"] -. "pinned in collection, never trained on" .-> P
     end

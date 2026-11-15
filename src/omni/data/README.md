@@ -84,7 +84,9 @@ omni data verify
 
 - `--label-set NAME` joins an existing matching label set under a new dataset name.
 
-**3. Train.** See [depth/training/README.md](../depth/training/README.md).
+- **3. Train.**
+  - Depth: see [depth/training/README.md](../depth/training/README.md).
+  - Zero-shot / few-shot detection: see [zero_shot/README.md](../zero_shot/README.md).
 
 ### Detection datasets (zero-shot and few-shot)
 
@@ -111,7 +113,7 @@ omni data prepare detection --protocol fsod --name oi-coco-5shot --shots 5 --see
 - `--class-split auto` (default) derives base/novel classes from the novel selection, `--min-instances` and the taxonomy. Pass a JSON file (`base`, `novel`, optional `synonyms`, `excluded`) to pin a split.
 - Base data gives train and validation. Novel data is reserved for evaluation.
 - Few-shot: exactly `K` support images per novel class, and disjoint support and query images.
-- Use the Omni evaluator for novel classes. An ordinary RF-DETR COCO loader uses the training-class mapping and cannot evaluate an unseen class bank.
+- Use the Omni evaluator for novel classes (see [zero_shot/README.md](../zero_shot/README.md)). An ordinary RF-DETR COCO loader uses the training-class mapping and cannot evaluate an unseen class bank.
 
 #### Leakage checks
 
@@ -175,7 +177,8 @@ $OMNI_DATA_HOME/
 ├── datasets/<task>/<name>/
 │   ├── dataset.json, _omni_assets.json
 │   ├── train/   valid/   test/               images + _annotations.coco.json
-│   └── (depth: train.jsonl, depth/*.npz; evaluation.json; report.json)
+│   ├── (depth: <split>/depth.jsonl, <split>/depth/*.npz, taxonomy.json, evaluation.json, report.json)
+│   └── (detection: train.jsonl, valid.jsonl, [test.jsonl, support.jsonl, query.jsonl], classes.json)
 └── runs/<task>/<name>/
 ```
 
@@ -183,6 +186,16 @@ $OMNI_DATA_HOME/
 - Linked datasets depend on their source files. Copied datasets are independent.
 - Existing outputs are never overwritten. Publication is atomic and needs a new name.
 - `--storage copy` reports the physical payload and checks free space. It applies no separate dataset-copy quota.
+
+## Dataset formats for training
+
+`omni train` reads immutable, checksum-verified datasets published under `datasets/<task>/<name>/` (not raw `selections/` or `labels/`):
+
+| Task | Command | `dataset.json` kind (`schema`) | Training inputs & formatting |
+|---|---|---|---|
+| Depth | `omni train depth` | `omni-depth-dataset` (`1`) | `train/depth.jsonl` and `valid/depth.jsonl`; RGB images + uncompressed `.npz` labels (`inverse_depth` float32/float16, `valid_mask` bool, `original_wh`, `teacher_hw`). Relative inverse depth (larger = nearer, invalid = `0`, no per-image min/max norm), matching full-image RGB geometry with no crop. See [depth/training/README.md](../depth/training/README.md#dataset-layout). |
+| Zero-shot / few-shot detection | `omni train detect` | `omni-detection-dataset` (`2`) | Root-level `train.jsonl`, `valid.jsonl` (base classes only), `classes.json`, and `<split>/<sha256>.<ext>` RGB images. Boxes are native-pixel `xywh` (`width > 0`, `height > 0`, within image bounds); `DetectionDataset` resizes to square and normalizes to `[0,1]` `xyxy`. See [zero_shot/README.md](../zero_shot/README.md#dataset-format). |
+| Standard COCO | — | `omni-standard-dataset` (`1`) | `<split>/_annotations.coco.json` + `<split>/` images for supervised RF-DETR training. |
 
 ## Safety rules
 

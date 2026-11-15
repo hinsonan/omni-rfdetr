@@ -268,6 +268,14 @@ class DetectionBuilder:
                         "known_novel_boxes_in_base": novel_in_base},
                     "conventions": {"boxes": "native pixels xywh", "test": "novel only; never used for selection",
                                     "upstream_novel_eval": False}}
+        from omni.data.datacard import detection_datacard
+
+        files["DATACARD.md"] = detection_datacard(
+            document,
+            classes,
+            min_instances=self.config.min_instances,
+            episodes=self.config.episodes,
+        )
         document["files"] = {
             name: {"path": name, "sha256": hashlib.sha256(value).hexdigest(), "bytes": len(value)}
             if isinstance(value, bytes) else

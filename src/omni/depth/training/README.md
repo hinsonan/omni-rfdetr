@@ -2,7 +2,8 @@
 
 For the full COCO, DA3 and four-benchmark workflow, see [FULL_RUN.md](FULL_RUN.md).
 Data preparation: [../../data/README.md](../../data/README.md). Package overview:
-[../README.md](../README.md).
+[../README.md](../README.md). Zero-shot detection sibling head:
+[../../zero_shot/README.md](../../zero_shot/README.md).
 
 ## Commands
 
@@ -30,8 +31,10 @@ omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 --benchmarks nyuv
 
 ## Dataset layout
 
-- `train/depth.jsonl`, `valid/depth.jsonl`, RGB files and `depth/*.npz` labels.
-- Each row: dataset-relative image and label receipts, geometry, valid fraction, source identity, teacher conventions.
+- `dataset.json` (`schema: 1`, `kind: "omni-depth-dataset"`), `_omni_assets.json`, `taxonomy.json`, `report.json`, and optional `evaluation.json`.
+- `train/depth.jsonl`, `valid/depth.jsonl`, `<split>/images/`, `<split>/depth/*.npz`, and available COCO `_annotations.coco.json`.
+- Each `depth.jsonl` row records `sample_id`, dataset-relative `image` and `depth` asset receipts (`path`, `sha256`), `original_wh`, `label_hw`, `teacher_hw`, `valid_fraction`, source identity, and teacher conventions.
+- Each `.npz` label (uncompressed, read with `allow_pickle=False`) stores `inverse_depth` (`float32`/`float16`, larger = nearer, `0` where invalid), `valid_mask` (`bool`), `original_wh`, and `teacher_hw`. Values are relative inverse depth (not metric, not per-image min/max normalized) with the same full-image geometry as RGB and no crop.
 - `--test-selection` adds an ordinary test split. It is never used for selection.
 - `--val-fraction 0.1 --seed 42` splits the train selection deterministically instead.
 - `--extra-selection` (Open Images) is train-only and left out of COCO image lists, so missing annotations are not read as negatives.
