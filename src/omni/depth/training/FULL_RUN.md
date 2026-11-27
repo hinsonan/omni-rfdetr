@@ -53,7 +53,9 @@ model caches. The actual count may be lower after exclusions. COCO image
 transfer and full benchmark sizes vary; fetch dry runs cannot predict their
 total. A symlink data root is roughly 103 GB including the COCO source and the
 four full benchmarks. A `--storage copy` dataset adds about another 88 GB of
-images and labels, so a full copy run needs a **300 GB+** volume with headroom.
+images and labels, so a copy run needs a **300 GB+** volume with headroom. The
+public tar-shard pack adds roughly another 88 GB, so the full publication path
+needs a **400 GB+** volume.
 The DA3 weights use a separate Hugging Face cache (about 1.4 GB). Ensure enough
 space on both filesystems and adjust caps to your situation. `--storage symlink`
 avoids a second image/label copy; symlink targets must remain available, and
@@ -292,20 +294,32 @@ back into `raw/` and `labels/`. For a repository that others can download and
 train from without rebuilding, present the dataset with `--storage copy`.
 
 A copy dataset contains the RGB images and pseudo-depth arrays inside
-`datasets/depth/<name>/`. Upload it as the repository root so that
-`dataset.json`, `train/` and `valid/` sit at the top level:
+`datasets/depth/<name>/`. Because a full copy has roughly 236k files, above
+Hugging Face's file limits, publish it as a tar-shard pack: about 50 repository
+files, no folder above 10k entries, and each shard far below the file-size
+ceiling. `pack_depth_dataset.py` writes verified shards, a manifest, an
+extractor and a README, and `--layout shards` uploads that pack as the repo
+root.
+
+The full script packs and uploads in one step for a copy dataset:
 
 ```bash
 export OMNI_DATA_HOME=/mnt/omni-data
-export MAX_STORAGE_GB=300
+export MAX_STORAGE_GB=400
 export RESERVE_GB=25
 
-STORAGE=copy HF_REPO_ID=you/omni-depth-coco HF_PRIVATE=1 \
+STORAGE=copy HF_REPO_ID=you/omni-depth-coco \
   bash scripts/download_depth_full.sh
 ```
 
+Repositories are created **public** by default. Set `HF_PRIVATE=1` only to stage
+a private copy; that flag does not change the visibility of a repository that
+already exists. The pack lands in `$OMNI_DATA_HOME/exports/$DATASET`; override
+with `PACK_DIR`, and set `SHARD_GB` (default 2) to change the shard size.
+
 For an existing symlink dataset, reuse its label set and publish a new copy
-dataset name (datasets are immutable; never overwrite the original):
+dataset name (datasets are immutable; never overwrite the original), then pack
+and upload:
 
 ```bash
 omni data prepare depth --root "$OMNI_DATA_HOME" --name coco-depth-full-copy \
@@ -316,33 +330,91 @@ omni data prepare depth --root "$OMNI_DATA_HOME" --name coco-depth-full-copy \
 
 omni data verify --root "$OMNI_DATA_HOME"
 
+python3 scripts/pack_depth_dataset.py --root "$OMNI_DATA_HOME" \
+  --name coco-depth-full-copy --repo-id you/omni-depth-coco
+
 python3 scripts/upload_depth_labels.py --root "$OMNI_DATA_HOME" \
   --name coco-depth-full-copy --repo-id you/omni-depth-coco \
-  --layout dataset --private
+  --layout shards
+
+python3 scripts/verify_depth_upload.py --root "$OMNI_DATA_HOME" \
+  --name coco-depth-full-copy --repo-id you/omni-depth-coco \
+  --layout shards
 ```
 
-`--layout dataset` uploads only the self-contained dataset directory, with
-dataset-relative paths, and generates a root `README.md` from `DATACARD.md` when
-the repo has none. A consumer can then run:
+A consumer can then run:
 
 ```bash
-hf download you/omni-depth-coco --repo-type dataset --local-dir coco-depth-full
+hf download you/omni-depth-coco --repo-type dataset --local-dir omni-depth-coco
+python omni-depth-coco/extract_dataset.py --output coco-depth-full
 omni train depth --collection coco-depth-full --dry-run
+omni train depth --collection coco-depth-full --output runs/coco-depth-full
 ```
+
+The extractor verifies every shard's size and SHA-256 before writing, so a
+truncated download fails instead of producing a partial dataset; re-run
+`hf download` to fetch the missing shard. Shards are deterministic and
+dataset-relative, so extraction reproduces the copy-mode directory exactly.
 
 Caveats:
 
-- The copy dataset has roughly 236k files (118k images + 118k label `.npz`).
-  Hugging Face recommends fewer than 100k files per repo and 10k per folder;
-  the uploader warns. For a public release, consider tar-sharded packaging with
-  a small extraction script.
-- Upload files in bounded commits. The script defaults to about 0.9 GB and
-  1,500 files per commit, below the documented 1 GB regular-file payload limit.
-- Use `--private` first and verify a fresh download before making the repo
-  public.
-- COCO images retain their source terms and Open Images-style per-image licences
-  are not filtered. Review redistribution before publishing images; the
-  labels-only layout (`--layout labels`) is the safer artifact if image rights
-  are unclear.
+- Disk: the symlink root is ~103 GB, the copy dataset ~88 GB and the shard pack
+  ~88 GB, so the full public path peaks near 279 GB. Use a **400 GB+** volume;
+  the packer refuses to start below the dataset size plus `RESERVE_GB`.
+- The shard pack is not a Parquet/WebDataset export, so the Hugging Face dataset
+  viewer does not index it. This is intentional: the exact Omni directory must
+  survive so `omni train depth --collection` works after extraction.
+- Upload files in bounded commits. Small metadata is committed first; each shard
+  (2 GB by default) is its own commit and LFS object. An interrupted upload
+  resumes by skipping shards already in the repo.
+- The raw `--layout dataset` tree is still available for a private repo, but it
+  uploads ~236k files and exceeds the 100k per repo recommendation.
+- A public repo counts against the account's public storage: best-effort with no
+  published cap on Free, up to 10 TB on PRO. Check the quota before uploading
+  ~88 GB. To stage privately, pass `--private`; making an existing repo public
+  later is a settings change, not a re-upload.
+- COCO annotations are CC BY 4.0, but the images keep their per-image Flickr
+  licences. Review redistribution before publishing images; the labels-only
+  layout (`--layout labels`) is the safer artifact if image rights are unclear.
 - `--layout labels` remains the default for symlink datasets and uploads the
   label set, manifests and metadata needed to rebuild the collection.
+
+### Release the pod automatically
+
+`scripts/runpod-job.sh` wraps any command: it runs it under a log, verifies the
+Hugging Face upload, and only then removes the pod. On failure the pod stays up
+so the log and data root can be inspected, and the network volume always
+survives pod removal.
+
+```bash
+# Whole pipeline (fetch, label, prepare, verify, upload).
+export OMNI_DATA_HOME=/workspace/omni-data
+export HF_TOKEN=hf_...        # write-scoped
+export HF_REPO_ID=you/omni-depth-coco
+export RUNPOD_API_KEY=...     # for runpodctl self-removal
+tmux new -s build 'bash scripts/runpod-job.sh bash scripts/download_depth_full.sh'
+
+# Or upload only, then verify and release.
+tmux new -s upload 'bash scripts/runpod-job.sh --upload-only'
+
+# Any other script or pipeline.
+bash scripts/runpod-job.sh -- bash -c 'my-step-one.sh && my-step-two.sh'
+```
+
+The wrapper derives the dataset name from `VERIFY_NAME` (default
+`$DATASET` or `coco-depth-full`), the repo from `HF_REPO_ID`, and the layout
+from `dataset.json`. `scripts/verify_depth_upload.py` checks every expected
+repository path against the local selection and spot-checks remote sizes; it
+retries with `VERIFY_ATTEMPTS` and `VERIFY_DELAY`.
+
+Safety switches:
+
+- `--no-terminate` or `SELF_TERMINATE=0` leaves the pod running.
+- `--stop` or `POD_ACTION=stop` stops the pod instead of removing it.
+- `VERIFY=none` releases after a successful job without checking Hugging Face.
+- `DRY_RUN=1` skips verification and release.
+
+A completed run writes `$JOB_LOG_DIR/$JOB_NAME.complete` beside its log
+(default `/workspace/logs`) and prints the command to delete the network
+volume. Switch out of the pod first; a pod cannot safely delete the volume it
+mounts, and the volume bills at $0.07/GB/month until removed.

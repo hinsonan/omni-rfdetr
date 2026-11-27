@@ -3,22 +3,35 @@
 # Long-running: tens of GB of downloads and labeling on ~118k COCO images with a GPU.
 # Follows src/omni/depth/training/FULL_RUN.md. Set DRY_RUN=1 to rehearse offline.
 # Set HF_REPO_ID=user/repo (and HF_TOKEN=hf_...) to upload after verification.
+# Repositories are created public; set HF_PRIVATE=1 to create one private.
 # STORAGE=symlink (default) or copy. copy publishes a self-contained dataset for upload;
-# it roughly doubles label storage, so budget 300 GB+ for the full COCO run.
-# UPLOAD_LAYOUT defaults to dataset for copy and labels for symlink. dataset uploads the
-# self-contained dataset directory as the repo root; labels uploads labels plus metadata.
+# it roughly doubles label storage, so budget 300 GB+ for the full COCO run, or 400 GB+
+# when the public shard pack is built too.
+# UPLOAD_LAYOUT defaults to shards for copy and labels for symlink. shards publishes the
+# copy dataset as verified tar shards (recommended for public repos); dataset uploads the
+# raw copy-mode directory; labels uploads labels plus metadata.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 DATASET="${DATASET:-coco-depth-full}"
 HF_REPO_ID="${HF_REPO_ID:-}"
 HF_PRIVATE="${HF_PRIVATE:-0}"
 STORAGE="${STORAGE:-symlink}"
+PACK_DIR="${PACK_DIR:-$OMNI_DATA_HOME/exports/$DATASET}"
+SHARD_GB="${SHARD_GB:-2}"
 UPLOAD_LAYOUT="${UPLOAD_LAYOUT:-}"
 if [[ -z "$UPLOAD_LAYOUT" ]]; then
-    if [[ "$STORAGE" == "copy" ]]; then UPLOAD_LAYOUT="dataset"; else UPLOAD_LAYOUT="labels"; fi
+    if [[ "$STORAGE" == "copy" ]]; then UPLOAD_LAYOUT="shards"; else UPLOAD_LAYOUT="labels"; fi
 fi
 if [[ "$STORAGE" != "symlink" && "$STORAGE" != "copy" ]]; then
     echo "STORAGE must be symlink or copy, not $STORAGE." >&2
+    exit 1
+fi
+if [[ "$UPLOAD_LAYOUT" != "labels" && "$UPLOAD_LAYOUT" != "dataset" && "$UPLOAD_LAYOUT" != "shards" ]]; then
+    echo "UPLOAD_LAYOUT must be labels, dataset or shards, not $UPLOAD_LAYOUT." >&2
+    exit 1
+fi
+if [[ "$UPLOAD_LAYOUT" == "shards" && "$STORAGE" != "copy" ]]; then
+    echo "UPLOAD_LAYOUT=shards needs STORAGE=copy; a symlink dataset cannot be packed." >&2
     exit 1
 fi
 
@@ -78,9 +91,20 @@ fi
 echo "+ omni data verify --root $OMNI_DATA_HOME"
 omni data verify --root "$OMNI_DATA_HOME"
 
-# 5. Upload labels and metadata, or the complete copy-mode dataset, to Hugging Face.
+# 5. Publish. Public copy datasets are packed as tar shards to stay inside the
+# Hugging Face file limits; label-only and raw directory layouts remain available.
 if [[ -n "$HF_REPO_ID" ]]; then
     UPLOAD_ARGS=(--root "$OMNI_DATA_HOME" --name "$DATASET" --repo-id "$HF_REPO_ID" --layout "$UPLOAD_LAYOUT")
+    if [[ "$UPLOAD_LAYOUT" == "shards" ]]; then
+        echo "+ python3 scripts/pack_depth_dataset.py --root $OMNI_DATA_HOME --name $DATASET --output $PACK_DIR --shard-gb $SHARD_GB"
+        python3 "$REPO_ROOT/scripts/pack_depth_dataset.py" \
+            --root "$OMNI_DATA_HOME" --name "$DATASET" --repo-id "$HF_REPO_ID" \
+            --output "$PACK_DIR" --shard-gb "$SHARD_GB"
+        UPLOAD_ARGS+=(--pack-dir "$PACK_DIR")
+    elif [[ "$UPLOAD_LAYOUT" == "dataset" ]]; then
+        echo "Warning: --layout dataset uploads roughly 236k files, above Hugging Face's" >&2
+        echo "100k per repo recommendation. Use UPLOAD_LAYOUT=shards for a public repo." >&2
+    fi
     if [[ "$HF_PRIVATE" == 1 ]]; then
         UPLOAD_ARGS+=(--private)
     fi
@@ -88,5 +112,8 @@ if [[ -n "$HF_REPO_ID" ]]; then
     python3 "$REPO_ROOT/scripts/upload_depth_labels.py" "${UPLOAD_ARGS[@]}"
 else
     echo "Done. Set HF_REPO_ID=user/repo and HF_TOKEN=hf_... to upload to Hugging Face:"
+    if [[ "$UPLOAD_LAYOUT" == "shards" ]]; then
+        echo "  python3 scripts/pack_depth_dataset.py --root \"$OMNI_DATA_HOME\" --name \"$DATASET\" --repo-id <user/repo>"
+    fi
     echo "  python3 scripts/upload_depth_labels.py --root \"$OMNI_DATA_HOME\" --name \"$DATASET\" --repo-id <user/repo> --layout $UPLOAD_LAYOUT"
 fi

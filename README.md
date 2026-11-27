@@ -77,3 +77,4 @@ prediction = model.predict(
 - Depth: [src/omni/depth/README.md](src/omni/depth/README.md)
 - Zero-shot: [src/omni/zero_shot/README.md](src/omni/zero_shot/README.md)
 - Full depth runbook: [src/omni/depth/training/FULL_RUN.md](src/omni/depth/training/FULL_RUN.md)
+- Scripts and their environment variables: [scripts/README.md](scripts/README.md)

@@ -13,16 +13,23 @@ Two layouts are supported:
     repository root, including RGB images and pseudo-depth labels. The download
     is directly usable by ``omni train depth --collection``.
 
-Files are grouped into commits bounded by bytes and file count. Rerunning the
-same command skips files already in the repository, so an interrupted upload
-resumes.
+``--layout shards``
+    Upload a pack produced by ``pack_depth_dataset.py``: tar shards, a manifest
+    with their SHA-256 digests, an extractor and a README. This keeps a full
+    copy inside Hugging Face's file limits and is the recommended public layout.
+
+New repositories are **public** by default; pass ``--private`` only to stage a
+private copy. Files are grouped into commits bounded by bytes and file count,
+except that one file larger than the bound (a tar shard) is uploaded alone.
+Rerunning the same command skips files already in the repository, so an
+interrupted upload resumes.
 
 Usage:
     export HF_TOKEN=hf_...   # write token from https://huggingface.co/settings/tokens
     python scripts/upload_depth_labels.py --name coco-depth-full \
         --repo-id you/omni-depth-coco --layout labels --dry-run
     python scripts/upload_depth_labels.py --name coco-depth-full \
-        --repo-id you/omni-depth-coco --layout dataset --private
+        --repo-id you/omni-depth-coco --layout shards
 """
 
 from __future__ import annotations
@@ -63,9 +70,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--layout",
-        choices=("labels", "dataset"),
+        choices=("labels", "dataset", "shards"),
         default="labels",
-        help="Upload labels and metadata, or a self-contained copy-mode dataset as the repo root.",
+        help="Upload labels and metadata, a self-contained copy dataset as the repo root, or a tar-shard pack.",
+    )
+    parser.add_argument(
+        "--pack-dir",
+        type=Path,
+        default=None,
+        help="Tar-shard pack directory for --layout shards (default: <root>/exports/<name>).",
     )
     parser.add_argument("--private", action="store_true", help="Create the repo as private (default: public).")
     parser.add_argument(
@@ -160,6 +173,9 @@ def _size_gb(paths: list[Path]) -> float:
 def _batches(paths: list[Path], batch_gb: float, max_files: int) -> list[list[Path]]:
     """Split files into consecutive groups bounded by bytes and file count.
 
+    A single file larger than ``batch_gb`` (a tar shard) forms its own group,
+    because a commit cannot split one file across payloads.
+
     Args:
         paths: Files in upload order.
         batch_gb: Approximate maximum size of each group in GB.
@@ -239,6 +255,86 @@ def _check_dataset_inputs(dataset: Path) -> None:
         )
 
 
+def _pack_dir(root: Path, name: str, pack_dir: Path | None) -> Path:
+    """Resolve the tar-shard pack directory for one dataset.
+
+    Args:
+        root: Omni data root.
+        name: Depth dataset name.
+        pack_dir: Explicit pack directory, or ``None`` for the default.
+
+    Returns:
+        The resolved pack directory.
+    """
+    return (pack_dir or root / "exports" / name).expanduser().resolve()
+
+
+def _check_shard_inputs(pack: Path, name: str) -> dict:
+    """Validate a tar-shard pack and return its manifest.
+
+    Args:
+        pack: Directory produced by ``pack_depth_dataset.py``.
+        name: Depth dataset name the pack must belong to.
+
+    Returns:
+        The parsed manifest.
+
+    Raises:
+        SystemExit: If files are missing, the manifest is invalid, or a shard
+            does not match its recorded size.
+    """
+    required = (pack / "manifest.json", pack / "README.md", pack / "extract_dataset.py", pack / ".gitattributes")
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise SystemExit(
+            "Missing tar-shard pack file(s):\n  "
+            + "\n  ".join(missing)
+            + f"\nRun `python3 scripts/pack_depth_dataset.py --root <root> --name {name} --repo-id <repo>` first."
+        )
+    try:
+        manifest = json.loads((pack / "manifest.json").read_text())
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Cannot read {pack / 'manifest.json'}: {error}") from error
+    if manifest.get("kind") != "omni-depth-shards" or manifest.get("schema") != 1:
+        raise SystemExit("Pack manifest is not an omni-depth-shards manifest (schema 1).")
+    if manifest.get("name") != name:
+        raise SystemExit(f"Pack is for {manifest.get('name')!r}, not {name!r}.")
+    entries = manifest.get("shards") or []
+    if not entries:
+        raise SystemExit("Pack manifest lists no shards.")
+    for entry in entries:
+        relative = entry.get("path", "")
+        parts = Path(relative).parts
+        if not relative or Path(relative).is_absolute() or ".." in parts or "\\" in relative:
+            raise SystemExit(f"Unsafe shard path in manifest: {relative!r}")
+        shard = pack / relative
+        if not shard.is_file():
+            raise SystemExit(f"Missing shard: {shard}")
+        if shard.stat().st_size != entry.get("bytes"):
+            raise SystemExit(
+                f"Shard size mismatch for {shard}: {shard.stat().st_size} bytes, manifest says {entry.get('bytes')}."
+            )
+    return manifest
+
+
+def _pack_files(pack: Path) -> list[Path]:
+    """List every regular file in a tar-shard pack.
+
+    Args:
+        pack: Validated pack directory.
+
+    Returns:
+        Sorted absolute file paths.
+
+    Raises:
+        SystemExit: If the pack contains symlinks.
+    """
+    links = sorted(path for path in pack.rglob("*") if path.is_symlink())
+    if links:
+        raise SystemExit(f"Pack contains symlink(s), first: {links[0]}")
+    return sorted(path for path in pack.rglob("*") if path.is_file())
+
+
 def _readme_bytes(repo_id: str, name: str, dataset: Path) -> bytes:
     """Build a root README from the dataset card and a short usage section.
 
@@ -309,14 +405,14 @@ def _warn_limits(files: list[Path], base: Path) -> None:
             )
 
 
-def _upload(args: argparse.Namespace, files: list[Path], base: Path, dataset: Path) -> int:
+def _upload(args: argparse.Namespace, files: list[Path], base: Path) -> int:
     """Upload files that are not yet in the repository, one bounded commit per batch.
 
     Args:
         args: Parsed command-line arguments.
         files: Every file selected for upload.
-        base: Root for repository-relative paths.
-        dataset: Published dataset directory.
+        base: Base directory for repository-relative paths; the dataset directory
+            for ``--layout dataset`` and the data root for ``--layout labels``.
 
     Returns:
         Process exit status.
@@ -338,7 +434,7 @@ def _upload(args: argparse.Namespace, files: list[Path], base: Path, dataset: Pa
             operations=[
                 CommitOperationAdd(
                     path_in_repo="README.md",
-                    path_or_fileobj=_readme_bytes(args.repo_id, args.name, dataset),
+                    path_or_fileobj=_readme_bytes(args.repo_id, args.name, base),
                 )
             ],
             commit_message=f"Add {args.name} dataset card",
@@ -363,6 +459,36 @@ def _upload(args: argparse.Namespace, files: list[Path], base: Path, dataset: Pa
     return 0
 
 
+def upload_manifest(root: Path, name: str, layout: str, pack_dir: Path | None = None) -> tuple[list[Path], Path]:
+    """Select the files one upload layout publishes, with their repository base.
+
+    Other tooling (for example ``verify_depth_upload.py``) uses this to compare a
+    repository against exactly what an upload would have sent.
+
+    Args:
+        root: Omni data root.
+        name: Depth label set and dataset name.
+        layout: ``labels``, ``dataset`` or ``shards``.
+        pack_dir: Tar-shard pack directory, or ``None`` for ``<root>/exports/<name>``.
+
+    Returns:
+        The selected files and the base directory for repository-relative paths.
+
+    Raises:
+        SystemExit: If the inputs required by the layout are missing or invalid.
+    """
+    if layout == "shards":
+        pack = _pack_dir(root, name, pack_dir)
+        _check_shard_inputs(pack, name)
+        return _pack_files(pack), pack
+    dataset = root / "datasets" / "depth" / name
+    if layout == "dataset":
+        _check_dataset_inputs(dataset)
+        return _dataset_files(dataset), dataset
+    _check_labels_inputs(root, name)
+    return _select_files(root, _patterns(name)), root
+
+
 def main(argv: list[str] | None = None) -> int:
     """Validate the selected layout, then upload it (or list it with ``--dry-run``).
 
@@ -374,18 +500,21 @@ def main(argv: list[str] | None = None) -> int:
     """
     args = _parse_args(argv)
     root = args.root.expanduser().resolve()
-    dataset = root / "datasets" / "depth" / args.name
-    if args.layout == "dataset":
-        _check_dataset_inputs(dataset)
-        files = _dataset_files(dataset)
-        base = dataset
-    else:
-        _check_labels_inputs(root, args.name)
-        files = _select_files(root, _patterns(args.name))
-        base = root
+    files, base = upload_manifest(root, args.name, args.layout, args.pack_dir)
     npz = sum(1 for path in files if path.suffix == ".npz")
+    described = {
+        "labels": "data-root paths",
+        "dataset": "dataset directory",
+        "shards": "tar-shard pack",
+    }[args.layout]
     print(f"Data root: {root}")
-    print(f"Layout: {args.layout} ({'dataset directory' if base == dataset else 'data-root paths'})")
+    print(f"Repository: {args.repo_id} ({'private' if args.private else 'public'})")
+    print(f"Layout: {args.layout} ({described})")
+    if args.layout == "shards":
+        pack = _pack_dir(root, args.name, args.pack_dir)
+        pack_repo = json.loads((pack / "manifest.json").read_text()).get("repo_id")
+        if pack_repo != args.repo_id:
+            print(f"Warning: the pack README targets {pack_repo}, but uploading to {args.repo_id}.")
     print(f"Files: {len(files)} ({npz} label .npz), {_size_gb(files):.2f} GB")
     _warn_limits(files, base)
     batches = _batches(files, args.batch_gb, args.max_files_per_commit)
@@ -399,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  ... {len(files) - 20} more")
         print("Dry run: nothing uploaded.")
         return 0
-    return _upload(args, files, base, dataset)
+    return _upload(args, files, base)
 
 
 if __name__ == "__main__":

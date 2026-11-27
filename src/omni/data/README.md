@@ -364,9 +364,12 @@ Preparation checks all selected SHA-256 checksums, RGB and label dimensions, val
 
 **Portable copies.** The default `--storage symlink` links back into `raw/` and
 `labels/`; it is not a standalone download. Use `--storage copy` to place the
-images and pseudo-depth arrays inside the published dataset, then upload that
-directory with `scripts/upload_depth_labels.py --layout dataset`. A full COCO
-copy adds roughly 88 GB on top of the symlink data root. See the
+images and pseudo-depth arrays inside the published dataset, then pack it with
+`scripts/pack_depth_dataset.py` and upload the pack with
+`scripts/upload_depth_labels.py --layout shards`. Tar shards keep the repository
+inside Hugging Face's file limits; uploading the raw copy tree
+(`--layout dataset`) does not. A full COCO copy adds roughly 88 GB on top of the
+symlink data root, and the pack adds about as much again. See the
 [full-run Hugging Face section](../depth/training/FULL_RUN.md#7-publish-a-complete-copy-to-hugging-face).
 
 ### Open Images as an extra corpus
