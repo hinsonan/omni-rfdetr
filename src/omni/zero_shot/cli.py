@@ -144,6 +144,7 @@ def run_train(args: argparse.Namespace) -> int:
             return _detect_dry_run(dataset, _detect_banner(args))
         recipe = _detect_recipe(args)
         output = resolve_run_output(args.output, args.resume)
+        from omni.core.trainer import seed_all
         from omni.model import OmniRFDETR
         from omni.zero_shot.core.dataset import DetectionDataset
         from omni.zero_shot.core.text import build_text_bank
@@ -152,9 +153,16 @@ def run_train(args: argparse.Namespace) -> int:
         device, precision = resolve_device_precision(args.device, args.precision, purpose="zero-shot training")
         document, classes, train_rows, val_rows = _detect_inputs(dataset)
         base_classes = _base_classes(classes)
+        seed_all(recipe.seed)
         model = OmniRFDETR(args.variant, weights=args.base_weights, device=device, prompts=True)
         synonyms = classes.get("synonyms") if recipe.use_synonyms else None
-        text = build_text_bank(base_classes, recipe.template, synonyms=synonyms, device=device)
+        text = build_text_bank(
+            base_classes,
+            recipe.template,
+            synonyms=synonyms,
+            templates=recipe.templates,
+            device=device,
+        )
         root = dataset.parent
         train_data = DetectionDataset(
             train_rows,
@@ -163,6 +171,7 @@ def run_train(args: argparse.Namespace) -> int:
             means=model.means,
             stds=model.stds,
             root=root,
+            augment=True,
         )
         val_data = DetectionDataset(
             val_rows,
@@ -217,11 +226,14 @@ def _detect_overrides(args: argparse.Namespace) -> dict[str, Any]:
     Returns:
         Recipe field names mapped to the values the user supplied.
     """
-    return {
+    overrides = {
         name: getattr(args, name)
         for name in _DETECT_RECIPE_FLAGS
         if getattr(args, name) is not None
     }
+    if "template" in overrides:
+        overrides["templates"] = (overrides["template"],)
+    return overrides
 
 
 def _detect_dataset(args: argparse.Namespace) -> Path:
@@ -473,12 +485,24 @@ def _add_eval_detect_parser(commands: Any) -> None:
     )
     detect.add_argument("--device", default="auto")
     detect.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="auto")
-    detect.add_argument("--template", default="a photo of a {class}", help="Text template containing {class}")
+    detect.add_argument("--template", default=None, help="Override checkpoint text template containing {class}")
     detect.add_argument("--generalized", action="store_true", help="Add the base plus novel bank for --mode zsd")
+    detect.add_argument("--base-bias", type=float, default=0.0, help="Calibration offset added to base classes in GZSD")
     detect.add_argument("--alpha", type=float, default=0.5, help="Text weight when blending text and visual scores")
     detect.add_argument("--shots", nargs="+", type=int, help="Few-shot counts to report as one curve")
     detect.add_argument("--support-aggregate", choices=("per_image", "per_box"), default="per_image")
-    detect.add_argument("--threshold", type=float, default=0.0, help="Minimum cosine score; not a probability")
+    detect.add_argument(
+        "--visual-space",
+        choices=("siglip2", "raw"),
+        default=None,
+        help="Embedding space for FSOD visual prototypes (FSOD only)",
+    )
+    detect.add_argument(
+        "--threshold",
+        type=float,
+        default=0.001,
+        help="Minimum calibrated probability (or cosine score when uncalibrated)",
+    )
     detect.add_argument("--nms-iou", type=float, default=0.5)
     detect.add_argument("--top-k", type=int, default=100)
     detect.add_argument("--previews", type=int, default=24, help="Detection preview panels; zero disables")
@@ -507,7 +531,14 @@ def _detect_config(args: argparse.Namespace) -> ZeroShotEvalConfig:
     Returns:
         The config handed to ``omni.zero_shot.eval.eval.evaluate_detection``; no path
         is resolved here.
+
+    Raises:
+        ValueError: If a flag is set outside the mode it applies to.
     """
+    if args.visual_space is not None and args.mode != "fsod":
+        raise ValueError("--visual-space only applies to --mode fsod.")
+    if args.base_bias != 0.0 and not args.generalized:
+        raise ValueError("--base-bias requires --generalized.")
     return ZeroShotEvalConfig(
         root=args.root,
         dataset=args.dataset,
@@ -520,9 +551,11 @@ def _detect_config(args: argparse.Namespace) -> ZeroShotEvalConfig:
         precision=args.precision,
         template=args.template,
         generalized=args.generalized,
+        base_bias=args.base_bias,
         alpha=args.alpha,
         shots=tuple(args.shots) if args.shots is not None else None,
         support_aggregate=args.support_aggregate,
+        visual_space=args.visual_space or "siglip2",
         threshold=args.threshold,
         nms_iou=args.nms_iou,
         top_k=args.top_k,

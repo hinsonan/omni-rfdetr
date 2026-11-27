@@ -52,6 +52,26 @@ class FocalAlignmentTest(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             prototype_alignment_loss()
 
+    def test_logit_bias_shifts_logits_and_receives_gradient(self) -> None:
+        logits = torch.zeros(2, 2)
+        target = torch.zeros(2, 2)
+        bias = torch.tensor(-4.6, requires_grad=True)
+        unbiased = focal_alignment_loss(logits, target)
+        biased = focal_alignment_loss(logits, target, logit_bias=bias)
+        self.assertLess(float(biased.loss.detach()), float(unbiased.loss))
+        biased.loss.backward()
+        self.assertIsNotNone(bias.grad)
+        self.assertGreater(float(bias.grad), 0.0)
+
+    def test_normalizer_prevents_empty_positive_loss_spike(self) -> None:
+        logits = torch.zeros(4, 2)
+        target = torch.zeros(4, 2)
+        unscaled = focal_alignment_loss(logits, target)
+        normalized = focal_alignment_loss(logits, target, normalizer=10.0)
+        torch.testing.assert_close(normalized.loss, unscaled.loss / 10.0)
+        with self.assertRaises(ValueError):
+            focal_alignment_loss(logits, target, normalizer=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

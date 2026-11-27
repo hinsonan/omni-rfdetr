@@ -20,6 +20,17 @@ from torch.nn import functional as F  # noqa: N812
 from omni.core.storage import atomic_torch
 from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptSupport, encode_siglip_text
 
+#: Default prompt ensemble for open-vocabulary detection text banks.
+DEFAULT_TEMPLATES: tuple[str, ...] = (
+    "a photo of a {class}",
+    "a cropped photo of a {class}",
+    "a close-up photo of a {class}",
+    "a small {class}",
+    "a photo of the {class}",
+    "a bright photo of a {class}",
+    "a blurry photo of a {class}",
+)
+
 
 @dataclass(frozen=True)
 class TextBank:
@@ -85,9 +96,9 @@ def build_text_bank(
         displays = [display for display, canonical in mapping.items() if canonical == name]
         phrases = tuple(dict.fromkeys((name, *displays)))
         start = len(prompts)
-        prompts.extend(value.format(**{"class": phrase}) for phrase in phrases for value in rendered)
+        prompts.extend(value.format(**{"class": phrase}).lower() for phrase in phrases for value in rendered)
         spans.append((start, len(prompts)))
-    vectors = encode_siglip_text(tuple(prompts)).float()
+    vectors = F.normalize(encode_siglip_text(tuple(prompts)).float(), dim=-1)
     pooled = torch.stack([F.normalize(vectors[start:stop].mean(dim=0), dim=-1) for start, stop in spans])
     if pooled.shape[-1] != SIGLIP_DIM:
         raise ValueError("Text bank width must match the region adapter.")

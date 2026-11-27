@@ -12,6 +12,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from omni.prompts import SIGLIP_MODEL
 from omni.zero_shot.core.text import (
+    DEFAULT_TEMPLATES,
     TextBank,
     build_text_bank,
     load_text_bank,
@@ -99,6 +100,20 @@ class TextBankTest(unittest.TestCase):
             changed_vectors = build_text_bank(("cat", "dog"))
         self.assertEqual(original.sha256, repeated.sha256)
         self.assertEqual(len({original.sha256, reordered.sha256, synonym.sha256, changed_vectors.sha256}), 4)
+
+    def test_build_lowercases_prompts_and_supports_multi_template_ensemble(self) -> None:
+        captured: list[tuple[str, ...]] = []
+
+        def record(prompts: tuple[str, ...]) -> torch.Tensor:
+            captured.append(prompts)
+            return _encode_prompts(prompts)
+
+        with patch("omni.zero_shot.core.text.encode_siglip_text", side_effect=record):
+            bank = build_text_bank(("Traffic Light",), templates=DEFAULT_TEMPLATES)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(len(captured[0]), len(DEFAULT_TEMPLATES))
+        self.assertTrue(all(prompt == prompt.lower() for prompt in captured[0]))
+        self.assertAlmostEqual(float(bank.embeddings[0].norm()), 1.0, places=5)
 
 
 if __name__ == "__main__":

@@ -239,6 +239,7 @@ def save_training_state(
             "recipe": recipe.to_dict(),
             "head": {name: value.detach().cpu().clone() for name, value in head.state_dict().items()},
             "ema": ema.state_dict(),
+            "ema_updates": ema.num_updates,
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
             "scaler": scaler.state_dict() if scaler is not None and scaler.is_enabled() else {},

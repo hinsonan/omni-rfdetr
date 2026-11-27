@@ -117,7 +117,7 @@ def train_zero_shot(
     validate_fit_args(device, precision)
     prompt_head = submodule(model, "prompt_head")
     _validate_text(train_data, text)
-    head = ZeroShotHead(prompt_head)
+    head = ZeroShotHead(prompt_head, logit_bias_init=recipe.logit_bias_init)
     run = open_run(output, resume, recipe)
     if run.start_epoch >= recipe.epochs:
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
@@ -209,7 +209,7 @@ def _validate_resume_inputs(output: Path, expected: str | None, variant: str | N
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     if (
         not isinstance(checkpoint, dict)
-        or checkpoint.get("schema") != 1
+        or checkpoint.get("schema") != 2
         or checkpoint.get("kind") != "omni-zero-shot-head"
         or checkpoint.get("variant") != variant
         or checkpoint.get("base_fingerprint") != expected
@@ -244,6 +244,24 @@ def _logit_scale(head: nn.Module) -> nn.Parameter:
     return value
 
 
+def _logit_bias(head: nn.Module) -> nn.Parameter:
+    """Return the learnable scalar logit bias stored on a zero-shot head.
+
+    Args:
+        head: Module holding a ``logit_bias`` parameter.
+
+    Returns:
+        The scalar parameter.
+
+    Raises:
+        ValueError: If the module has no ``logit_bias`` parameter.
+    """
+    value = getattr(head, "logit_bias", None)
+    if not isinstance(value, nn.Parameter):
+        raise ValueError("Zero-shot head has no logit_bias parameter.")
+    return value
+
+
 @dataclass
 class _TrainingObjects:
     optimizer: torch.optim.Optimizer
@@ -265,8 +283,8 @@ def _build_training(
     """Build the optimizer, schedule, EMA and scaler, restoring them when resuming.
 
     Args:
-        head: Prompt adapter plus log-temperature being adapted; loaded in place
-            from the saved state.
+        head: Prompt adapter plus log-temperature and logit bias being adapted;
+            loaded in place from the saved state.
         recipe: Recipe supplying learning rate, schedule and EMA decay.
         plan: Epoch shape giving the total optimizer step count.
         device: Device training runs on.
@@ -282,8 +300,14 @@ def _build_training(
     ema = ModelEMA(head, recipe.ema_decay)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and precision == "fp16")
     if run.state is not None:
-        head.load_state_dict(run.state["head"], strict=True)
+        try:
+            head.load_state_dict(run.state["head"], strict=True)
+        except RuntimeError as error:
+            raise ValueError(
+                "Saved training state predates the current prompt head; start a new run instead of resuming."
+            ) from error
         ema.load_state_dict(run.state["ema"])
+        ema.num_updates = int(run.state.get("ema_updates", 0))
         optimizer.load_state_dict(run.state["optimizer"])
         scheduler.load_state_dict(run.state["scheduler"])
         if scaler.is_enabled() and run.state.get("scaler"):
@@ -501,12 +525,22 @@ def _train_and_validate(
         device,
         precision,
         scale=_logit_scale(head),
+        bias=_logit_bias(head),
         epoch=epoch,
     )
     if not math.isfinite(train_stats.loss):
         raise ValueError("Training produced no supervised images; refusing to select a checkpoint.")
     with torch.no_grad(), using_state(head, objects.ema.shadow):
-        validation = validate_epoch(model, val_data, text, recipe, device, precision, scale=_logit_scale(head))
+        validation = validate_epoch(
+            model,
+            val_data,
+            text,
+            recipe,
+            device,
+            precision,
+            scale=_logit_scale(head),
+            bias=_logit_bias(head),
+        )
     if not math.isfinite(validation.loss):
         raise ValueError("Validation produced no supervised images; refusing to fall back to training loss.")
     return train_stats, validation
@@ -521,13 +555,13 @@ def _head_payload(
     epoch: int,
     val_map50: float,
 ) -> dict[str, Any]:
-    """Build the schema-1 zero-shot checkpoint payload from the EMA adapter.
+    """Build the schema-2 zero-shot checkpoint payload from the EMA adapter.
 
     Args:
         recipe: Recipe recorded in the checkpoint metadata.
         provenance: Optional run metadata recorded in the checkpoint metadata.
         model: Detector the checkpoint schema is built from.
-        ema: EMA shadow of the adapter and log-temperature.
+        ema: EMA shadow of the adapter, log-temperature and logit bias.
         text: Frozen base class bank whose provenance is recorded.
         epoch: Zero-based index of the epoch the snapshot describes.
         val_map50: Validation mAP50 of the epoch.
@@ -553,6 +587,7 @@ def _head_payload(
         return save_zero_shot_head(
             model,
             logit_scale=state["logit_scale"],
+            logit_bias=state["logit_bias"],
             text=text,
             trained=True,
             metadata=metadata,

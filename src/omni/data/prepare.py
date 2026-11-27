@@ -292,6 +292,7 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
     """
     from omni.core.provenance import code_fingerprint
     from omni.core.runtime import library_versions, resolve_device_precision
+    from omni.data.collection_rows import SKIPPED_SUPERVISION
     from omni.data.teacher import CODE_REVISION, MODEL_REVISION, TEACHER
 
     directory = label_set_dir(root, "depth", label_set)
@@ -300,8 +301,12 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
         return False
     manifest: dict[str, Any] = json.loads(manifest_path.read_text())
     samples = manifest.get("samples") or []
-    if manifest.get("status") != "complete" or not samples or any(
-        sample.get("status") != "complete" for sample in samples
+    allowed = {"complete", SKIPPED_SUPERVISION}
+    if (
+        manifest.get("status") != "complete"
+        or not samples
+        or any(sample.get("status") not in allowed for sample in samples)
+        or not any(sample.get("status") == "complete" for sample in samples)
     ):
         return False
     manifests = [path.expanduser().resolve() for path in label_config.manifests]
@@ -333,7 +338,9 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
         and label_recipe.get("sky_threshold") == label_config.sky_threshold
         and label_recipe.get("inputs") == sorted(expected_inputs, key=lambda row: row["image_key"])
         and label_recipe.get("generator_sha256") == code_fingerprint([
-            Path(__file__).with_name("pseudo_labels.py"), Path(__file__).with_name("teacher.py")
+            Path(__file__).with_name("pseudo_labels.py"),
+            Path(__file__).with_name("teacher.py"),
+            Path(__file__).with_name("label_session.py"),
         ])
         and label_recipe.get("libraries") == library_versions()
         and recipe.get("hash") == hashlib.sha256(json.dumps(label_recipe, sort_keys=True).encode()).hexdigest()

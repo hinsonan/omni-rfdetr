@@ -11,10 +11,10 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-PROTOCOL_VERSION = "omni-relative-depth-v3"
+PROTOCOL_VERSION = "omni-relative-depth-v4"
 #: Fewer GT-valid pixels than this cannot support a stable affine fit.
 MIN_VALID_PIXELS = 16
-#: Refits allowed while dropping residuals beyond one MAD from the residual median.
+#: Refits allowed while dropping residuals beyond 2.5 MAD from the residual median.
 ROBUST_REFITS = 3
 DEPTH_RANGES_M = {"nyuv2": (0.001, 10.0), "kitti": (0.001, 80.0), "diode": (0.001, 150.0)}
 DA2K_REFERENCE = (
@@ -43,8 +43,8 @@ def protocol(kitti_crop: str = "garg", nyuv2_crop: str = "standard", kitti_split
         "claim": "relative depth; ground-truth-assisted per-image alignment, not metric depth",
         "alignment": (
             "float64 centered OLS, then up to "
-            f"{ROBUST_REFITS} refits dropping pixels beyond one mean absolute "
-            "deviation from the residual median: scale*prediction_inverse+shift fits 1/ground_truth; "
+            f"{ROBUST_REFITS} refits dropping pixels beyond 2.5 mean absolute "
+            "deviations from the residual median: scale*prediction_inverse+shift fits 1/ground_truth; "
             "scale must be >0"
         ),
         "degeneracy": f"std(prediction) <= 1e-8*max(abs(prediction)) fails; minimum {MIN_VALID_PIXELS} GT-valid pixels",
@@ -240,13 +240,13 @@ def _affine_fit(
 
 
 def _robust_affine(x: NDArray[np.float64], y: NDArray[np.float64]) -> tuple[float, float]:
-    """Refit on the pixels within one MAD of the residual median.
+    """Refit on the pixels within 2.5 MAD of the residual median.
 
     Re-thresholding is deterministic, unlike randomized RANSAC, so a benchmark
     score stays reproducible from its seedless inputs. The first fit uses every
-    supported pixel; each refit keeps the pixels whose residual is within one mean
-    absolute deviation of the residual median, and stops early when the fit is
-    exact, the inlier set gets too small, or a refit stops being finite.
+    supported pixel; each refit keeps the pixels whose residual is within 2.5 mean
+    absolute deviations of the residual median, and stops early when the fit is
+    exact, the inlier set gets too small, or a refit stops being finite or positive.
 
     Args:
         x: Predicted inverse depth under the support mask.
@@ -262,11 +262,11 @@ def _robust_affine(x: NDArray[np.float64], y: NDArray[np.float64]) -> tuple[floa
         spread = float(np.mean(np.abs(residual - center)))
         if spread == 0.0:
             break
-        keep = np.abs(residual - center) <= spread
+        keep = np.abs(residual - center) <= 2.5 * spread
         if int(keep.sum()) < MIN_VALID_PIXELS:
             break
         refit = _ols(x[keep], y[keep])
-        if not np.isfinite(refit).all():
+        if not np.isfinite(refit).all() or refit[0] <= 0:
             break
         scale, shift = refit
     return scale, shift

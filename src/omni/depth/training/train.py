@@ -77,6 +77,7 @@ def train_depth(
     keep_checkpoints: int = 3,
     report: bool = True,
     allow_mismatch: bool = False,
+    depth_pretrained: bool = True,
 ) -> dict[str, Any]:
     """Adapt ``model.depth_head`` and return the run summary.
 
@@ -97,11 +98,15 @@ def train_depth(
         keep_checkpoints: Newest periodic checkpoints to keep; the best is always kept.
         report: Whether to run the background plot worker.
         allow_mismatch: Resume even when the recorded identity differs; recorded in ``run.json``.
+        depth_pretrained: Whether the depth head started from transferred DA-V2 weights;
+            ``False`` trains the entire decoder at ``recipe.lr`` from epoch 0.
 
     Returns:
         History, best loss and epoch, output path, resume source, and base identity.
     """
     validate_fit_args(device, precision)
+    if not depth_pretrained:
+        recipe = recipe.replace(adapt_only_epochs=0, lr_preserve=recipe.lr)
     head = submodule(model, "depth_head")
     run = open_run(output, resume, recipe)
     if run.start_epoch >= recipe.epochs:
@@ -222,6 +227,7 @@ def _build_training(
     if run.state is not None:
         head.load_state_dict(run.state["head"], strict=True)
         ema.load_state_dict(run.state["ema"])
+        ema.num_updates = int(run.state.get("ema_updates", 0))
         optimizer.load_state_dict(run.state["optimizer"])
         scheduler.load_state_dict(run.state["scheduler"])
         if scaler.is_enabled() and run.state.get("scaler"):

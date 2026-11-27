@@ -44,19 +44,41 @@ class TaxonomyTest(unittest.TestCase):
     def test_class_split_keeps_base_blocks_and_rare_classes(self) -> None:
         rows = [
             *({"ImageID": f"w{i}", "class_name": "Wheelchair", "canonical_name": "wheelchair"} for i in range(3)),
-            *({"ImageID": f"t{i}", "class_name": "Tennis ball", "canonical_name": "tennis ball"} for i in range(2)),
+            *({"ImageID": f"t{i}", "class_name": "Telescope", "canonical_name": "telescope"} for i in range(2)),
+            *({"ImageID": f"b{i}", "class_name": "Tennis ball", "canonical_name": "tennis ball"} for i in range(3)),
             *({"ImageID": f"c{i}", "class_name": "Automobile", "canonical_name": "car"} for i in range(4)),
             *({"ImageID": f"f{i}", "class_name": "Furniture", "canonical_name": "furniture"} for i in range(4)),
             *({"ImageID": "l0", "class_name": "Llama", "canonical_name": "llama"} for _ in range(1)),
         ]
         split = build_class_split(rows, min_instances=2)
         self.assertEqual(split["base"], list(COCO_CLASSES))
-        self.assertEqual(split["novel"], ["wheelchair", "tennis ball"])
-        self.assertEqual(split["excluded"], ["furniture", "llama"])
+        self.assertEqual(split["novel"], ["wheelchair", "telescope"])
+        self.assertEqual(split["excluded"], ["furniture", "llama", "tennis ball"])
         self.assertEqual(split["counts"], {"base": 80, "novel": 2})
         self.assertIn("car", split["base"])
         self.assertNotIn("car", split["novel"])
         self.assertIn("furniture", DEFAULT_BLOCKLIST)
+
+    def test_custom_base_canonicalized_hyponyms_and_crowd_excluded(self) -> None:
+        rows = [
+            *({"ImageID": f"c{i}", "class_name": "Automobile", "canonical_name": "car"} for i in range(3)),
+            *({"ImageID": f"t{i}", "class_name": "Coffee table", "canonical_name": "coffee table"} for i in range(3)),
+            *({"ImageID": f"x{i}", "class_name": "Taxi", "canonical_name": "taxi"} for i in range(3)),
+            *({"ImageID": f"g{i}", "class_name": "Accordion", "canonical_name": "accordion", "IsGroupOf": True}
+              for i in range(3)),
+            *({"ImageID": f"w{i}", "class_name": "Wheelchair", "canonical_name": "wheelchair", "IsGroupOf": False}
+              for i in range(2)),
+        ]
+        coco_split = build_class_split(rows, min_instances=2)
+        self.assertEqual(coco_split["novel"], ["wheelchair"])
+        self.assertIn("coffee table", coco_split["excluded"])
+        self.assertIn("taxi", coco_split["excluded"])
+        self.assertNotIn("accordion", coco_split["novel"])
+
+        custom = build_class_split(rows, min_instances=2, base_classes=["Automobile", "  Dog "])
+        self.assertEqual(custom["base"], ["car", "dog"])
+        self.assertNotIn("car", custom["novel"])
+        self.assertIn("wheelchair", custom["novel"])
 
 
 class DetectionLabelsTest(unittest.TestCase):

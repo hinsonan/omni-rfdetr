@@ -181,3 +181,51 @@ def test_standard_import_does_not_import_torch() -> None:
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_standard_clamps_boundary_boxes_and_skips_degenerate(tmp_path: Path) -> None:
+    coco_selection(tmp_path, "train", [1, 2])
+    # Inject a boundary-epsilon box and a degenerate zero-width box into COCO annotations.
+    ann_path = tmp_path / "selections/coco/train/annotations.json"
+    doc = json.loads(ann_path.read_text())
+    doc["annotations"].append(
+        {
+            "id": 100,
+            "image_id": 1,
+            "category_id": 9,
+            "bbox": [-0.0005, 0.0, 12.001, 10.0005],
+            "area": 120.0,
+            "iscrowd": 0,
+        }
+    )
+    doc["annotations"].append(
+        {"id": 101, "image_id": 1, "category_id": 9, "bbox": [2.0, 2.0, 0.0, 4.0], "area": 1.0, "iscrowd": 0}
+    )
+    ann_path.write_bytes(json.dumps(doc).encode())
+    # Recompute selection manifest receipt for annotations.json.
+    manifest_path = tmp_path / "selections/coco/train/manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["annotations"] = [file_record(tmp_path, ann_path)]
+    manifest_path.write_bytes(json.dumps(manifest).encode())
+
+    # Open Images with a boundary-epsilon box and a degenerate box.
+    oi_selection(tmp_path)
+    oi_boxes = tmp_path / f"raw/oi/{OPENIMAGES_BOXES.filename}"
+    oi_boxes.write_text(
+        "ImageID,LabelName,XMin,XMax,YMin,YMax,IsGroupOf\n"
+        "pos,/m/cat,-0.00005,1.00005,0.1,0.6,0\n"
+        "pos,/m/cat,0.5,0.5,0.1,0.6,0\n"
+    )
+    oi_manifest_path = tmp_path / "selections/openimages/val/manifest.json"
+    oi_manifest = json.loads(oi_manifest_path.read_text())
+    oi_manifest["sources"][1] = file_record(tmp_path, oi_boxes)
+    oi_manifest_path.write_bytes(json.dumps(oi_manifest).encode())
+
+    opts = args(tmp_path, "--train-selection", "coco/train", "--val-selection", "openimages/val")
+    assert standard.run_prepare(opts) == 0
+    dataset = tmp_path / "datasets/standard/example"
+    metadata = json.loads((dataset / "dataset.json").read_text())
+    assert metadata["verification"]["skipped_degenerate_boxes"] == 2
+    val_coco = json.loads((dataset / "valid/_annotations.coco.json").read_text())
+    assert len(val_coco["annotations"]) == 1
+    assert val_coco["annotations"][0]["bbox"] == pytest.approx([0.0, 1.0, 12.0, 5.0])

@@ -95,7 +95,9 @@ class CollectionBuilder:
         if config.depth_manifest is None:
             raise ValueError("Depth labels were not resolved; provide --depth-manifest or a label-set name.")
         self.config, self.root = config, root
-        self.depth, self.depth_input, self.depth_rows = _load_depth(root, config.depth_manifest)
+        self.depth, self.depth_input, self.depth_rows, self.skipped_depth = _load_depth(
+            root, config.depth_manifest
+        )
         self.checked: dict[str, str] = {}
         self.inputs = [self.depth_input]
         self.annotation_sets: dict[str, Any] = {}
@@ -107,9 +109,37 @@ class CollectionBuilder:
             "partitions": {},
             "warnings": [],
             "evaluation_policy": "native benchmarks excluded",
+            "skipped_empty_supervision": [],
         }
 
-    def add_split(self, split: str, manifest_path: Path, role: str) -> None:
+    def _note_skipped(self, split: str, skipped: list[str]) -> None:
+        """Record images excluded because their labels had no valid supervision.
+
+        Args:
+            split: Partition the images belonged to.
+            skipped: Skipped image keys found in that selection.
+        """
+        for key in skipped:
+            self.report["skipped_empty_supervision"].append({"partition": split, "sample_id": key})
+        if skipped:
+            self.report["warnings"].append(
+                f"{split}: {len(skipped)} images have no valid non-sky depth and were excluded."
+            )
+
+    def _warn_low_coverage(self, split: str, report: dict[str, Any]) -> None:
+        """Warn when a partition retains images below the coverage threshold.
+
+        Args:
+            split: Partition name quoted in the warning.
+            report: Partition report carrying the low-coverage sample list.
+        """
+        low = report.get("depth_valid_fraction_below_0_1") or []
+        if low:
+            self.report["warnings"].append(
+                f"{split}: {len(low)} images have <{LOW_COVERAGE_FRACTION:.0%} valid depth; retained, not filtered."
+            )
+
+    def add_split(self, split: str, manifest_path: Path, role: str, *, warn: bool = True) -> None:
         source, source_input = read_manifest(self.root, manifest_path)
         self.inputs.append(source_input)
         if (
@@ -119,32 +149,52 @@ class CollectionBuilder:
             raise ValueError(f"{split} requires a COCO/Open Images train-source selection; no benchmark inputs.")
         role = source["role"]
         if source["dataset"] == "openimages":
-            rows, hashes, low_coverage = extra_rows(
-                self.root, source, source_input, self.depth_rows, self.depth, self.checked, self.used_keys
+            rows, hashes, low_coverage, skipped = extra_rows(
+                self.root,
+                source,
+                source_input,
+                self.depth_rows,
+                self.depth,
+                self.checked,
+                self.used_keys,
+                skipped=self.skipped_depth,
             )
+            self._note_skipped(split, skipped)
+            if not rows:
+                raise ValueError(f"{split}: no image remains after excluding labels without valid supervision.")
             for row in rows:
                 row["partition"] = split
             self.partitions[split] = rows
             self.split_hashes[split] = hashes
             self.report["partitions"][split] = extra_report(rows, low_coverage)
             self.report["warnings"].append(f"{split}: Open Images depth-only; no COCO detection annotations.")
+            if warn:
+                self._warn_low_coverage(split, self.report["partitions"][split])
             return
         data, annotation_sets = load_split(self.root, source, source_input, split, self.checked)
         self.annotation_sets.update(annotation_sets)
         if self.taxonomy is not None and data.taxonomy != self.taxonomy:
             raise ValueError("Train/val category or keypoint definitions disagree.")
         self.taxonomy = data.taxonomy
-        rows, hashes, low_coverage = split_rows(
-            self.root, split, role, data, self.depth_rows, self.depth, self.checked, self.used_keys
+        rows, hashes, low_coverage, skipped = split_rows(
+            self.root,
+            split,
+            role,
+            data,
+            self.depth_rows,
+            self.depth,
+            self.checked,
+            self.used_keys,
+            skipped=self.skipped_depth,
         )
+        self._note_skipped(split, skipped)
+        if not rows:
+            raise ValueError(f"{split}: no image remains after excluding labels without valid supervision.")
         self.partitions[split] = rows
         self.split_hashes[split] = hashes
-        self.report["partitions"][split] = split_report(rows, data, low_coverage)
-        if low_coverage:
-            self.report["warnings"].append(
-                f"{split}: {len(low_coverage)} images have <{LOW_COVERAGE_FRACTION:.0%} "
-                "valid depth; retained, not filtered."
-            )
+        self.report["partitions"][split] = split_report(rows, low_coverage)
+        if warn:
+            self._warn_low_coverage(split, self.report["partitions"][split])
 
     def add_evaluation(self) -> dict[str, Any] | None:
         eval_sources = (
@@ -184,35 +234,42 @@ class CollectionBuilder:
         ):
             raise ValueError("extra requires a completed Open Images train-source manifest; no benchmark inputs.")
         self.inputs.append(source_input)
-        rows, hashes, low_coverage = extra_rows(
-            self.root, source, source_input, self.depth_rows, self.depth, self.checked, self.used_keys
+        rows, hashes, low_coverage, skipped = extra_rows(
+            self.root,
+            source,
+            source_input,
+            self.depth_rows,
+            self.depth,
+            self.checked,
+            self.used_keys,
+            skipped=self.skipped_depth,
         )
+        self._note_skipped("extra", skipped)
+        if not rows:
+            raise ValueError("extra: no image remains after excluding labels without valid supervision.")
         if hashes & self.split_hashes.get("extra", set()):
             raise ValueError("Duplicate RGB bytes across extra selections.")
         self.partitions.setdefault("extra", []).extend(rows)
         self.split_hashes.setdefault("extra", set()).update(hashes)
-        self.report["partitions"].setdefault("extra", []).append(extra_report(rows, low_coverage))
-        if low_coverage:
-            self.report["warnings"].append(
-                f"extra: {len(low_coverage)} images have <{LOW_COVERAGE_FRACTION:.0%} "
-                "valid depth; retained, not filtered."
-            )
+        report = extra_report(rows, low_coverage)
+        self.report["partitions"].setdefault("extra", []).append(report)
+        self._warn_low_coverage("extra", report)
 
     def build(self) -> int:
-        self.add_split("train", self.config.train_manifest, "train")
+        self.add_split("train", self.config.train_manifest, "train", warn=self.config.val_fraction is None)
         if self.config.val_fraction is not None:
             fraction = self.config.val_fraction
             if not 0 < fraction < 1:
                 raise ValueError("--val-fraction must be strictly between 0 and 1.")
-            import random
-
             rows = self.partitions["train"]
-            shuffled = list(rows)
-            random.Random(self.config.seed).shuffle(shuffled)
+            ordered = sorted(
+                rows,
+                key=lambda row: hashlib.sha256(f"{self.config.seed}:{row['sample_id']}".encode()).digest(),
+            )
             count = round(len(rows) * fraction)
             if count < 1 or count >= len(rows):
                 raise ValueError("Fraction split must leave nonempty train and valid splits.")
-            selected = {row["sample_id"] for row in shuffled[:count]}
+            selected = {row["sample_id"] for row in ordered[:count]}
             self.partitions["val"] = [row for row in rows if row["sample_id"] in selected]
             self.partitions["train"] = [row for row in rows if row["sample_id"] not in selected]
             for row in self.partitions["val"]:
@@ -226,6 +283,10 @@ class CollectionBuilder:
                 for kind in ("instances", "pose"):
                     if kind in row["targets"]:
                         row["targets"][kind]["annotation_set"] = f"coco_val_{kind}"
+            self.report["partitions"]["train"] = _partition_report(self.partitions["train"])
+            self.report["partitions"]["val"] = _partition_report(self.partitions["val"])
+            self._warn_low_coverage("train", self.report["partitions"]["train"])
+            self._warn_low_coverage("val", self.report["partitions"]["val"])
         else:
             self.add_split("val", self.config.val_manifest, "dev")
         if self.config.test_manifest is not None:
@@ -251,7 +312,28 @@ class CollectionBuilder:
         return publish_collection(self.config, self.root, contents)
 
 
-def _load_depth(root: Path, manifest_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+def _partition_report(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Recompute a partition's summary report from its rows after splitting.
+
+    Args:
+        rows: Index rows belonging to one partition (COCO or depth-only).
+
+    Returns:
+        Summary dictionary matching ``split_report`` or ``extra_report``.
+    """
+    low_coverage = [
+        {"sample_id": row["sample_id"], "valid_fraction": row["targets"]["depth"]["valid_fraction"]}
+        for row in rows
+        if row["targets"]["depth"]["valid_fraction"] < LOW_COVERAGE_FRACTION
+    ]
+    if rows and "instances" in rows[0]["targets"]:
+        return split_report(rows, low_coverage)
+    return extra_report(rows, low_coverage)
+
+
+def _load_depth(
+    root: Path, manifest_path: Path
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], set[str]]:
     """Load the pseudo-depth manifest and index its rows by source image key.
 
     Args:
@@ -262,22 +344,25 @@ def _load_depth(root: Path, manifest_path: Path) -> tuple[dict[str, Any], dict[s
         A tuple of:
             depth: Full manifest, including its ``samples`` and teacher recipe.
             depth_input: Integrity record of the manifest file.
-            depth_rows: ``samples`` indexed by ``image_key``.
+            depth_rows: Complete ``samples`` indexed by ``image_key``.
+            skipped: Image keys whose labels carry no valid non-sky supervision.
 
     Raises:
         ValueError: If the manifest is not a completed DA3MONO-LARGE pseudo-depth manifest,
             or if two samples share an image key.
     """
-    depth, depth_input = read_manifest(root, manifest_path)
+    depth, depth_input = read_manifest(root, manifest_path, allow_skipped=True)
     if (
         depth.get("kind") != "depth-pseudo-labels"
         or depth.get("recipe", {}).get("teacher") != "depth-anything/DA3MONO-LARGE"
     ):
         raise ValueError("Expected a completed DA3MONO-LARGE pseudo-depth manifest.")
-    depth_rows = {row["image_key"]: row for row in depth["samples"]}
-    if len(depth_rows) != len(depth["samples"]):
+    complete = [row for row in depth["samples"] if row.get("status") == "complete"]
+    skipped = {row["image_key"] for row in depth["samples"] if row.get("status") != "complete"}
+    depth_rows = {row["image_key"]: row for row in complete}
+    if len(depth_rows) != len(complete) or skipped & depth_rows.keys():
         raise ValueError("Duplicate image keys in depth manifest.")
-    return depth, depth_input, depth_rows
+    return depth, depth_input, depth_rows, skipped
 
 
 @dataclass(frozen=True)

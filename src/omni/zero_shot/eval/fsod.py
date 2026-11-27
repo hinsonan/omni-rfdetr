@@ -27,7 +27,13 @@ from omni.core.storage import sha256
 from omni.depth.eval.report import write_json
 from omni.zero_shot.core.index import read_published_classes, read_published_partition, validate_published_splits
 from omni.zero_shot.eval.common import benchmark_block, classes_path, dataset_name, sample_id, write_preview
-from omni.zero_shot.eval.eval import score_rows, summarize
+from omni.zero_shot.eval.eval import (
+    decode_query_scores,
+    encode_image_queries,
+    resolve_eval_templates,
+    score_banks,
+    summarize,
+)
 from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
 
 if TYPE_CHECKING:
@@ -79,6 +85,7 @@ def evaluate_fsod(config: ZeroShotEvalConfig, model: Any | None = None) -> int:
                 shots,
                 seed,
                 aggregate=config.support_aggregate,
+                space=config.visual_space,
             )
             for shots in shot_counts
         }
@@ -88,7 +95,7 @@ def evaluate_fsod(config: ZeroShotEvalConfig, model: Any | None = None) -> int:
         write_json(output / "protocol.json", protocol)
         write_json(output / "run.json", _run_document(config, dataset, document, checkpoint, device, precision, seed))
         benchmarks, failures = _score_shots(
-            config, model, query_rows, classes, text, visual, support_rows, seed, output
+            config, model, query_rows, classes, text, visual, support_rows, seed, checkpoint, output
         )
         status = "complete" if not failures else ("failed" if not benchmarks else "completed_with_failures")
         summary = {
@@ -122,12 +129,13 @@ def support_prototypes(
     seed: int,
     *,
     aggregate: str = "per_image",
+    space: str = "siglip2",
 ) -> PromptSupport:
-    """Build one adapted visual prototype per class from nested support rows.
+    """Build one visual prototype per class from nested support rows.
 
     Each selected row contributes one ``encode_support`` image per class it is
-    designated for, holding only that class's boxes. ``encode_support`` returns
-    first-appearance order, so the prototypes are reordered to ``classes``.
+    designated for, holding only that class's non-crowd boxes. ``encode_support``
+    returns first-appearance order, so the prototypes are reordered to ``classes``.
 
     Args:
         model: Prompt-enabled detector exposing ``encode_support`` and
@@ -137,16 +145,20 @@ def support_prototypes(
         shots: Support images per class.
         seed: Seed passed to ``nested_support_rows``.
         aggregate: ``per_image`` or ``per_box`` passed to ``encode_support``.
+        space: ``siglip2`` for adapted prototypes or ``raw`` for backbone pooling.
 
     Returns:
-        ``siglip2`` support whose labels are ``classes`` in the requested order.
+        Visual support whose labels are ``classes`` in the requested order.
 
     Raises:
-        ValueError: If a class has too few rows, a selected row lacks a box of
-            its designated class, or ``encode_support`` omits a class.
+        ValueError: If ``space`` is invalid, a class has too few rows, a
+            selected row lacks a non-crowd box of its designated class, or
+            ``encode_support`` omits a class.
     """
     from omni.prompts import PromptSupport
 
+    if space not in {"siglip2", "raw"}:
+        raise ValueError("Support space must be 'siglip2' or 'raw'.")
     selection = nested_support_rows(rows, classes, shots, seed)
     images: list[str] = []
     boxes: list[list[list[float]]] = []
@@ -156,14 +168,14 @@ def support_prototypes(
             regions = [
                 _pixel_box(target["bbox"])
                 for target in row["targets"]["detection"]["boxes"]
-                if str(target["class"]) == name
+                if str(target["class"]) == name and not target.get("iscrowd")
             ]
             if not regions:
                 raise ValueError(f"Support row {row['sample_id']!r} has no {name!r} box.")
             images.append(str(row["image"]["path"]))
             boxes.append(regions)
             labels.append([str(name)] * len(regions))
-    encoded = model.encode_support(images, boxes, labels, space="siglip2", aggregate=aggregate)
+    encoded = model.encode_support(images, boxes, labels, space=space, aggregate=aggregate)
     index = {str(label): position for position, label in enumerate(encoded.labels)}
     missing = [name for name in classes if str(name) not in index]
     if missing:
@@ -172,9 +184,9 @@ def support_prototypes(
     return PromptSupport(
         labels=tuple(str(name) for name in classes),
         embeddings=encoded.embeddings[order].detach().cpu(),
-        space="siglip2",
+        space=space,
         feature_key=model.feature_key,
-        adapter_key=encoded.adapter_key,
+        adapter_key=encoded.adapter_key if space == "siglip2" else None,
         source="visual",
     )
 
@@ -375,24 +387,6 @@ def _caller_checkpoint(config: ZeroShotEvalConfig, model: Any) -> dict[str, Any]
     }
 
 
-def _template(config: ZeroShotEvalConfig, checkpoint: dict[str, Any]) -> str:
-    """Return the checkpoint's text template, falling back to the CLI flag.
-
-    Args:
-        config: Evaluation config carrying the fallback template.
-        checkpoint: Checkpoint metadata.
-
-    Returns:
-        A template containing the ``{class}`` placeholder.
-    """
-    text = checkpoint.get("text")
-    if isinstance(text, dict):
-        template = text.get("template")
-        if isinstance(template, str) and "{class}" in template:
-            return template
-    return config.template
-
-
 def _text_bank(
     model: Any,
     classes: Sequence[str],
@@ -405,8 +399,8 @@ def _text_bank(
     Args:
         model: Prompt model receiving the wrapped bank.
         classes: Novel class names in report order.
-        config: Evaluation config with the fallback template.
-        checkpoint: Checkpoint metadata supplying the trained template.
+        config: Evaluation config with optional template override.
+        checkpoint: Checkpoint metadata supplying the trained template(s).
         device: Device the frozen text tower encodes on.
 
     Returns:
@@ -414,7 +408,8 @@ def _text_bank(
     """
     from omni.zero_shot.core.text import build_text_bank
 
-    return build_text_bank(classes, _template(config, checkpoint), device=device).support(model)
+    template, templates = resolve_eval_templates(config.template, checkpoint)
+    return build_text_bank(classes, template, templates=templates, device=device).support(model)
 
 
 def _absolute_rows(rows: Sequence[dict[str, Any]], root: Path) -> list[dict[str, Any]]:
@@ -470,10 +465,12 @@ def _protocol(
     """
     from omni.zero_shot.core.metrics import DEFAULT_IOU_THRESHOLDS
 
+    template, templates = resolve_eval_templates(config.template, checkpoint)
     return {
         "schema": 1,
         "mode": "fsod",
-        "template": _template(config, checkpoint),
+        "template": template,
+        "templates": list(templates),
         "alpha": config.alpha,
         "threshold": config.threshold,
         "nms_iou": config.nms_iou,
@@ -483,6 +480,8 @@ def _protocol(
         "dataset_shots": declared,
         "seed": seed,
         "support_aggregate": config.support_aggregate,
+        "visual_space": config.visual_space,
+        "calibrate_blend": True,
         "checkpoint_sha256": str(checkpoint.get("sha256", "")),
     }
 
@@ -557,28 +556,35 @@ def _score_shots(
     visual: dict[int, PromptSupport],
     support_rows: Sequence[dict[str, Any]],
     seed: int,
+    checkpoint: dict[str, Any],
     output: Path,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Score every shot count, streaming per-image records and previews.
+    """Score every shot count from once-cached query features, streaming records.
 
-    Each row is scored through the public ``score_rows`` helper, which calls
-    ``detect_open_vocab`` once per image with both banks. A failing image is
-    recorded in ``failures`` rather than aborting the remaining benchmarks.
+    Query boxes and embeddings are extracted once per query image and reused
+    across every shot count so RF-DETR never re-runs on the same image. Visual
+    and text score distributions are aligned before blending with ``alpha``.
 
     Args:
         config: Validated evaluation config.
-        model: Prompt-enabled detector accepted by ``score_rows``.
+        model: Prompt-enabled detector accepted by ``encode_image_queries``.
         rows: Query partition rows.
         classes: Novel class names in report order.
         text: Novel text bank.
         visual: Visual prototype bank per shot count.
         support_rows: Support rows used to count support images per shot count.
         seed: Seed used for nested support selection.
+        checkpoint: Loaded checkpoint metadata supplying calibration scalars.
         output: Fresh run directory receiving ``per_image.jsonl`` and previews.
 
     Returns:
         Per-benchmark metric blocks keyed ``fsod-<k>shot``, and failure records.
     """
+    cached = _cache_query_features(model, rows, config.dataset.parent, classes)
+    raw_scale = checkpoint.get("logit_scale")
+    raw_bias = checkpoint.get("logit_bias")
+    logit_scale = float(raw_scale) if raw_scale is not None else None
+    logit_bias = float(raw_bias) if raw_bias is not None else None
     benchmarks: dict[str, dict[str, Any]] = {}
     failures: list[dict[str, Any]] = []
     previews = config.previews
@@ -588,33 +594,42 @@ def _score_shots(
             banks = {"text": text, "visual": prototypes}
             detections: list[dict[str, Any]] = []
             ground_truth: list[dict[str, Any]] = []
-            for index, row in enumerate(rows):
+            for index, entry in enumerate(cached):
+                row = entry["row"]
+                if entry["error"] is not None:
+                    failures.append({"benchmark": name, "sample_id": sample_id(row), "error": entry["error"]})
+                    continue
                 try:
-                    row_detections, row_truth, records = score_rows(
-                        model,
-                        [row],
+                    scores, labels = score_banks(
+                        entry["adapted"],
+                        entry["raw"],
                         banks,
                         alpha=config.alpha,
+                        calibrate_blend=True,
+                    )
+                    result = decode_query_scores(
+                        entry["boxes"],
+                        entry["image_size"],
+                        scores,
+                        labels,
                         threshold=config.threshold,
                         nms_iou=config.nms_iou,
                         top_k=config.top_k,
-                        root=config.dataset.parent,
+                        logit_scale=logit_scale,
+                        logit_bias=logit_bias,
                     )
                 except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
                     failures.append({"benchmark": name, "sample_id": sample_id(row), "error": str(error)})
                     continue
-                detections.extend(row_detections)
-                ground_truth.extend(row_truth)
-                for record in records:
-                    stream.write(json.dumps({"benchmark": name, **record}, sort_keys=True, allow_nan=False) + "\n")
+                det = {"boxes": result["boxes"], "scores": result["scores"], "labels": result["label_names"]}
+                truth = entry["truth"]
+                detections.append(det)
+                ground_truth.append(truth)
+                record = _image_record(row, result)
+                stream.write(json.dumps({"benchmark": name, **record}, sort_keys=True, allow_nan=False) + "\n")
                 if previews > 0:
                     image_path = config.dataset.parent / str(row["image"]["path"])
-                    write_preview(
-                        output / "previews" / f"{name}-{index:04d}.jpg",
-                        image_path,
-                        row_truth[0],
-                        row_detections[0],
-                    )
+                    write_preview(output / "previews" / f"{name}-{index:04d}.jpg", image_path, truth, det)
                     previews -= 1
             stream.flush()
             if rows and not detections:
@@ -624,6 +639,101 @@ def _score_shots(
             block["support_images"] = _support_image_count(support_rows, classes, shots, seed)
             benchmarks[name] = block
     return benchmarks, failures
+
+
+def _cache_query_features(
+    model: Any,
+    rows: Sequence[dict[str, Any]],
+    root: Path,
+    classes: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Run the frozen detector once per query image and cache boxes and embeddings.
+
+    Args:
+        model: Prompt-enabled detector accepted by ``encode_image_queries``.
+        rows: Query partition rows.
+        root: Data root owning each row's relative image path.
+        classes: Novel class bank; ground truth outside it is ignored.
+
+    Returns:
+        Per-row cached features (or captured error string) in row order.
+    """
+    import torch
+
+    cached: list[dict[str, Any]] = []
+    for row in rows:
+        image_path = Path(root) / str(row["image"]["path"])
+        try:
+            image_size, boxes, adapted, raw = encode_image_queries(model, image_path)
+            truth = _ground_truth(row, torch, keep=classes)
+            cached.append(
+                {
+                    "row": row,
+                    "image_size": image_size,
+                    # Keep the per-image cache on CPU: a full query split at
+                    # [Q,768]+[Q,384] per image would exhaust GPU memory.
+                    "boxes": boxes.detach().cpu(),
+                    "adapted": adapted.detach().cpu(),
+                    "raw": raw.detach().cpu(),
+                    "truth": truth,
+                    "error": None,
+                }
+            )
+        except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
+            cached.append({"row": row, "error": str(error)})
+    return cached
+
+
+def _ground_truth(
+    row: dict[str, Any],
+    torch_module: Any,
+    *,
+    keep: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Convert one row's native xywh boxes to absolute xyxy ground truth.
+
+    Crowd regions and annotations outside ``keep`` are omitted so FSOD AP is
+    computed over the novel bank the prototypes actually target.
+
+    Args:
+        row: Detection partition row.
+        torch_module: Imported torch module used to build the box tensor.
+        keep: Optional class bank; annotations outside it are omitted.
+
+    Returns:
+        Mapping with ``[M,4]`` absolute xyxy ``boxes`` and string ``labels``.
+    """
+    allowed = set(keep) if keep is not None else None
+    boxes: list[list[float]] = []
+    labels: list[str] = []
+    for target in row["targets"]["detection"]["boxes"]:
+        name = str(target["class"])
+        if target.get("iscrowd") or (allowed is not None and name not in allowed):
+            continue
+        x, y, width, height = (float(value) for value in target["bbox"])
+        boxes.append([x, y, x + width, y + height])
+        labels.append(name)
+    tensor = torch_module.tensor(boxes, dtype=torch_module.float32).reshape(-1, 4)
+    return {"boxes": tensor, "labels": labels}
+
+
+def _image_record(row: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Build the compact per-image record streamed to ``per_image.jsonl``.
+
+    Args:
+        row: Detection partition row.
+        result: Output of ``decode_query_scores``.
+
+    Returns:
+        Sample id, detection count and score-ordered detections.
+    """
+    detections = [
+        {"class": str(name), "score": float(score), "box": [float(value) for value in box]}
+        for name, score, box in zip(
+            result["label_names"], result["scores"].tolist(), result["boxes"].tolist(), strict=True
+        )
+    ]
+    return {"sample_id": sample_id(row), "num_detections": len(detections), "detections": detections}
 
 
 def _support_image_count(

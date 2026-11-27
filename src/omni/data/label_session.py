@@ -26,13 +26,26 @@ from omni.core.storage import (
 from omni.data.label_config import LabelConfig
 from omni.data.teacher import PreparedImage, Teacher, prepare_image
 
+#: Upper bound applied before float16 cast so near-foreground inverse depth never overflows to inf.
+_FLOAT16_MAX_SAFE = 65000.0
+
 
 def bytes_per_pixel(storage_dtype: str) -> int:
-    """On-disk bytes per labelled pixel: float32 plus a boolean mask, or float16."""
+    """On-disk bytes per labelled pixel: inverse depth plus valid and sky boolean masks.
+
+    Args:
+        storage_dtype: On-disk inverse-depth dtype, ``"float32"`` or ``"float16"``.
+
+    Returns:
+        Bytes per labelled pixel, counting both boolean masks.
+
+    Raises:
+        ValueError: If the dtype is not one of the two supported names.
+    """
     if storage_dtype == "float32":
-        return 5
+        return 6
     if storage_dtype == "float16":
-        return 3
+        return 4
     raise ValueError(f"Unsupported storage dtype {storage_dtype!r}; use 'float32' or 'float16'.")
 
 
@@ -69,12 +82,14 @@ def _save(
     dtype: str,
     budget: Budget,
     lock: threading.Lock,
+    sky_mask: Any = None,
 ) -> dict[str, Any]:
     """Encode in background; serialize the short shared budget/receipt critical section.
 
     Only the extraction and receipt step runs under ``lock``; encoding happens first
     so writer threads do not serialize on it. Invalid pixels are zeroed before the
-    npz payload is built.
+    npz payload is built. Images with no surviving valid pixels are still written
+    and recorded with an explicit skipped status so resume never wedges.
 
     Args:
         item: Prepared source image; supplies ``row``, ``original_wh`` and the teacher tensor shape.
@@ -85,26 +100,26 @@ def _save(
         dtype: On-disk dtype for inverse depth, ``"float32"`` or ``"float16"``.
         budget: Shared storage budget.
         lock: Serializes the shared budget and receipt writes across writer threads.
+        sky_mask: Optional boolean sky mask aligned with ``valid``.
 
     Returns:
         The manifest record for the sample, as built by ``_label_record``.
-
-    Raises:
-        ValueError: If no pixel survives the teacher mask and finiteness checks.
     """
+    if dtype == "float16":
+        inverse = np.where(np.isfinite(inverse), np.clip(inverse, 0.0, _FLOAT16_MAX_SAFE), inverse)
     inverse = inverse.astype(dtype)
     valid = valid & np.isfinite(inverse) & (inverse > 0)
     inverse[~valid] = 0
-    if not valid.any():
-        raise ValueError(f"Teacher produced no valid non-sky supervision: {item.row['image_key']}")
     payload = io.BytesIO()
-    np.savez(
-        payload,
-        inverse_depth=inverse,
-        valid_mask=valid,
-        original_wh=np.array(item.original_wh),
-        teacher_hw=np.array(item.tensor.shape[-2:]),
-    )
+    arrays: dict[str, Any] = {
+        "inverse_depth": inverse,
+        "valid_mask": valid,
+        "original_wh": np.array(item.original_wh),
+        "teacher_hw": np.array(item.tensor.shape[-2:]),
+    }
+    if sky_mask is not None:
+        arrays["sky_mask"] = np.asarray(sky_mask, dtype=bool)
+    np.savez(payload, **arrays)
     payload.seek(0)
     with lock:
         record = extract_stream(payload, payload.getbuffer().nbytes, relative, source, budget)
@@ -131,18 +146,26 @@ def _label_record(
 
     Returns:
         A manifest record for the sample, ``row`` extended with:
-            status: Always ``"complete"``.
+            status: ``"complete"`` when valid pixels exist, or ``"skipped_empty_supervision"``
+                when all pixels were sky/invalid.
             label_hw: Stored label (H, W), equal to ``inverse.shape``.
             valid_fraction: Share of stored pixels that carry supervision.
-            statistics: ``min``, ``max``, ``std`` and ``near_constant`` over valid inverse depth.
+            statistics: ``min``, ``max``, ``std`` and ``near_constant`` over valid inverse depth
+                (omitted or empty when skipped).
             assets: The RGB asset from ``row["image"]`` and ``artifact`` as pseudo inverse depth.
-
-    Raises:
-        ValueError: If the mask selects no pixels, as when a cached label is empty.
     """
     values = inverse[valid].astype(np.float32)
     if not len(values):
-        raise ValueError("Cached pseudo-label has no valid pixels.")
+        return {
+            **row,
+            "status": "skipped_empty_supervision",
+            "skip_reason": "no_valid_non_sky_supervision",
+            "original_wh": original_wh,
+            "teacher_hw": teacher_hw,
+            "label_hw": list(inverse.shape),
+            "valid_fraction": 0.0,
+            "assets": [{**row["image"], "role": "rgb"}, {**artifact, "role": "pseudo_inverse_depth"}],
+        }
     return {
         **row,
         "status": "complete",
@@ -262,19 +285,25 @@ class LabelSession:
             self.infer(teacher, writers, batch[:middle])
             self.infer(teacher, writers, batch[middle:])
             return
-        inverse, valid = prediction
-        for item, prediction, mask in zip(batch, inverse.numpy(), valid.numpy(), strict=True):
+        if len(prediction) == 3:
+            inverse, valid, sky = prediction
+            sky_arrays: Any = sky.numpy()
+        else:
+            inverse, valid = prediction
+            sky_arrays = [None] * len(batch)
+        for item, pred_inv, mask, sky_mask in zip(batch, inverse.numpy(), valid.numpy(), sky_arrays, strict=True):
             self.writes.append(
                 writers.submit(
                     _save,
                     item,
-                    prediction,
+                    pred_inv,
                     mask,
                     self.locations[item.row["image_key"]],
                     self.source,
                     self.config.storage_dtype,
                     self.budget,
                     self.lock,
+                    sky_mask,
                 )
             )
             if len(self.writes) >= self.config.prefetch:
@@ -376,6 +405,12 @@ class LabelSession:
                 f"{len(self.pending)} of {len(self.assigned)} images still lack labels; "
                 "rerun the incomplete rank(s)."
             )
+        part_teachers = _collect_part_teachers(self.path.parent)
+        if part_teachers:
+            merged_teacher = dict(part_teachers[0])
+            if len(part_teachers) > 1:
+                merged_teacher["shard_provenance"] = part_teachers
+            self.manifest["teacher"] = merged_teacher
         self.manifest["status"] = "complete"
         self.manifest["last_run"] = {
             "elapsed_seconds": 0.0,
@@ -384,4 +419,22 @@ class LabelSession:
             **(record or {}),
         }
         self.checkpoint()
+
+
+def _collect_part_teachers(directory: Path) -> list[dict[str, Any]]:
+    """Aggregate teacher provenance dictionaries from sharded ``manifest.part*.json`` files.
+
+    Args:
+        directory: Label output directory containing shard manifests.
+
+    Returns:
+        List of teacher provenance dicts found in sorted part-manifest order.
+    """
+    teachers: list[dict[str, Any]] = []
+    for part_path in sorted(directory.glob("manifest.part*.json")):
+        part = json.loads(part_path.read_text())
+        teacher = part.get("teacher")
+        if isinstance(teacher, dict):
+            teachers.append(teacher)
+    return teachers
 

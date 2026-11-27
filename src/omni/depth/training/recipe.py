@@ -37,22 +37,25 @@ class DepthRecipe:
     accumulation: int = 4
     workers: int = 2
     # Optimizer: adapter rate, preserved-decoder rate, schedule and EMA.
-    lr: float = 1e-4
-    lr_preserve: float = 5e-6
+    lr: float = 2e-4
+    lr_preserve: float = 4e-5
     weight_decay: float = 0.01
     warmup_fraction: float = 0.05
     min_lr: float = 1e-6
     grad_clip: float = 1.0
-    ema_decay: float = 0.999
+    ema_decay: float = 0.995
     # Input augmentation; `photometric` jitters only when enabled.
     seed: int = 42
     horizontal_flip: float = 0.5
+    crop_prob: float = 0.5
+    crop_scale: tuple[float, float] = (0.5, 1.0)
+    crop_ratio: tuple[float, float] = (0.75, 1.33)
     photometric: bool = True
     brightness: float = 0.2
     contrast: float = 0.2
     saturation: float = 0.2
     hue: float = 0.02
-    # Loss terms. `ssi_trim` drops the largest residuals once before refitting.
+    # Loss terms. `ssi_trim` drops the largest residuals on pixelwise SSI only.
     # `gradient_weight` follows the Depth Anything V2 ratio of 1:2 against SSI.
     space: Literal["inverse", "depth"] = "inverse"
     ssi_trim: float = 0.2
@@ -65,7 +68,7 @@ class DepthRecipe:
     stride_weight: float = 0.25
     order_penalty: float = 0.1
     # Staging and bookkeeping. `adapt_only_epochs` trains adapter projections only.
-    adapt_only_epochs: int = 1
+    adapt_only_epochs: int = 0
     patience: int = 5
     min_valid_pixels: int = 16
     val_diagnostics: int = 64
@@ -93,6 +96,7 @@ class DepthRecipe:
             self.grad_clip,
             self.ema_decay,
             self.horizontal_flip,
+            self.crop_prob,
             self.brightness,
             self.contrast,
             self.saturation,
@@ -111,8 +115,20 @@ class DepthRecipe:
             raise ValueError("Recipe name must be a non-empty string.")
         if not 0 <= self.warmup_fraction <= 0.5 or not 0 <= self.ema_decay < 1:
             raise ValueError("warmup_fraction must be in [0, 0.5] and ema_decay in [0, 1).")
-        if not 0 <= self.horizontal_flip <= 1:
-            raise ValueError("horizontal_flip must be a probability in [0, 1].")
+        if not 0 <= self.horizontal_flip <= 1 or not 0 <= self.crop_prob <= 1:
+            raise ValueError("horizontal_flip and crop_prob must be probabilities in [0, 1].")
+        if (
+            len(self.crop_scale) != 2
+            or not all(math.isfinite(v) for v in self.crop_scale)
+            or not 0 < self.crop_scale[0] <= self.crop_scale[1] <= 1
+        ):
+            raise ValueError("crop_scale must be (min, max) with 0 < min <= max <= 1.")
+        if (
+            len(self.crop_ratio) != 2
+            or not all(math.isfinite(v) for v in self.crop_ratio)
+            or not 0 < self.crop_ratio[0] <= self.crop_ratio[1]
+        ):
+            raise ValueError("crop_ratio must be (min, max) with 0 < min <= max.")
         if any(not 0 <= value <= 1 for value in (self.brightness, self.contrast, self.saturation, self.hue)):
             raise ValueError("Photometric spans must be in [0, 1].")
 
@@ -170,7 +186,10 @@ class DepthRecipe:
         return self.batch_size * self.accumulation
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        payload["crop_scale"] = list(self.crop_scale)
+        payload["crop_ratio"] = list(self.crop_ratio)
+        return payload
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> DepthRecipe:
@@ -180,6 +199,11 @@ class DepthRecipe:
             raise ValueError(f"Unknown recipe keys: {sorted(unknown)}.")
         values = asdict(cls())
         values.update(payload)
+        for key in ("crop_scale", "crop_ratio"):
+            raw = values[key]
+            if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+                raise ValueError(f"{key} must be a 2-element sequence.")
+            values[key] = (float(raw[0]), float(raw[1]))
         return cls(**values)
 
     @classmethod

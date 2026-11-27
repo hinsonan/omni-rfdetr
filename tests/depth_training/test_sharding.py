@@ -335,5 +335,113 @@ class FanOutTest(unittest.TestCase):
         self.assertIn("images still lack labels", str(caught.exception))
 
 
+class TeacherAndLabelSessionFixesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="omni-label-fixes-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_prepare_image_keeps_raw_orientation_on_exif_rotate(self) -> None:
+        from PIL import Image
+
+        from omni.data.teacher import prepare_image
+
+        path = self.root / "images/rot.jpg"
+        path.parent.mkdir(parents=True)
+        img = Image.new("RGB", (28, 14), (10, 20, 30))
+        exif = img.getexif()
+        exif[274] = 6  # A viewer would rotate 90 degrees CW; raw pixels stay 28x14.
+        img.save(path, format="JPEG", exif=exif)
+        asset = {"path": "images/rot.jpg", "sha256": sha256(path), "bytes": path.stat().st_size}
+        prepared = prepare_image(asset, self.root, 28)
+        # Labels must share the raw asset geometry, which is what readers use.
+        self.assertEqual(prepared.original_wh, (28, 14))
+        self.assertEqual(tuple(prepared.tensor.shape), (3, 14, 28))
+
+    def test_save_clamps_fp16_preserves_sky_mask_and_handles_all_sky(self) -> None:
+        from omni.data.label_session import _save
+
+        rows = _rows(self.root, ["k_near", "k_sky"])
+        budget = Budget(self.root, 0, 100_000_000, 0)
+        lock = threading.Lock()
+        near_item = PreparedImage(row=rows[0], tensor=torch.zeros(3, 28, 28), original_wh=(8, 6))
+        inv = np.full((4, 4), 100000.0, dtype=np.float32)
+        valid = np.ones((4, 4), dtype=bool)
+        sky = np.zeros((4, 4), dtype=bool)
+        sky[0, :] = True
+        rec = _save(near_item, inv, valid, f"{BASE}/labels/near.npz", SOURCE, "float16", budget, lock, sky_mask=sky)
+        self.assertEqual(rec["status"], "complete")
+        with np.load(self.root / f"{BASE}/labels/near.npz", allow_pickle=False) as arrays:
+            self.assertTrue(np.isfinite(arrays["inverse_depth"]).all())
+            self.assertLessEqual(float(arrays["inverse_depth"].max()), 65000.0)
+            np.testing.assert_array_equal(arrays["sky_mask"], sky)
+
+        sky_item = PreparedImage(row=rows[1], tensor=torch.zeros(3, 28, 28), original_wh=(8, 6))
+        all_sky_rec = _save(
+            sky_item,
+            np.zeros((4, 4), dtype=np.float32),
+            np.zeros((4, 4), dtype=bool),
+            f"{BASE}/labels/sky.npz",
+            SOURCE,
+            "float32",
+            budget,
+            lock,
+            sky_mask=np.ones((4, 4), dtype=bool),
+        )
+        self.assertEqual(all_sky_rec["status"], "skipped_empty_supervision")
+        self.assertEqual(all_sky_rec["valid_fraction"], 0.0)
+
+    def test_collection_accepts_but_excludes_skipped_depth_samples(self) -> None:
+        from omni.data.collection import _load_depth
+        from omni.data.collection_rows import read_manifest
+
+        path = self.root / BASE / "manifest.json"
+        path.parent.mkdir(parents=True)
+        manifest = {
+            "schema": 1,
+            "status": "complete",
+            "kind": "depth-pseudo-labels",
+            "recipe": {"teacher": "depth-anything/DA3MONO-LARGE"},
+            "samples": [
+                {"image_key": "k_ok", "status": "complete"},
+                {"image_key": "k_sky", "status": "skipped_empty_supervision"},
+            ],
+        }
+        path.write_text(json.dumps(manifest))
+        with self.assertRaises(ValueError):
+            read_manifest(self.root, path)
+        _, _, depth_rows, skipped = _load_depth(self.root, path)
+        self.assertEqual(set(depth_rows), {"k_ok"})
+        self.assertEqual(skipped, {"k_sky"})
+
+    def test_merge_aggregates_part_teacher_provenance_and_fingerprint_includes_label_session(self) -> None:
+        from omni.core.provenance import code_fingerprint
+        from omni.data import label_session as ls_mod
+        from omni.data import pseudo_labels as pl_mod
+        from omni.data import teacher as t_mod
+
+        config = LabelConfig(root=self.root, manifests=(), label_size=4)
+        rows = _rows(self.root, ["k1", "k2"])
+        budget = Budget(self.root, 0, 10_000_000_000, 0)
+        session = _session(self.root, config, rows, budget)
+        for row in rows:
+            _write_label(self.root, row["image_key"], budget)
+        (self.root / BASE / "manifest.part0.json").write_text(
+            json.dumps({"teacher": {"model": "da3", "gpu": "GPU-0"}})
+        )
+        (self.root / BASE / "manifest.part1.json").write_text(
+            json.dumps({"teacher": {"model": "da3", "gpu": "GPU-1"}})
+        )
+        session.merge(record={"shards": 2})
+        self.assertEqual(session.manifest["teacher"]["gpu"], "GPU-0")
+        self.assertEqual(len(session.manifest["teacher"]["shard_provenance"]), 2)
+
+        from omni.data.pseudo_labels import _label_recipe
+
+        recipe = _label_recipe(config, rows, "fp32")
+        expected_fp = code_fingerprint([Path(pl_mod.__file__), Path(t_mod.__file__), Path(ls_mod.__file__)])
+        self.assertEqual(recipe["generator_sha256"], expected_fp)
+
+
 if __name__ == "__main__":
     unittest.main()

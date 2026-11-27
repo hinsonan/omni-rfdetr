@@ -122,6 +122,15 @@ class LeakageAuditTest(unittest.TestCase):
         self.assertTrue(report["passed"], report["violations"])
         self.assertGreaterEqual(report["near_duplicates"]["count"], 1)
 
+    def test_fsod_support_reusing_a_training_image_fails(self) -> None:
+        splits = self._clean_splits()
+        support = _row("support", 0, "a1", "wheel", splits["train"][0]["image"]["sha256"], "train/a.png")
+        splits["support"] = [support]
+        self._publish(splits, novel=["wheel"])
+        report = audit_detection(self.dataset, None)
+        self.assertFalse(report["passed"])
+        self.assertGreaterEqual(report["checks"]["source_identity_overlaps"], 1)
+
     def test_registry_loads_entries_and_rejects_malformed_files(self) -> None:
         registry = self.root / "held.json"
         registry.write_text(json.dumps({"entries": [{"dataset": "coco", "image_id": 7, "sha256": "ab"}]}))
@@ -131,3 +140,40 @@ class LeakageAuditTest(unittest.TestCase):
         registry.write_text(json.dumps({"entries": [{"dataset": "coco"}]}))
         with self.assertRaises(ValueError):
             load_held_out(registry)
+
+    def test_fsod_support_query_and_held_out_and_disk_hash_and_flipped_near_dup(self) -> None:
+        splits = self._clean_splits()
+        # Spoof JSONL sha256 on train; audit must hash bytes on disk and still catch held-out digest.
+        real_train_sha = splits["train"][0]["image"]["sha256"]
+        splits["train"][0]["image"]["sha256"] = "0" * 64
+        self._publish(splits, novel=["wheel"])
+        held = HeldOut(ids=frozenset(), digests=frozenset({real_train_sha}))
+        report = audit_detection(self.dataset, held)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["checks"]["held_out_hits"], 1)
+
+        # FSOD support/query overlap and support held-out hit.
+        splits = self._clean_splits()
+        sup = _row("support", 0, "c1", "wheel", splits["test"][0]["image"]["sha256"], "test/c.png")
+        qry = _row("query", 0, "c1", "wheel", splits["test"][0]["image"]["sha256"], "test/c.png")
+        splits["support"] = [sup]
+        splits["query"] = [qry]
+        self._publish(splits, novel=["wheel"])
+        report = audit_detection(self.dataset, HeldOut(ids=frozenset({("openimages", "c1")}), digests=frozenset()))
+        self.assertFalse(report["passed"])
+        self.assertGreaterEqual(report["checks"]["source_identity_overlaps"], 1)
+        self.assertGreaterEqual(report["checks"]["pixel_overlaps"], 1)
+        self.assertEqual(report["checks"]["held_out_hits"], 1)
+
+        # Clean up support/query indexes before testing horizontally flipped near-duplicate.
+        (self.dataset / "support.jsonl").unlink()
+        (self.dataset / "query.jsonl").unlink()
+        splits = self._clean_splits()
+        flipped = Image.open(self.dataset / "train/a.png").convert("RGB").transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        (self.dataset / "test").mkdir(exist_ok=True)
+        flipped.save(self.dataset / "test/flipped.png")
+        splits["test"][0]["image"]["path"] = "test/flipped.png"
+        self._publish(splits, novel=["wheel"])
+        report = audit_detection(self.dataset, None)
+        self.assertTrue(report["passed"], report["violations"])
+        self.assertGreaterEqual(report["near_duplicates"]["count"], 1)

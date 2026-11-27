@@ -67,6 +67,11 @@ def test_seeded_depth_split(tmp_path: Path) -> None:
     test = DepthDataset(tmp_path / "datasets/depth/seeded", "test", image_size=8)
     assert len(test) == 1
     assert test.rows[0]["sample_id"] not in {train.rows[0]["sample_id"], valid.rows[0]["sample_id"]}
+    report = json.loads((tmp_path / "datasets/depth/seeded/report.json").read_text())
+    assert report["partitions"]["train"]["images"] == 1
+    assert report["partitions"]["val"]["images"] == 1
+    assert report["partitions"]["train"]["depth_labels"] == 1
+    assert report["partitions"]["val"]["depth_labels"] == 1
 
 
 def test_auto_label_dry_run_and_reuse(tmp_path: Path) -> None:

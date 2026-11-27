@@ -281,6 +281,7 @@ def _verify_samples(
     Raises:
         ValueError: If a key repeats, an asset is invalid, or shapes disagree.
     """
+    kitti_crop = config.kitti_crop or ("none" if config.kitti_split == "eigen_benchmark" else "garg")
     for row in rows:
         if row["image_key"] in seen:
             raise ValueError("Duplicate image keys across benchmark inputs.")
@@ -297,7 +298,7 @@ def _verify_samples(
         gt, source_mask = load_ground_truth(root, row)
         if gt.shape != shape:
             raise ValueError(f"Native RGB and ground-truth dimensions disagree: {row['image_key']}")
-        native_mask(name, gt, source_mask, kitti_crop=config.kitti_crop or "garg", nyuv2_crop=config.nyuv2_crop)
+        native_mask(name, gt, source_mask, kitti_crop=kitti_crop, nyuv2_crop=config.nyuv2_crop)
 
 
 def _selection(

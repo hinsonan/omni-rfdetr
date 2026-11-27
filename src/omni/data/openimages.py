@@ -174,13 +174,31 @@ def _required_mids(path: Path, required: frozenset[str]) -> set[str]:
 
     Returns:
         LabelName MIDs matching at least one requested class.
+
+    Raises:
+        ValueError: If any requested class name or MID matches zero entries.
     """
-    wanted = {value.casefold() for value in required}
-    mids = set()
+    by_mid: dict[str, str] = {}
+    by_name: dict[str, set[str]] = {}
     with path.open(newline="") as stream:
         for record in csv.DictReader(stream):
-            if record["LabelName"] in required or record["DisplayName"].casefold() in wanted:
-                mids.add(record["LabelName"])
+            mid = record["LabelName"]
+            by_mid[mid] = mid
+            by_name.setdefault(record["DisplayName"].casefold(), set()).add(mid)
+    mids: set[str] = set()
+    missing: list[str] = []
+    for item in sorted(required):
+        matched = False
+        if item in by_mid:
+            mids.add(by_mid[item])
+            matched = True
+        if item.casefold() in by_name:
+            mids.update(by_name[item.casefold()])
+            matched = True
+        if not matched:
+            missing.append(item)
+    if missing:
+        raise ValueError(f"Unknown Open Images class(es) in {path.name}: {missing}")
     return mids
 
 

@@ -9,6 +9,7 @@ reads dataset JSON only, while model code is imported when scoring starts.
 from __future__ import annotations
 
 import json
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -30,6 +31,210 @@ if TYPE_CHECKING:
 
 #: A text bank and a visual prototype bank must share this label order to blend.
 BLEND_BANKS = frozenset({"text", "visual"})
+DEFAULT_EVAL_TEMPLATE = "a photo of a {class}"
+
+
+def encode_image_queries(
+    model: Any,
+    image: Image.Image | str | Path,
+) -> tuple[tuple[int, int], Any, Any, Any]:
+    """Run one frozen forward and return image size, boxes, adapted and raw embeddings.
+
+    Args:
+        model: Prompt-enabled detector exposing ``prepare_image``, ``prompt_head``
+            and ``encode_queries_with_context`` (or ``encode_queries``).
+        image: PIL image or local path accepted by ``model.prepare_image``.
+
+    Returns:
+        ``(image_size, boxes, adapted_embeddings, raw_embeddings)`` where
+        ``boxes`` is ``[Q,4]`` normalized xyxy, ``adapted_embeddings`` is
+        ``[Q,768]`` normalized fp32, and ``raw_embeddings`` is ``[Q,384]``
+        normalized fp32.
+
+    Raises:
+        ValueError: If the encoder does not return a single-image batch.
+    """
+    from torch.nn import functional as F  # noqa: N812
+
+    pil_image, tensor = model.prepare_image(image)
+    context_encoder = getattr(model, "encode_queries_with_context", None)
+    if callable(context_encoder):
+        boxes, pooled, queries, _ = context_encoder(tensor.unsqueeze(0))
+    else:
+        boxes, pooled = model.encode_queries(tensor.unsqueeze(0))
+        queries = None
+    if boxes.shape[0] != 1:
+        raise ValueError("detect_open_vocab scores exactly one image per call.")
+    boxes = boxes[0].float()
+    raw_embeddings = F.normalize(pooled.float(), dim=-1)
+    adapted = model.prompt_head(pooled, queries=queries) if queries is not None else model.prompt_head(pooled)
+    adapted_embeddings = F.normalize(adapted.float(), dim=-1)
+    return pil_image.size, boxes, adapted_embeddings, raw_embeddings
+
+
+def score_banks(
+    adapted_embeddings: Any,
+    raw_embeddings: Any,
+    banks: dict[str, Any],
+    *,
+    alpha: float,
+    calibrate_blend: bool = False,
+) -> tuple[Any, tuple[str, ...]]:
+    """Return the score matrix and label order for one bank or a text/visual blend.
+
+    Args:
+        adapted_embeddings: Normalized query embeddings ``[Q,768]`` in SigLIP space.
+        raw_embeddings: Normalized pooled backbone embeddings ``[Q,384]``.
+        banks: One bank, or exactly ``text`` and ``visual`` banks.
+        alpha: Text weight in ``[0, 1]``; ignored for a single bank.
+        calibrate_blend: Whether to align visual score mean/std to text scores
+            before blending.
+
+    Returns:
+        A ``[Q,C]`` score matrix and the class names that index its columns.
+
+    Raises:
+        ValueError: If ``alpha`` is out of range or ``banks`` is malformed.
+    """
+    if not banks:
+        raise ValueError("Provide at least one prompt bank.")
+    if not 0 <= alpha <= 1:
+        raise ValueError("alpha must lie in [0, 1].")
+    if set(banks) == BLEND_BANKS:
+        text, visual = banks["text"], banks["visual"]
+        if tuple(text.labels) != tuple(visual.labels):
+            raise ValueError("Text and visual banks must share the same label order to blend.")
+        text_scores = _bank_scores(
+            raw_embeddings if getattr(text, "space", "siglip2") == "raw" else adapted_embeddings,
+            text,
+        )
+        visual_scores = _bank_scores(
+            raw_embeddings if getattr(visual, "space", "siglip2") == "raw" else adapted_embeddings,
+            visual,
+        )
+        if calibrate_blend:
+            visual_scores = _align_score_distribution(visual_scores, text_scores)
+        return alpha * text_scores + (1 - alpha) * visual_scores, tuple(text.labels)
+    if len(banks) != 1:
+        raise ValueError("Provide one prompt bank, or both 'text' and 'visual' banks to blend.")
+    bank = next(iter(banks.values()))
+    source = raw_embeddings if getattr(bank, "space", "siglip2") == "raw" else adapted_embeddings
+    return _bank_scores(source, bank), tuple(bank.labels)
+
+
+def decode_query_scores(
+    boxes: Any,
+    image_size: tuple[int, int],
+    scores: Any,
+    labels: Sequence[str],
+    *,
+    threshold: float,
+    nms_iou: float,
+    top_k: int,
+    logit_scale: float | None = None,
+    logit_bias: float | None = None,
+    class_bias: Any | None = None,
+) -> dict[str, Any]:
+    """Calibrate query/class scores and apply multi-label top-K plus batched NMS.
+
+    Args:
+        boxes: Normalized ``[Q,4]`` xyxy query boxes.
+        image_size: ``(width, height)`` of the original image in pixels.
+        scores: ``[Q,C]`` cosine or blended score matrix.
+        labels: Class names indexing the columns of ``scores``.
+        threshold: Minimum calibrated probability (or raw cosine score when
+            both ``logit_scale`` and ``logit_bias`` are ``None``).
+        nms_iou: IoU threshold for class-aware ``batched_nms``.
+        top_k: Maximum detections returned.
+        logit_scale: Optional log-temperature for sigmoid calibration.
+        logit_bias: Optional scalar bias for sigmoid calibration.
+        class_bias: Optional ``[C]`` per-class additive offset (e.g. GZSD base bias).
+
+    Returns:
+        ``boxes`` ``[N,4]`` in original-image xyxy pixels, ``scores`` ``[N]``,
+        integer ``labels`` ``[N]`` and string ``label_names`` ``[N]``.
+    """
+    import torch
+    from torchvision.ops import batched_nms  # type: ignore[import-untyped]
+
+    values = scores.float()
+    if logit_scale is not None or logit_bias is not None:
+        scale_val = math.exp(logit_scale) if logit_scale is not None else 1.0
+        bias_val = logit_bias if logit_bias is not None else 0.0
+        logits = scale_val * values + bias_val
+        if class_bias is not None:
+            logits = logits + class_bias.to(device=logits.device, dtype=logits.dtype)
+        values = torch.sigmoid(logits)
+    elif class_bias is not None:
+        values = values + class_bias.to(device=values.device, dtype=values.dtype)
+    width, height = image_size
+    scale = boxes.new_tensor([width, height, width, height], dtype=torch.float32)
+    absolute = boxes.float() * scale
+    valid = torch.isfinite(absolute).all(dim=-1) & (absolute[:, 2:] > absolute[:, :2]).all(dim=-1)
+    num_classes = len(labels)
+    flat_scores = values.reshape(-1)
+    flat_valid = valid.unsqueeze(-1).expand_as(values).reshape(-1)
+    keep = (flat_scores > threshold) & torch.isfinite(flat_scores) & flat_valid
+    kept_scores = flat_scores[keep]
+    kept_indices = torch.nonzero(keep, as_tuple=False).squeeze(1)
+    pre_nms_k = max(top_k * 10, 1000)
+    if len(kept_scores) > pre_nms_k:
+        kept_scores, top_pos = torch.topk(kept_scores, pre_nms_k)
+        kept_indices = kept_indices[top_pos]
+    if len(kept_scores) and top_k > 0:
+        query_idx = kept_indices // num_classes
+        class_idx = kept_indices % num_classes
+        cand_boxes = absolute[query_idx]
+        selected = batched_nms(cand_boxes, kept_scores, class_idx, nms_iou)[:top_k]
+        out_boxes = cand_boxes[selected].cpu()
+        out_scores = kept_scores[selected].cpu()
+        out_labels = class_idx[selected].cpu().to(torch.int64)
+        out_names = [str(labels[int(value)]) for value in out_labels.tolist()]
+    else:
+        out_boxes = absolute.new_zeros((0, 4)).cpu()
+        out_scores = values.new_zeros((0,)).cpu()
+        out_labels = torch.zeros(0, dtype=torch.int64)
+        out_names = []
+    return {
+        "boxes": out_boxes,
+        "scores": out_scores,
+        "labels": out_labels,
+        "label_names": out_names,
+    }
+
+
+def resolve_eval_templates(
+    config_template: str | None,
+    checkpoint: dict[str, Any],
+) -> tuple[str, tuple[str, ...]]:
+    """Prefer checkpoint prompt template(s) unless explicitly overridden on CLI.
+
+    Args:
+        config_template: Explicit ``--template`` override, or ``None``.
+        checkpoint: Metadata returned by ``load_zero_shot_head``.
+
+    Returns:
+        ``(primary_template, templates_tuple)`` for ``build_text_bank``.
+    """
+    if config_template is not None:
+        return config_template, (config_template,)
+    metadata = checkpoint.get("metadata")
+    recipe = metadata.get("recipe") if isinstance(metadata, dict) else None
+    raw_templates = recipe.get("templates") if isinstance(recipe, dict) else None
+    templates: tuple[str, ...] = ()
+    if isinstance(raw_templates, (list, tuple)):
+        valid = tuple(str(item) for item in raw_templates if isinstance(item, str) and "{class}" in item)
+        if valid:
+            templates = valid
+    text = checkpoint.get("text")
+    primary = DEFAULT_EVAL_TEMPLATE
+    if isinstance(text, dict):
+        saved = text.get("template")
+        if isinstance(saved, str) and "{class}" in saved:
+            primary = saved
+    if not templates:
+        templates = (primary,)
+    return primary, templates
 
 
 def detect_open_vocab(
@@ -41,22 +246,32 @@ def detect_open_vocab(
     threshold: float,
     nms_iou: float,
     top_k: int,
+    logit_scale: float | None = None,
+    logit_bias: float | None = None,
+    class_bias: Any | None = None,
+    calibrate_blend: bool = False,
 ) -> dict[str, Any]:
     """Score one image against one bank or a blended text/visual pair.
 
     A single bank ignores ``alpha``. When both ``"text"`` and ``"visual"`` are
     supplied, their cosine matrices are combined as ``alpha * text +
-    (1 - alpha) * visual`` before the per-query maximum, threshold and NMS.
+    (1 - alpha) * visual`` (optionally distribution-aligned), calibrated when
+    ``logit_scale`` or ``logit_bias`` is supplied, and decoded with multi-label
+    top-K over ``[Q, C]`` plus class-aware ``batched_nms``.
 
     Args:
         model: Prompt-enabled detector exposing ``prepare_image``,
-            ``encode_queries`` and ``prompt_head``.
+            ``encode_queries`` (or ``encode_queries_with_context``) and ``prompt_head``.
         image: PIL image or local path accepted by ``model.prepare_image``.
         banks: ``{"text": bank}``, ``{"visual": bank}`` or both.
         alpha: Text weight in ``[0, 1]``; ignored for a single bank.
-        threshold: Minimum cosine score to keep; scores are not probabilities.
+        threshold: Minimum calibrated probability (or cosine score when uncalibrated).
         nms_iou: IoU threshold for class-aware non-maximum suppression.
         top_k: Maximum number of detections returned.
+        logit_scale: Optional log-temperature from the checkpoint.
+        logit_bias: Optional scalar bias from the checkpoint.
+        class_bias: Optional per-class additive offset.
+        calibrate_blend: Whether to align visual scores to text scores before blending.
 
     Returns:
         ``boxes`` ``[N,4]`` in original-image xyxy pixels, ``scores`` ``[N]``,
@@ -66,40 +281,30 @@ def detect_open_vocab(
     Raises:
         ValueError: If ``banks`` is empty or malformed, or the blend is invalid.
     """
-    import torch
-    from torch.nn import functional as F  # noqa: N812
-    from torchvision.ops import batched_nms  # type: ignore[import-untyped]
-
     if not banks:
         raise ValueError("Provide at least one prompt bank.")
     if not 0 <= alpha <= 1:
         raise ValueError("alpha must lie in [0, 1].")
-    pil_image, tensor = model.prepare_image(image)
-    boxes, pooled = model.encode_queries(tensor.unsqueeze(0))
-    if boxes.shape[0] != 1:
-        raise ValueError("detect_open_vocab scores exactly one image per call.")
-    boxes = boxes[0].float()
-    embeddings = F.normalize(model.prompt_head(pooled), dim=-1)
-    scores, labels = _blend_scores(embeddings, banks, alpha)
-    score, index = scores.max(dim=-1)
-    width, height = pil_image.size
-    scale = boxes.new_tensor([width, height, width, height])
-    absolute = boxes * scale
-    finite = torch.isfinite(absolute).all(dim=-1)
-    positive = (absolute[:, 2:] > absolute[:, :2]).all(dim=-1)
-    keep = (score > threshold) & torch.isfinite(score) & finite & positive
-    absolute, score, index = absolute[keep], score[keep], index[keep]
-    if len(score):
-        selected = batched_nms(absolute, score, index, nms_iou)[:top_k]
-    else:
-        selected = torch.zeros(0, dtype=torch.int64, device=score.device)
-    names = [labels[int(value)] for value in index[selected]]
-    return {
-        "boxes": absolute[selected].cpu(),
-        "scores": score[selected].cpu(),
-        "labels": index[selected].cpu().to(torch.int64),
-        "label_names": names,
-    }
+    image_size, boxes, adapted_embeddings, raw_embeddings = encode_image_queries(model, image)
+    scores, labels = score_banks(
+        adapted_embeddings,
+        raw_embeddings,
+        banks,
+        alpha=alpha,
+        calibrate_blend=calibrate_blend,
+    )
+    return decode_query_scores(
+        boxes,
+        image_size,
+        scores,
+        labels,
+        threshold=threshold,
+        nms_iou=nms_iou,
+        top_k=top_k,
+        logit_scale=logit_scale,
+        logit_bias=logit_bias,
+        class_bias=class_bias,
+    )
 
 
 def score_rows(
@@ -112,6 +317,11 @@ def score_rows(
     nms_iou: float,
     top_k: int,
     root: Path,
+    logit_scale: float | None = None,
+    logit_bias: float | None = None,
+    class_bias: Any | None = None,
+    calibrate_blend: bool = False,
+    keep: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Score a partition and return aligned detections, ground truth and records.
 
@@ -120,10 +330,16 @@ def score_rows(
         rows: Detection partition rows carrying ``image`` and ``targets``.
         banks: Prompt banks passed through to ``detect_open_vocab``.
         alpha: Text weight in ``[0, 1]``; ignored for a single bank.
-        threshold: Minimum cosine score to keep.
+        threshold: Minimum score to keep.
         nms_iou: IoU threshold for class-aware NMS.
         top_k: Maximum detections per image.
         root: Data root that owns each row's relative image path.
+        logit_scale: Optional checkpoint log-temperature for calibration.
+        logit_bias: Optional checkpoint logit bias for calibration.
+        class_bias: Optional per-class additive offset.
+        calibrate_blend: Whether to align visual and text score distributions.
+        keep: Optional class bank; ground truth outside it is ignored so a
+            novel-only benchmark is not diluted by base-class annotations.
 
     Returns:
         A tuple of per-image detection mappings with class-name ``labels``,
@@ -145,6 +361,10 @@ def score_rows(
             threshold=threshold,
             nms_iou=nms_iou,
             top_k=top_k,
+            logit_scale=logit_scale,
+            logit_bias=logit_bias,
+            class_bias=class_bias,
+            calibrate_blend=calibrate_blend,
         )
         detections.append(
             {
@@ -153,7 +373,7 @@ def score_rows(
                 "labels": result["label_names"],
             }
         )
-        ground_truth.append(_ground_truth(row, torch))
+        ground_truth.append(_ground_truth(row, torch, keep=keep))
         records.append(_image_record(row, result))
     return detections, ground_truth, records
 
@@ -255,7 +475,7 @@ def _validate_flags(config: ZeroShotEvalConfig) -> None:
     if not 0 <= config.alpha <= 1:
         raise ValueError("alpha must lie in [0, 1].")
     if not -1 <= config.threshold <= 1:
-        raise ValueError("threshold must lie in [-1, 1] because prompt scores are cosine values.")
+        raise ValueError("threshold must lie in [-1, 1]: cosine scores are bounded and probabilities in [0, 1].")
     if not 0 <= config.nms_iou <= 1:
         raise ValueError("nms_iou must lie in [0, 1].")
     if config.top_k < 0:
@@ -268,7 +488,11 @@ def _validate_flags(config: ZeroShotEvalConfig) -> None:
         raise ValueError("shots must be a nonempty sequence of positive counts.")
     if config.support_aggregate not in {"per_image", "per_box"}:
         raise ValueError("support_aggregate must be 'per_image' or 'per_box'.")
-    if "{class}" not in config.template:
+    if config.visual_space not in {"siglip2", "raw"}:
+        raise ValueError("visual_space must be 'siglip2' or 'raw'.")
+    if not math.isfinite(config.base_bias):
+        raise ValueError("base_bias must be finite.")
+    if config.template is not None and "{class}" not in config.template:
         raise ValueError("template must contain a {class} placeholder.")
     if config.generalized and config.mode != "zsd":
         raise ValueError("generalized reporting is available only with --mode zsd.")
@@ -309,7 +533,7 @@ def _dry_run(config: ZeroShotEvalConfig, *, preflight: bool = False) -> int:
     document = json.loads(config.dataset.read_text())
     validated_rows = validate_published_splits(config.dataset, document)
     if config.generalized and not document.get("annotation_coverage", {}).get("generalized_test", False):
-        raise ValueError("Generalized evaluation requires COCO test annotations with base boxes and no crowd boxes.")
+        raise ValueError("Generalized evaluation requires a COCO test selection that carries base-class annotations.")
     classes = read_published_classes(config.dataset, document)
     partitions = _partition_names(document)
     required = _required_partitions(config.mode)
@@ -408,14 +632,21 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
     model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
     checkpoint = load_zero_shot_head(model, config.checkpoint)
     document = json.loads(config.dataset.read_text())
+    coverage = document.get("annotation_coverage") or {}
+    if config.mode == "zsd" and not config.generalized and coverage.get("generalized_test"):
+        print(
+            "warning: this test pool keeps base-class annotations; a novel-only bank scores "
+            "those objects as background. Use --generalized for base+novel metrics.",
+            file=sys.stderr,
+        )
     classes = read_published_classes(config.dataset, document)
-    jobs = _jobs(config, model, classes, device)
+    jobs = _jobs(config, model, classes, checkpoint, device)
     protocol = _protocol(config, checkpoint)
     output = config.output
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "protocol.json", protocol)
     write_json(output / "run.json", _run_document(config, document, checkpoint, device, precision))
-    benchmarks, failures = _score_jobs(config, model, jobs, output)
+    benchmarks, failures = _score_jobs(config, model, jobs, checkpoint, output)
     status = "complete" if not failures else ("failed" if not benchmarks else "completed_with_failures")
     summary = {
         "schema": 1,
@@ -447,12 +678,16 @@ class _BenchmarkJob:
     rows: list[dict[str, Any]]
     banks: dict[str, Any]
     classes: tuple[str, ...]
+    base_classes: tuple[str, ...] = ()
+    novel_classes: tuple[str, ...] = ()
+    class_bias: Any | None = None
 
 
 def _jobs(
     config: ZeroShotEvalConfig,
     model: Any,
     classes: dict[str, Any],
+    checkpoint: dict[str, Any],
     device: Any,
 ) -> list[_BenchmarkJob]:
     """Build the text banks and row lists one evaluation mode scores.
@@ -461,26 +696,47 @@ def _jobs(
         config: Validated evaluation config.
         model: Prompt-enabled detector used to wrap each bank as support.
         classes: Parsed ``classes.json``.
+        checkpoint: Metadata returned by ``load_zero_shot_head``.
         device: Device the frozen SigLIP text tower should encode on.
 
     Returns:
         Jobs in report order: novel, then the generalized block when requested.
     """
+    import torch
+
     from omni.zero_shot.core.text import build_text_bank
 
+    template, templates = resolve_eval_templates(config.template, checkpoint)
     if config.mode == "zsd":
         novel = tuple(str(name) for name in classes["novel"])
         rows = _limited_rows(config, "test")
-        novel_bank = build_text_bank(novel, config.template, device=device)
+        novel_bank = build_text_bank(novel, template, templates=templates, device=device)
         jobs = [_BenchmarkJob("novel", rows, {"text": novel_bank.support(model)}, novel)]
         if config.generalized:
-            combined = tuple(dict.fromkeys((*classes["base"], *classes["novel"])))
-            combined_bank = build_text_bank(combined, config.template, device=device)
-            jobs.append(_BenchmarkJob("generalized", rows, {"text": combined_bank.support(model)}, combined))
+            base = tuple(str(name) for name in classes["base"])
+            combined = tuple(dict.fromkeys((*base, *novel)))
+            combined_bank = build_text_bank(combined, template, templates=templates, device=device)
+            base_set = set(base)
+            bias_vec = (
+                torch.tensor([config.base_bias if name in base_set else 0.0 for name in combined], dtype=torch.float32)
+                if config.base_bias != 0.0
+                else None
+            )
+            jobs.append(
+                _BenchmarkJob(
+                    "generalized",
+                    rows,
+                    {"text": combined_bank.support(model)},
+                    combined,
+                    base_classes=base,
+                    novel_classes=novel,
+                    class_bias=bias_vec,
+                )
+            )
         return jobs
     base = tuple(str(name) for name in classes["base"])
     rows = _limited_rows(config, "valid")
-    base_bank = build_text_bank(base, config.template, device=device)
+    base_bank = build_text_bank(base, template, templates=templates, device=device)
     return [_BenchmarkJob("base", rows, {"text": base_bank.support(model)}, base)]
 
 
@@ -503,6 +759,7 @@ def _score_jobs(
     config: ZeroShotEvalConfig,
     model: Any,
     jobs: Sequence[_BenchmarkJob],
+    checkpoint: dict[str, Any],
     output: Path,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     """Score every job, streaming per-image records and previews.
@@ -515,11 +772,16 @@ def _score_jobs(
         config: Validated evaluation config.
         model: Prompt-enabled detector accepted by ``score_rows``.
         jobs: Benchmarks to score, in report order.
+        checkpoint: Loaded checkpoint metadata supplying calibration scalars.
         output: Fresh run directory receiving ``per_image.jsonl`` and previews.
 
     Returns:
         Per-benchmark metric blocks keyed by benchmark name, and failure records.
     """
+    raw_scale = checkpoint.get("logit_scale")
+    raw_bias = checkpoint.get("logit_bias")
+    logit_scale = float(raw_scale) if raw_scale is not None else None
+    logit_bias = float(raw_bias) if raw_bias is not None else None
     benchmarks: dict[str, dict[str, Any]] = {}
     failures: list[dict[str, Any]] = []
     previews = config.previews
@@ -538,6 +800,10 @@ def _score_jobs(
                         nms_iou=config.nms_iou,
                         top_k=config.top_k,
                         root=config.dataset.parent,
+                        logit_scale=logit_scale,
+                        logit_bias=logit_bias,
+                        class_bias=job.class_bias,
+                        keep=job.classes,
                     )
                 except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
                     failures.append(
@@ -564,8 +830,51 @@ def _score_jobs(
             stream.flush()
             if job.rows and not detections:
                 continue
-            benchmarks[job.name] = benchmark_block(summarize(detections, ground_truth, job.classes))
+            block = benchmark_block(summarize(detections, ground_truth, job.classes))
+            if job.base_classes and job.novel_classes:
+                block.update(_generalized_metrics(block["per_class_ap50"], job.base_classes, job.novel_classes))
+            benchmarks[job.name] = block
     return benchmarks, failures
+
+
+def _generalized_metrics(
+    per_class_ap50: dict[str, float | None],
+    base_classes: Sequence[str],
+    novel_classes: Sequence[str],
+) -> dict[str, float]:
+    """Compute base, novel and harmonic-mean mAP50 for generalized ZSD.
+
+    Args:
+        per_class_ap50: Per-class AP50 mapping from ``detection_metrics``.
+        base_classes: Base class names.
+        novel_classes: Novel class names.
+
+    Returns:
+        Mapping with ``base_mAP50``, ``novel_mAP50`` and ``harmonic_mean_mAP50``.
+    """
+    base_ap = _subset_macro_mean(per_class_ap50, base_classes)
+    novel_ap = _subset_macro_mean(per_class_ap50, novel_classes)
+    denom = base_ap + novel_ap
+    harmonic = float(2.0 * base_ap * novel_ap / denom) if denom > 0.0 else 0.0
+    return {
+        "base_mAP50": base_ap,
+        "novel_mAP50": novel_ap,
+        "harmonic_mean_mAP50": harmonic,
+    }
+
+
+def _subset_macro_mean(per_class_ap50: dict[str, float | None], names: Sequence[str]) -> float:
+    """Average non-null AP50 values for one class subset.
+
+    Args:
+        per_class_ap50: Per-class AP50 mapping from ``detection_metrics``.
+        names: Class names belonging to the subset.
+
+    Returns:
+        Macro mean AP50 over scored classes in ``names``, or ``0.0`` if none.
+    """
+    values = [float(ap) for name in names if (ap := per_class_ap50.get(name)) is not None]
+    return float(sum(values) / len(values)) if values else 0.0
 
 
 def _protocol(config: ZeroShotEvalConfig, checkpoint: dict[str, Any]) -> dict[str, Any]:
@@ -580,10 +889,13 @@ def _protocol(config: ZeroShotEvalConfig, checkpoint: dict[str, Any]) -> dict[st
     """
     from omni.zero_shot.core.metrics import DEFAULT_IOU_THRESHOLDS
 
+    template, templates = resolve_eval_templates(config.template, checkpoint)
     return {
         "schema": 1,
-        "template": config.template,
+        "template": template,
+        "templates": list(templates),
         "alpha": config.alpha,
+        "base_bias": config.base_bias,
         "threshold": config.threshold,
         "nms_iou": config.nms_iou,
         "top_k": config.top_k,
@@ -592,6 +904,7 @@ def _protocol(config: ZeroShotEvalConfig, checkpoint: dict[str, Any]) -> dict[st
         "mode": config.mode,
         "generalized": config.generalized,
         "support_aggregate": config.support_aggregate,
+        "visual_space": config.visual_space,
         "checkpoint_sha256": checkpoint["sha256"],
     }
 
@@ -652,35 +965,23 @@ def _configuration(config: ZeroShotEvalConfig) -> dict[str, Any]:
     }
 
 
-def _blend_scores(
-    embeddings: Any,
-    banks: dict[str, Any],
-    alpha: float,
-) -> tuple[Any, tuple[str, ...]]:
-    """Return the score matrix and label order for one bank or a text/visual blend.
+def _align_score_distribution(visual_scores: Any, text_scores: Any) -> Any:
+    """Align visual score mean and standard deviation to the text score distribution.
 
     Args:
-        embeddings: Normalized query embeddings ``[Q,768]``.
-        banks: One bank, or exactly ``text`` and ``visual`` banks.
-        alpha: Text weight in ``[0, 1]``; ignored for a single bank.
+        visual_scores: ``[Q,C]`` visual similarity matrix.
+        text_scores: ``[Q,C]`` text similarity matrix.
 
     Returns:
-        A ``[Q,C]`` cosine matrix and the class names that index its columns.
-
-    Raises:
-        ValueError: If the banks are not one bank or a valid text/visual pair.
+        Standardized visual scores matched to ``text_scores`` scale.
     """
-    if set(banks) == BLEND_BANKS:
-        text, visual = banks["text"], banks["visual"]
-        if tuple(text.labels) != tuple(visual.labels):
-            raise ValueError("Text and visual banks must share the same label order to blend.")
-        text_scores = _bank_scores(embeddings, text)
-        visual_scores = _bank_scores(embeddings, visual)
-        return alpha * text_scores + (1 - alpha) * visual_scores, tuple(text.labels)
-    if len(banks) != 1:
-        raise ValueError("Provide one prompt bank, or both 'text' and 'visual' banks to blend.")
-    bank = next(iter(banks.values()))
-    return _bank_scores(embeddings, bank), tuple(bank.labels)
+    if visual_scores.numel() <= 1 or text_scores.numel() <= 1:
+        return visual_scores
+    v_std = visual_scores.std(unbiased=False)
+    t_std = text_scores.std(unbiased=False)
+    if float(v_std) < 1e-6 or float(t_std) < 1e-6:
+        return visual_scores - visual_scores.mean() + text_scores.mean()
+    return (visual_scores - visual_scores.mean()) / v_std * t_std + text_scores.mean()
 
 
 def _bank_scores(embeddings: Any, bank: Any) -> Any:
@@ -702,23 +1003,36 @@ def _bank_scores(embeddings: Any, bank: Any) -> Any:
     return embeddings @ vectors.T
 
 
-def _ground_truth(row: dict[str, Any], torch_module: Any) -> dict[str, Any]:
+def _ground_truth(
+    row: dict[str, Any],
+    torch_module: Any,
+    *,
+    keep: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Convert one row's native xywh boxes to absolute xyxy ground truth.
+
+    Crowd regions are skipped because detections never target them, matching the
+    training and support handling.
 
     Args:
         row: Detection partition row.
         torch_module: Imported torch module used to build the box tensor.
+        keep: Optional class bank; annotations outside it are omitted.
 
     Returns:
         A mapping with ``[M,4]`` absolute xyxy ``boxes`` and class-name
         ``labels`` in annotation order.
     """
+    allowed = set(keep) if keep is not None else None
     boxes: list[list[float]] = []
     labels: list[str] = []
     for target in row["targets"]["detection"]["boxes"]:
+        name = str(target["class"])
+        if target.get("iscrowd") or (allowed is not None and name not in allowed):
+            continue
         x, y, width, height = (float(value) for value in target["bbox"])
         boxes.append([x, y, x + width, y + height])
-        labels.append(str(target["class"]))
+        labels.append(name)
     tensor = torch_module.tensor(boxes, dtype=torch_module.float32).reshape(-1, 4)
     return {"boxes": tensor, "labels": labels}
 

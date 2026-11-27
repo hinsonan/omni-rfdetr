@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import torch
 from PIL import Image
@@ -127,6 +128,32 @@ class DetectionDatasetTest(unittest.TestCase):
             deterministic_split(rows, 1.0)
         with self.assertRaises(ValueError):
             deterministic_split(rows, -0.1)
+
+    def test_iscrowd_boxes_are_filtered_out(self) -> None:
+        row = _row(
+            "synthetic:crowd",
+            [
+                _box("person", [0, 0, 20, 10], iscrowd=False),
+                _box("cat", [10, 5, 20, 10], iscrowd=True),
+                {"class": "person", "class_id": 0, "bbox": [5, 5, 10, 10], "iscrowd": 1},
+            ],
+        )
+        dataset = DetectionDataset([row], CLASSES, RESOLUTION, MEANS, STDS, root=self.root)
+        item = dataset[0]
+        self.assertEqual(len(item["boxes"]), 1)
+        self.assertEqual(item["labels"].tolist(), [1])
+
+    def test_augment_flips_boxes_horizontally(self) -> None:
+        dataset = DetectionDataset([self.row], CLASSES, RESOLUTION, MEANS, STDS, root=self.root, augment=True)
+        with patch("omni.zero_shot.core.dataset.random.random", return_value=0.0), patch(
+            "omni.zero_shot.core.dataset.random.uniform", return_value=1.0
+        ):
+            item = dataset[0]
+        expected = torch.tensor(
+            [[0.5, 0.0, 1.0, 0.5], [0.25, 0.25, 0.75, 0.75], [0.0, 0.5, 0.25, 1.0]],
+            dtype=torch.float32,
+        )
+        torch.testing.assert_close(item["boxes"], expected)
 
 
 if __name__ == "__main__":

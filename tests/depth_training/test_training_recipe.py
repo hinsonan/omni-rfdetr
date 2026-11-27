@@ -46,6 +46,11 @@ class RecipeTest(unittest.TestCase):
             {"val_diagnostics": -1},
             {"limit_samples": 0},
             {"lr": 1e-5, "lr_preserve": 1e-6, "min_lr": 1e-5},
+            {"crop_prob": -0.1},
+            {"crop_prob": 1.5},
+            {"crop_scale": [0.8, 0.5]},
+            {"crop_scale": [0.0, 1.0]},
+            {"crop_ratio": [1.5, 0.5]},
         ):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 DepthRecipe.from_dict(payload)

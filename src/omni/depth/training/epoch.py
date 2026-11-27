@@ -74,7 +74,7 @@ def train_epoch(
 ) -> EpochSummary:
     model.train(True)
     set_base_eval(model)
-    loader = _iter_batches(data, recipe, epoch, train=True)
+    loader = _iter_batches(data, recipe, epoch, train=True, device=device)
     optimizer.zero_grad(set_to_none=True)
     photometric_generator = torch.Generator().manual_seed(recipe.seed + epoch)
     ranking_generator = torch.Generator(device=device).manual_seed(recipe.seed + epoch)
@@ -163,19 +163,34 @@ def validate_epoch(
     del head  # Validation runs the EMA shadow installed by the caller.
     model.train(False)
     set_base_eval(model)
-    loader = _iter_batches(data, recipe, epoch, train=False)
-    ranking_generator = torch.Generator(device=device).manual_seed(recipe.seed + 10_000)
+    val_recipe = recipe.replace(ssi_trim=0.0)
+    loader = _iter_batches(data, val_recipe, epoch, train=False, device=device)
+    ranking_generator = torch.Generator(device=device).manual_seed(val_recipe.seed + 10_000)
+    plan = plan_epoch(data, val_recipe)
+    planned_samples = (
+        plan.samples
+        if val_recipe.limit_batches is None
+        else min(plan.samples, val_recipe.limit_batches * val_recipe.batch_size)
+    )
+    selected = _diagnostic_indices(planned_samples, diagnostics)
     total_loss = 0.0
     total_images = 0
     skipped = 0
+    seen_index = 0
     part_totals: dict[str, float] = {}
     samples: list[DiagnosticSample] = []
-    progress = _progress(loader, data, recipe, epoch, train=False)
+    progress = _progress(loader, data, val_recipe, epoch, train=False)
     for batch_index, batch in enumerate(progress):
-        if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
+        if val_recipe.limit_batches is not None and batch_index >= val_recipe.limit_batches:
             break
         output = _forward_batch(
-            model, batch, recipe, device, precision, train=False, photometric_generator=None,
+            model,
+            batch,
+            val_recipe,
+            device,
+            precision,
+            train=False,
+            photometric_generator=None,
             ranking_generator=ranking_generator,
         )
         skipped += output.result.skipped
@@ -185,18 +200,54 @@ def validate_epoch(
             total_images += output.result.supervised
             for key, value in output.result.parts.items():
                 part_totals[key] = part_totals.get(key, 0.0) + value * output.result.supervised
-            if diagnostics and len(samples) < diagnostics:
-                remaining = diagnostics - len(samples)
-                for index in range(min(remaining, output.upsampled.shape[0])):
-                    samples.append(
-                        DiagnosticSample(
-                            output.upsampled[index].detach().float().cpu().numpy(),
-                            output.target[index].detach().float().cpu().numpy(),
-                            output.valid[index].detach().bool().cpu().numpy(),
-                        )
-                    )
+            _collect_diagnostics(samples, selected, seen_index, output)
+        seen_index += len(batch)
         _set_postfix(progress, total_loss, total_images, skipped)
     return _summarize(total_loss, total_images, skipped, part_totals, samples)
+
+
+def _diagnostic_indices(total_samples: int, count: int) -> set[int]:
+    """Select evenly strided sample indices across the full validation set.
+
+    Args:
+        total_samples: Number of validation samples visited during the pass.
+        count: Maximum number of diagnostic samples to retain.
+
+    Returns:
+        Set of zero-based sample indices to capture.
+    """
+    if count <= 0 or total_samples <= 0:
+        return set()
+    if count >= total_samples:
+        return set(range(total_samples))
+    return {int(index * total_samples / count) for index in range(count)}
+
+
+def _collect_diagnostics(
+    samples: list[DiagnosticSample],
+    selected: set[int],
+    start_index: int,
+    output: BatchOutput,
+) -> None:
+    """Append diagnostic samples whose dataset index was selected by striding.
+
+    Args:
+        samples: Accumulator list updated in place.
+        selected: Zero-based sample indices chosen for diagnostics.
+        start_index: Dataset index of the first item in ``output``.
+        output: Forward batch tensors.
+    """
+    if not selected:
+        return
+    for offset in range(output.upsampled.shape[0]):
+        if start_index + offset in selected:
+            samples.append(
+                DiagnosticSample(
+                    output.upsampled[offset].detach().float().cpu().numpy(),
+                    output.target[offset].detach().float().cpu().numpy(),
+                    output.valid[offset].detach().bool().cpu().numpy(),
+                )
+            )
 
 
 def _forward_batch(
@@ -236,11 +287,13 @@ def _forward_batch(
     dtype = torch.bfloat16 if precision == "bf16" else torch.float16
     with torch.autocast(device_type=device.type, dtype=dtype, enabled=autocast):
         output = model(normalized, tasks={"depth"})
-        native = as_batch_maps(output["pred_depth"])
-        upsampled = F.interpolate(native.unsqueeze(1), size=target.shape[-2:], mode="bilinear", align_corners=False)[
-            :, 0
-        ]
-        result = adaptation_loss(upsampled, target, valid, recipe, native=native, generator=ranking_generator)
+    native = as_batch_maps(output["pred_depth"]).float()
+    upsampled = (
+        F.interpolate(native.unsqueeze(1), size=target.shape[-2:], mode="bilinear", align_corners=False)[:, 0]
+        if native.shape[-2:] != target.shape[-2:]
+        else native
+    )
+    result = adaptation_loss(upsampled, target, valid, recipe, native=native, generator=ranking_generator)
     return BatchOutput(target=target, valid=valid, upsampled=upsampled, result=result)
 
 
@@ -289,7 +342,9 @@ def _opt_step(
     optimizer.zero_grad(set_to_none=True)
 
 
-def _iter_batches(data: Data, recipe: DepthRecipe, epoch: int, train: bool) -> Iterable[list[dict[str, Any]]]:
+def _iter_batches(
+    data: Data, recipe: DepthRecipe, epoch: int, train: bool, device: torch.device
+) -> Iterable[list[dict[str, Any]]]:
     """Yield batches for one epoch, seeding shuffling and workers from the epoch.
 
     Args:
@@ -297,6 +352,7 @@ def _iter_batches(data: Data, recipe: DepthRecipe, epoch: int, train: bool) -> I
         recipe: Batch size, worker count and sample limits.
         epoch: Offset added to the recipe seed so a resume replays the same order.
         train: Whether to shuffle.
+        device: Target device; CUDA enables pinned host memory on the loader.
 
     Returns:
         An iterable of collated sample lists; datasets go through a ``DataLoader``.
@@ -312,6 +368,9 @@ def _iter_batches(data: Data, recipe: DepthRecipe, epoch: int, train: bool) -> I
             batch_size=recipe.batch_size,
             shuffle=train,
             num_workers=recipe.workers,
+            # The collate list is stacked on the main thread, which produces a
+            # pageable tensor, so pinning individual samples cannot enable an
+            # asynchronous copy.
             collate_fn=getattr(source, "collate_fn", _identity),
             persistent_workers=False,
             worker_init_fn=partial(seed_worker, seed=recipe.seed + epoch) if recipe.workers else None,

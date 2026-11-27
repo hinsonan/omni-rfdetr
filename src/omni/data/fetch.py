@@ -69,9 +69,15 @@ def fetch_one(job: FetchJob, budget: Budget) -> None:
     writer = SubsetWriter(budget.root, base, manifest, budget)
     if writer.path.exists():
         previous = json.loads(writer.path.read_text())
-        if previous.get("schema") != 1 or any(
-            previous.get(k) != manifest[k]
-            for k in ("dataset", "version", "split", "role", "seed", "requested_images", "exclusion_sha256")
+        empty_classes = _exclusion_digest(frozenset())
+        if (
+            previous.get("schema") != 1
+            or any(
+                previous.get(k) != manifest[k]
+                for k in ("dataset", "version", "split", "role", "seed", "requested_images", "exclusion_sha256")
+            )
+            or previous.get("required_classes_sha256", empty_classes) != manifest["required_classes_sha256"]
+            or previous.get("selection_filter") != manifest.get("selection_filter")
         ):
             raise ValueError(f"Existing manifest has another recipe; choose a different root: {writer.path}")
     writer.write()
@@ -302,6 +308,7 @@ def _manifest_template(job: FetchJob) -> dict[str, Any]:
         "seed": job.seed,
         "requested_images": job.count,
         "exclusion_sha256": exclusion_hash,
+        "required_classes_sha256": _exclusion_digest(job.required_classes),
         "terms": DATASETS[job.dataset].terms,
         "license_note": DATASETS[job.dataset].license_note,
         "license_acknowledged": True,

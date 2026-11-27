@@ -214,7 +214,7 @@ def _image_terms(
     include_ranking: bool = True,
     include_penalty: bool = True,
 ) -> ImageTerms | None:
-    """Score one image with SSI, multi-scale gradient and the optional extra terms.
+    """Score one image with median-MAD SSI, multi-scale gradient and optional extra terms.
 
     Args:
         prediction: ``[H,W]`` prediction in ``recipe.space`` units.
@@ -233,9 +233,10 @@ def _image_terms(
         return None
     inverse_prediction = prediction.float()
     prediction, target = _space(inverse_prediction, target.float(), recipe.space)
-    aligned, kept, stats = _align(prediction, target, valid, recipe.ssi_trim, recipe.min_valid_pixels)
-    ssi = (aligned - target).abs()[kept].mean()
-    gradient = _multiscale_gradient(aligned, target, kept, recipe.gradient_scales)
+    pred_norm = _normalize_median_mad(prediction, valid)
+    target_norm = _normalize_median_mad(target, valid)
+    ssi = _trimmed_l1(pred_norm, target_norm, valid, recipe.ssi_trim, recipe.min_valid_pixels)
+    gradient = _multiscale_gradient(pred_norm, target_norm, valid, recipe.gradient_scales)
     negative = (
         F.relu(-prediction)[valid].mean()
         if recipe.space == "inverse"
@@ -244,14 +245,61 @@ def _image_terms(
     terms: dict[str, Tensor] = {"ssi": ssi, "gradient": gradient, "negative": negative}
     total = ssi + recipe.gradient_weight * gradient + negative
     if include_penalty:
-        penalty = _alignment_penalty(stats, prediction, target, valid)
+        _, variance, covariance, _, _ = _ols(prediction, target, valid)
+        penalty = _alignment_penalty({"variance": variance, "covariance": covariance}, prediction, target, valid)
         terms["penalty"] = penalty
         total = total + recipe.order_penalty * penalty
     if include_ranking:
-        ranking = _ranking(prediction, target, valid, recipe, generator)
+        ranking = _ranking(pred_norm, target_norm, valid, recipe, generator)
         terms["ranking"] = ranking
         total = total + recipe.ranking_weight * ranking
     return ImageTerms(total, {key: float(value.detach()) for key, value in terms.items()})
+
+
+def _normalize_median_mad(values: Tensor, mask: Tensor) -> Tensor:
+    """Normalize a map to zero median and unit mean absolute deviation on valid pixels.
+
+    Args:
+        values: ``[H,W]`` map to normalize.
+        mask: Boolean valid pixels over which the median and MAD are computed.
+
+    Returns:
+        Differentiable affine-normalized ``[H,W]`` map.
+    """
+    masked = values[mask]
+    shift = masked.median()
+    # Floor the spread so a near-flat map cannot amplify its residual by orders
+    # of magnitude; near-constant labels are explicitly possible.
+    scale = (masked - shift).abs().mean().clamp_min(1e-2)
+    return (values - shift) / scale
+
+
+def _trimmed_l1(
+    pred_norm: Tensor,
+    target_norm: Tensor,
+    valid: Tensor,
+    trim: float,
+    min_pixels: int,
+) -> Tensor:
+    """Compute mean L1 residual over valid pixels, optionally dropping the largest fraction.
+
+    Args:
+        pred_norm: Median-MAD normalized ``[H,W]`` prediction.
+        target_norm: Median-MAD normalized ``[H,W]`` target.
+        valid: Boolean valid pixel mask.
+        trim: Fraction of largest residuals to drop; ``0`` keeps every valid pixel.
+        min_pixels: Fewest valid pixels that must remain after trimming.
+
+    Returns:
+        Scalar mean trimmed L1 residual attached to ``pred_norm``.
+    """
+    residual = (pred_norm - target_norm).abs()[valid]
+    if trim > 0:
+        drop = int(residual.numel() * trim)
+        keep_count = residual.numel() - drop
+        if drop > 0 and keep_count >= min_pixels:
+            return torch.topk(residual, keep_count, largest=False).values.mean()
+    return residual.mean()
 
 
 def _space(prediction: Tensor, target: Tensor, space: str) -> tuple[Tensor, Tensor]:
@@ -383,30 +431,31 @@ def _alignment_penalty(
     target: Tensor,
     valid: Tensor,
 ) -> Tensor:
-    """Smooth barrier matching the evaluator's negative-scale/constant-map failures.
+    """One-sided correlation hinge and variance floor matching evaluator failure modes.
 
     Args:
-        stats: Fit diagnostics from ``_align``; only ``covariance`` and ``variance`` are read.
+        stats: Fit diagnostics carrying ``covariance`` and ``variance``.
         prediction: Unused; accepted so the signature matches the other loss terms.
         target: Reference values on the same grid, in the target's space.
         valid: Boolean pixels used for the reference standard deviation.
 
     Returns:
-        A non-negative scalar: a softplus hinge on a non-positive correlation plus a ramp that
-        grows as the prediction variance collapses toward zero.
+        A non-negative scalar: zero when correlation is at least ``0.1`` and variance
+        exceeds ``1e-6``, otherwise a hinge on low/negative correlation plus a variance ramp.
     """
     target_std = target[valid].std(unbiased=False).detach().clamp_min(EPS)
-    order = F.softplus(-stats["covariance"] / (stats["variance"].detach().sqrt() * target_std + EPS))
+    corr = stats["covariance"] / (stats["variance"].sqrt().clamp_min(EPS) * target_std)
+    order = F.relu(0.1 - corr)
     degeneracy = F.relu(1e-6 - stats["variance"]) / 1e-6
     return order + degeneracy
 
 
 def _multiscale_gradient(aligned: Tensor, target: Tensor, mask: Tensor, scales: int) -> Tensor:
-    """Average gradient L1 over a 2x pyramid, stopping once a side drops below 4.
+    """Average gradient L1 over a strided 2x pyramid, stopping once a side drops below 4.
 
     Args:
-        aligned: Prediction after the affine fit.
-        target: Reference map.
+        aligned: Median-MAD normalized prediction.
+        target: Median-MAD normalized reference map.
         mask: Boolean pixels valid at full resolution.
         scales: Maximum pyramid levels, including the full-resolution one.
 
@@ -423,9 +472,9 @@ def _multiscale_gradient(aligned: Tensor, target: Tensor, mask: Tensor, scales: 
             used += 1
         if min(prediction.shape) < 4:
             break
-        prediction = F.avg_pool2d(prediction[None, None], 2, 2)[0, 0]
-        reference = F.avg_pool2d(reference[None, None], 2, 2)[0, 0]
-        valid = F.avg_pool2d(valid.float()[None, None], 2, 2)[0, 0] > 0.999
+        prediction = prediction[::2, ::2]
+        reference = reference[::2, ::2]
+        valid = valid[::2, ::2]
     return total / max(used, 1)
 
 
@@ -466,15 +515,15 @@ def _ranking(
     """Scale-normalized sampled ordering over pseudo-label pixels, not DA-2K pairs.
 
     Args:
-        prediction: Prediction in the target's space, shaped ``[B,H,W]``.
-        target: Teacher pseudo-labels on the same grid; their sign defines each pair's order.
+        prediction: Median-MAD normalized ``[H,W]`` prediction.
+        target: Median-MAD normalized teacher pseudo-labels; their sign defines each pair's order.
         valid: Boolean pixels eligible to be paired.
         recipe: Supplies the pair budget, the local-pair fraction and the temperature.
         generator: Random source for pair sampling; ``None`` uses the global RNG.
 
     Returns:
         Scalar softplus ranking loss, averaged over pairs whose target gap exceeds 1e-3 of the
-        target standard deviation; zero when fewer than two pixels are valid or no pair survives.
+        normalized target standard deviation; zero when fewer than two pixels are valid or no pair survives.
     """
     index = valid.nonzero(as_tuple=False)
     count = index.shape[0]

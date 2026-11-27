@@ -325,16 +325,16 @@ omni data label-depth --name pilot-v3 --batch-size 2 --workers 4 --write-workers
 
 **Saved data and resume**
 
-Each `.npz` (uncompressed) holds `inverse_depth` (float32 or float16; larger = nearer, zero where invalid), `valid_mask` (bool), `original_wh` and `teacher_hw`.
+Each `.npz` (uncompressed) holds `inverse_depth` (float32 or float16; larger = nearer, zero where invalid), `valid_mask` (bool), `sky_mask` (bool, the interpolated sky score threshold), `original_wh` and `teacher_hw`.
 
 - The index keeps each sample's role, identity, source manifest, geometry, valid fraction, value statistics, revisions, precision and hashes.
-- Nearly flat targets are flagged, not dropped. Samples with no valid supervision fail rather than being replaced.
+- Nearly flat targets are flagged, not dropped. An image the teacher finds entirely sky/invalid is recorded as `skipped_empty_supervision` instead of failing the run; collection preparation excludes it, reports it under `skipped_empty_supervision`, and fails if no usable image remains.
 - Rerunning the same selection and recipe skips completed labels without loading the teacher.
 - Atomic per-file receipts let resume recover saves done just before an interruption.
 - Worker count and batch size can change on resume. Bitwise identity across batch sizes or hardware is not promised.
 - Read with `np.load(path, allow_pickle=False)`. Training must apply the same full-image geometry to RGB and targets, and use `valid_mask`.
 
-**Storage.** 3,800 images at 312×312 need about 1.85 GB (float32), or about 1.11 GB with `--storage-dtype float16`. Teacher weights (~1.4 GB) live in the Hugging Face cache, outside the root budget.
+**Storage.** 3,800 images at 312×312 need about 2.2 GB (float32), or about 1.5 GB with `--storage-dtype float16` (inverse depth plus the valid and sky boolean masks). Teacher weights (~1.4 GB) live in the Hugging Face cache, outside the root budget.
 
 ## Depth dataset
 

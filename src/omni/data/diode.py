@@ -62,16 +62,12 @@ def fetch_diode(job: FetchJob, writer: SubsetWriter) -> None:
     writer.manifest["sources"].append(index)
     record_source(writer.budget.root, "diode", version, index)
     metadata = json.loads(safe_path(writer.budget.root, index["path"]).read_text())
-    rows = _diode_index_rows(metadata)
-    indexed_keys = {row["id"] for row in rows}
-    archive_record = None
-    if job.count is None:
-        rows, archive_record = _diode_full_inventory(job, writer, indexed_keys)
+    indexed_keys = {row["id"] for row in _diode_index_rows(metadata)}
+    rows, archive_record = _diode_full_inventory(job, writer, indexed_keys)
     writer.manifest["benchmark"] = _diode_benchmark(job, indexed_keys, rows)
     writer.manifest["samples"] = _diode_samples(job, metadata, rows)
     writer.write()
     needed = _diode_needed(writer.manifest["samples"])
-    archive_record = archive_record or download(DIODE, f"{raw}/{DIODE.filename}", writer.budget)
     writer.manifest["sources"].append(archive_record)
     record_source(writer.budget.root, "diode", version, archive_record)
     _extract_diode(writer, archive_record, needed)
@@ -132,7 +128,7 @@ def _diode_benchmark(job: FetchJob, indexed_keys: set[str], rows: list[dict[str,
     """Describe the pinned DIODE validation benchmark.
 
     Args:
-        job: Fetch job; ``count`` decides which selection source is recorded.
+        job: Fetch job being recorded (the benchmark always uses the full archive).
         indexed_keys: Image ids present in the devkit index.
         rows: Candidate rows, used to count images the index omits.
 
@@ -145,8 +141,8 @@ def _diode_benchmark(job: FetchJob, indexed_keys: set[str], rows: list[dict[str,
         "units": "meters",
         "domains": {"indoors": 325, "outdoor": 446},
         "devkit_index_count": len(indexed_keys),
-        "selection_source": "complete native archive" if job.count is None else "legacy devkit subset index",
-        "unindexed_archive_images": len({row["id"] for row in rows} - indexed_keys) if job.count is None else None,
+        "selection_source": "complete native archive",
+        "unindexed_archive_images": len({row["id"] for row in rows} - indexed_keys),
         "validity": "native depth_mask >0; evaluator applies the chosen range; no depth conversion",
     }
 

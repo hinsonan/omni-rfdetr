@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -131,6 +132,7 @@ class DetectionBuilder:
         if "novel" in self.sources and not self.novel_classes:
             raise ValueError("Novel selection has no eligible novel classes.")
         self.ids = {name: index for index, name in enumerate(self.base_classes + self.novel_classes)}
+        self.skipped_degenerate_boxes = 0
 
     def _check_sources(self) -> None:
         """Reject duplicate keys, content and held-out images across source selections."""
@@ -157,16 +159,40 @@ class DetectionBuilder:
                 ):
                     raise ValueError(f"Held-out image used for training or selection: {key}")
 
-    def _rows(self, role: str, classes: list[str]) -> list[dict[str, Any]]:
-        """Build rows from one source restricted to the supplied class namespace."""
+    def _rows(
+        self, role: str, classes: list[str], *, exclude_classes: set[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Build rows from one source restricted to the supplied class namespace.
+
+        Args:
+            role: Source role key in ``self.sources``.
+            classes: Allowed canonical class names.
+            exclude_classes: Optional canonical classes whose presence excludes an entire image.
+
+        Returns:
+            Filtered detection rows for the partition.
+        """
         manifest, receipt, labels, _ = self.sources[role]
-        return _selection_rows(self.root, manifest, receipt, labels, role, classes, self.ids, self.checked)
+        rows, skipped = _selection_rows(
+            self.root,
+            manifest,
+            receipt,
+            labels,
+            role,
+            classes,
+            self.ids,
+            self.checked,
+            exclude_classes=exclude_classes,
+        )
+        self.skipped_degenerate_boxes += skipped
+        return rows
 
     def build(self) -> dict[str, bytes | Path]:
         """Build split-local COCO, indexes and protocol metadata without writing."""
-        base = self._rows("base", self.base_classes)
+        novel_set = set(self.novel_classes)
+        base = self._rows("base", self.base_classes, exclude_classes=novel_set)
         if "valid" in self.sources:
-            train, valid = base, self._rows("valid", self.base_classes)
+            train, valid = base, self._rows("valid", self.base_classes, exclude_classes=novel_set)
         else:
             fraction = 0.1 if self.config.val_fraction is None else self.config.val_fraction
             ordered = sorted(base, key=lambda row: hashlib.sha256(
@@ -183,8 +209,9 @@ class DetectionBuilder:
             source = self.sources["novel"][0]["dataset"]
             classes = self.base_classes + self.novel_classes if source == "coco" else self.novel_classes
             rows = self._rows("novel", classes)
-            rows = [row for row in rows if _row_classes(row) & set(self.novel_classes)]
-            if not rows:
+            if source != "coco":
+                rows = [row for row in rows if _row_classes(row) & novel_set]
+            if not rows or not any(_row_classes(row) & novel_set for row in rows):
                 raise ValueError("Novel test split contains no eligible annotated images.")
             partitions["test"] = rows
         return self._outputs(partitions)
@@ -218,16 +245,26 @@ class DetectionBuilder:
                                       bbox=box["bbox"], iscrowd=int(box["iscrowd"]))
                     annotation.setdefault("area", width * height)
                     annotations.append(annotation)
-            categories = [{"id": i + 1, "name": name} for i, name in enumerate(self.base_classes + self.novel_classes)]
+            split_classes = (
+                self.base_classes if split in {"train", "valid"} else self.base_classes + self.novel_classes
+            )
+            categories = [{"id": self.ids[name] + 1, "name": name} for name in split_classes]
             files[f"{split}/_annotations.coco.json"] = json_bytes(
                 {"images": images, "annotations": annotations, "categories": categories})
             files[f"{split}.jsonl"] = _jsonl_bytes(rows)
         counts = {name: len(rows) for name, rows in partitions.items()}
+        test_source = self.sources.get("novel")
+        test_boxes = [box for row in partitions.get("test", []) for box in row["targets"]["detection"]["boxes"]]
+        generalized = bool(
+            test_source
+            and test_source[0]["dataset"] == "coco"
+            and any(box["class"] in self.base_classes for box in test_boxes)
+        )
         if self.config.protocol == "fsod":
             novel = partitions["test"]
             support = _sample_shots(novel, self.novel_classes, self.config.shots, self.config.seed)
             query = _query_rows(novel, support)
-            _check_gates(support, query, self.novel_classes, self.config.shots)
+            _check_gates(support, query, self.novel_classes, self.config.shots, generalized=generalized)
             if not query:
                 raise ValueError("Few-shot query split must not be empty.")
             for name, rows in (("support", support), ("query", query)):
@@ -235,17 +272,12 @@ class DetectionBuilder:
                 counts[name] = len(rows)
             if self.config.episodes:
                 files["episodes.jsonl"] = _jsonl_bytes(_episodes(
-                    support, self.novel_classes, self.config.shots, self.config.episodes, self.config.seed))
+                    novel, self.novel_classes, self.config.shots, self.config.episodes, self.config.seed))
         classes = _classes_document(self.split)
         classes["category_ids"] = {name: index + 1 for name, index in self.ids.items()}
         classes["source_ids"] = {role: sorted({(str(row["canonical_name"]), str(row["LabelName"]))
                                                 for row in source[2]}) for role, source in self.sources.items()}
         files["classes.json"] = json_bytes(classes)
-        test_source = self.sources.get("novel")
-        test_boxes = [box for row in partitions.get("test", []) for box in row["targets"]["detection"]["boxes"]]
-        generalized = bool(test_source and test_source[0]["dataset"] == "coco"
-                           and any(box["class"] in self.base_classes for box in test_boxes)
-                           and not any(box["iscrowd"] for box in test_boxes))
         source_info = {role: {"selection": _selection_name(self.root, source[3]),
                               "manifest_sha256": source[1]["sha256"], "dataset": source[0]["dataset"]}
                        for role, source in self.sources.items()}
@@ -265,9 +297,13 @@ class DetectionBuilder:
                         "generalized_test": generalized,
                         "limitations": "Open Images boxes are partial, do not imply exhaustive negatives or masks; "
                                        "unknown novel objects may occur in base images.",
-                        "known_novel_boxes_in_base": novel_in_base},
-                    "conventions": {"boxes": "native pixels xywh", "test": "novel only; never used for selection",
-                                    "upstream_novel_eval": False}}
+                        "known_novel_boxes_in_base": novel_in_base,
+                        "skipped_degenerate_boxes": self.skipped_degenerate_boxes},
+                    "conventions": {
+                        "boxes": "native pixels xywh",
+                        "test": "novel test pool; COCO sources also keep base annotations and "
+                                "unannotated images for generalized evaluation; never used for selection",
+                        "upstream_novel_eval": False}}
         from omni.data.datacard import detection_datacard
 
         files["DATACARD.md"] = detection_datacard(
@@ -296,7 +332,9 @@ def _selection_rows(
     classes: list[str],
     class_ids: dict[str, int],
     checked: dict[str, str],
-) -> list[dict[str, Any]]:
+    *,
+    exclude_classes: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
     """Build one partition's rows from a selection and its detection labels.
 
     Args:
@@ -308,34 +346,39 @@ def _selection_rows(
         classes: Canonical classes this partition may carry.
         class_ids: Class name to contiguous id map.
         checked: Digest cache of already verified files, updated in place.
+        exclude_classes: Optional canonical classes whose presence excludes the whole image.
 
     Returns:
-        One row per image carrying at least one allowed-class box.
+        A tuple of:
+            rows: Eligible detection rows for the partition.
+            skipped: Number of degenerate bounding boxes filtered out.
     """
     allowed = set(classes)
     grouped = _index_boxes(labels)
     rows: list[dict[str, Any]] = []
+    total_skipped = 0
     for sample in sorted(manifest["samples"], key=lambda item: item["image_key"]):
-        boxes = [
-            box
-            for box in grouped.get(str(sample["id"]), [])
-            if box["canonical_name"] in allowed
-        ]
-        if not boxes and manifest["dataset"] != "coco":
+        all_boxes = grouped.get(str(sample["id"]), [])
+        if exclude_classes and any(box["canonical_name"] in exclude_classes for box in all_boxes):
             continue
-        rows.append(
-            _row(
-                root,
-                sample,
-                manifest,
-                manifest_input,
-                partition,
-                boxes,
-                class_ids,
-                checked,
-            )
+        boxes = [box for box in all_boxes if box["canonical_name"] in allowed]
+        if not boxes and (manifest["dataset"] != "coco" or bool(all_boxes)):
+            continue
+        row, skipped = _row(
+            root,
+            sample,
+            manifest,
+            manifest_input,
+            partition,
+            boxes,
+            class_ids,
+            checked,
         )
-    return rows
+        total_skipped += skipped
+        if not row["targets"]["detection"]["boxes"] and (manifest["dataset"] != "coco" or bool(all_boxes)):
+            continue
+        rows.append(row)
+    return rows, total_skipped
 
 
 def _row(
@@ -347,7 +390,7 @@ def _row(
     boxes: list[dict[str, Any]],
     class_ids: dict[str, int],
     checked: dict[str, str],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     """Assemble one detection index row with native-pixel boxes.
 
     Args:
@@ -361,7 +404,9 @@ def _row(
         checked: Digest cache of already verified files, updated in place.
 
     Returns:
-        The row written to one JSONL partition.
+        A tuple of:
+            row: The row written to one JSONL partition.
+            skipped: Count of degenerate boxes filtered from this image.
 
     Raises:
         ValueError: If the image has no usable geometry.
@@ -372,17 +417,26 @@ def _row(
         width, height = image.size
     if width <= 0 or height <= 0:
         raise ValueError(f"Detection image has no usable geometry: {sample['image_key']}")
-    targets = [
-        {
+    targets: list[dict[str, Any]] = []
+    skipped = 0
+    for box in boxes:
+        bbox = _native_box(box, width, height)
+        if bbox is None:
+            skipped += 1
+            continue
+        target: dict[str, Any] = {
             "class": box["canonical_name"],
             "class_id": class_ids[box["canonical_name"]],
-            "bbox": _native_box(box, width, height),
+            "bbox": bbox,
             "iscrowd": bool(box["IsGroupOf"]),
             "source_id": box["LabelName"],
             "source_annotation": box.get("source_annotation", {}),
         }
-        for box in boxes
-    ]
+        if "IsDepiction" in box:
+            target["is_depiction"] = bool(box["IsDepiction"])
+        if "IsInside" in box:
+            target["is_inside"] = bool(box["IsInside"])
+        targets.append(target)
     return {
         "sample_id": sample["image_key"],
         "partition": partition,
@@ -395,7 +449,7 @@ def _row(
         },
         "image": {**rgb, "width": width, "height": height},
         "targets": {"detection": {"boxes": targets}},
-    }
+    }, skipped
 
 
 def _rgb_asset(sample: dict[str, Any]) -> dict[str, Any]:
@@ -436,8 +490,30 @@ def _index_boxes(labels: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]
     return grouped
 
 
-def _native_box(box: dict[str, Any], width: int, height: int) -> list[float]:
+def _clamp_edge(value: float, limit: float, eps: float = 1e-3) -> float:
+    """Clamp a pixel coordinate within ``eps`` of ``[0, limit]`` onto the boundary.
+
+    Args:
+        value: Coordinate in pixels.
+        limit: Upper image extent (width or height).
+        eps: Boundary tolerance in pixels.
+
+    Returns:
+        The clamped coordinate when within ``eps`` of an edge, else ``value``.
+    """
+    if -eps <= value < 0.0:
+        return 0.0
+    if limit < value <= limit + eps:
+        return limit
+    return value
+
+
+def _native_box(box: dict[str, Any], width: int, height: int) -> list[float] | None:
     """Convert one normalized box to native pixels with top-left origin.
+
+    Coordinates within ``1e-3`` pixels of the image boundary are clamped. Boxes
+    that collapse to non-positive width or height return ``None`` so callers can
+    filter and count them instead of aborting.
 
     Args:
         box: Normalized detection row.
@@ -445,24 +521,38 @@ def _native_box(box: dict[str, Any], width: int, height: int) -> list[float]:
         height: Source image height in pixels.
 
     Returns:
-        ``[x, y, w, h]`` in pixels, rounded to four decimals.
+        ``[x, y, w, h]`` in pixels rounded to four decimals, or ``None`` if degenerate.
     """
-    x_min = float(box["XMin"])
-    x_max = float(box["XMax"])
-    y_min = float(box["YMin"])
-    y_max = float(box["YMax"])
-    return [
-        round(x_min * width, 4),
-        round(y_min * height, 4),
-        round((x_max - x_min) * width, 4),
-        round((y_max - y_min) * height, 4),
-    ]
+    x1 = _clamp_edge(float(box["XMin"]) * width, float(width))
+    x2 = _clamp_edge(float(box["XMax"]) * width, float(width))
+    y1 = _clamp_edge(float(box["YMin"]) * height, float(height))
+    y2 = _clamp_edge(float(box["YMax"]) * height, float(height))
+    if not all(math.isfinite(value) for value in (x1, x2, y1, y2)):
+        return None
+    x = round(x1, 4)
+    y = round(y1, 4)
+    box_w = round(x2 - x1, 4)
+    box_h = round(y2 - y1, 4)
+    if box_w <= 0 or box_h <= 0:
+        return None
+    if x + box_w > width and x + box_w <= width + 1e-3:
+        box_w = round(width - x, 4)
+    if y + box_h > height and y + box_h <= height + 1e-3:
+        box_h = round(height - y, 4)
+    if box_w <= 0 or box_h <= 0:
+        return None
+    return [x, y, box_w, box_h]
 
 
 def _sample_shots(
-    rows: list[dict[str, Any]], classes: list[str], shots: int, seed: int
+    rows: list[dict[str, Any]],
+    classes: list[str],
+    shots: int,
+    seed: int,
+    *,
+    episode: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Sample exactly ``shots`` support images per novel class by stable hash.
+    """Sample exactly ``shots`` non-crowd support images per novel class by stable hash.
 
     An image may be selected for more than one class; ``support_classes``
     records which classes designated it, so the per-class count stays exactly
@@ -472,26 +562,28 @@ def _sample_shots(
         rows: Novel-partition rows.
         classes: Novel class names.
         shots: Support images required per class.
-        seed: Sampling seed mixed into the per-image hash.
+        seed: Sampling seed mixed into the per-class/per-image hash.
+        episode: Optional episode index mixed into the hash for independent episodes.
 
     Returns:
         The union of per-class support rows, ordered by image key.
 
     Raises:
-        ValueError: If ``shots`` is not positive or a class has too few images.
+        ValueError: If ``shots`` is not positive or a class has too few non-crowd images.
     """
     if shots <= 0:
         raise ValueError("shots must be positive.")
     by_id = {row["sample_id"]: row for row in rows}
     selected: dict[str, set[str]] = {}
+    prefix = f"{seed}" if episode is None else f"{seed}:{episode}"
     for name in classes:
-        candidates = [row for row in rows if _has_class(row, name)]
+        candidates = [row for row in rows if _has_non_crowd_class(row, name)]
         if len(candidates) < shots:
             raise ValueError(
                 f"Not enough images for novel class {name!r}: {len(candidates)} < {shots}."
             )
         candidates.sort(
-            key=lambda row: hashlib.sha256(f"{seed}:{row['sample_id']}".encode()).digest()
+            key=lambda row: hashlib.sha256(f"{prefix}:{name}:{row['sample_id']}".encode()).digest()
         )
         for row in candidates[:shots]:
             selected.setdefault(row["sample_id"], set()).add(name)
@@ -531,23 +623,27 @@ def _check_gates(
     query: list[dict[str, Any]],
     classes: list[str],
     shots: int,
+    *,
+    generalized: bool = False,
 ) -> None:
-    """Enforce support/query counts, disjointness and novel-box presence.
+    """Enforce support/query counts, disjointness and non-crowd novel-box coverage.
 
     Args:
         support: Support rows.
         query: Query rows.
         classes: Novel class names.
-        shots: Required support images per class.
+        shots: Required non-crowd support images per class.
+        generalized: Whether base-only rows are allowed in ``query``.
 
     Raises:
-        ValueError: If a class lacks exactly ``shots`` support images, support
-            and query overlap, or a query row has no novel box.
+        ValueError: If a class lacks ``shots`` non-crowd support images, support
+            and query overlap, a novel class has no non-crowd query image, or
+            a non-generalized query row has no novel box.
     """
     counts = {name: 0 for name in classes}
     for row in support:
         assigned = set(row["support_classes"])
-        present = _row_classes(row)
+        present = _non_crowd_classes(row)
         if not assigned <= present:
             raise ValueError(f"Support row assigns a class it does not contain: {row['sample_id']}")
         for name in assigned:
@@ -564,50 +660,46 @@ def _check_gates(
     query_digests = {row["image"]["sha256"] for row in query}
     if support_digests & query_digests:
         raise ValueError("Support and query share RGB bytes under different keys.")
-    allowed = set(classes)
-    for row in query:
-        if not _row_classes(row) & allowed:
-            raise ValueError(f"Query row has no novel-class box: {row['sample_id']}")
+    missing_query = [name for name in classes if not any(_has_non_crowd_class(row, name) for row in query)]
+    if missing_query:
+        raise ValueError(f"Query split lacks non-crowd images for novel classes: {missing_query}")
+    if not generalized:
+        allowed = set(classes)
+        for row in query:
+            if not _row_classes(row) & allowed:
+                raise ValueError(f"Query row has no novel-class box: {row['sample_id']}")
 
 
 def _episodes(
-    support: list[dict[str, Any]],
+    novel: list[dict[str, Any]],
     classes: list[str],
     shots: int,
     count: int,
     seed: int,
 ) -> list[dict[str, Any]]:
-    """Sample deterministic N-way K-shot episodes from the support rows.
+    """Sample independent deterministic N-way K-shot episodes from the full novel pool.
 
     Args:
-        support: Support rows.
+        novel: Full novel-partition rows.
         classes: Novel class names, forming the N-way episode.
         shots: Support images per class in each episode.
         count: Number of episodes to write.
         seed: Sampling seed mixed into each episode's hash order.
 
     Returns:
-        One record per episode naming its classes, shots and support ids.
+        One record per episode naming its classes, shots, support ids and disjoint query ids.
     """
     episodes: list[dict[str, Any]] = []
     for index in range(count):
-        members: list[str] = []
-        for name in classes:
-            candidates = [
-                row for row in support if name in row.get("support_classes", ())
-            ]
-            candidates.sort(
-                key=lambda row: hashlib.sha256(
-                    f"{seed}:{index}:{name}:{row['sample_id']}".encode()
-                ).digest()
-            )
-            members.extend(row["sample_id"] for row in candidates[:shots])
+        ep_support = _sample_shots(novel, classes, shots, seed, episode=index)
+        ep_query = _query_rows(novel, ep_support)
         episodes.append(
             {
                 "episode": index,
                 "classes": list(classes),
                 "shots": shots,
-                "support": sorted(set(members)),
+                "support": [row["sample_id"] for row in ep_support],
+                "query": [row["sample_id"] for row in ep_query],
             }
         )
     return episodes
@@ -625,17 +717,32 @@ def _row_classes(row: dict[str, Any]) -> set[str]:
     return {box["class"] for box in row["targets"]["detection"]["boxes"]}
 
 
-def _has_class(row: dict[str, Any], name: str) -> bool:
-    """Whether one detection row carries a box of the given class.
+def _non_crowd_classes(row: dict[str, Any]) -> set[str]:
+    """Return the canonical classes with at least one non-crowd box in one row.
+
+    Args:
+        row: Detection index row.
+
+    Returns:
+        The set of non-crowd box class names.
+    """
+    return {box["class"] for box in row["targets"]["detection"]["boxes"] if not box.get("iscrowd")}
+
+
+def _has_non_crowd_class(row: dict[str, Any], name: str) -> bool:
+    """Whether one detection row carries a non-crowd box of the given class.
 
     Args:
         row: Detection index row.
         name: Canonical class name to look for.
 
     Returns:
-        True when at least one box has that class.
+        True when at least one non-crowd box has that class.
     """
-    return any(box["class"] == name for box in row["targets"]["detection"]["boxes"])
+    return any(
+        box["class"] == name and not box.get("iscrowd")
+        for box in row["targets"]["detection"]["boxes"]
+    )
 
 
 def _class_split(

@@ -41,15 +41,62 @@ class LossTest(unittest.TestCase):
     def test_order_guard_has_gradient_for_reversed_prediction(self) -> None:
         from omni.depth.training.losses import _align, _alignment_penalty
 
-        prediction = (self.target.max() + self.target.min() - self.target).requires_grad_()
+        noise = torch.linspace(-0.05, 0.05, self.target.numel()).reshape_as(self.target)
+        prediction = (self.target.max() + self.target.min() - self.target + noise).requires_grad_()
         _, _, stats = _align(prediction, self.target, self.valid, 0.0, 16)
         penalty = _alignment_penalty(stats, prediction, self.target, self.valid)
+        self.assertGreater(float(penalty.detach()), 0.0)
         gradient = torch.autograd.grad(penalty, prediction)[0]
         self.assertTrue(bool(torch.isfinite(gradient).all()))
         self.assertGreater(float(gradient.abs().sum()), 0.0)
         after = prediction.detach() - 0.01 * gradient
         _, _, next_stats = _align(after, self.target, self.valid, 0.0, 16)
         self.assertGreater(float(next_stats["covariance"]), float(stats["covariance"].detach()))
+
+        # Well-correlated predictions (r = +1) receive zero alignment penalty.
+        good = (2.0 * self.target + 0.1).requires_grad_()
+        _, _, good_stats = _align(good, self.target, self.valid, 0.0, 16)
+        good_penalty = _alignment_penalty(good_stats, good, self.target, self.valid)
+        self.assertEqual(float(good_penalty.detach()), 0.0)
+
+    def test_median_mad_normalizes_target_scales_and_ranking_is_scale_invariant(self) -> None:
+        recipe = DepthRecipe(ssi_trim=0.2, order_penalty=0.0, ranking_pairs=64, ranking_weight=1.0)
+        prediction = (self.target + 0.1 * torch.sin(self.target * 3.0)).requires_grad_()
+        torch.manual_seed(3)
+        small = adaptation_loss(prediction, self.target, self.valid, recipe)
+        torch.manual_seed(3)
+        large = adaptation_loss(prediction, 100.0 * self.target + 5.0, self.valid, recipe)
+        torch.testing.assert_close(small.total, large.total, rtol=1e-4, atol=1e-5)
+
+        # Scaling prediction up cannot drive ranking loss toward zero.
+        rank_recipe = DepthRecipe(
+            gradient_weight=0.0, order_penalty=0.0, ssi_trim=0.0, ranking_weight=1.0, ranking_pairs=64
+        )
+        torch.manual_seed(5)
+        rank_base = adaptation_loss(prediction.detach(), self.target, self.valid, rank_recipe).parts["ranking"]
+        torch.manual_seed(5)
+        rank_scaled = adaptation_loss(
+            100.0 * prediction.detach(), self.target, self.valid, rank_recipe
+        ).parts["ranking"]
+        self.assertAlmostEqual(rank_base, rank_scaled, places=4)
+
+    def test_ssi_trim_applies_only_to_ssi_and_gradient_uses_strided_pyramid(self) -> None:
+        from omni.depth.training.losses import _multiscale_gradient
+
+        noisy = self.target.clone()
+        noisy[0, :8] += 5.0
+        untrimmed = DepthRecipe(ssi_trim=0.0, ranking_weight=0.0, order_penalty=0.0)
+        trimmed = DepthRecipe(ssi_trim=0.2, ranking_weight=0.0, order_penalty=0.0)
+        res_untrimmed = adaptation_loss(noisy, self.target, self.valid, untrimmed)
+        res_trimmed = adaptation_loss(noisy, self.target, self.valid, trimmed)
+        self.assertLess(res_trimmed.parts["ssi"], res_untrimmed.parts["ssi"])
+        self.assertAlmostEqual(res_trimmed.parts["gradient"], res_untrimmed.parts["gradient"], places=6)
+
+        # Sparse invalid pixels at odd coordinates do not erode strided [::2, ::2] scales.
+        valid = torch.ones((16, 16), dtype=torch.bool)
+        valid[1::2, 1::2] = False
+        grad_term = _multiscale_gradient(noisy, self.target, valid, 4)
+        self.assertGreater(float(grad_term), 0.0)
 
     def test_images_below_the_pixel_floor_are_skipped(self) -> None:
         recipe = DepthRecipe()

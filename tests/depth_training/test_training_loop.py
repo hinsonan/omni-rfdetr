@@ -38,10 +38,13 @@ class OptimizerTest(unittest.TestCase):
         self.assertGreater(groups["adapter_decay"]["lr"], groups["preserve_decay"]["lr"])
         self.assertEqual(groups["adapter_no_decay"]["weight_decay"], 0.0)
         self.assertGreater(groups["preserve_decay"]["weight_decay"], 0.0)
-        self.assertEqual(set_adaptation_stage(module, 0, DepthRecipe()), "adapter")
+        self.assertEqual(set_adaptation_stage(module, 0, DepthRecipe()), "decoder")
+        self.assertTrue(head.weight.requires_grad)
+        staged = DepthRecipe(adapt_only_epochs=1)
+        self.assertEqual(set_adaptation_stage(module, 0, staged), "adapter")
         self.assertTrue(reassemble.weight.requires_grad)
         self.assertFalse(head.weight.requires_grad)
-        self.assertEqual(set_adaptation_stage(module, 1, DepthRecipe()), "decoder")
+        self.assertEqual(set_adaptation_stage(module, 1, staged), "decoder")
         self.assertTrue(head.weight.requires_grad)
         self.assertTrue(adapter_parameter("neck.reassemble_stage.layers.0.weight"))
 
@@ -129,9 +132,92 @@ class LoopTest(unittest.TestCase):
             self.assertEqual(len(resumed["history"]), 3)
             self.assertEqual(resumed["history"][-1]["epoch"], 2)
             self.assertIsNotNone(resumed["resumed_from"])
+            state_after = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(state_after["ema_updates"], 9)
 
             with self.assertRaises(ValueError):
                 train_depth(model, rows, val, recipe, output, device=torch.device("cpu"))
+
+    def test_validate_epoch_uses_untrimmed_loss_and_strided_diagnostics(self) -> None:
+        from omni.depth.training.epoch import validate_epoch
+
+        model = ProbeModel()
+        val_rows = [sample(index, offset=float(index) * 0.5) for index in range(10)]
+        recipe_trimmed = probe_recipe(ssi_trim=0.4, batch_size=2)
+        recipe_untrimmed = probe_recipe(ssi_trim=0.0, batch_size=2)
+        summary_trimmed = validate_epoch(
+            model, model.depth_head, val_rows, recipe_trimmed, torch.device("cpu"), "fp32", 0, diagnostics=4
+        )
+        summary_untrimmed = validate_epoch(
+            model, model.depth_head, val_rows, recipe_untrimmed, torch.device("cpu"), "fp32", 0, diagnostics=4
+        )
+        self.assertAlmostEqual(summary_trimmed.loss, summary_untrimmed.loss, places=6)
+        self.assertEqual(len(summary_trimmed.samples), 4)
+        # Strided sampling over 10 items with count=4 picks indices {0, 2, 5, 7}, not {0, 1, 2, 3}.
+        captured_means = [float(item.target.mean()) for item in summary_trimmed.samples]
+        expected_means = [float(val_rows[i]["targets"]["depth"]["inverse_depth"].mean()) for i in (0, 2, 5, 7)]
+        for actual, expected in zip(captured_means, expected_means, strict=True):
+            self.assertAlmostEqual(actual, expected, places=5)
+
+    def test_random_head_and_precision_auto_cli_defaults(self) -> None:
+        import argparse
+
+        from omni.depth.training.cli import _device_precision, _recipe, add_parser
+
+        parser = argparse.ArgumentParser()
+        add_parser(parser.add_subparsers(dest="command", required=True))
+        parsed = parser.parse_args(["train", "depth", "--random-head", "--lr", "3e-4"])
+        self.assertEqual(parsed.precision, "auto")
+        recipe = _recipe(parsed)
+        self.assertEqual(recipe.adapt_only_epochs, 0)
+        self.assertEqual(recipe.lr_preserve, 3e-4)
+
+        cpu_args = parser.parse_args(["train", "depth", "--device", "cpu"])
+        device, precision = _device_precision(cpu_args)
+        self.assertEqual(device.type, "cpu")
+        self.assertEqual(precision, "fp32")
+
+    def test_dataset_nearest_depth_resize_and_synchronized_crop(self) -> None:
+        from factories import make_collection_root
+
+        from omni.data.collection import CollectionConfig, prepare_collection
+        from omni.depth.training.build import build_datasets
+
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = make_collection_root(Path(directory))
+            config = CollectionConfig(
+                root=fixture.root,
+                name="fixture",
+                train_manifest=fixture.paths["train"],
+                val_manifest=fixture.paths["val"],
+                depth_manifest=fixture.paths["depth"],
+            )
+            self.assertEqual(prepare_collection(config), 0)
+            train_no_crop, val = build_datasets(fixture.output, image_size=16, horizontal_flip=0.0, crop_prob=0.0)
+            # Nearest-neighbor resize preserves exact discrete inverse-depth values {0, 1, 2, 3, 4}.
+            depth_map = train_no_crop[0]["targets"]["depth"]["inverse_depth"]
+            unique_vals = set(depth_map.unique().tolist())
+            self.assertTrue(unique_vals <= {0.0, 1.0, 2.0, 3.0, 4.0}, unique_vals)
+            self.assertEqual(val[0]["geometry"]["crop"], None)
+
+            # Synchronized random resized crop is deterministic per (seed, epoch, sample_id) and changes across epochs.
+            cropped_a, _ = build_datasets(
+                fixture.output, image_size=16, horizontal_flip=0.0, crop_prob=1.0, seed=11
+            )
+            cropped_b, _ = build_datasets(
+                fixture.output, image_size=16, horizontal_flip=0.0, crop_prob=1.0, seed=11
+            )
+            item_a = cropped_a[0]
+            item_b = cropped_b[0]
+            self.assertIsNotNone(item_a["geometry"]["crop"])
+            self.assertEqual(item_a["image"].shape, (3, 16, 16))
+            self.assertEqual(item_a["targets"]["depth"]["inverse_depth"].shape, (16, 16))
+            torch.testing.assert_close(item_a["image"], item_b["image"])
+            torch.testing.assert_close(
+                item_a["targets"]["depth"]["inverse_depth"], item_b["targets"]["depth"]["inverse_depth"]
+            )
+            cropped_a.set_epoch(1)
+            self.assertNotEqual(cropped_a[0]["geometry"]["crop"], item_a["geometry"]["crop"])
 
     def test_changed_recipe_cannot_resume(self) -> None:
         model = ProbeModel()

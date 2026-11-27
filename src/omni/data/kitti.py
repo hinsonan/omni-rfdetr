@@ -49,7 +49,8 @@ KITTI_RAW_COUNT = 697
 CAMERA_PROJECTION_IDS = {"image_02": "02", "image_03": "03"}
 
 
-CALIBRATION_FIELDS = frozenset({"R", "T", "R_rect_00", "P_rect_02", "P_rect_03"})
+CAM_CALIB_FIELDS = frozenset({"R_rect_00", "P_rect_02", "P_rect_03"})
+VELO_CALIB_FIELDS = frozenset({"R", "T"})
 
 
 def fetch_kitti(job: FetchJob, writer: SubsetWriter) -> None:
@@ -202,7 +203,7 @@ def decode_improved_depth(path: Path, wh: tuple[int, int]) -> Any:
             raise ValueError(f"Ground-truth size {image.size} disagrees with RGB {wh}: {path}")
         if encoded.ndim != 2 or encoded.dtype.kind not in "ui" or encoded.dtype.itemsize < 2:
             raise ValueError(f"Expected a 16-bit 2D integer array: {path}")
-        if encoded.max() > 65535 or not (encoded > 0).any():
+        if encoded.min() < 0 or encoded.max() > 65535 or not (encoded > 0).any():
             raise ValueError(f"Invalid 16-bit depth encoding: {path}")
         return encoded.astype(np.float32) / 256.0
 
@@ -246,14 +247,25 @@ def _zip_asset(
     return {**asset, "zip_crc32": f"{info.CRC:08x}"}
 
 
-def _calibration(path: Path) -> dict[str, Any]:
-    """Read only the numeric rigid transforms and projection matrices we need."""
+def _calibration(path: Path, required_fields: frozenset[str]) -> dict[str, Any]:
+    """Read only the numeric rigid transforms and projection matrices we need.
+
+    Args:
+        path: Calibration text file to parse.
+        required_fields: Field names that must be present in ``path``.
+
+    Returns:
+        Mapping from field name to parsed 1-D numeric array.
+
+    Raises:
+        ValueError: If any field in ``required_fields`` is missing.
+    """
     values: dict[str, Any] = {}
     for line in path.read_text().splitlines():
         key, separator, value = line.partition(":")
-        if separator and key in CALIBRATION_FIELDS:
+        if separator and key in required_fields:
             values[key] = np.fromstring(value, sep=" ")
-    missing = CALIBRATION_FIELDS - values.keys()
+    missing = required_fields - values.keys()
     if missing:
         raise ValueError(f"Calibration {path} is missing {sorted(missing)}.")
     return values
@@ -284,13 +296,14 @@ def _project_lidar(
         A (H, W) float32 target in meters; pixels without a LiDAR return are 0, which
         callers treat as invalid.
     """
-    camera_data, velo_data = _calibration(camera_calib), _calibration(velo_calib)
+    camera_data = _calibration(camera_calib, CAM_CALIB_FIELDS)
+    velo_data = _calibration(velo_calib, VELO_CALIB_FIELDS)
     rigid, rectify = np.eye(4), np.eye(4)
     rigid[:3, :3], rigid[:3, 3] = velo_data["R"].reshape(3, 3), velo_data["T"]
     rectify[:3, :3] = camera_data["R_rect_00"].reshape(3, 3)
     projection = camera_data[f"P_rect_{CAMERA_PROJECTION_IDS[camera]}"].reshape(3, 4) @ rectify @ rigid
     points = np.fromfile(lidar, dtype="<f4").reshape(-1, 4)
-    points = points[np.isfinite(points).all(1) & (points[:, 0] >= 0)]
+    points = points[np.isfinite(points).all(1) & (points[:, 0] > 0)]
     homogeneous = np.ones((len(points), 4))
     homogeneous[:, :3] = points[:, :3]
     projected = homogeneous @ projection.T

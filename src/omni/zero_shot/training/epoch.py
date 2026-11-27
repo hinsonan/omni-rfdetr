@@ -22,6 +22,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import DataLoader, Dataset, Subset
+from torchvision.ops import batched_nms  # type: ignore[import-untyped]
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from omni.core.optim import ModelEMA, WarmupCosine, trainable
@@ -93,6 +94,7 @@ def train_epoch(
     precision: str,
     *,
     scale: nn.Parameter,
+    bias: nn.Parameter | None = None,
     epoch: int = 0,
 ) -> EpochSummary:
     """Run one training pass and return its loss and matching totals.
@@ -102,13 +104,14 @@ def train_epoch(
         data: Detection dataset or sequence of prebuilt samples.
         text: Frozen class bank supplying ``[classes, 768]`` embeddings.
         recipe: Batch, accumulation, focal and matching settings.
-        optimizer: AdamW over the adapter and log-temperature.
+        optimizer: AdamW over the adapter, log-temperature and logit bias.
         scheduler: Warmup/cosine schedule advanced once per optimizer step.
-        ema: Shadow of the prompt adapter and scale.
+        ema: Shadow of the prompt adapter, scale and bias.
         scaler: AMP gradient scaler; disabled on CPU and fp32.
         device: Device the batch and autocast context use.
         precision: ``fp32``, ``fp16`` or ``bf16``; autocast is enabled on CUDA only.
         scale: Learnable log-temperature parameter owned by the trainer.
+        bias: Learnable scalar logit bias parameter; initialized from recipe if omitted.
         epoch: Zero-based epoch index used to seed shuffling and workers.
 
     Returns:
@@ -123,7 +126,7 @@ def train_epoch(
         prototype_alignment_loss()
     model.train(True)
     set_base_eval(model)
-    head = ZeroShotHead(_prompt_head(model), scale)
+    head = ZeroShotHead(_prompt_head(model), scale, bias, logit_bias_init=recipe.logit_bias_init)
     loader = _iter_batches(data, recipe, epoch, train=True)
     optimizer.zero_grad(set_to_none=True)
     started = time.perf_counter()
@@ -133,18 +136,25 @@ def train_epoch(
     matched = 0
     steps = 0
     pending = 0
+    avg_positives: float | None = None
     progress = _progress(loader, data, recipe, epoch, train=True)
     for batch_index, batch in enumerate(progress):
         if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
             break
         images = batch["image"].to(device)
-        boxes, logits = _query_logits(model, images, text, scale, device, precision)
+        boxes, scores, feature_map = _query_embeddings(model, images, text, device, precision)
         targets, stats = _targets(boxes, batch, len(text.names), recipe, device)
+        combined_scores, combined_targets = _with_gt_supervision(
+            model, scores, targets, feature_map, batch, text, device, precision
+        )
+        normalizer, avg_positives = _batch_normalizer(combined_targets, images.shape[0], avg_positives)
         result = focal_alignment_loss(
-            logits,
-            targets,
+            scale.exp() * combined_scores,
+            combined_targets,
             alpha=recipe.focal_alpha,
             gamma=recipe.focal_gamma,
+            logit_bias=head.logit_bias,
+            normalizer=normalizer,
         )
         require_finite(result.loss, "training loss")
         scaler.scale(result.loss / recipe.accumulation).backward()  # type: ignore[no-untyped-call]
@@ -181,12 +191,13 @@ def validate_epoch(
     precision: str,
     *,
     scale: Tensor | None = None,
+    bias: Tensor | float | None = None,
 ) -> EpochSummary:
     """Score the installed adapter on the held-out base split.
 
-    Detections keep only each query's best class when its cosine score is above
-    zero. Both detections and ground truth stay in normalized xyxy: IoU is
-    invariant to a shared positive scale, so the metric needs no pixel boxes.
+    Detections use calibrated probabilities (when ``scale`` is given), multi-label
+    top-K over ``[Q, C]`` and class-aware ``batched_nms``. Both detections and
+    ground truth stay in normalized xyxy because IoU is scale-invariant.
 
     Args:
         model: Detector whose ``prompt_head`` currently holds the EMA weights.
@@ -195,7 +206,9 @@ def validate_epoch(
         recipe: Batch, matching and limit settings.
         device: Device the batch and autocast context use.
         precision: ``fp32``, ``fp16`` or ``bf16``; autocast is enabled on CUDA only.
-        scale: Installed log-temperature for focal loss; ``None`` retains unscaled loss.
+        scale: Installed log-temperature for focal loss and calibration; ``None``
+            retains unscaled cosine scores.
+        bias: Installed scalar logit bias for focal loss and calibration.
 
     Returns:
         Image-count weighted mean batch focal loss plus mAP50 and mAP50-95.
@@ -214,25 +227,38 @@ def validate_epoch(
     unmatched = 0
     matched = 0
     started = time.perf_counter()
+    bias_value: Tensor | float = 0.0 if bias is None else bias
+    det_threshold = 0.001 if scale is not None else 0.0
     with torch.no_grad():
         progress = _progress(loader, data, recipe, 0, train=False)
         for batch_index, batch in enumerate(progress):
             if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
                 break
             image_tensor = batch["image"].to(device)
-            boxes, scores = _query_embeddings(model, image_tensor, text, device, precision)
+            boxes, scores, _ = _query_embeddings(model, image_tensor, text, device, precision)
             targets, stats = _targets(boxes, batch, len(classes), recipe, device)
+            scaled = scores if scale is None else scale.exp() * scores
             result = focal_alignment_loss(
-                scores if scale is None else scale.exp() * scores,
+                scaled,
                 targets,
                 alpha=recipe.focal_alpha,
                 gamma=recipe.focal_gamma,
+                logit_bias=bias_value,
             )
             total_loss += float(result.loss) * image_tensor.shape[0]
             images += image_tensor.shape[0]
             unmatched += stats["unmatched_gt"]
             matched += stats["matched_queries"]
-            _collect_detections(boxes, scores, batch, classes, detections, ground_truth)
+            det_scores = torch.sigmoid(scaled + bias_value) if scale is not None else scores
+            _collect_detections(
+                boxes,
+                det_scores,
+                batch,
+                classes,
+                detections,
+                ground_truth,
+                threshold=det_threshold,
+            )
             _set_postfix(progress, total_loss, images, unmatched)
     coco = detection_map(detections, ground_truth, classes)
     return EpochSummary(
@@ -247,25 +273,39 @@ def validate_epoch(
     )
 
 
-def _encode_queries(model: nn.Module, images: Tensor) -> tuple[Tensor, Tensor]:
-    """Run the frozen detector's query encoder and return boxes and regions.
+def _encode_queries(
+    model: nn.Module,
+    images: Tensor,
+    device: torch.device,
+    precision: str,
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+    """Run the frozen detector's query encoder and return boxes, regions and context.
 
     Args:
-        model: Detector exposing ``encode_queries``.
+        model: Detector exposing ``encode_queries_with_context`` or ``encode_queries``.
         images: Normalized ``[B,3,S,S]`` batch.
+        device: Device the frozen forward runs on.
+        precision: Requested arithmetic mode; uses bf16 autocast on CUDA when ``bf16``.
 
     Returns:
-        ``[B,Q,4]`` normalized boxes and ``[B*Q,384]`` pooled regions.
+        ``(boxes, pooled, queries, feature_map)`` where ``queries`` and
+        ``feature_map`` are ``None`` for stub models without context encoding.
 
     Raises:
-        ValueError: If the model has no callable ``encode_queries``.
+        ValueError: If the model exposes neither query encoding method.
     """
+    bf16_frozen = device.type == "cuda" and precision == "bf16"
+    context_encoder: Any = getattr(model, "encode_queries_with_context", None)
+    if callable(context_encoder):
+        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=bf16_frozen):
+            boxes, pooled, queries, feature_map = context_encoder(images)
+        return boxes, pooled, queries, feature_map
     encoder: Any = getattr(model, "encode_queries", None)
     if not callable(encoder):
         raise ValueError("Model has no encode_queries method.")
-    with torch.no_grad():
+    with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=bf16_frozen):
         boxes, pooled = encoder(images)
-    return boxes, pooled
+    return boxes, pooled, None, None
 
 
 def _prompt_head(model: nn.Module) -> nn.Module:
@@ -304,59 +344,134 @@ def _logit_scale(head: nn.Module) -> nn.Parameter:
     return value
 
 
-def _query_logits(
-    model: nn.Module,
-    images: Tensor,
-    text: TextBank,
-    scale: nn.Parameter,
-    device: torch.device,
-    precision: str,
-) -> tuple[Tensor, Tensor]:
-    """Return frozen query boxes and scaled float32 alignment logits.
-
-    Args:
-        model: Detector with ``encode_queries`` and a trainable ``prompt_head``.
-        images: Normalized ``[B,3,S,S]`` batch.
-        text: Frozen class bank.
-        scale: Learnable log-temperature parameter.
-        device: Device the batch and autocast context use.
-        precision: Requested arithmetic mode.
-
-    Returns:
-        ``[B,Q,4]`` normalized xyxy boxes and ``[B,Q,C]`` float32 logits.
-    """
-    boxes, scores = _query_embeddings(model, images, text, device, precision)
-    return boxes, scale.exp() * scores
-
-
 def _query_embeddings(
     model: nn.Module,
     images: Tensor,
     text: TextBank,
     device: torch.device,
     precision: str,
-) -> tuple[Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor | None]:
     """Pool frozen queries, adapt them and score against the text bank.
 
     Args:
-        model: Detector with ``encode_queries`` and a trainable ``prompt_head``.
+        model: Detector with query encoding and a trainable ``prompt_head``.
         images: Normalized ``[B,3,S,S]`` batch.
         text: Frozen class bank supplying ``[classes, 768]`` embeddings.
         device: Device the batch and autocast context use.
         precision: Requested arithmetic mode; autocast runs on CUDA only.
 
     Returns:
-        ``[B,Q,4]`` normalized xyxy boxes and ``[B,Q,C]`` float32 cosine scores.
+        ``[B,Q,4]`` normalized xyxy boxes, ``[B,Q,C]`` float32 cosine scores,
+        and the optional ``[B,384,Hf,Wf]`` encoder feature map.
     """
-    boxes, pooled = _encode_queries(model, images)
-    queries = boxes.shape[1]
-    pooled = pooled.reshape(images.shape[0], queries, -1)
+    boxes, pooled, queries, feature_map = _encode_queries(model, images, device, precision)
+    num_queries = boxes.shape[1]
+    pooled = pooled.reshape(images.shape[0], num_queries, -1)
+    query_ctx = queries.reshape(images.shape[0], num_queries, -1) if queries is not None else None
     enabled, dtype = _amp(device, precision)
-    embeddings = text.embeddings.to(device)
+    embeddings = text.embeddings.to(device).float()
+    head = _prompt_head(model)
     with torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled):
-        adapted = F.normalize(_prompt_head(model)(pooled), dim=-1)
-        scores = adapted @ embeddings.T
-    return boxes, scores.float()
+        adapted = head(pooled, queries=query_ctx) if query_ctx is not None else head(pooled)
+    scores = F.normalize(adapted.float(), dim=-1) @ embeddings.T
+    return boxes, scores.float(), feature_map
+
+
+def _with_gt_supervision(
+    model: nn.Module,
+    scores: Tensor,
+    targets: Tensor,
+    feature_map: Tensor | None,
+    batch: dict[str, Any],
+    text: TextBank,
+    device: torch.device,
+    precision: str,
+) -> tuple[Tensor, Tensor]:
+    """Append jittered GT-box pooled scores and targets when a feature map is available.
+
+    Args:
+        model: Detector owning ``prompt_head`` with ``pool_regions``.
+        scores: ``[B,Q,C]`` query cosine scores.
+        targets: ``[B,Q,C]`` query focal targets.
+        feature_map: Optional ``[B,384,Hf,Wf]`` encoder map from the frozen backbone.
+        batch: Collated batch holding per-image GT ``boxes`` and ``labels``.
+        text: Frozen class bank.
+        device: Training device.
+        precision: Requested arithmetic mode.
+
+    Returns:
+        Combined ``[N,C]`` scores and ``[N,C]`` targets including jittered GT boxes
+        when ``feature_map`` is present and the batch has at least one GT box.
+    """
+    if feature_map is None:
+        return scores, targets
+    pool_fn: Any = getattr(_prompt_head(model), "pool_regions", None)
+    if not callable(pool_fn):
+        return scores, targets
+    gt_boxes = [_jitter_boxes(item.to(device)) for item in batch["boxes"]]
+    gt_labels = [item.to(device) for item in batch["labels"]]
+    total_gt = sum(len(item) for item in gt_boxes)
+    if total_gt == 0:
+        return scores, targets
+    gt_pooled = pool_fn(feature_map, gt_boxes)
+    enabled, dtype = _amp(device, precision)
+    embeddings = text.embeddings.to(device).float()
+    with torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled):
+        gt_adapted = _prompt_head(model)(gt_pooled)
+    gt_scores = F.normalize(gt_adapted.float(), dim=-1) @ embeddings.T
+    num_classes = len(text.names)
+    flat_labels = torch.cat(gt_labels, dim=0).long()
+    gt_targets = gt_scores.new_zeros((total_gt, num_classes), dtype=torch.float32)
+    gt_targets[torch.arange(total_gt, device=device), flat_labels] = 1.0
+    return (
+        torch.cat((scores.reshape(-1, num_classes), gt_scores.float()), dim=0),
+        torch.cat((targets.reshape(-1, num_classes), gt_targets), dim=0),
+    )
+
+
+def _jitter_boxes(boxes: Tensor, scale: float = 0.05) -> Tensor:
+    """Apply small random coordinate jitter to normalized xyxy boxes.
+
+    Args:
+        boxes: ``[N,4]`` normalized xyxy boxes in ``[0, 1]``.
+        scale: Maximum relative jitter fraction of box width/height.
+
+    Returns:
+        Jittered ``[N,4]`` boxes clamped to ``[0, 1]``, preserving positive area.
+    """
+    if len(boxes) == 0:
+        return boxes
+    widths = (boxes[:, 2] - boxes[:, 0]).clamp_min(1e-4)
+    heights = (boxes[:, 3] - boxes[:, 1]).clamp_min(1e-4)
+    delta = (torch.rand_like(boxes) * 2.0 - 1.0) * scale
+    offsets = torch.stack((widths, heights, widths, heights), dim=-1) * delta
+    jittered = (boxes + offsets).clamp(0.0, 1.0)
+    valid = (jittered[:, 2] > jittered[:, 0] + 1e-4) & (jittered[:, 3] > jittered[:, 1] + 1e-4)
+    return torch.where(valid.unsqueeze(-1), jittered, boxes)
+
+
+def _batch_normalizer(
+    targets: Tensor,
+    batch_size: int,
+    avg_positives: float | None,
+) -> tuple[float | None, float | None]:
+    """Compute focal loss normalizer and update the running positive-count EMA.
+
+    Args:
+        targets: Focal target tensor containing ``1.0`` for positives.
+        batch_size: Number of images in the microbatch.
+        avg_positives: Previous EMA of positive counts per microbatch.
+
+    Returns:
+        ``(normalizer, updated_avg_positives)``; ``normalizer`` is ``None`` when
+        the microbatch has positives, and uses the EMA floor when it has none.
+    """
+    positives = int((targets == 1.0).sum())
+    if positives > 0:
+        updated = float(positives) if avg_positives is None else 0.9 * avg_positives + 0.1 * float(positives)
+        return None, updated
+    fallback = avg_positives if avg_positives is not None else float(max(1, batch_size))
+    return max(1.0, fallback), avg_positives
 
 
 def _targets(
@@ -403,27 +518,52 @@ def _collect_detections(
     classes: Sequence[str],
     detections: list[dict[str, Any]],
     ground_truth: list[dict[str, Any]],
+    *,
+    threshold: float = 0.001,
+    nms_iou: float = 0.5,
+    top_k: int = 100,
 ) -> None:
-    """Append one detection and one ground-truth mapping per image.
+    """Append multi-label top-K NMS detections and ground truth per image.
 
     Args:
         boxes: ``[B,Q,4]`` normalized xyxy query boxes.
-        scores: ``[B,Q,C]`` cosine scores.
+        scores: ``[B,Q,C]`` calibrated probability or cosine scores.
         batch: Collated samples holding per-image ground-truth boxes and labels.
         classes: Class names indexed by the text-bank columns.
         detections: Output list extended in place.
         ground_truth: Output list extended in place.
+        threshold: Minimum score to keep.
+        nms_iou: IoU threshold for class-aware ``batched_nms``.
+        top_k: Maximum detections kept per image.
     """
+    num_classes = len(classes)
+    pre_nms_k = max(top_k * 10, 1000)
     for index in range(boxes.shape[0]):
-        best_score, best_class = scores[index].max(dim=-1)
-        keep = best_score > 0.0
-        detections.append(
-            {
-                "boxes": boxes[index][keep].detach().cpu(),
-                "scores": best_score[keep].detach().cpu(),
-                "labels": [classes[int(value)] for value in best_class[keep].detach().cpu().tolist()],
-            }
-        )
+        image_boxes = boxes[index].float()
+        image_scores = scores[index].float()
+        valid = torch.isfinite(image_boxes).all(dim=-1) & (image_boxes[:, 2:] > image_boxes[:, :2]).all(dim=-1)
+        flat_scores = image_scores.reshape(-1)
+        flat_valid = valid.unsqueeze(-1).expand_as(image_scores).reshape(-1)
+        keep = (flat_scores > threshold) & torch.isfinite(flat_scores) & flat_valid
+        kept_scores = flat_scores[keep]
+        kept_indices = torch.nonzero(keep, as_tuple=False).squeeze(1)
+        if len(kept_scores) > pre_nms_k:
+            top_scores, top_pos = torch.topk(kept_scores, pre_nms_k)
+            kept_scores = top_scores
+            kept_indices = kept_indices[top_pos]
+        if len(kept_scores):
+            query_idx = kept_indices // num_classes
+            class_idx = kept_indices % num_classes
+            cand_boxes = image_boxes[query_idx]
+            selected = batched_nms(cand_boxes, kept_scores, class_idx, nms_iou)[:top_k]
+            det_boxes = cand_boxes[selected].detach().cpu()
+            det_scores = kept_scores[selected].detach().cpu()
+            det_labels = [classes[int(value)] for value in class_idx[selected].detach().cpu().tolist()]
+        else:
+            det_boxes = image_boxes.new_zeros((0, 4)).cpu()
+            det_scores = image_scores.new_zeros((0,)).cpu()
+            det_labels = []
+        detections.append({"boxes": det_boxes, "scores": det_scores, "labels": det_labels})
         labels = batch["labels"][index].detach().cpu().tolist()
         ground_truth.append(
             {

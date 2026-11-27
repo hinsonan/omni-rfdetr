@@ -463,7 +463,9 @@ def _label_recipe(config: LabelConfig, rows: list[dict[str, Any]], precision: st
         "teacher": TEACHER,
         "model_revision": MODEL_REVISION,
         "code_revision": CODE_REVISION,
-        "generator_sha256": code_fingerprint([Path(__file__), Path(__file__).with_name("teacher.py")]),
+        "generator_sha256": code_fingerprint(
+            [Path(__file__), Path(__file__).with_name("teacher.py"), Path(__file__).with_name("label_session.py")]
+        ),
         "libraries": library_versions(),
         "process_res": config.process_res,
         "geometry": "upper-bound longest-side resize, nearest 14 (ties up), no crop; full FoV to square label grid",

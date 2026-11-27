@@ -135,7 +135,7 @@ class CollectionArtifactTest(unittest.TestCase):
             self.assertEqual(prepare_collection(config), 0)
             self.assertEqual(
                 {path.name for path in fixture.output.iterdir()},
-                {"dataset.json", "taxonomy.json", "report.json", "_omni_assets.json", "train", "valid"},
+                {"DATACARD.md", "dataset.json", "taxonomy.json", "report.json", "_omni_assets.json", "train", "valid"},
             )
             collection = json.loads((fixture.output / "dataset.json").read_text())
             self.assertTrue(COLLECTION_KEYS <= set(collection))

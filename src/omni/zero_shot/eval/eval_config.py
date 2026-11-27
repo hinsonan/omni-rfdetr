@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -29,12 +30,14 @@ class ZeroShotEvalConfig:
     base_weights: Path | None = None
     device: str = "auto"
     precision: str = "auto"
-    template: str = "a photo of a {class}"
+    template: str | None = None
     generalized: bool = False
+    base_bias: float = 0.0
     alpha: float = 0.5
     shots: tuple[int, ...] | None = None
     support_aggregate: str = "per_image"
-    threshold: float = 0.0
+    visual_space: Literal["siglip2", "raw"] = "siglip2"
+    threshold: float = 0.001
     nms_iou: float = 0.5
     top_k: int = 100
     previews: int = 24

@@ -10,14 +10,23 @@ lr: 0.001
 weight_decay: 0.0001
 warmup_fraction: 0.05
 min_lr: 0.000001
-ema_decay: 0.999
+ema_decay: 0.99
 seed: 42
 template: "a photo of a {class}"
+templates:
+  - "a photo of a {class}"
+  - "a cropped photo of a {class}"
+  - "a close-up photo of a {class}"
+  - "a small {class}"
+  - "a photo of the {class}"
+  - "a bright photo of a {class}"
+  - "a blurry photo of a {class}"
 use_synonyms: false
 match_iou: 0.5
 ignore_iou: 0.3
 focal_alpha: 0.25
 focal_gamma: 2.0
+logit_bias_init: -4.6
 val_fraction: 0.1
 patience: 3
 proto_weight: 0.0

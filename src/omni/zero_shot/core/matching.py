@@ -1,13 +1,15 @@
-"""Greedy query-to-ground-truth matching for zero-shot adapter training.
+"""Optimal bipartite query-to-ground-truth matching for zero-shot adapter training.
 
-Frozen detector queries are already well placed, so area-ordered greedy matching
-is enough and avoids a scipy dependency. Queries outside every ground-truth box
-become background; queries in the ignore band contribute no loss.
+Hungarian matching (``scipy.optimize.linear_sum_assignment``) maximizes total
+IoU across ground-truth boxes and frozen detector queries, then filters pairs
+below ``match_iou``. Queries outside every ground-truth box become background;
+queries in the ignore band contribute no loss.
 """
 
 from __future__ import annotations
 
 import torch
+from scipy.optimize import linear_sum_assignment  # type: ignore[import-untyped]
 from torch import Tensor
 
 
@@ -38,10 +40,11 @@ def match_queries(
 ) -> tuple[Tensor, dict[str, int]]:
     """Assign each query a positive, background or ignored class target.
 
-    Ground truth is visited in descending area. A ground-truth box takes the best
-    still-unused query at or above ``match_iou``; queries left over are background
-    when their best IoU is below ``ignore_iou`` and ignored otherwise. Targets are
-    ``[Q,C]`` float32 with ``1`` positive, ``0`` background and ``-1`` ignore.
+    Hungarian matching pairs ground-truth boxes with queries so total IoU is
+    maximized; a pair below ``match_iou`` stays unassigned. Queries left over are
+    background when their best IoU is below ``ignore_iou`` and ignored otherwise.
+    Targets are ``[Q,C]`` float32 with ``1`` positive, ``0`` background and ``-1``
+    ignore.
     """
     if not 0.0 <= ignore_iou <= match_iou <= 1.0:
         raise ValueError("Require 0 <= ignore_iou <= match_iou <= 1.")
@@ -64,15 +67,15 @@ def match_queries(
     if len(queries) == 0 or len(targets) == 0:
         stats["unmatched_gt"] = len(targets)
         return target, stats
-    ious = iou_matrix(targets, queries)
-    areas = (targets[:, 2] - targets[:, 0]).clamp(min=0) * (targets[:, 3] - targets[:, 1]).clamp(min=0)
+    # scipy needs float32 np arrays and rejects non-finite costs; mixed-precision
+    # callers can otherwise hand over bf16 or a NaN IoU from a degenerate box.
+    ious = torch.nan_to_num(iou_matrix(targets, queries).float(), nan=0.0, posinf=0.0, neginf=0.0)
+    gt_indices, query_indices = linear_sum_assignment(-ious.detach().cpu().numpy())
     used = torch.zeros(len(queries), dtype=torch.bool, device=queries.device)
-    for index in torch.argsort(areas, descending=True, stable=True).tolist():
-        row = ious[index].masked_fill(used, -1.0)
-        best = int(row.argmax())
-        if float(row[best]) >= match_iou:
-            target[best, int(labels[index])] = 1.0
-            used[best] = True
+    for gt_index, query_index in zip(gt_indices.tolist(), query_indices.tolist(), strict=True):
+        if float(ious[gt_index, query_index]) >= match_iou:
+            target[query_index, int(labels[gt_index])] = 1.0
+            used[query_index] = True
             stats["matched_gt"] += 1
     best_per_query = ious.max(dim=0).values
     target[(~used) & ~(best_per_query < ignore_iou)] = -1.0

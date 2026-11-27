@@ -319,10 +319,102 @@ class AlphaBlendTest(unittest.TestCase):
             nms_iou=0.5,
             top_k=10,
         )
-        self.assertEqual(text_heavy["label_names"], ["cat"])
+        self.assertEqual(text_heavy["label_names"][0], "cat")
         self.assertAlmostEqual(float(text_heavy["scores"][0]), 0.75, places=6)
-        self.assertEqual(visual_heavy["label_names"], ["dog"])
+        self.assertEqual(visual_heavy["label_names"][0], "dog")
         self.assertAlmostEqual(float(visual_heavy["scores"][0]), 0.75, places=6)
+
+    def test_support_prototypes_excludes_iscrowd_and_supports_raw_space(self) -> None:
+        model = _StubModel()
+        rows = [
+            {
+                "sample_id": "cat-image",
+                "support_classes": ["cat"],
+                "image": {"path": "raw/cat.png"},
+                "targets": {
+                    "detection": {
+                        "boxes": [
+                            {"class": "cat", "bbox": [1.0, 2.0, 3.0, 4.0], "iscrowd": 0},
+                            {"class": "cat", "bbox": [5.0, 6.0, 7.0, 8.0], "iscrowd": 1},
+                        ]
+                    }
+                },
+            }
+        ]
+        prototypes = support_prototypes(model, rows, ("cat",), 1, 42, space="raw")
+        self.assertEqual(prototypes.space, "raw")
+        self.assertIsNone(prototypes.adapter_key)
+        self.assertEqual(model.calls[0]["space"], "raw")
+        self.assertEqual(model.calls[0]["boxes"], [[[1.0, 2.0, 4.0, 6.0]]])
+
+    def test_query_features_cached_once_across_multiple_shots(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset_dir = _published_fsod(root)
+            # Duplicate support rows with distinct ids so shots=2 is available.
+            support_path = dataset_dir / "support.jsonl"
+            existing = [json.loads(line) for line in support_path.read_text().splitlines()]
+            extra = []
+            for idx, row in enumerate(existing):
+                copied = json.loads(json.dumps(row))
+                copied["sample_id"] = row["sample_id"] + "-2"
+                extra_img = dataset_dir / "test" / f"extra-{idx}.png"
+                Image.new("RGB", (100, 50), (10, 200, idx * 80)).save(extra_img)
+                copied["image"] = {
+                    "path": f"test/extra-{idx}.png",
+                    "width": 100,
+                    "height": 50,
+                    "sha256": hashlib.sha256(extra_img.read_bytes()).hexdigest(),
+                }
+                extra.append(copied)
+            all_support = existing + extra
+            support_path.write_text("".join(json.dumps(r) + "\n" for r in all_support))
+            test_path = dataset_dir / "test.jsonl"
+            existing_test = [json.loads(line) for line in test_path.read_text().splitlines()]
+            all_test = existing_test + extra
+            test_path.write_text("".join(json.dumps(r) + "\n" for r in all_test))
+            doc_path = dataset_dir / "dataset.json"
+            doc = json.loads(doc_path.read_text())
+            doc["shots"] = 2
+            doc["counts"]["support"] = len(all_support)
+            doc["counts"]["test"] = len(all_test)
+            doc["files"]["support.jsonl"].update(
+                sha256=hashlib.sha256(support_path.read_bytes()).hexdigest(),
+                bytes=support_path.stat().st_size,
+            )
+            doc["files"]["test.jsonl"].update(
+                sha256=hashlib.sha256(test_path.read_bytes()).hexdigest(),
+                bytes=test_path.stat().st_size,
+            )
+            doc_path.write_text(json.dumps(doc))
+            output = root / "runs/eval/multi"
+            config = ZeroShotEvalConfig(
+                root=root,
+                dataset=doc_path,
+                checkpoint=root / "head.pt",
+                output=output,
+                mode="fsod",
+                shots=(1, 2),
+                alpha=0.75,
+                device="cpu",
+                precision="fp32",
+                previews=0,
+            )
+
+            class _CountingModel(_StubModel):
+                def __init__(self) -> None:
+                    super().__init__({"cat": torch.tensor([0.0, 1.0]), "dog": torch.tensor([1.0, 0.0])})
+                    self.query_calls = 0
+
+                def encode_queries(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    self.query_calls += 1
+                    return super().encode_queries(images)
+
+            model = _CountingModel()
+            with patch("omni.zero_shot.core.text.build_text_bank", new=_fake_build_text_bank):
+                self.assertEqual(evaluate_fsod(config, model), 0)
+            # 1 query image evaluated across 2 shot counts -> encode_queries called once!
+            self.assertEqual(model.query_calls, 1)
 
 
 if __name__ == "__main__":

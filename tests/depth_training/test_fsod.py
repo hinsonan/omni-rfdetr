@@ -20,7 +20,7 @@ BOX_HEADER = (
     "ImageID,Source,LabelName,Confidence,XMin,XMax,YMin,YMax,IsOccluded,IsTruncated,"
     "IsGroupOf,IsDepiction,IsInside\n"
 )
-#: Wheelchair appears on aaa/bbb/ccc, tennis ball on aaa/ddd/eee; car and
+#: Wheelchair appears on aaa/bbb/ccc, telescope on aaa/ddd/eee; car and
 #: furniture are excluded from the novel set.
 BOX_ROWS = (
     "aaa,xclick,/m/01,1,0.1,0.2,0.1,0.2,0,0,0,0,0\n"
@@ -33,7 +33,7 @@ BOX_ROWS = (
     "ggg,xclick,/m/04,1,0.1,0.9,0.1,0.9,0,0,0,0,0\n"
 )
 CLASS_ROWS = (
-    "LabelName,DisplayName\n/m/01,Wheelchair\n/m/02,Tennis ball\n/m/03,Automobile\n/m/04,Furniture\n"
+    "LabelName,DisplayName\n/m/01,Wheelchair\n/m/02,Telescope\n/m/03,Automobile\n/m/04,Furniture\n"
 )
 
 NOVEL_IDS = ("aaa", "bbb", "ccc", "ddd", "eee", "fff", "ggg")
@@ -95,7 +95,7 @@ class DetectionDatasetTest(unittest.TestCase):
         self.assertIn("classes.json", dataset["files"])
 
         classes = json.loads((output / "classes.json").read_text())
-        self.assertEqual(classes["novel"], ["tennis ball", "wheelchair"])
+        self.assertEqual(classes["novel"], ["telescope", "wheelchair"])
         self.assertIn("furniture", classes["excluded"])
         self.assertIn("car", classes["base"])
 
@@ -142,7 +142,7 @@ class DetectionDatasetTest(unittest.TestCase):
         self.assertEqual({row["partition"] for row in support}, {"support"})
         self.assertEqual({row["partition"] for row in query}, {"query"})
 
-        counts = {name: 0 for name in ("tennis ball", "wheelchair")}
+        counts = {name: 0 for name in ("telescope", "wheelchair")}
         for row in support:
             for name in row["support_classes"]:
                 counts[name] += 1
@@ -150,7 +150,7 @@ class DetectionDatasetTest(unittest.TestCase):
                 set(row["support_classes"])
                 <= {box["class"] for box in row["targets"]["detection"]["boxes"]}
             )
-        self.assertEqual(counts, {"tennis ball": 2, "wheelchair": 2})
+        self.assertEqual(counts, {"telescope": 2, "wheelchair": 2})
 
         support_keys = {row["sample_id"] for row in support}
         query_keys = {row["sample_id"] for row in query}
@@ -163,14 +163,26 @@ class DetectionDatasetTest(unittest.TestCase):
 
     def test_fsod_episodes_are_optional_and_deterministic(self) -> None:
         self.assertEqual(
-            prepare_detection(self.config("episodes", "fsod", shots=2, episodes=2)), 0
+            prepare_detection(self.config("episodes", "fsod", shots=2, episodes=4)), 0
         )
         output = self.root / "datasets/detection/episodes"
         episodes = self.rows(output / "episodes.jsonl")
-        self.assertEqual([row["episode"] for row in episodes], [0, 1])
-        self.assertTrue(all(row["classes"] == ["tennis ball", "wheelchair"] for row in episodes))
+        self.assertEqual([row["episode"] for row in episodes], [0, 1, 2, 3])
+        self.assertTrue(all(row["classes"] == ["telescope", "wheelchair"] for row in episodes))
         self.assertTrue(all(row["shots"] == 2 for row in episodes))
-        self.assertEqual(episodes[0]["support"], episodes[1]["support"])
+        all_novel = {row["sample_id"] for row in self.rows(output / "test.jsonl")}
+        for ep in episodes:
+            self.assertFalse(set(ep["support"]) & set(ep["query"]))
+            self.assertEqual(set(ep["support"]) | set(ep["query"]), all_novel)
+        self.assertGreater(len({tuple(ep["support"]) for ep in episodes}), 1)
+        # Deterministic across runs with the same seed.
+        self.assertEqual(
+            prepare_detection(self.config("episodes-2", "fsod", shots=2, episodes=4)), 0
+        )
+        self.assertEqual(
+            (output / "episodes.jsonl").read_bytes(),
+            (self.root / "datasets/detection/episodes-2/episodes.jsonl").read_bytes(),
+        )
 
     def test_dry_run_writes_nothing_and_repeat_verifies(self) -> None:
         config = self.config("repeat", "fsod", shots=2)
@@ -218,6 +230,197 @@ class DetectionDatasetTest(unittest.TestCase):
             0,
         )
         self.assertTrue((self.root / "datasets/detection/cli-zsd/dataset.json").is_file())
+
+    def test_train_valid_categories_exclude_novel_and_preserve_oi_flags_and_clamp_boxes(self) -> None:
+        raw = self.root / "raw/openimages/v7"
+        boxes_path = raw / "oidv6-train-annotations-bbox.csv"
+        # Add a depiction/inside box, a boundary-epsilon box, and a degenerate box (XMin == XMax).
+        extra = (
+            "aaa,xclick,/m/01,1,-0.00005,0.5,0.1,1.00005,0,0,0,1,1\n"
+            "bbb,xclick,/m/01,1,0.3,0.3,0.1,0.4,0,0,0,0,0\n"
+        )
+        boxes_path.write_text(BOX_HEADER + BOX_ROWS + extra)
+        # Re-record sha256/bytes of boxes CSV in novel manifest.
+        manifest = json.loads(self.novel_manifest.read_text())
+        manifest["sources"][0] = manifest_asset_record(self.root, boxes_path)
+        self.novel_manifest.write_text(json.dumps(manifest))
+
+        self.assertEqual(prepare_detection(self.config("flags-clamp", "zsd")), 0)
+        output = self.root / "datasets/detection/flags-clamp"
+        classes = json.loads((output / "classes.json").read_text())
+        for split in ("train", "valid"):
+            coco = json.loads((output / f"{split}/_annotations.coco.json").read_text())
+            self.assertEqual([cat["name"] for cat in coco["categories"]], classes["base"])
+        test_coco = json.loads((output / "test/_annotations.coco.json").read_text())
+        self.assertEqual([cat["name"] for cat in test_coco["categories"]], classes["base"] + classes["novel"])
+
+        dataset = json.loads((output / "dataset.json").read_text())
+        self.assertEqual(dataset["annotation_coverage"]["skipped_degenerate_boxes"], 1)
+        aaa = next(row for row in self.rows(output / "test.jsonl") if row["source"]["image_id"] == "aaa")
+        depiction_boxes = [box for box in aaa["targets"]["detection"]["boxes"] if box.get("is_depiction")]
+        self.assertEqual(len(depiction_boxes), 1)
+        self.assertTrue(depiction_boxes[0]["is_inside"])
+        self.assertEqual(depiction_boxes[0]["bbox"][0], 0.0)
+
+    def test_strict_zsd_excludes_base_images_with_novel_boxes(self) -> None:
+        # Build a 3-image COCO base selection where image 3 has a novel 'wheelchair' box.
+        directory = self.root / "selections/coco/base-with-novel"
+        directory.mkdir(parents=True)
+        assets = {}
+        for image_id, color in ((11, (11, 21, 31)), (12, (41, 51, 61)), (13, (71, 81, 91))):
+            path = self.root / f"raw/coco/2017/train2017/{image_id}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (8, 6), color).save(path)
+            assets[image_id] = manifest_asset_record(self.root, path)
+        annotations = directory / "annotations.json"
+        write_json(
+            annotations,
+            {
+                "images": [
+                    {"id": image_id, "file_name": f"{image_id}.png", "width": 8, "height": 6}
+                    for image_id in (11, 12, 13)
+                ],
+                "annotations": [
+                    {"id": 100, "image_id": 11, "category_id": 1, "bbox": [1, 1, 3, 4], "iscrowd": 0},
+                    {"id": 101, "image_id": 12, "category_id": 2, "bbox": [0, 0, 4, 3], "iscrowd": 0},
+                    {"id": 102, "image_id": 13, "category_id": 99, "bbox": [1, 1, 2, 2], "iscrowd": 0},
+                ],
+                "categories": [
+                    {"id": 1, "name": "person"},
+                    {"id": 2, "name": "car"},
+                    {"id": 99, "name": "wheelchair"},
+                ],
+            },
+        )
+        base_manifest = directory / "manifest.json"
+        write_json(
+            base_manifest,
+            {
+                "schema": 1,
+                "status": "complete",
+                "dataset": "coco",
+                "version": "2017",
+                "split": "train",
+                "role": "train",
+                "samples": [
+                    {
+                        "id": image_id,
+                        "image_key": f"coco2017:train2017/{image_id}.png",
+                        "status": "complete",
+                        "image": {"id": image_id},
+                        "assets": [assets[image_id]],
+                    }
+                    for image_id in (11, 12, 13)
+                ],
+                "sources": [],
+                "annotations": [manifest_asset_record(self.root, annotations)],
+            },
+        )
+        cfg = DetectionConfig(
+            root=self.root,
+            name="strict-zsd",
+            protocol="zsd",
+            base_manifest=base_manifest,
+            novel_manifest=self.novel_manifest,
+            min_instances=2,
+            seed=42,
+        )
+        self.assertEqual(prepare_detection(cfg), 0)
+        output = self.root / "datasets/detection/strict-zsd"
+        base_ids = {
+            row["source"]["image_id"]
+            for split in ("train", "valid")
+            for row in self.rows(output / f"{split}.jsonl")
+        }
+        self.assertEqual(base_ids, {11, 12})
+
+    def test_coco_generalized_keeps_base_only_and_iscrowd_and_crowd_excluded_from_shots(self) -> None:
+        # Build a COCO novel test selection with base-only image, crowd box, and novel images.
+        directory = self.root / "selections/coco/novel-gen"
+        directory.mkdir(parents=True)
+        assets = {}
+        for image_id, color in ((21, (21, 1, 1)), (22, (22, 2, 2)), (23, (23, 3, 3)), (24, (24, 4, 4))):
+            path = self.root / f"raw/coco/2017/val2017/{image_id}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (8, 6), color).save(path)
+            assets[image_id] = manifest_asset_record(self.root, path)
+        annotations = directory / "annotations.json"
+        write_json(
+            annotations,
+            {
+                "images": [
+                    {"id": image_id, "file_name": f"{image_id}.png", "width": 8, "height": 6}
+                    for image_id in (21, 22, 23, 24)
+                ],
+                "annotations": [
+                    {"id": 201, "image_id": 21, "category_id": 1, "bbox": [1, 1, 3, 3], "iscrowd": 1},
+                    {"id": 202, "image_id": 22, "category_id": 99, "bbox": [1, 1, 3, 3], "iscrowd": 0},
+                    {"id": 203, "image_id": 23, "category_id": 99, "bbox": [1, 1, 3, 3], "iscrowd": 0},
+                    {"id": 204, "image_id": 24, "category_id": 99, "bbox": [1, 1, 3, 3], "iscrowd": 1},
+                ],
+                "categories": [
+                    {"id": 1, "name": "person"},
+                    {"id": 99, "name": "wheelchair"},
+                ],
+            },
+        )
+        novel_manifest = directory / "manifest.json"
+        write_json(
+            novel_manifest,
+            {
+                "schema": 1,
+                "status": "complete",
+                "dataset": "coco",
+                "version": "2017",
+                "split": "val",
+                "role": "eval",
+                "samples": [
+                    {
+                        "id": image_id,
+                        "image_key": f"coco2017:val2017/{image_id}.png",
+                        "status": "complete",
+                        "image": {"id": image_id},
+                        "assets": [assets[image_id]],
+                    }
+                    for image_id in (21, 22, 23, 24)
+                ],
+                "sources": [],
+                "annotations": [manifest_asset_record(self.root, annotations)],
+            },
+        )
+        cfg = DetectionConfig(
+            root=self.root,
+            name="coco-gen",
+            protocol="fsod",
+            base_manifest=self.base_manifest,
+            novel_manifest=novel_manifest,
+            min_instances=2,
+            shots=1,
+            seed=42,
+        )
+        self.assertEqual(prepare_detection(cfg), 0)
+        output = self.root / "datasets/detection/coco-gen"
+        dataset = json.loads((output / "dataset.json").read_text())
+        self.assertTrue(dataset["annotation_coverage"]["generalized_test"])
+        test_ids = {row["source"]["image_id"] for row in self.rows(output / "test.jsonl")}
+        self.assertIn(21, test_ids)
+        # Crowd-only novel image (24) must not be selected into support.
+        support_ids = {row["source"]["image_id"] for row in self.rows(output / "support.jsonl")}
+        self.assertNotIn(24, support_ids)
+        # Asking for shots=2 leaves 0 non-crowd query images for wheelchair and must fail gate.
+        with self.assertRaisesRegex(ValueError, "non-crowd"):
+            prepare_detection(
+                DetectionConfig(
+                    root=self.root,
+                    name="coco-gen-fail",
+                    protocol="fsod",
+                    base_manifest=self.base_manifest,
+                    novel_manifest=novel_manifest,
+                    min_instances=2,
+                    shots=2,
+                    seed=42,
+                )
+            )
 
     def rows(self, path: Path) -> list[dict[str, Any]]:
         """Read one JSONL partition into a list."""

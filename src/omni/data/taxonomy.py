@@ -286,6 +286,84 @@ DEFAULT_BLOCKLIST: frozenset[str] = frozenset(
     }
 )
 
+#: Open Images classes that are clear hyponyms or hypernyms of COCO-80 base classes.
+COCO_HYPONYM_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "ambulance",
+        "armchair",
+        "baked goods",
+        "barge",
+        "baseball",
+        "basketball",
+        "briefcase",
+        "brown bear",
+        "canary",
+        "canoe",
+        "carnivore",
+        "cheeseburger",
+        "chicken",
+        "coffee cup",
+        "coffee table",
+        "computer monitor",
+        "cricket ball",
+        "crow",
+        "desk",
+        "drinkware",
+        "duck",
+        "eagle",
+        "falcon",
+        "fast food",
+        "football",
+        "golf ball",
+        "gondola",
+        "goose",
+        "hamburger",
+        "hawk",
+        "infant bed",
+        "jet ski",
+        "kitchen & dining room table",
+        "land vehicle",
+        "limousine",
+        "loveseat",
+        "luggage and bags",
+        "magpie",
+        "mammal",
+        "measuring cup",
+        "messenger bag",
+        "mixing bowl",
+        "mug",
+        "office chair",
+        "ostrich",
+        "owl",
+        "panda",
+        "parrot",
+        "pastry",
+        "penguin",
+        "pet",
+        "pigeon",
+        "polar bear",
+        "raven",
+        "rugby ball",
+        "sofa bed",
+        "sparrow",
+        "stool",
+        "studio couch",
+        "submarine sandwich",
+        "swan",
+        "table",
+        "tablet computer",
+        "tableware",
+        "taxi",
+        "tennis ball",
+        "turkey",
+        "van",
+        "vertebrate",
+        "volleyball",
+        "watercraft",
+        "woodpecker",
+    }
+)
+
 
 def canonical_name(name: str, synonyms: Mapping[str, str] = DEFAULT_SYNONYMS) -> str:
     """Fold one display name onto its canonical lowercase COCO-style name.
@@ -340,9 +418,11 @@ def build_class_split(
     """
     if min_instances <= 0:
         raise ValueError("min_instances must be positive.")
-    base = list(base_classes)
+    base = [canonical_name(name, synonyms) for name in base_classes]
     base_set = set(base)
     blocked = {name.casefold() for name in blocklist}
+    if base_set == set(COCO_CLASSES):
+        blocked |= COCO_HYPONYM_BLOCKLIST
     counts = _class_counts(rows, synonyms)
     novel: list[str] = []
     excluded: list[str] = []
@@ -382,6 +462,8 @@ def _class_counts(
     """
     images: dict[str, set[str]] = {}
     for row in rows:
+        if row.get("IsGroupOf") or row.get("iscrowd"):
+            continue
         name = row.get("canonical_name") or canonical_name(str(row["class_name"]), synonyms)
         images.setdefault(name, set()).add(str(row["ImageID"]))
     return {name: len(ids) for name, ids in images.items()}

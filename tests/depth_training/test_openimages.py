@@ -136,6 +136,31 @@ class OpenImagesFetchTest(unittest.TestCase):
         self.assertEqual(len(self.writer.manifest["samples"]), 2)
         self.assertIn(first, {sample["id"] for sample in self.writer.manifest["samples"]})
 
+    def test_unknown_required_class_raises_and_tag_and_recipe_hash_classes(self) -> None:
+        from omni.data.fetch import fetch_one
+        from omni.data.subset import selection_tag
+
+        with self.assertRaisesRegex(ValueError, "Unknown Open Images class"):
+            self.fetch(1, required_classes=frozenset({"Chair", "DefinitelyNotAClass"}))
+
+        job_a = FetchJob("openimages", "train", 1, 42, "train", frozenset(), required_classes=frozenset({"Chair"}))
+        job_b = FetchJob("openimages", "train", 1, 42, "train", frozenset(), required_classes=frozenset({"Person"}))
+        job_none = FetchJob("openimages", "train", 1, 42, "train", frozenset())
+        self.assertNotEqual(selection_tag(job_a), selection_tag(job_b))
+        self.assertNotEqual(selection_tag(job_a), selection_tag(job_none))
+        self.assertIn("-cls-", selection_tag(job_a))
+
+        named_a = FetchJob(
+            "openimages", "train", 1, 42, "train", frozenset(), name="same-tag", required_classes=frozenset({"Chair"})
+        )
+        named_b = FetchJob(
+            "openimages", "train", 1, 42, "train", frozenset(), name="same-tag", required_classes=frozenset({"Person"})
+        )
+        with patch("omni.data.openimages.download", _fake_download), patch("omni.data.openimages.fetch_images"):
+            fetch_one(named_a, self.budget)
+            with self.assertRaisesRegex(ValueError, "another recipe"):
+                fetch_one(named_b, self.budget)
+
 
 if __name__ == "__main__":
     unittest.main()

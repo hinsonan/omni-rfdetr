@@ -82,13 +82,13 @@ def _recipe(**changes: object) -> ZeroShotRecipe:
 class _ProbeModel(nn.Module):
     """Stand-in with the attributes the zero-shot loop and checkpoint require."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, dropout: float = 0.0) -> None:
         super().__init__()
         self.variant = "seg-nano"
         self.base = nn.Linear(3, 3)
         for parameter in self.base.parameters():
             parameter.requires_grad_(False)
-        self.prompt_head = PromptHead()
+        self.prompt_head = PromptHead(dropout=dropout)
         self.means = (0.485, 0.456, 0.406)
         self.stds = (0.229, 0.224, 0.225)
 
@@ -133,6 +133,7 @@ def _run_step(
         model, samples, _text_bank(("cat", "dog")), recipe, optimizer, scheduler,
         ema, torch.amp.GradScaler("cuda", init_scale=128.0, enabled=precision == "fp16"), device, precision,
         scale=head.logit_scale,
+        bias=head.logit_bias,
     )
     return head, ema
 
@@ -154,6 +155,10 @@ class RecipeTest(unittest.TestCase):
             self.assertEqual(load_recipe(path).epochs, 2)
         with self.assertRaises(ValueError):
             ZeroShotRecipe.from_dict({"unknown": 1})
+
+    def test_template_only_payload_replaces_the_default_template_set(self) -> None:
+        recipe = ZeroShotRecipe.from_dict({"template": "a custom photo of a {class}"})
+        self.assertEqual(recipe.templates, ("a custom photo of a {class}",))
 
     def test_validation_rejects_bad_ranges(self) -> None:
         with self.assertRaises(ValueError):
@@ -205,7 +210,7 @@ class TrainingTest(unittest.TestCase):
             boxes, pooled = reference.encode_queries(image.unsqueeze(0))
             scores = F.normalize(head.prompt_head(pooled), dim=-1) @ text.embeddings.T
             target, _ = match_queries(boxes[0], sample["boxes"], sample["labels"], 2)
-            loss = focal_alignment_loss(head.logit_scale.exp() * scores, target).loss
+            loss = focal_alignment_loss(head.logit_scale.exp() * scores, target, logit_bias=head.logit_bias).loss
             (loss / 2).backward()
         torch.nn.utils.clip_grad_norm_(tuple(head.parameters()), 1.0)
         optimizer.step()
@@ -307,7 +312,7 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(fingerprint(model.base), before)
 
             payload = torch.load(output / "detection_head.pt", map_location="cpu", weights_only=True)
-            self.assertEqual(payload["schema"], 1)
+            self.assertEqual(payload["schema"], 2)
             self.assertEqual(payload["kind"], "omni-zero-shot-head")
             self.assertEqual(payload["variant"], "seg-nano")
             self.assertEqual(payload["training_status"], "trained")
@@ -321,11 +326,55 @@ class TrainingTest(unittest.TestCase):
             state = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
             self.assertIn("prompt_head.adapter.0.weight", state["head"])
             self.assertIn("logit_scale", state["head"])
+            self.assertIn("logit_bias", state["head"])
+            self.assertIn("logit_bias", payload)
 
             loaded = load_zero_shot_head(model, output / "detection_head.pt")
             self.assertEqual(loaded["training_status"], "trained")
             self.assertEqual(loaded["text"]["dim"], SIGLIP_DIM)
+            self.assertAlmostEqual(loaded["logit_bias"], payload["logit_bias"], places=6)
             self.assertEqual(load_text_bank(output / "text_bank.pt").names, text.names)
+
+            # Legacy checkpoint without logit_bias loads with 0.0 default.
+            legacy_path = output / "legacy_head.pt"
+            legacy_payload = {key: value for key, value in payload.items() if key != "logit_bias"}
+            torch.save(legacy_payload, legacy_path)
+            legacy_loaded = load_zero_shot_head(model, legacy_path)
+            self.assertEqual(legacy_loaded["logit_bias"], 0.0)
+
+    def test_resume_restores_ema_updates_and_context_gt_supervision(self) -> None:
+        class _ContextProbeModel(_ProbeModel):
+            def __init__(self) -> None:
+                super().__init__(dropout=0.0)
+                self.context_calls = 0
+
+            @torch.no_grad()
+            def encode_queries_with_context(
+                self, images: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                self.context_calls += 1
+                batch = images.shape[0]
+                boxes, pooled = self.encode_queries(images)
+                queries = torch.ones(batch * QUERIES, 256, device=images.device, dtype=images.dtype)
+                feature_map = torch.ones(batch, 384, 8, 8, device=images.device, dtype=images.dtype)
+                return boxes, pooled, queries, feature_map
+
+        model = _ContextProbeModel()
+        text = _text_bank(("cat", "dog"))
+        data = [_sample(0), _sample(1)]
+        recipe = _recipe(batch_size=1)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            train_zero_shot(model, data, data, text, recipe, output, device=torch.device("cpu"))
+            state1 = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(state1["ema_updates"], 2)
+            self.assertGreater(model.context_calls, 0)
+            train_zero_shot(
+                model, data, data, text, replace(recipe, epochs=2), output,
+                device=torch.device("cpu"), resume=output,
+            )
+            state2 = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(state2["ema_updates"], 4)
 
 
 if __name__ == "__main__":

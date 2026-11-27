@@ -15,8 +15,11 @@ from typing import Any
 from PIL import Image
 
 SPLITS = ("train", "valid", "test")
+FSOD_SPLITS = ("support", "query")
 #: Hamming distance on 64-bit difference hashes below which images are reported as near-duplicates.
 NEAR_DUPLICATE_BITS = 5
+#: Six disjoint bit-ranges partitioning 64 bits; pigeonhole guarantees >=1 exact band match when Hamming <= 5.
+_BAND_SLICES: tuple[tuple[int, int], ...] = ((0, 11), (11, 22), (22, 33), (33, 44), (44, 54), (54, 64))
 MAX_LISTED = 50
 
 
@@ -82,19 +85,44 @@ def audit_detection(dataset: Path, held_out: HeldOut | None) -> dict[str, Any]:
         for name in SPLITS
         if (dataset / f"{name}.jsonl").exists()
     }
+    fsod_facts = {
+        name: [_facts(dataset, name, row) for row in _read_index(dataset / f"{name}.jsonl")]
+        for name in FSOD_SPLITS
+        if (dataset / f"{name}.jsonl").exists()
+    }
     violations: list[str] = []
     identity = _cross_split(
         facts, lambda item: (item["dataset"], item["version"], item["image_split"], item["image_id"])
     )
     pixels = _cross_split(facts, lambda item: item["pixel_sha256"])
+    # Support/query are drawn from the test pool, so that overlap is expected.
+    # Compare them with train and valid, where any shared image is a leak.
+    audited = {name: items for name, items in (*facts.items(), *fsod_facts.items()) if name != "test" and items}
+    reported_identity, reported_pixels = set(identity), set(pixels)
+    held_out_identity = [
+        key
+        for key in _cross_split(
+            audited, lambda item: (item["dataset"], item["version"], item["image_split"], item["image_id"])
+        )
+        if key not in reported_identity
+    ]
+    held_out_pixels = [
+        key for key in _cross_split(audited, lambda item: item["pixel_sha256"]) if key not in reported_pixels
+    ]
     violations += [f"source image shared across splits: {key}" for key in identity]
     violations += [f"identical pixels shared across splits: {key}" for key in pixels]
+    violations += [f"source image shared by train/valid and support/query: {key}" for key in held_out_identity]
+    violations += [f"identical pixels shared by train/valid and support/query: {key}" for key in held_out_pixels]
     hits = []
     if held_out is not None:
-        for name in ("train", "valid"):
+        for name, items in (
+            ("train", facts.get("train", [])),
+            ("valid", facts.get("valid", [])),
+            ("support", fsod_facts.get("support", [])),
+        ):
             hits += [
                 f"{name}: held-out image {item['dataset']}/{item['image_id']}"
-                for item in facts.get(name, [])
+                for item in items
                 if held_out.contains(item["dataset"], item["image_id"], item["file_sha256"])
             ]
     violations += hits
@@ -113,14 +141,16 @@ def audit_detection(dataset: Path, held_out: HeldOut | None) -> dict[str, Any]:
         ]
     )
     violations += base_in_test
-    near = _near_duplicates(facts)
+    near = _near_duplicates(facts) + _near_duplicates(fsod_facts)
+    counts = {name: len(items) for name, items in facts.items()}
+    counts.update({name: len(items) for name, items in fsod_facts.items()})
     return {
         "dataset": str(dataset),
         "passed": not violations,
-        "counts": {name: len(items) for name, items in facts.items()},
+        "counts": counts,
         "checks": {
-            "source_identity_overlaps": len(identity),
-            "pixel_overlaps": len(pixels),
+            "source_identity_overlaps": len(identity) + len(held_out_identity),
+            "pixel_overlaps": len(pixels) + len(held_out_pixels),
             "held_out_hits": len(hits),
             "novel_boxes_in_training": len(novel_in_training),
             "base_boxes_in_test": len(base_in_test),
@@ -181,14 +211,17 @@ def _facts(dataset: Path, split: str, row: dict[str, Any]) -> dict[str, Any]:
         row: One parsed index row.
 
     Returns:
-        Source identity, file and pixel digests, difference hash and box classes.
+        Source identity, file and pixel digests, original and flipped difference
+        hashes, and box classes.
     """
     source = row["source"]
     path = dataset / row["image"]["path"]
+    file_digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else str(row["image"]["sha256"])
     with Image.open(path) as image:
         rgb = image.convert("RGB")
         pixel = hashlib.sha256(rgb.tobytes()).hexdigest()
         difference = _difference_hash(rgb)
+        difference_flipped = _difference_hash(rgb.transpose(Image.Transpose.FLIP_LEFT_RIGHT))
     return {
         "sample_id": row["sample_id"],
         "split": split,
@@ -196,9 +229,10 @@ def _facts(dataset: Path, split: str, row: dict[str, Any]) -> dict[str, Any]:
         "version": str(source["version"]),
         "image_split": str(source["split"]),
         "image_id": str(source["image_id"]),
-        "file_sha256": str(row["image"]["sha256"]),
+        "file_sha256": file_digest,
         "pixel_sha256": pixel,
         "difference": difference,
+        "difference_flipped": difference_flipped,
         "classes": {str(box["class"]) for box in row["targets"]["detection"]["boxes"]},
     }
 
@@ -237,28 +271,77 @@ def _cross_split(facts: dict[str, list[dict[str, Any]]], key: Any) -> list[str]:
     return sorted(str(value) for value, splits in seen.items() if len(splits) > 1)
 
 
+def _hash_bands(value: int) -> list[tuple[int, int]]:
+    """Slice a 64-bit difference hash into disjoint band keys for multi-index lookup.
+
+    Args:
+        value: 64-bit integer difference hash.
+
+    Returns:
+        List of ``(band_index, band_bits)`` pairs covering all 64 bits.
+    """
+    return [
+        (band, (value >> start) & ((1 << (end - start)) - 1))
+        for band, (start, end) in enumerate(_BAND_SLICES)
+    ]
+
+
 def _near_duplicates(facts: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """List cross-split image pairs whose difference hashes are nearly equal.
+    """List cross-split image pairs whose original or flipped dHashes are nearly equal.
+
+    Uses multi-index banding over six disjoint bit-ranges so every pair with
+    Hamming distance at most ``NEAR_DUPLICATE_BITS`` shares at least one bucket,
+    avoiding quadratic scans across large splits.
 
     Args:
         facts: Per-split image facts.
 
     Returns:
-        Pairs with their split names, sample IDs and Hamming distance.
+        Pairs with their split names, sample IDs and minimum Hamming distance.
     """
-    pairs: list[dict[str, Any]] = []
     names = list(facts)
-    for position, left_name in enumerate(names):
-        for right_name in names[position + 1 :]:
-            for left in facts[left_name]:
-                for right in facts[right_name]:
-                    distance = (left["difference"] ^ right["difference"]).bit_count()
-                    if distance <= NEAR_DUPLICATE_BITS:
-                        pairs.append(
-                            {
-                                "splits": [left_name, right_name],
-                                "samples": [left["sample_id"], right["sample_id"]],
-                                "hamming": distance,
-                            }
-                        )
+    if len(names) < 2:
+        return []
+    split_order = {name: index for index, name in enumerate(names)}
+    buckets: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for split_index, name in enumerate(names):
+        for item_index, item in enumerate(facts[name]):
+            for band_key in _hash_bands(item["difference"]):
+                buckets.setdefault(band_key, []).append((split_index, item_index))
+    pairs: list[dict[str, Any]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    for left_name in names:
+        left_split = split_order[left_name]
+        for left_index, left in enumerate(facts[left_name]):
+            candidates: set[tuple[int, int]] = set()
+            for probe in (left["difference"], left["difference_flipped"]):
+                for band_key in _hash_bands(probe):
+                    for right_split, right_index in buckets.get(band_key, ()):
+                        if right_split != left_split:
+                            candidates.add((right_split, right_index))
+            for right_split, right_index in sorted(candidates):
+                a, b = ((left_split, left_index), (right_split, right_index))
+                if a[0] > b[0]:
+                    a, b = b, a
+                pair_key = (a[0], a[1], b[0], b[1])
+                if pair_key in seen:
+                    continue
+                seen.add(pair_key)
+                first = facts[names[a[0]]][a[1]]
+                second = facts[names[b[0]]][b[1]]
+                # Compare every orientation pair so the reported distance does not
+                # depend on which item's flipped hash produced the bucket hit.
+                distance = min(
+                    (left ^ right).bit_count()
+                    for left in (first["difference"], first["difference_flipped"])
+                    for right in (second["difference"], second["difference_flipped"])
+                )
+                if distance <= NEAR_DUPLICATE_BITS:
+                    pairs.append(
+                        {
+                            "splits": [names[a[0]], names[b[0]]],
+                            "samples": [first["sample_id"], second["sample_id"]],
+                            "hamming": distance,
+                        }
+                    )
     return pairs

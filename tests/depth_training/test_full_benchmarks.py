@@ -96,6 +96,8 @@ class FullBenchmarkTest(unittest.TestCase):
             fetch_diode(job, SubsetWriter(self.root, "selections/subset-diode", subset, budget))
         self.assertEqual(sum(s["domain"] == "indoors" for s in subset["samples"]), 25)
         self.assertTrue({s["image_key"] for s in subset["samples"]} <= full_keys)
+        self.assertEqual(subset["benchmark"]["selection_source"], "complete native archive")
+        self.assertEqual(subset["benchmark"]["unindexed_archive_images"], 159)
 
     def test_diode_archive_rejects_missing_duplicate_and_unsafe_assets(self) -> None:
         prefix = "val/indoors/scene_00001/scan_00001/image"
@@ -184,6 +186,35 @@ class FullBenchmarkTest(unittest.TestCase):
             archive.writestr("val/" + suffix, b"b")
         with zipfile.ZipFile(stream) as archive, self.assertRaises(ValueError):
             improved_member(archive, rows[0])
+
+    def test_kitti_calibration_split_fields_lidar_x_gt_zero_and_signed_depth_guard(self) -> None:
+        from omni.data.kitti import _project_lidar
+
+        cam_calib = self.root / "calib_cam_to_cam.txt"
+        cam_calib.write_text(
+            "R_rect_00: 1 0 0 0 1 0 0 0 1\n"
+            "P_rect_02: 1 0 2 0 0 1 1 0 0 0 1 0\n"
+            "P_rect_03: 1 0 2 0 0 1 1 0 0 0 1 0\n"
+        )
+        velo_calib = self.root / "calib_velo_to_cam.txt"
+        velo_calib.write_text(
+            "R: 0 -1 0 0 0 -1 1 0 0\n"
+            "T: 0 0 0\n"
+        )
+        # First point has x=0 (must be dropped by x > 0), second has x=5.0 -> camera z=5, u=2-1=1, v=1-1=0.
+        lidar = self.root / "scan.bin"
+        pts = np.array([[0.0, 0.0, 0.0, 1.0], [5.0, 0.0, 0.0, 1.0]], dtype="<f4")
+        lidar.write_bytes(pts.tobytes())
+        depth = _project_lidar(lidar, cam_calib, velo_calib, "image_02", 4, 3)
+        self.assertEqual(float(depth[0, 1]), 5.0)
+        self.assertEqual(int((depth > 0).sum()), 1)
+
+        # Signed integer array with a negative entry must be rejected by decode_improved_depth.
+        path = self.root / "signed.png"
+        Image.fromarray(np.array([[0, 256], [512, 1024]], dtype=np.uint16)).save(path)
+        signed = np.array([[-1, 256], [512, 1024]], dtype=np.int32)
+        with patch("omni.data.kitti.np.asarray", return_value=signed), self.assertRaises(ValueError):
+            decode_improved_depth(path, (2, 2))
 
 
 if __name__ == "__main__":

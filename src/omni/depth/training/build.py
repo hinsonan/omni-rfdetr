@@ -30,6 +30,9 @@ class DepthDataset(OmniDataset):
         *,
         image_size: int | tuple[int, int] | None = None,
         horizontal_flip: float = 0.0,
+        crop_prob: float = 0.0,
+        crop_scale: tuple[float, float] = (0.5, 1.0),
+        crop_ratio: tuple[float, float] = (0.75, 1.33),
         seed: int = 42,
         include_extra: bool = True,
     ) -> None:
@@ -37,7 +40,15 @@ class DepthDataset(OmniDataset):
             raise ValueError("Depth-only extra images are part of train in the split layout; they cannot be excluded.")
         partitions: str | tuple[str, ...] = split
         super().__init__(
-            collection, partitions, ("depth",), image_size=image_size, horizontal_flip=horizontal_flip, seed=seed
+            collection,
+            partitions,
+            ("depth",),
+            image_size=image_size,
+            horizontal_flip=horizontal_flip,
+            crop_prob=crop_prob,
+            crop_scale=crop_scale,
+            crop_ratio=crop_ratio,
+            seed=seed,
         )
 
 
@@ -46,11 +57,23 @@ def build_datasets(
     *,
     image_size: int | tuple[int, int],
     horizontal_flip: float = 0.0,
+    crop_prob: float = 0.0,
+    crop_scale: tuple[float, float] = (0.5, 1.0),
+    crop_ratio: tuple[float, float] = (0.75, 1.33),
     seed: int = 42,
 ) -> tuple[DepthDataset, DepthDataset]:
     """Construct paired train/val views; validation is never augmented."""
     return (
-        DepthDataset(collection, "train", image_size=image_size, horizontal_flip=horizontal_flip, seed=seed),
+        DepthDataset(
+            collection,
+            "train",
+            image_size=image_size,
+            horizontal_flip=horizontal_flip,
+            crop_prob=crop_prob,
+            crop_scale=crop_scale,
+            crop_ratio=crop_ratio,
+            seed=seed,
+        ),
         DepthDataset(collection, "val", image_size=image_size, seed=seed),
     )
 

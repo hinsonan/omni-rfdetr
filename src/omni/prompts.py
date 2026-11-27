@@ -42,13 +42,27 @@ class PromptSupport:
 class PromptHead(nn.Module):
     """Pool final raw RF-DETR regions and optionally project to SigLIP 2 space.
 
-    The projection starts randomly: it is not a pretrained zero-shot detector.
-    Train this sibling module without unfreezing any part of the base.
+    Region features are layer-normalized, optionally fused with the matching
+    detector query vector through a zero-initialized tanh gate (so a fresh head
+    starts as the plain pooled-region adapter), then passed through a dropout
+    adapter and L2-normalized. The projection starts randomly: it is not a
+    pretrained zero-shot detector. Train this sibling module without unfreezing
+    any part of the base.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, query_dim: int = 256, dropout: float = 0.1) -> None:
         super().__init__()
-        self.adapter = nn.Sequential(nn.Linear(384, 512), nn.GELU(), nn.Linear(512, SIGLIP_DIM))
+        self.query_dim = query_dim
+        self.input_norm = nn.LayerNorm(384)
+        self.query_norm = nn.LayerNorm(query_dim)
+        self.query_proj = nn.Linear(query_dim, 384)
+        self.query_gate = nn.Parameter(torch.zeros(1))
+        self.adapter = nn.Sequential(
+            nn.Linear(384, 512),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(512, SIGLIP_DIM),
+        )
 
     @staticmethod
     def pool_regions(feature: Tensor, boxes: list[Tensor]) -> Tensor:
@@ -63,10 +77,27 @@ class PromptHead(nn.Module):
         regions = roi_align(feature.float(), [box.float() * scale for box in boxes], 7, aligned=True)
         return regions.mean(dim=(-2, -1))  # type: ignore[no-any-return]
 
-    def forward(self, features: Tensor) -> Tensor:
-        """Return normalized region embeddings for distillation or prompt matching."""
+    def forward(self, features: Tensor, queries: Tensor | None = None) -> Tensor:
+        """Return normalized region embeddings for distillation or prompt matching.
+
+        Args:
+            features: ``[N,384]`` pooled region features.
+            queries: Optional ``[N,query_dim]`` decoder query vectors to fuse.
+
+        Returns:
+            ``[N,SIGLIP_DIM]`` L2-normalized embeddings in float32.
+
+        Raises:
+            ValueError: If ``queries`` has a different width than ``query_dim``.
+        """
         dtype = next(self.adapter.parameters()).dtype
-        return F.normalize(self.adapter(features.to(dtype)), dim=-1)
+        hidden = self.input_norm(features.to(dtype))
+        if queries is not None:
+            if queries.shape[-1] != self.query_dim:
+                raise ValueError(f"Query width {queries.shape[-1]} does not match the head's {self.query_dim}.")
+            hidden = hidden + self.query_gate.to(dtype).tanh() * self.query_proj(self.query_norm(queries.to(dtype)))
+        projected: Tensor = self.adapter(hidden)
+        return F.normalize(projected.float(), dim=-1)
 
 
 @torch.no_grad()
@@ -76,6 +107,8 @@ def encode_siglip_text(labels: tuple[str, ...]) -> Tensor:
     Hugging Face may download a combined checkpoint, but no SigLIP image tower is
     registered in Omni or executed here. The selected checkpoint's projected text
     width is checked, rather than silently accepting a different embedding space.
+    Labels are lowercased before tokenization to match SigLIP 2's pretraining, and
+    the returned float32 vectors are L2-normalized on CPU.
     """
     from transformers import AutoConfig, AutoTokenizer, SiglipTextModel
 
@@ -86,7 +119,9 @@ def encode_siglip_text(labels: tuple[str, ...]) -> Tensor:
     config = AutoConfig.from_pretrained(SIGLIP_MODEL)
     encoder: Any = SiglipTextModel.from_pretrained(SIGLIP_MODEL, config=config.text_config)
     encoder.eval().requires_grad_(False)
-    tokens = tokenizer(list(labels), padding="max_length", max_length=64, truncation=True, return_tensors="pt")
+    # SigLIP 2 uses a case-sensitive Gemma tokenizer pretrained on lowercased text.
+    normalized_labels = [label.lower() for label in labels]
+    tokens = tokenizer(normalized_labels, padding="max_length", max_length=64, truncation=True, return_tensors="pt")
     vectors: Tensor = encoder(**tokens).pooler_output
     if vectors.shape[-1] != SIGLIP_DIM:
         raise ValueError("Unexpected SigLIP 2 text dimension; the region adapter must match its checkpoint.")

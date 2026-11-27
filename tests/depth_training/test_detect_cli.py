@@ -459,7 +459,7 @@ class ParserDefaultsTest(unittest.TestCase):
         self.assertEqual(args.mode, "zsd")
         self.assertEqual(args.alpha, 0.5)
         self.assertEqual(args.support_aggregate, "per_image")
-        self.assertEqual(args.threshold, 0.0)
+        self.assertEqual(args.threshold, 0.001)
         self.assertEqual(args.nms_iou, 0.5)
         self.assertEqual(args.top_k, 100)
         self.assertEqual(args.precision, "auto")

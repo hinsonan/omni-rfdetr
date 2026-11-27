@@ -8,6 +8,7 @@ here, so the frozen detector's query geometry can be matched against them.
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ class DetectionDataset(Dataset[dict[str, Any]]):
         stds: Sequence[float],
         *,
         root: Path,
+        augment: bool = False,
     ) -> None:
         self.rows = list(rows)
         self.classes = tuple(classes)
@@ -58,6 +60,7 @@ class DetectionDataset(Dataset[dict[str, Any]]):
         if len(self.means) != 3 or len(self.stds) != 3:
             raise ValueError("Means and standard deviations must have three channels.")
         self.root = Path(root)
+        self.augment = bool(augment)
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -68,9 +71,30 @@ class DetectionDataset(Dataset[dict[str, Any]]):
             image = source.convert("RGB")
         tensor = tvf.to_tensor(image)
         tensor = tvf.resize(tensor, [self.resolution, self.resolution], antialias=False)
-        tensor = tvf.normalize(tensor, self.means, self.stds)
         boxes, labels = self._targets(row)
+        if self.augment:
+            tensor, boxes = self._augment(tensor, boxes)
+        tensor = tvf.normalize(tensor, self.means, self.stds)
         return {"image": tensor, "boxes": boxes, "labels": labels, "image_key": image_key(row)}
+
+    def _augment(self, tensor: Tensor, boxes: Tensor) -> tuple[Tensor, Tensor]:
+        """Apply random horizontal flip and mild photometric jitter to one sample.
+
+        Args:
+            tensor: Resized ``[3,S,S]`` RGB tensor in ``[0, 1]``.
+            boxes: Normalized ``[N,4]`` xyxy boxes in ``[0, 1]``.
+
+        Returns:
+            Augmented image tensor and updated normalized xyxy boxes.
+        """
+        if random.random() < 0.5:
+            tensor = tvf.hflip(tensor)
+            if len(boxes):
+                boxes = torch.stack((1.0 - boxes[:, 2], boxes[:, 1], 1.0 - boxes[:, 0], boxes[:, 3]), dim=-1)
+        tensor = tvf.adjust_brightness(tensor, random.uniform(0.85, 1.15))
+        tensor = tvf.adjust_contrast(tensor, random.uniform(0.85, 1.15))
+        tensor = tvf.adjust_saturation(tensor, random.uniform(0.85, 1.15))
+        return tensor.clamp(0.0, 1.0), boxes
 
     def _targets(self, row: dict[str, Any]) -> tuple[Tensor, Tensor]:
         """Convert one row's native xywh boxes to normalized, clipped xyxy targets."""
@@ -81,6 +105,8 @@ class DetectionDataset(Dataset[dict[str, Any]]):
         boxes: list[list[float]] = []
         labels: list[int] = []
         for target in row["targets"]["detection"]["boxes"]:
+            if target.get("iscrowd"):
+                continue
             label = self.class_ids.get(target["class"])
             if label is None:
                 continue

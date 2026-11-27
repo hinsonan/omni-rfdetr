@@ -48,7 +48,7 @@ def add_parser(subparsers: Any) -> None:
     depth.add_argument("--base-weights", type=Path, help="Local official RF-DETR Seg weights")
     depth.add_argument("--random-head", action="store_true", help="Random DPT instead of transferred DA-V2 Small")
     depth.add_argument("--device", default="auto")
-    depth.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="fp32")
+    depth.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="auto")
     depth.add_argument("--epochs", type=int)
     depth.add_argument("--batch-size", type=int)
     depth.add_argument("--accumulation", type=int)
@@ -77,15 +77,24 @@ def run(args: argparse.Namespace) -> int:
         if args.collection is None:
             raise ValueError("Training requires --collection.")
         output = resolve_run_output(args.output, args.resume)
+        from omni.core.trainer import seed_all
         from omni.depth.training.build import build_datasets
         from omni.depth.training.train import train_depth
         from omni.model import OmniRFDETR
 
         device, precision = _device_precision(args)
+        # Seed before construction so `--random-head` initialization is reproducible.
+        seed_all(recipe.seed)
         collection = _collection_path(args.collection, args.root)
         size = NATIVE_RESOLUTION[args.variant]
         train_data, val_data = build_datasets(
-            collection, image_size=size, horizontal_flip=recipe.horizontal_flip, seed=recipe.seed
+            collection,
+            image_size=size,
+            horizontal_flip=recipe.horizontal_flip,
+            crop_prob=recipe.crop_prob,
+            crop_scale=recipe.crop_scale,
+            crop_ratio=recipe.crop_ratio,
+            seed=recipe.seed,
         )
         model = OmniRFDETR(
             args.variant,
@@ -104,6 +113,7 @@ def run(args: argparse.Namespace) -> int:
             precision=precision,
             resume=args.resume,
             provenance=_provenance(collection, args.variant),
+            depth_pretrained=not args.random_head,
             **artifact_options(args),
         )
         print(f"Best collection-val loss {result['best_loss']:.5f} at epoch {result['best_epoch'] + 1}.")
@@ -137,6 +147,9 @@ def _recipe(args: argparse.Namespace) -> DepthRecipe:
     }
     payload = recipe.to_dict()
     payload.update({key: value for key, value in overrides.items() if value is not None})
+    if getattr(args, "random_head", False):
+        payload["adapt_only_epochs"] = 0
+        payload["lr_preserve"] = payload["lr"]
     return DepthRecipe.from_dict(payload)
 
 
@@ -164,6 +177,9 @@ def _collection_path(collection: str | Path, root: Path) -> Path:
 def _device_precision(args: argparse.Namespace, purpose: str = "depth training") -> tuple[torch.device, str]:
     """Resolve the training device and precision, importing torch lazily.
 
+    When ``--precision auto`` is selected, CUDA devices with BF16 support use
+    ``bf16`` and all other devices fall back to ``fp32``.
+
     Args:
         args: Parsed flags carrying ``--device`` and ``--precision``.
         purpose: Command name used in the CPU-precision error message.
@@ -176,6 +192,14 @@ def _device_precision(args: argparse.Namespace, purpose: str = "depth training")
     """
     from omni.core.runtime import resolve_device_precision
 
+    if args.precision == "auto":
+        resolved, _ = resolve_device_precision(args.device, "fp32", purpose=purpose)
+        if resolved.type == "cuda":
+            import torch
+
+            with torch.cuda.device(resolved):
+                return resolved, "bf16" if torch.cuda.is_bf16_supported() else "fp32"
+        return resolved, "fp32"
     return resolve_device_precision(args.device, args.precision, purpose=purpose)
 
 

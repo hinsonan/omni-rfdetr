@@ -48,6 +48,7 @@ def run_prepare(args: argparse.Namespace) -> int:
     selected: dict[str, list[dict[str, Any]]] = {}
     provenance = []
     categories: dict[str, str] = {}
+    skipped_degenerate_boxes = 0
     for split, reference in (
         ("train", args.train_selection),
         ("valid", args.val_selection),
@@ -57,13 +58,16 @@ def run_prepare(args: argparse.Namespace) -> int:
             continue
         path = resolve_selection(root, reference)
         manifest, record = read_manifest(root, path)
-        rows = _selection(root, manifest, categories)
+        rows, skipped = _selection(root, manifest, categories)
+        skipped_degenerate_boxes += skipped
         selected[split] = rows
         provenance.append({"split": split, **record, "dataset": manifest["dataset"]})
     splits = _assign_splits(selected, recipe)
     from omni.data.datacard import standard_datacard
 
-    files, metadata = _build(splits, categories, provenance, recipe, args.storage)
+    files, metadata = _build(
+        splits, categories, provenance, recipe, args.storage, skipped_degenerate_boxes=skipped_degenerate_boxes
+    )
     files["dataset.json"] = json_bytes(metadata)
     files["DATACARD.md"] = standard_datacard(name, metadata, categories=len(categories))
     destination = root / "datasets" / "standard" / name
@@ -90,8 +94,21 @@ def _split_recipe(args: argparse.Namespace) -> dict[str, Any]:
     return {"seed": args.seed, "val_fraction": val, "test_fraction": test}
 
 
-def _selection(root: Path, manifest: dict[str, Any], categories: dict[str, str]) -> list[dict[str, Any]]:
-    """Read and validate one source selection and its annotation data."""
+def _selection(
+    root: Path, manifest: dict[str, Any], categories: dict[str, str]
+) -> tuple[list[dict[str, Any]], int]:
+    """Read and validate one source selection and its annotation data.
+
+    Args:
+        root: Data root holding selection assets.
+        manifest: Parsed selection manifest.
+        categories: Shared casefolded category name -> display name mapping.
+
+    Returns:
+        A tuple of:
+            rows: Validated image rows with converted annotations.
+            skipped: Count of degenerate bounding boxes skipped.
+    """
     dataset = manifest["dataset"]
     if dataset not in {"coco", "openimages"}:
         raise ValueError(f"Unsupported standard selection: {dataset}")
@@ -99,8 +116,9 @@ def _selection(root: Path, manifest: dict[str, Any], categories: dict[str, str])
     ids = [str(sample["id"]) for sample in samples]
     if len(set(ids)) != len(ids):
         raise ValueError("Duplicate image IDs in selection.")
+    skipped = 0
     if dataset == "coco":
-        images, annotations = _coco(root, manifest, categories, set(ids))
+        images, annotations, skipped = _coco(root, manifest, categories, set(ids))
     else:
         images = {}
         annotations = _openimages(root, manifest, categories, set(ids))
@@ -121,10 +139,17 @@ def _selection(root: Path, manifest: dict[str, Any], categories: dict[str, str])
         if dataset == "coco" and (source_image.get("width"), source_image.get("height")) != (width, height):
             raise ValueError(f"COCO image dimensions disagree: {sample['image_key']}")
         boxes = annotations.get(image_id, [])
-        if dataset == "openimages" and not boxes:
-            continue
         if dataset == "openimages":
-            boxes = [_oi_box(box, width, height) for box in boxes]
+            converted = []
+            for box in boxes:
+                parsed = _oi_box(box, width, height)
+                if parsed is None:
+                    skipped += 1
+                else:
+                    converted.append(parsed)
+            boxes = converted
+            if not boxes:
+                continue
         rows.append(
             {
                 "key": sample["image_key"],
@@ -137,7 +162,7 @@ def _selection(root: Path, manifest: dict[str, Any], categories: dict[str, str])
                 "annotations": boxes,
             }
         )
-    return rows
+    return rows, skipped
 
 
 def _record(root: Path, manifest: dict[str, Any], field: str, filename: str) -> Path:
@@ -158,10 +183,38 @@ def _category(categories: dict[str, str], name: str) -> str:
     return key
 
 
+def _clamp_edge(value: float, limit: float, eps: float = 1e-3) -> float:
+    """Clamp a pixel coordinate within ``eps`` of ``[0, limit]`` onto the boundary.
+
+    Args:
+        value: Coordinate in pixels.
+        limit: Upper image extent (width or height).
+        eps: Boundary tolerance in pixels.
+
+    Returns:
+        The clamped coordinate when within ``eps`` of an edge, else ``value``.
+    """
+    if -eps <= value < 0.0:
+        return 0.0
+    if limit < value <= limit + eps:
+        return limit
+    return value
+
+
 def _coco(
     root: Path, manifest: dict[str, Any], categories: dict[str, str], selected: set[str]
-) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
-    """Load complete COCO instances without discarding source annotation fields."""
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], int]:
+    """Load complete COCO instances without discarding source annotation fields.
+
+    Args:
+        root: Data root holding selection annotations.
+        manifest: Parsed COCO selection manifest.
+        categories: Shared category registry updated in place.
+        selected: String image IDs included in the selection.
+
+    Returns:
+        A tuple of ``(images, annotations, skipped_degenerate_boxes)``.
+    """
     document = json.loads(_record(root, manifest, "annotations", "annotations.json").read_text())
     images = {str(image["id"]): image for image in document["images"]}
     if len(images) != len(document["images"]) or set(images) != selected:
@@ -171,6 +224,7 @@ def _coco(
         raise ValueError("Duplicate COCO category IDs or names.")
     annotations: dict[str, list[dict[str, Any]]] = defaultdict(list)
     seen = set()
+    skipped = 0
     for annotation in document["annotations"]:
         image_id = str(annotation["image_id"])
         if annotation["id"] in seen or image_id not in selected or annotation["category_id"] not in mapping:
@@ -178,10 +232,41 @@ def _coco(
         seen.add(annotation["id"])
         annotation = dict(annotation)
         annotation["category_key"] = mapping[annotation["category_id"]]
+        if not _clamp_coco_box(annotation, images[image_id]):
+            skipped += 1
+            continue
         _validate_box(annotation)
         _validate_segmentation(annotation.get("segmentation"), images[image_id])
         annotations[image_id].append(annotation)
-    return images, annotations
+    return images, annotations, skipped
+
+
+def _clamp_coco_box(annotation: dict[str, Any], image: dict[str, Any]) -> bool:
+    """Clamp COCO box coordinates within ``1e-3`` of image bounds; return False if degenerate.
+
+    Args:
+        annotation: COCO annotation dict updated in place when clamped.
+        image: COCO image dict supplying ``width`` and ``height``.
+
+    Returns:
+        True when the resulting box has positive width and height, False if degenerate.
+
+    Raises:
+        ValueError: If ``bbox`` does not have four finite numbers.
+    """
+    box = annotation["bbox"]
+    if len(box) != 4 or not all(math.isfinite(float(v)) for v in box):
+        raise ValueError("Invalid COCO bounding box.")
+    width, height = float(image["width"]), float(image["height"])
+    x1 = _clamp_edge(float(box[0]), width)
+    y1 = _clamp_edge(float(box[1]), height)
+    x2 = _clamp_edge(float(box[0]) + float(box[2]), width)
+    y2 = _clamp_edge(float(box[1]) + float(box[3]), height)
+    box_w, box_h = x2 - x1, y2 - y1
+    if box_w <= 0 or box_h <= 0:
+        return False
+    annotation["bbox"] = [x1, y1, box_w, box_h]
+    return True
 
 
 def _openimages(
@@ -204,20 +289,44 @@ def _openimages(
     return rows
 
 
-def _oi_box(box: dict[str, Any], width: int, height: int) -> dict[str, Any]:
-    """Convert a normalized Open Images box to a COCO annotation."""
-    x1, x2 = float(box["XMin"]) * width, float(box["XMax"]) * width
-    y1, y2 = float(box["YMin"]) * height, float(box["YMax"]) * height
+def _oi_box(box: dict[str, Any], width: int, height: int) -> dict[str, Any] | None:
+    """Convert a normalized Open Images box to a COCO annotation.
+
+    Boundary coordinates within ``1e-3`` pixels are clamped. Degenerate boxes
+    with non-positive width or height return ``None`` so callers can skip and
+    count them.
+
+    Args:
+        box: Raw Open Images CSV row dict with ``category_key``.
+        width: Image width in pixels.
+        height: Image height in pixels.
+
+    Returns:
+        A COCO-format annotation dict, or ``None`` if the box is degenerate.
+
+    Raises:
+        ValueError: If coordinates are non-finite or outside image bounds beyond ``1e-3``.
+    """
+    raw = (float(box["XMin"]), float(box["XMax"]), float(box["YMin"]), float(box["YMax"]))
+    if not all(math.isfinite(value) for value in raw):
+        raise ValueError("Invalid Open Images bounding box.")
+    x1 = _clamp_edge(raw[0] * width, float(width))
+    x2 = _clamp_edge(raw[1] * width, float(width))
+    y1 = _clamp_edge(raw[2] * height, float(height))
+    y2 = _clamp_edge(raw[3] * height, float(height))
+    if x1 < 0 or y1 < 0 or x2 > width or y2 > height:
+        raise ValueError("Open Images box is outside image bounds.")
+    box_w, box_h = x2 - x1, y2 - y1
+    if box_w <= 0 or box_h <= 0:
+        return None
     result = {
-        "bbox": [x1, y1, x2 - x1, y2 - y1],
-        "area": (x2 - x1) * (y2 - y1),
+        "bbox": [x1, y1, box_w, box_h],
+        "area": box_w * box_h,
         "iscrowd": int(box.get("IsGroupOf", "0") == "1"),
         "category_key": box["category_key"],
         "openimages": {k: v for k, v in box.items() if k != "category_key"},
     }
     _validate_box(result)
-    if x1 < 0 or y1 < 0 or x2 > width or y2 > height:
-        raise ValueError("Open Images box is outside image bounds.")
     return result
 
 
@@ -290,6 +399,8 @@ def _build(
     provenance: list[dict[str, Any]],
     recipe: dict[str, Any],
     storage: str,
+    *,
+    skipped_degenerate_boxes: int = 0,
 ) -> tuple[dict[str, bytes | Path], dict[str, Any]]:
     """Generate consistent COCO documents and verification metadata for each split."""
     category_ids = {key: i for i, key in enumerate(sorted(categories), 1)}
@@ -339,7 +450,11 @@ def _build(
         "split_recipe": recipe,
         "selections": provenance,
         "splits": split_metadata,
-        "verification": {"image_hash": "sha256", "unique_identity_and_bytes": True},
+        "verification": {
+            "image_hash": "sha256",
+            "unique_identity_and_bytes": True,
+            "skipped_degenerate_boxes": skipped_degenerate_boxes,
+        },
         "limitations": [
             "Open Images boxes are partial, have no masks, and unboxed images are excluded; "
             "they are not known negatives.",

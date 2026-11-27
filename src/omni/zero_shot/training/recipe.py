@@ -17,6 +17,8 @@ from typing import Any, cast
 import torch
 from torch import nn
 
+from omni.zero_shot.core.text import DEFAULT_TEMPLATES
+
 __all__ = ["ZeroShotHead", "ZeroShotRecipe", "load_recipe"]
 
 SCHEMA = 1
@@ -42,16 +44,18 @@ class ZeroShotRecipe:
     weight_decay: float = 1e-4
     warmup_fraction: float = 0.05
     min_lr: float = 1e-6
-    ema_decay: float = 0.999
+    ema_decay: float = 0.99
     seed: int = 42
     # Text and matching.
     template: str = "a photo of a {class}"
+    templates: tuple[str, ...] = DEFAULT_TEMPLATES
     use_synonyms: bool = False
     match_iou: float = 0.5
     ignore_iou: float = 0.3
     # Focal alignment.
     focal_alpha: float = 0.25
     focal_gamma: float = 2.0
+    logit_bias_init: float = -4.6
     # Validation, selection and optional episodes.
     val_fraction: float = 0.1
     patience: int = 3
@@ -84,6 +88,7 @@ class ZeroShotRecipe:
             self.ignore_iou,
             self.focal_alpha,
             self.focal_gamma,
+            self.logit_bias_init,
             self.val_fraction,
             self.proto_weight,
         )
@@ -93,6 +98,12 @@ class ZeroShotRecipe:
             raise ValueError("Recipe name must be a non-empty string.")
         if not isinstance(self.template, str) or "{class}" not in self.template:
             raise ValueError("Recipe template must be a string containing {class}.")
+        if (
+            not isinstance(self.templates, tuple)
+            or not self.templates
+            or any(not isinstance(value, str) or "{class}" not in value for value in self.templates)
+        ):
+            raise ValueError("Recipe templates must be a non-empty sequence of strings containing {class}.")
 
     def _validate_training(self) -> None:
         """Check run length, learning rates, schedule, EMA and episode bounds.
@@ -146,7 +157,9 @@ class ZeroShotRecipe:
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON-safe recipe payload."""
-        return asdict(self)
+        data = asdict(self)
+        data["templates"] = list(self.templates)
+        return data
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> ZeroShotRecipe:
@@ -167,6 +180,13 @@ class ZeroShotRecipe:
             raise ValueError(f"Unknown recipe keys: {sorted(unknown)}.")
         values = asdict(cls())
         values.update(payload)
+        if "template" in payload and "templates" not in payload:
+            # A payload that only names one template must not silently keep the
+            # seven defaults: build_text_bank renders ``templates``.
+            values["templates"] = (str(values["template"]),)
+        raw_templates = values.get("templates")
+        if isinstance(raw_templates, (list, tuple)):
+            values["templates"] = tuple(raw_templates)
         return cls(**values)
 
 
@@ -196,18 +216,30 @@ def load_recipe(path: str | Path) -> ZeroShotRecipe:
 
 
 class ZeroShotHead(nn.Module):
-    """Prompt adapter plus the learnable log-temperature trained together.
+    """Prompt adapter plus the learnable log-temperature and logit bias trained together.
 
-    Wrapping both in one module gives ``training_state.pt`` and the EMA a single
-    state dict. The adapter is shared with ``OmniRFDETR.prompt_head``; only the
-    scale lives solely here.
+    Wrapping all three in one module gives ``training_state.pt`` and the EMA a
+    single state dict. The adapter is shared with ``OmniRFDETR.prompt_head``;
+    the scale and bias live solely here.
     """
 
-    def __init__(self, prompt_head: nn.Module, logit_scale: nn.Parameter | None = None) -> None:
+    def __init__(
+        self,
+        prompt_head: nn.Module,
+        logit_scale: nn.Parameter | None = None,
+        logit_bias: nn.Parameter | None = None,
+        *,
+        logit_bias_init: float = -4.6,
+    ) -> None:
         super().__init__()
         self.prompt_head = prompt_head
         self.logit_scale = (
             logit_scale
             if logit_scale is not None
             else nn.Parameter(torch.tensor(math.log(1.0 / 0.07), dtype=torch.float32))
+        )
+        self.logit_bias = (
+            logit_bias
+            if logit_bias is not None
+            else nn.Parameter(torch.tensor(float(logit_bias_init), dtype=torch.float32))
         )

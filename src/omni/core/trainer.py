@@ -40,12 +40,13 @@ def validate_fit_args(device: torch.device, precision: str) -> None:
 
 
 def seed_all(seed: int) -> None:
-    """Seed the Python and Torch RNGs used by sampling and batching.
+    """Seed the Python, NumPy and Torch RNGs used by sampling and batching.
 
     Args:
-        seed: Seed applied to ``random`` and to Torch's default CPU generator.
+        seed: Seed applied to ``random``, ``numpy.random`` and Torch's default CPU generator.
     """
     random.seed(seed)
+    np.random.seed(seed)
     torch.manual_seed(seed)
 
 

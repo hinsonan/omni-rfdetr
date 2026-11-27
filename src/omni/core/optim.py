@@ -80,10 +80,12 @@ class WarmupCosine:
         self._apply()
 
     def state_dict(self) -> dict[str, int]:
-        return {"step_index": self.step_index}
+        return {"step_index": self.step_index, "total_steps": self.total_steps}
 
     def load_state_dict(self, state: dict[str, int]) -> None:
         self.step_index = int(state["step_index"])
+        if "total_steps" in state:
+            self.total_steps = max(int(state["total_steps"]), self.total_steps)
         self._apply()
 
 
@@ -97,6 +99,7 @@ class ModelEMA:
         if not parameters:
             raise ValueError("EMA requires a module with parameters.")
         self.decay = decay
+        self.num_updates = 0
         self.device = parameters[0].device
         self.shadow = {name: value.detach().to(self.device).clone() for name, value in module.state_dict().items()}
 
@@ -105,11 +108,13 @@ class ModelEMA:
         state = module.state_dict()
         if state.keys() != self.shadow.keys():
             raise ValueError("EMA state layout changed.")
+        self.num_updates += 1
+        decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
         for name, value in state.items():
             current = value.detach()
             shadow = self.shadow[name]
             if torch.is_floating_point(current):
-                shadow.mul_(self.decay).add_(current, alpha=1.0 - self.decay)
+                shadow.mul_(decay).add_(current, alpha=1.0 - decay)
             else:
                 shadow.copy_(current)
 

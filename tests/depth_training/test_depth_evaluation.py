@@ -44,6 +44,31 @@ class MetricTest(unittest.TestCase):
         self.assertAlmostEqual(alignment["shift"], -0.1)
         np.testing.assert_allclose(depth, self.gt, rtol=1e-12)
 
+    def test_robust_affine_guards_against_negative_scale_refit(self) -> None:
+        from omni.depth.core.metrics import _robust_affine
+
+        rng = np.random.default_rng(0)
+        x = np.linspace(0.1, 2.0, 100, dtype=np.float64)
+        y = 1.5 * x + 0.2 + rng.normal(0.0, 0.05, size=x.shape)
+        scale, shift = _robust_affine(x, y)
+        self.assertGreater(scale, 0.0)
+        self.assertAlmostEqual(scale, 1.5, delta=0.1)
+        self.assertAlmostEqual(shift, 0.2, delta=0.1)
+
+        # If a refit returns a negative slope, the previous positive fit must be kept.
+        calls = {"count": 0}
+
+        def fake_ols(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float]:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return (2.0, 0.5)
+            return (-1.0, 0.5)
+
+        with patch("omni.depth.core.metrics._ols", side_effect=fake_ols):
+            kept_scale, kept_shift = _robust_affine(x, y)
+        self.assertEqual((kept_scale, kept_shift), (2.0, 0.5))
+        self.assertEqual(calls["count"], 2)
+
     def test_affine_invariance_and_clipped_metric_math(self) -> None:
         prediction = 1 / self.gt + np.sin(self.gt) * 0.12
         metrics, diagnostics, depth = aligned_metrics(prediction, self.gt, self.mask, (0.5, 6))
@@ -216,11 +241,39 @@ class EvaluatorTest(unittest.TestCase):
         write_json(manifest_path, manifest)
         self.assertEqual(self.run_mock(), 0)
         settings = json.loads((self.output / "protocol.json").read_text())
-        self.assertEqual(settings["version"], "omni-relative-depth-v3-improved-kitti")
+        self.assertEqual(settings["version"], "omni-relative-depth-v4-improved-kitti")
         self.assertEqual(settings["kitti"]["crop"], "none")
         self.assertEqual(settings["kitti"]["split"], "eigen_benchmark")
         summary = json.loads((self.output / "summary.json").read_text())
         self.assertEqual(summary["datasets"]["kitti"]["benchmark_full_count"], 652)
+
+    def test_preflight_kitti_crop_matches_eigen_benchmark_default(self) -> None:
+        from omni.depth.eval.config import EvalConfig
+        from omni.depth.eval.preflight import preflight
+
+        manifest_path = self.manifests["kitti"]
+        manifest = json.loads(manifest_path.read_text())
+        manifest.update(split="eigen_benchmark", version="eigen-benchmark-652-improved-fixture")
+        manifest["benchmark"]["full_count"] = 652
+        write_json(manifest_path, manifest)
+        config = EvalConfig(
+            root=self.root,
+            output=self.output,
+            model="da3",
+            benchmarks=("kitti",),
+            kitti_split="eigen_benchmark",
+            kitti_crop=None,
+        )
+        seen_crops: list[str] = []
+        original_native_mask = native_mask
+
+        def spy_native_mask(*args: Any, **kwargs: Any) -> Any:
+            seen_crops.append(kwargs["kitti_crop"])
+            return original_native_mask(*args, **kwargs)
+
+        with patch("omni.depth.eval.preflight.native_mask", side_effect=spy_native_mask):
+            preflight(config, self.root)
+        self.assertEqual(seen_crops, ["none", "none"])
 
     def test_auto_selection_prefers_one_complete_full_manifest(self) -> None:
         original = json.loads(self.manifests["nyuv2"].read_text())

@@ -88,20 +88,20 @@ Per epoch:
 
 Defaults are in [configs/da-adapt.yaml](configs/da-adapt.yaml).
 
-- **Trimmed SSI L1** on inverse depth: per-image positive-scale OLS fit, drop the largest 20% residuals, refit. Fit parameters are detached.
-- **Multi-scale gradient matching** at 4 scales, weight 2.0.
-- **Sampled ordinal ranking**: half local neighbors, half uniform pairs, weight 0.1. Uses teacher labels, not DA-2K pairs.
-- **Positive-scale guard**: penalizes negative scales, constant maps and reversed ordering.
-- **Native stride-4 term**, weight 0.25.
+- **Trimmed SSI L1** on inverse depth: prediction and target are each normalized to zero median and unit mean absolute deviation on valid pixels (differentiable), so the loss is affine-invariant without a detached fit. The largest 20% residuals are dropped; validation keeps every pixel.
+- **Multi-scale gradient matching** on a strided 2× pyramid over the normalized maps, 4 levels, weight 2.0.
+- **Sampled ordinal ranking**: half local neighbors, half uniform pairs on the normalized maps, weight 0.1. Uses teacher labels, not DA-2K pairs.
+- **Positive-scale guard**: hinge when the prediction/target correlation drops below 0.1, plus a variance floor for constant maps.
+- **Native-grid term**, weight 0.25, when the head output and target resolutions differ. The DPT head now predicts at the dataset resolution, so this term is inactive by default.
 - Images with fewer than 16 valid pixels are skipped and counted.
 - `space: inverse` (default) matches labels and evaluation. `space: depth` is a different objective.
 
 ### Optimizer and schedule
 
-- Adapter projections (`reassemble`, `neck.convs`) use `lr` (1e-4). Transferred fusion/head weights use `lr_preserve` (5e-6).
+- Adapter projections (`reassemble`, `neck.convs`) use `lr` (2e-4). Transferred fusion/head weights use `lr_preserve` (4e-5).
 - No weight decay on biases or normalization parameters.
 - Warmup and cosine decay per optimizer step. Gradient clipping after accumulation.
-- EMA decay 0.999. Effective batch is `batch_size × accumulation` (default 16).
+- EMA decay 0.995 is a ceiling: the step-based ramp `min(decay, (1+n)/(10+n))` reaches it after roughly 2,000 steps, so a 20-epoch run tops out near 0.98. Effective batch is `batch_size × accumulation` (default 16).
 - Gradient accumulation weights each microbatch by its supervised image count, so it matches a single batch over the window.
 - CUDA FP16 uses a gradient scaler. A skipped overflow skips that optimizer, EMA and scheduler step. BF16 needs no scaler. CPU is FP32 only.
 
@@ -112,13 +112,13 @@ The recipe is a starting point, not a tuned optimum. Variant, device and precisi
 | Group | Key defaults |
 |---|---|
 | Run | `epochs` 20, `batch_size` 4, `accumulation` 4, `workers` 2, `grad_clip` 1.0, `seed` 42 |
-| Optimizer | `lr` 1e-4, `lr_preserve` 5e-6, `weight_decay` 0.01, `warmup_fraction` 0.05, `min_lr` 1e-6, `ema_decay` 0.999 |
-| Augmentation (train only) | `horizontal_flip` 0.5, `photometric: true`, brightness/contrast/saturation 0.2, hue 0.02 |
+| Optimizer | `lr` 2e-4, `lr_preserve` 4e-5, `weight_decay` 0.01, `warmup_fraction` 0.05, `min_lr` 1e-6, `ema_decay` 0.995 |
+| Augmentation (train only) | `horizontal_flip` 0.5, `crop_prob` 0.5 with `crop_scale` 0.5–1.0 and `crop_ratio` 0.75–1.33 (depth and masks cropped with the RGB), `photometric: true`, brightness/contrast/saturation 0.2, hue 0.02 |
 | Loss | `space` inverse, `ssi_trim` 0.2, `gradient_weight` 2.0, `gradient_scales` 4, `ranking_weight` 0.1, `ranking_pairs` 2048, `ranking_temperature` 1.0, `ranking_local_fraction` 0.5, `stride_weight` 0.25, `order_penalty` 0.1 |
-| Schedule and validation | `adapt_only_epochs` 1, `patience` 5, `min_valid_pixels` 16, `val_diagnostics` 64 (0 disables) |
+| Schedule and validation | `adapt_only_epochs` 0, `patience` 5, `min_valid_pixels` 16, `val_diagnostics` 64 (0 disables) |
 
 Notes:
-- The CLI builds the model before the training seed is applied. `--seed` therefore does not set the initial weights of a `--random-head` run.
+- The CLI seeds Python, NumPy and Torch before the model is built, so `--seed` also fixes the initial weights of a `--random-head` run.
 - `val_diagnostics` reports teacher agreement only. It does not select checkpoints.
 
 ## Outputs
@@ -173,7 +173,7 @@ omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 --model da3 \
 ```
 
 - Dense benchmarks can finish with `nonpositive_alignment` failures. Complete-set primary metrics are then `null`, and `successful_only_metrics` are diagnostics only.
-- Alignment: centered OLS followed by up to three robust refits (protocol `omni-relative-depth-v3`). Runs from `omni-relative-depth-v1` are not comparable, and `omni eval compare` refuses the gap.
+- Alignment: centered OLS followed by up to three robust refits (protocol `omni-relative-depth-v4`). Runs from `omni-relative-depth-v1` or `-v3` are not comparable, and `omni eval compare` refuses the gap.
 
 ## Teacher-gap comparison
 

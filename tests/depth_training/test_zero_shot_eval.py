@@ -114,9 +114,28 @@ class DetectOpenVocabTest(unittest.TestCase):
         strict = detect_open_vocab(
             model, Image.new("RGB", (100, 50)), {"text": bank}, alpha=1.0, threshold=0.5, nms_iou=1.0, top_k=100
         )
-        self.assertEqual(len(loose["scores"]), 4)
+        self.assertEqual(len(loose["scores"]), 8)
         self.assertEqual(len(strict["scores"]), 3)
         self.assertNotIn(0.0, strict["scores"].tolist())
+
+    def test_calibrated_probabilities_and_multilabel_topk(self) -> None:
+        # One query whose embedding aligns equally with both classes emits both classes.
+        both = _one_hot(0) + _one_hot(1)
+        model = _StubModel(torch.tensor([[0.0, 0.0, 0.5, 0.5]]), torch.stack([both]))
+        bank = _support(("cat", "dog"), (0, 1))
+        result = detect_open_vocab(
+            model,
+            Image.new("RGB", (100, 50)),
+            {"text": bank},
+            alpha=1.0,
+            threshold=0.001,
+            nms_iou=0.5,
+            top_k=10,
+            logit_scale=2.0,
+            logit_bias=-4.6,
+        )
+        self.assertEqual(sorted(result["label_names"]), ["cat", "dog"])
+        self.assertTrue(all(0.0 < float(score) < 1.0 for score in result["scores"]))
 
     def test_nms_suppresses_duplicate_boxes(self) -> None:
         model, bank = _model(), _support(("cat", "dog"), (0, 1))
@@ -155,9 +174,9 @@ class BlendingTest(unittest.TestCase):
             nms_iou=0.5,
             top_k=10,
         )
-        self.assertEqual(text_heavy["label_names"], ["cat"])
+        self.assertEqual(text_heavy["label_names"][0], "cat")
         self.assertAlmostEqual(float(text_heavy["scores"][0]), 0.75, places=6)
-        self.assertEqual(visual_heavy["label_names"], ["dog"])
+        self.assertEqual(visual_heavy["label_names"][0], "dog")
         self.assertAlmostEqual(float(visual_heavy["scores"][0]), 0.75, places=6)
 
     def test_mismatched_label_order_is_rejected(self) -> None:
@@ -321,6 +340,61 @@ class EvaluateDetectionTest(unittest.TestCase):
             self.assertEqual(protocol["mode"], "zsd")
             self.assertEqual(protocol["checkpoint_sha256"], "a" * 64)
             self.assertIn("iou_thresholds", protocol)
+
+    def test_generalized_reports_base_novel_harmonic_mean_and_uses_checkpoint_template(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset_dir = _published_dataset(root)
+            doc_path = dataset_dir / "dataset.json"
+            doc = json.loads(doc_path.read_text())
+            doc["annotation_coverage"] = {"generalized_test": True}
+            doc_path.write_text(json.dumps(doc))
+            checkpoint = root / "detection_head.pt"
+            checkpoint.write_bytes(b"")
+            output = root / "runs/eval/gzsd"
+            config = ZeroShotEvalConfig(
+                root=root,
+                dataset=doc_path,
+                checkpoint=checkpoint,
+                output=output,
+                generalized=True,
+                base_bias=-0.5,
+                device="cpu",
+                precision="fp32",
+                previews=0,
+            )
+            model = _StubModel(torch.tensor([[0.0, 0.0, 0.2, 0.2]]), torch.stack([_one_hot(1)]))
+            payload = {
+                "checkpoint": str(checkpoint),
+                "sha256": "a" * 64,
+                "training_status": "trained",
+                "base_fingerprint": "b" * 64,
+                "logit_scale": 2.0,
+                "logit_bias": -4.6,
+                "text": {"model": SIGLIP_MODEL, "template": "a cropped {class}", "dim": DIM},
+                "metadata": {},
+            }
+            seen_templates: list[str] = []
+
+            def recording_bank(
+                names: tuple[str, ...], template: str = "a photo of a {class}", **kwargs: object
+            ) -> _Bank:
+                seen_templates.append(template)
+                return _fake_build_text_bank(names, template, **kwargs)
+
+            with patch("omni.model.OmniRFDETR", return_value=model), patch(
+                "omni.zero_shot.eval.eval.load_zero_shot_head", return_value=payload
+            ), patch("omni.zero_shot.core.text.build_text_bank", side_effect=recording_bank):
+                self.assertEqual(evaluate_detection(config), 0)
+            summary = json.loads((output / "summary.json").read_text())
+            gzsd = summary["benchmarks"]["generalized"]
+            self.assertIn("base_mAP50", gzsd)
+            self.assertIn("novel_mAP50", gzsd)
+            self.assertIn("harmonic_mean_mAP50", gzsd)
+            self.assertEqual(seen_templates, ["a cropped {class}", "a cropped {class}"])
+            protocol = json.loads((output / "protocol.json").read_text())
+            self.assertEqual(protocol["template"], "a cropped {class}")
+            self.assertEqual(protocol["base_bias"], -0.5)
 
 
 class DryRunTest(unittest.TestCase):

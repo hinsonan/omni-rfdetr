@@ -40,7 +40,7 @@ def test_published_fsod_is_standalone_and_indexes_agree(
     shutil.copytree(source, destination)
     document, classes, train, valid = _detect_inputs(destination / "dataset.json")
     assert len(train) == len(valid) == 1
-    assert classes["novel"] == ["tennis ball", "wheelchair"]
+    assert classes["novel"] == ["telescope", "wheelchair"]
     for split in ("train", "valid", "test"):
         rows = selections.rows(destination / f"{split}.jsonl")
         coco = json.loads((destination / split / "_annotations.coco.json").read_text())
@@ -136,7 +136,7 @@ def test_published_layout_one_epoch_and_few_shot_evaluation(
     config = ZeroShotEvalConfig(root=tmp_path, dataset=dataset, checkpoint=checkpoint,
                                 output=tmp_path / "eval", mode="fsod", shots=(1,), previews=0,
                                 device="cpu", precision="fp32")
-    vectors = {"tennis ball": torch.tensor([1.0, 0.0]), "wheelchair": torch.tensor([0.0, 1.0])}
+    vectors = {"telescope": torch.tensor([1.0, 0.0]), "wheelchair": torch.tensor([0.0, 1.0])}
     fake = StubModel(vectors)
     monkeypatch.setattr("omni.zero_shot.core.text.build_text_bank", fake_build_text_bank)
     assert evaluate_fsod(config, fake) == 0

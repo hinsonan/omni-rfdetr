@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ import torch
 from PIL import Image, ImageOps
 from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import Dataset
+from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
 from omni.core.coco import index_annotations
 from omni.core.storage import verify_record
@@ -41,6 +43,9 @@ class OmniDataset(Dataset[dict[str, Any]]):
         *,
         image_size: int | tuple[int, int] | None = None,
         horizontal_flip: float = 0.0,
+        crop_prob: float = 0.0,
+        crop_scale: tuple[float, float] = (0.5, 1.0),
+        crop_ratio: tuple[float, float] = (0.75, 1.33),
         seed: int = 42,
     ) -> None:
         path = _collection_path(collection)
@@ -52,6 +57,9 @@ class OmniDataset(Dataset[dict[str, Any]]):
         self.splits = tuple("valid" if name == "val" else name for name in requested)
         self.tasks, self.image_size, self.horizontal_flip = _validate_options(
             self.splits, tasks, horizontal_flip, image_size
+        )
+        self.crop_prob, self.crop_scale, self.crop_ratio = _validate_crop(
+            self.splits, self.tasks, crop_prob, crop_scale, crop_ratio
         )
         self.seed, self.epoch = seed, 0
         checked: dict[str, str] = {}
@@ -92,6 +100,26 @@ class OmniDataset(Dataset[dict[str, Any]]):
         """
         digest = hashlib.sha256(f"{self.seed}:{self.epoch}:{sample_id}".encode()).digest()
         return int.from_bytes(digest[:8], "big") / 2**64 < self.horizontal_flip
+
+    def _crop(self, sample_id: str, width: int, height: int) -> tuple[float, float, float, float] | None:
+        """Sample a deterministic fractional crop box ``(y0, x0, h, w)`` for this epoch.
+
+        Args:
+            sample_id: Stable sample identifier.
+            width: Original image width in pixels.
+            height: Original image height in pixels.
+
+        Returns:
+            Fractional ``(y0, x0, h_frac, w_frac)`` in ``[0, 1]``, or ``None`` when
+            no crop is applied.
+        """
+        if self.crop_prob <= 0:
+            return None
+        digest = hashlib.sha256(f"{self.seed}:{self.epoch}:{sample_id}:crop".encode()).digest()
+        rng = random.Random(int.from_bytes(digest[:8], "big"))
+        if rng.random() >= self.crop_prob:
+            return None
+        return _sample_crop_box(rng, width, height, self.crop_scale, self.crop_ratio)
 
     def _objects(
         self,
@@ -177,7 +205,8 @@ class OmniDataset(Dataset[dict[str, Any]]):
         width, height = row["image"]["width"], row["image"]["height"]
         hw = self.image_size or (height, width)
         flip = self._flip(row["sample_id"])
-        rgb = self._load_rgb(row, width, height, hw, flip)
+        crop = self._crop(row["sample_id"], width, height)
+        rgb = self._load_rgb(row, width, height, hw, flip, crop)
         targets: dict[str, Any] = {}
         if self.tasks & {"boxes", "masks"}:
             if "instances" not in row["targets"]:
@@ -188,7 +217,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
                 raise ValueError(f"Pose annotations are unavailable for {row['sample_id']} (depth-only image).")
             targets["pose"] = self._pose_target(row, width, height, hw, flip)
         if "depth" in self.tasks:
-            targets["depth"] = self._depth_target(row, width, height, hw, flip)
+            targets["depth"] = self._depth_target(row, width, height, hw, flip, crop)
         return {
             "sample_id": row["sample_id"],
             "source": row["source"],
@@ -199,12 +228,24 @@ class OmniDataset(Dataset[dict[str, Any]]):
                 "original_wh": (width, height),
                 "output_hw": hw,
                 "horizontal_flip": flip,
+                "crop": crop,
                 "scale_xy": (hw[1] / width, hw[0] / height),
             },
         }
 
-    def _load_rgb(self, row: dict[str, Any], width: int, height: int, hw: tuple[int, int], flip: bool) -> Any:
+    def _load_rgb(
+        self,
+        row: dict[str, Any],
+        width: int,
+        height: int,
+        hw: tuple[int, int],
+        flip: bool,
+        crop: tuple[float, float, float, float] | None = None,
+    ) -> Any:
         """Load one image as unnormalized RGB in [0,1] at output resolution.
+
+        Matches ``OmniRFDETR._prepare_image`` by converting to a float tensor first
+        and resizing with ``tvf.resize(..., antialias=False)``.
 
         Args:
             row: Index row naming the image path.
@@ -212,6 +253,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
             height: Expected original height.
             hw: Output ``(height,width)``.
             flip: Whether to mirror horizontally.
+            crop: Optional fractional ``(y0, x0, h_frac, w_frac)`` crop box.
 
         Returns:
             Float ``[3,H,W]`` tensor scaled to [0,1].
@@ -222,10 +264,15 @@ class OmniDataset(Dataset[dict[str, Any]]):
         with Image.open(dataset_asset_path(self.root, self.collection, row["image"]["path"])) as original:
             if original.size != (width, height):
                 raise ValueError("RGB dimensions changed since collection preparation.")
-            image = original.convert("RGB").resize((hw[1], hw[0]), Image.Resampling.BILINEAR)
-            if flip:
-                image = ImageOps.mirror(image)
-            return torch.from_numpy(np.asarray(image).copy()).permute(2, 0, 1).float().div_(255)
+            tensor = tvf.to_tensor(original.convert("RGB"))
+        if crop is not None:
+            top, left, crop_h, crop_w = _pixel_crop(crop, height, width)
+            tensor = tensor[:, top : top + crop_h, left : left + crop_w]
+        if tuple(tensor.shape[-2:]) != hw:
+            tensor = tvf.resize(tensor, [hw[0], hw[1]], antialias=False)
+        if flip:
+            tensor = tensor.flip(-1)
+        return tensor
 
     def _instance_target(
         self, row: dict[str, Any], width: int, height: int, hw: tuple[int, int], flip: bool
@@ -289,9 +336,15 @@ class OmniDataset(Dataset[dict[str, Any]]):
         return pose
 
     def _depth_target(
-        self, row: dict[str, Any], width: int, height: int, hw: tuple[int, int], flip: bool
+        self,
+        row: dict[str, Any],
+        width: int,
+        height: int,
+        hw: tuple[int, int],
+        flip: bool,
+        crop: tuple[float, float, float, float] | None = None,
     ) -> dict[str, Any]:
-        """Load stored inverse depth, resize it and mirror it with the RGB image.
+        """Load stored inverse depth, crop/resize with nearest neighbor and mirror with RGB.
 
         Args:
             row: Index row naming the depth asset.
@@ -299,6 +352,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
             height: Expected original height.
             hw: Output ``(height,width)``.
             flip: Whether to mirror horizontally.
+            crop: Optional fractional ``(y0, x0, h_frac, w_frac)`` crop box.
 
         Returns:
             Inverse depth and valid mask in output geometry, plus the label kind,
@@ -326,11 +380,14 @@ class OmniDataset(Dataset[dict[str, Any]]):
                 or bool((inverse[~valid] != 0).any())
             ):
                 raise ValueError("Depth geometry changed since collection preparation.")
-        if inverse.shape != hw:
-            weights = F.interpolate(valid[None, None].float(), hw, mode="bilinear", align_corners=False)[0, 0]
-            inverse = F.interpolate((inverse * valid)[None, None], hw, mode="bilinear", align_corners=False)[0, 0]
-            inverse = inverse / weights.clamp_min(1e-6)
-            valid = (weights > 0.999) & torch.isfinite(inverse) & (inverse > 0)
+        if crop is not None:
+            top, left, crop_h, crop_w = _pixel_crop(crop, int(inverse.shape[0]), int(inverse.shape[1]))
+            inverse = inverse[top : top + crop_h, left : left + crop_w]
+            valid = valid[top : top + crop_h, left : left + crop_w]
+        if tuple(inverse.shape) != hw:
+            inverse = F.interpolate(inverse[None, None], hw, mode="nearest")[0, 0]
+            valid = F.interpolate(valid[None, None].float(), hw, mode="nearest")[0, 0] > 0.5
+        valid = valid & torch.isfinite(inverse) & (inverse > 0)
         inverse = torch.where(valid, inverse, 0)
         if flip:
             inverse, valid = inverse.flip(-1), valid.flip(-1)
@@ -381,6 +438,112 @@ def _validate_options(
     ):
         raise ValueError("image_size must be a positive integer or (height,width).")
     return selected, image_size, horizontal_flip
+
+
+def _validate_crop(
+    splits: Sequence[str],
+    tasks: frozenset[str],
+    crop_prob: float,
+    crop_scale: tuple[float, float],
+    crop_ratio: tuple[float, float],
+) -> tuple[float, tuple[float, float], tuple[float, float]]:
+    """Validate synchronized random resized crop parameters.
+
+    Args:
+        splits: Partitions to read; ``valid`` and ``test`` forbid cropping.
+        tasks: Selected task set; random crop is restricted to depth-only datasets.
+        crop_prob: Probability of applying a random crop.
+        crop_scale: ``(min, max)`` area fraction in ``(0, 1]``.
+        crop_ratio: ``(min, max)`` aspect ratio bounds, both positive.
+
+    Returns:
+        Validated ``(crop_prob, crop_scale, crop_ratio)``.
+
+    Raises:
+        ValueError: If any crop option is invalid or disallowed for the split/tasks.
+    """
+    if not math.isfinite(crop_prob) or not 0 <= crop_prob <= 1:
+        raise ValueError("crop_prob must be a probability in [0,1].")
+    if set(splits) & {"valid", "test"} and crop_prob:
+        raise ValueError("Validation augmentation is disabled; use crop_prob=0.")
+    if crop_prob and (tasks - {"depth"}):
+        raise ValueError("Random crop is supported for depth-only datasets.")
+    if (
+        len(crop_scale) != 2
+        or not all(math.isfinite(v) for v in crop_scale)
+        or not 0 < crop_scale[0] <= crop_scale[1] <= 1
+    ):
+        raise ValueError("crop_scale must be (min, max) with 0 < min <= max <= 1.")
+    if (
+        len(crop_ratio) != 2
+        or not all(math.isfinite(v) for v in crop_ratio)
+        or not 0 < crop_ratio[0] <= crop_ratio[1]
+    ):
+        raise ValueError("crop_ratio must be (min, max) with 0 < min <= max.")
+    return float(crop_prob), (float(crop_scale[0]), float(crop_scale[1])), (float(crop_ratio[0]), float(crop_ratio[1]))
+
+
+def _sample_crop_box(
+    rng: random.Random,
+    width: int,
+    height: int,
+    crop_scale: tuple[float, float],
+    crop_ratio: tuple[float, float],
+) -> tuple[float, float, float, float]:
+    """Sample a fractional ``(y0, x0, h_frac, w_frac)`` crop box in ``[0, 1]``.
+
+    Args:
+        rng: Seeded local RNG for this sample and epoch.
+        width: Original image width in pixels.
+        height: Original image height in pixels.
+        crop_scale: ``(min, max)`` target area fraction.
+        crop_ratio: ``(min, max)`` target aspect ratio.
+
+    Returns:
+        Fractional ``(y0, x0, h_frac, w_frac)`` crop coordinates.
+    """
+    area = width * height
+    log_ratio = (math.log(crop_ratio[0]), math.log(crop_ratio[1]))
+    for _ in range(10):
+        target_area = area * rng.uniform(crop_scale[0], crop_scale[1])
+        aspect = math.exp(rng.uniform(log_ratio[0], log_ratio[1]))
+        crop_w = int(round(math.sqrt(target_area * aspect)))
+        crop_h = int(round(math.sqrt(target_area / aspect)))
+        if 0 < crop_w <= width and 0 < crop_h <= height:
+            top = rng.randint(0, height - crop_h)
+            left = rng.randint(0, width - crop_w)
+            return (top / height, left / width, crop_h / height, crop_w / width)
+    in_ratio = width / height
+    if in_ratio < crop_ratio[0]:
+        crop_w = width
+        crop_h = max(1, min(height, int(round(crop_w / crop_ratio[0]))))
+    elif in_ratio > crop_ratio[1]:
+        crop_h = height
+        crop_w = max(1, min(width, int(round(crop_h * crop_ratio[1]))))
+    else:
+        crop_w, crop_h = width, height
+    top = (height - crop_h) // 2
+    left = (width - crop_w) // 2
+    return (top / height, left / width, crop_h / height, crop_w / width)
+
+
+def _pixel_crop(crop: tuple[float, float, float, float], height: int, width: int) -> tuple[int, int, int, int]:
+    """Map a fractional crop box onto integer pixel bounds for a ``(height, width)`` grid.
+
+    Args:
+        crop: Fractional ``(y0, x0, h_frac, w_frac)`` coordinates in ``[0, 1]``.
+        height: Target grid height.
+        width: Target grid width.
+
+    Returns:
+        Integer ``(top, left, crop_h, crop_w)`` slice bounds with at least 1 pixel per side.
+    """
+    y0, x0, h_frac, w_frac = crop
+    top = min(max(int(round(y0 * height)), 0), height - 1)
+    left = min(max(int(round(x0 * width)), 0), width - 1)
+    crop_h = max(1, min(int(round(h_frac * height)), height - top))
+    crop_w = max(1, min(int(round(w_frac * width)), width - left))
+    return top, left, crop_h, crop_w
 
 
 def _load_index(root: Path, collection: dict[str, Any], split: str, checked: dict[str, str]) -> list[dict[str, Any]]:

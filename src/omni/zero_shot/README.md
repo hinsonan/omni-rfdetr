@@ -21,10 +21,10 @@ flowchart TD
         IN --> DS["DetectionDataset<br/>base train and base valid rows"]
         BASE["Frozen RF-DETR base"] --> Q["Query boxes and pooled region features"]
         DS --> Q
-        Q --> M["match_queries<br/>greedy IoU matching"]
-        M --> L["Sigmoid focal alignment loss<br/>against the text bank"]
-        L --> OP["prompt_head adapter only<br/>AdamW, warmup/cosine, EMA"]
-        OP --> V["Validation on base valid<br/>torchmetrics mAP50 and mAP50-95"]
+        Q --> M["match_queries<br/>Hungarian IoU matching"]
+        M --> L["Sigmoid focal alignment loss<br/>against the text bank + GT-box RoIs"]
+        L --> OP["prompt_head adapter, scale and bias<br/>AdamW, warmup/cosine, EMA"]
+        OP --> V["Validation on base valid<br/>calibrated mAP50 and mAP50-95"]
         V -->|best mAP50| C["detection_head.pt + text_bank.pt"]
         V --> J["history.jsonl, run.json, jobs/"]
         J --> W["CPU worker: plots/ and reports/"]
@@ -42,7 +42,7 @@ Only the adapter trains. Novel classes enter only at evaluation, through a swapp
 | `core/index.py` | Torch-free split reading, deterministic split, image keys |
 | `core/dataset.py` | `DetectionDataset` and collation over published indexes |
 | `core/text.py` | Text bank, prompt templates, synonyms |
-| `core/matching.py` | IoU and greedy query matching |
+| `core/matching.py` | IoU and Hungarian query matching |
 | `core/metrics.py` | COCO-style 101-point AP |
 | `core/checkpoint.py` | `save_zero_shot_head` / `load_zero_shot_head` |
 | `training/recipe.py` | Recipe loading and validation |
@@ -115,7 +115,7 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--variant` | Seg variant; must match the checkpoint's frozen base |
 | `--epochs`, `--batch-size`, `--accumulation` | Run length and effective batch |
 | `--lr`, `--weight-decay`, `--warmup-fraction`, `--min-lr`, `--ema-decay` | Optimizer and schedule |
-| `--template` | Prompt with `{class}` |
+| `--template` | Replace the default template set with one prompt containing `{class}` |
 | `--use-synonyms` | Add each class's synonyms as extra prompts |
 | `--match-iou`, `--ignore-iou` | Greedy assignment band |
 | `--focal-alpha`, `--focal-gamma` | Sigmoid focal loss |
@@ -157,28 +157,31 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 | `--alpha` | Text weight in `alpha·text + (1-alpha)·visual` |
 | `--shots` | Few-shot counts reported as one curve |
 | `--support-aggregate {per_image,per_box}` | How support boxes become a prototype |
-| `--threshold` | Minimum cosine score (**not** a probability) |
-| `--nms-iou`, `--top-k` | Per-class NMS and cap |
+| `--visual-space {siglip2,raw}` | Embedding space for FSOD visual prototypes |
+| `--base-bias` | Additive calibration offset for base classes in generalized ZSD |
+| `--threshold` | Minimum calibrated probability, or cosine score when the bank is uncalibrated |
+| `--nms-iou`, `--top-k` | Class-aware NMS and cap |
 | `--previews` | Preview panels; `0` disables |
 | `--dry-run` | Validate and rehash; writes nothing |
 
 ## Method
 
-Only `PromptHead.adapter` and a scalar log-temperature train. The RF-DETR base never
-gets gradients, so the checkpoint is a small sibling head like `depth_head.pt`.
+The `PromptHead` adapter, a scalar log-temperature and a scalar logit bias train. The
+RF-DETR base never gets gradients, so the checkpoint is a small sibling head like
+`depth_head.pt`.
 
 ```mermaid
 flowchart TD
-    A["train.jsonl<br/>base images + boxes"] --> B["DetectionDataset<br/>square resize + normalize"]
-    B --> C["Frozen RF-DETR<br/>encode_queries"]
-    C --> D["Query boxes<br/>+ pooled 384-d features"]
-    D --> E["PromptHead adapter<br/>384 -> 512 -> 768"]
+    A["train.jsonl<br/>base images + boxes"] --> B["DetectionDataset<br/>square resize + normalize + photometric"]
+    B --> C["Frozen RF-DETR<br/>encode_queries_with_context"]
+    C --> D["Query boxes<br/>pooled 384-d regions<br/>decoder query vectors"]
+    D --> E["PromptHead<br/>LayerNorm + gated query fusion<br/>384 -> 512 -> 768"]
     E --> F["L2-normalize"]
     F --> G["Cosine vs SigLIP 2 text bank"]
-    G --> H["Greedy IoU matching<br/>+ sigmoid focal loss"]
+    G --> H["Hungarian IoU matching<br/>+ jittered GT-box RoIs<br/>+ sigmoid focal loss"]
     H --> I["AdamW + warmup/cosine"]
-    I --> J["EMA adapter"]
-    J --> K["Validate on valid split<br/>mAP50"]
+    I --> J["EMA adapter, scale, bias"]
+    J --> K["Validate on valid split<br/>calibrated mAP50"]
     K --> L{"best mAP50?"}
     L -- yes --> M["write detection_head.pt"]
     L -- no --> N{"patience reached?"}
@@ -196,26 +199,30 @@ flowchart TD
 ### Matching
 
 - IoU between GT and query boxes (normalized xyxy).
-- Visit GT by descending area. Assign the best unused query at IoU ≥ `match_iou`. Unmatched GT is counted as `unmatched_gt`.
-- A query with max IoU < `ignore_iou` is background. Between the two thresholds it is ignored.
+- Optimal bipartite matching (`scipy.optimize.linear_sum_assignment`) maximizes total IoU; pairs below `match_iou` are left unassigned. Unmatched GT is counted as `unmatched_gt`.
+- An unused query with max IoU ≥ `ignore_iou` is ignored; below it the query is background.
 - Targets: `1` positive, `0` background, `-1` ignore.
 
 ### Loss
 
-Sigmoid focal loss over classes, with no softmax and no per-class bias:
+Sigmoid focal loss over classes after adding a learnable scalar logit bias. There is no
+softmax and no per-class-bias table:
 
 ```
-loss = sum(pos * a * (1-p)^g * -log(p) + neg * (1-a) * p^g * -log(1-p)) / max(1, positives)
+p = sigmoid(exp(logit_scale) * cosine + logit_bias)
+loss = sum(pos * a * (1-p)^g * -log(p) + neg * (1-a) * p^g * -log(1-p)) / normalizer
 ```
 
-- Defaults: `alpha=0.25`, `gamma=2.0`. Ignored entries contribute nothing. There is no box regression.
-- Each microbatch is normalized by its own positive count before accumulation. The accumulated update is therefore not equal to one larger batch normalized globally. This is the established objective, not a bug.
+- Defaults: `alpha=0.25`, `gamma=2.0`, `logit_bias_init=-4.6`. Ignored entries contribute nothing. There is no box regression.
+- Positives include matched queries and GT boxes pooled from the frozen encoder feature map with small coordinate jitter, which keeps supervision on the region instead of only the detector's proposal.
+- `normalizer` is the microbatch positive count. A microbatch with no positives uses an EMA of recent positive counts instead of `max(1, positives)`, avoiding a gradient spike.
+- Each microbatch is normalized before accumulation. The accumulated update is therefore not equal to one larger batch normalized globally. This is the established objective, not a bug.
 - An incomplete final accumulation group is averaged over its actual microbatch count.
 - Reported loss is the image-weighted mean of batch losses.
 
 ### Text bank
 
-- `build_text_bank` renders the template, encodes it with the frozen SigLIP 2 text tower, averages templates and synonyms per class, and L2-normalizes.
+- `build_text_bank` renders the templates (lowercased, seven defaults), encodes them with the frozen SigLIP 2 text tower, averages templates and synonyms per class, and L2-normalizes.
 - Cached as `text_bank.pt` in the run directory, never under `labels/`.
 - New banks record ordered class names, rendered prompts and embedding bytes. Older banks keep their original digest.
 
@@ -224,7 +231,7 @@ loss = sum(pos * a * (1-p)^g * -log(p) + neg * (1-a) * p^g * -log(1-p)) / max(1,
 - Validation membership is fixed at preparation (`--val-fraction` with `--seed`, or `--val-selection`). Training never repartitions it.
 - Selection is highest validation mAP50. Internally the run state stores `-mAP50`, since it minimizes.
 - Novel classes never enter training or selection.
-- Validation keeps each query's best class when its cosine score is above 0, with no NMS and no cap. Evaluation applies its threshold, NMS and cap. The two mAPs can differ. Changing validation postprocessing would change checkpoint selection.
+- Validation calibrates `sigmoid(exp(logit_scale) * cosine + logit_bias)`, keeps multi-label query/class pairs above `0.001`, and applies class-aware NMS with a top-K cap. Evaluation uses the same decoding, so validation and evaluation mAP stay comparable.
 
 ## Evaluation modes
 
@@ -237,7 +244,7 @@ flowchart TD
     C --> F["detect_open_vocab<br/>one frozen forward"]
     D --> F
     E --> F
-    F --> G["threshold + per-class NMS"]
+    F --> G["calibrated threshold + class-aware NMS"]
     G --> H["mAP50 / mAP50-95 / per-class AP"]
 ```
 
@@ -251,13 +258,15 @@ flowchart TD
 ### Few-shot details
 
 - `nested_support_rows` sorts each class's candidates by `sha256(f"{seed}:{sample_id}")`. Shots 1/2/5/10 are nested.
-- `support_prototypes` uses `encode_support(..., space="siglip2", aggregate="per_image")`. Boxes in one image are averaged before images.
+- `support_prototypes` uses `encode_support(..., space=visual_space, aggregate=...)`. `--visual-space siglip2` uses the adapted head; `raw` uses normalized pooled backbone features. Boxes in one image are averaged before images under `per_image`.
 - Support and query are disjoint by `sample_id` and RGB digest. The evaluator rechecks identities, digests and references to the test index.
-- `alpha=1` is zero-shot, `alpha=0` is pure prototypes.
+- `alpha=1` is zero-shot, `alpha=0` is pure prototypes. Blended text and visual scores are distribution-aligned before mixing; the run records `calibrate_blend: true` in its protocol.
+- `--visual-space raw` scores the frozen 384-d space the adapter was not trained for. AP is ranking-based and still meaningful, but the checkpoint's probability calibration and threshold are not.
+- Crowd regions (`iscrowd`) are excluded from both detections and ground truth; cached query features avoid a second encoder pass per shot.
 
 ## Outputs
 
-`detection_head.pt` (schema 1, kind `omni-zero-shot-head`):
+`detection_head.pt` (schema 2, kind `omni-zero-shot-head`):
 
 ```json
 {
@@ -267,6 +276,7 @@ flowchart TD
   "base_fingerprint": "...",
   "adapter_state_dict": {"adapter.0.weight": "..."},
   "logit_scale": 2.659,
+  "logit_bias": -4.6,
   "text": {"model": "google/siglip2-base-patch16-224", "template": "a photo of a {class}", "dim": 768},
   "training_status": "trained",
   "metadata": {"recipe": {}, "epoch": 7, "best_val_map50": 0.31, "provenance": {}}

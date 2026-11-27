@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,13 +22,29 @@ from omni.depth.core.depth_arrays import read_depth_label, validate_depth_label
 
 #: Below this fraction of valid depth pixels a row is reported, never dropped.
 LOW_COVERAGE_FRACTION = 0.1
+#: Manifest status for an image the teacher found entirely sky/invalid.
+SKIPPED_SUPERVISION = "skipped_empty_supervision"
 
 
-def read_manifest(root: Path, path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def read_manifest(root: Path, path: Path, *, allow_skipped: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load a completed manifest and its integrity record.
 
     Every input manifest must live under the data root so the relative asset
     paths it records stay meaningful.
+
+    Args:
+        root: Data root that must contain ``path``.
+        path: Manifest file to read.
+        allow_skipped: Accept ``skipped_empty_supervision`` samples, which depth
+            labelling writes when the teacher finds no valid non-sky pixels. Such
+            samples still have to be excluded from rows by the caller.
+
+    Returns:
+        A tuple of the parsed manifest and its on-disk record.
+
+    Raises:
+        ValueError: If the manifest is outside ``root``, is not a complete
+            schema-1 manifest, has no samples, or holds a disallowed status.
     """
     path = path.expanduser().resolve()
     if not path.is_relative_to(root):
@@ -35,7 +52,8 @@ def read_manifest(root: Path, path: Path) -> tuple[dict[str, Any], dict[str, Any
     manifest = json.loads(path.read_text())
     if manifest.get("schema") != 1 or manifest.get("status") != "complete":
         raise ValueError(f"Expected a complete schema-1 manifest: {path}")
-    if not manifest.get("samples") or any(s.get("status") != "complete" for s in manifest["samples"]):
+    allowed = {"complete", SKIPPED_SUPERVISION} if allow_skipped else {"complete"}
+    if not manifest.get("samples") or any(s.get("status") not in allowed for s in manifest["samples"]):
         raise ValueError(f"Empty/incomplete source samples: {path}")
     return manifest, file_record(root, path)
 
@@ -114,15 +132,38 @@ def split_rows(
     depth: dict[str, Any],
     checked: dict[str, str],
     used_keys: set[str],
-) -> tuple[list[dict[str, Any]], set[str], list[dict[str, Any]]]:
+    *,
+    skipped: Collection[str] = frozenset(),
+) -> tuple[list[dict[str, Any]], set[str], list[dict[str, Any]], list[str]]:
+    """Build index rows for one annotated partition, excluding all-sky labels.
+
+    Args:
+        root: Collection data root.
+        split: Partition name written into every row.
+        role: Source role the depth labels must record.
+        data: Loaded COCO partition.
+        depth_rows: Pseudo-depth samples indexed by image key.
+        depth: Full pseudo-depth manifest, supplying the teacher recipe.
+        checked: Digest cache of already verified files, updated in place.
+        used_keys: Image keys already claimed; updated in place.
+        skipped: Image keys whose labels carry no valid non-sky pixels.
+
+    Returns:
+        A tuple of rows, RGB digests, low-coverage reports and the skipped keys
+        that actually occurred in this selection.
+    """
     rows: list[dict[str, Any]] = []
     hashes: set[str] = set()
     low_coverage: list[dict[str, Any]] = []
+    skipped_here: list[str] = []
     for sample in sorted(data.source["samples"], key=lambda s: s["image_key"]):
         key = sample["image_key"]
         if key in used_keys:
             raise ValueError(f"Duplicate/overlapping train/val image key: {key}")
         used_keys.add(key)
+        if key in skipped:
+            skipped_here.append(key)
+            continue
         row = collection_row(root, split, role, sample, data, depth_rows, depth, checked)
         rows.append(row)
         if row["image"]["sha256"] in hashes:
@@ -131,7 +172,7 @@ def split_rows(
         fraction = row["targets"]["depth"]["valid_fraction"]
         if fraction < LOW_COVERAGE_FRACTION:
             low_coverage.append({"sample_id": key, "valid_fraction": fraction})
-    return rows, hashes, low_coverage
+    return rows, hashes, low_coverage, skipped_here
 
 
 def collection_row(
@@ -162,7 +203,9 @@ def extra_rows(
     depth: dict[str, Any],
     checked: dict[str, str],
     used_keys: set[str],
-) -> tuple[list[dict[str, Any]], set[str], list[dict[str, Any]]]:
+    *,
+    skipped: Collection[str] = frozenset(),
+) -> tuple[list[dict[str, Any]], set[str], list[dict[str, Any]], list[str]]:
     """Build depth-only rows for a non-COCO RGB corpus.
 
     These rows carry no instance or pose targets: the corpus has no annotations in
@@ -176,12 +219,14 @@ def extra_rows(
         depth: Full pseudo-depth manifest, supplying the teacher recipe.
         checked: Digest cache of already verified files, updated in place.
         used_keys: Image keys already claimed by other partitions; updated in place.
+        skipped: Image keys whose labels carry no valid non-sky pixels.
 
     Returns:
         A tuple of:
             rows: Depth-only index rows for the extra partition.
             hashes: SHA256 of every RGB asset, for overlap checks.
             low_coverage: Samples below the low-coverage reporting threshold.
+            skipped_here: Skipped keys that occurred in this selection.
 
     Raises:
         ValueError: If a key repeats, an asset is missing, or a depth label disagrees.
@@ -189,11 +234,15 @@ def extra_rows(
     rows: list[dict[str, Any]] = []
     hashes: set[str] = set()
     low_coverage: list[dict[str, Any]] = []
+    skipped_here: list[str] = []
     for sample in sorted(source["samples"], key=lambda s: s["image_key"]):
         key = sample["image_key"]
         if key in used_keys:
             raise ValueError(f"Duplicate/overlapping extra image key: {key}")
         used_keys.add(key)
+        if key in skipped:
+            skipped_here.append(key)
+            continue
         rgb, wh = _extra_rgb(root, sample, checked, key)
         label, depth_asset, fraction = require_depth(
             root, depth_rows, depth, checked, key, sample["id"], source["role"], rgb, source_input["path"], wh
@@ -204,7 +253,7 @@ def extra_rows(
         hashes.add(rgb["sha256"])
         if fraction < LOW_COVERAGE_FRACTION:
             low_coverage.append({"sample_id": key, "valid_fraction": fraction})
-    return rows, hashes, low_coverage
+    return rows, hashes, low_coverage, skipped_here
 
 
 def _extra_rgb(
@@ -454,15 +503,12 @@ def require_pose_identity(data: SplitData, image_id: int, key: str) -> None:
             raise ValueError(f"Non-finite keypoint coordinates: {key}")
 
 
-def split_report(
-    rows: list[dict[str, Any]], data: SplitData, low_coverage: list[dict[str, Any]]
-) -> dict[str, Any]:
+def split_report(rows: list[dict[str, Any]], low_coverage: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "images": len(rows),
-        "instances": sum(len(v) for v in data.instances.values()),
-        "people_with_labeled_keypoints": sum(
-            a["num_keypoints"] > 0 for people in data.poses.values() for a in people
-        ),
+        # Count only published rows so excluded all-sky images are not reported.
+        "instances": sum(row["targets"]["instances"]["count"] for row in rows),
+        "people_with_labeled_keypoints": sum(row["targets"]["pose"]["labeled_people"] for row in rows),
         "images_with_labeled_keypoints": sum(row["targets"]["pose"]["labeled_people"] > 0 for row in rows),
         "depth_labels": len(rows),
         # Key name is a frozen on-disk contract; it embeds the 0.1 threshold.

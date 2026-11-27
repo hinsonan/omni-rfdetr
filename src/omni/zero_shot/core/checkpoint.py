@@ -19,6 +19,7 @@ def save_zero_shot_head(
     model: Any,
     *,
     logit_scale: Any,
+    logit_bias: Any = 0.0,
     text: Any,
     trained: bool,
     metadata: dict[str, Any] | None = None,
@@ -28,12 +29,13 @@ def save_zero_shot_head(
     Args:
         model: Detector exposing ``prompt_head``, ``variant`` and ``base``.
         logit_scale: Raw log-temperature parameter (not its exponential).
+        logit_bias: Learnable scalar logit bias parameter.
         text: Text bank or mapping supplying ``model``, ``template`` and ``dim``.
         trained: Whether the adapter came from a completed adaptation run.
         metadata: JSON-safe run metadata stored beside the adapter.
 
     Returns:
-        The schema-1 checkpoint payload.
+        The schema-2 checkpoint payload.
 
     Raises:
         ValueError: If the model has no prompt head or metadata is not JSON-safe.
@@ -44,13 +46,14 @@ def save_zero_shot_head(
         raise ValueError("Model has no prompt head.")
     json.dumps(metadata or {}, allow_nan=False)
     return {
-        "schema": 1,
+        "schema": 2,
         "kind": "omni-zero-shot-head",
         "variant": model.variant,
         "base_fingerprint": fingerprint(model.base),
         "training_status": "trained" if trained else "untrained",
         "adapter_state_dict": {k: v.detach().cpu().clone() for k, v in model.prompt_head.state_dict().items()},
-        "logit_scale": _scalar(logit_scale),
+        "logit_scale": _scalar(logit_scale, "logit_scale"),
+        "logit_bias": _scalar(logit_bias, "logit_bias"),
         "text": _text_provenance(text),
         "metadata": metadata or {},
     }
@@ -78,9 +81,14 @@ def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False
 
     with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if isinstance(checkpoint, dict) and checkpoint.get("schema") == 1:
+        raise ValueError(
+            "Zero-shot checkpoint schema 1 predates the query-context adapter and cannot be loaded; "
+            "retrain the head (the base and text bank stay reusable)."
+        )
     if (
         not isinstance(checkpoint, dict)
-        or checkpoint.get("schema") != 1
+        or checkpoint.get("schema") != 2
         or checkpoint.get("kind") != "omni-zero-shot-head"
         or checkpoint.get("variant") != model.variant
         or model.prompt_head is None
@@ -102,22 +110,25 @@ def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False
         raise ValueError("Zero-shot checkpoint is missing adapter state or logit_scale.")
     json.dumps(checkpoint.get("metadata", {}), allow_nan=False)
     model.prompt_head.load_state_dict(checkpoint["adapter_state_dict"], strict=True)
+    logit_bias = _scalar(checkpoint["logit_bias"], "logit_bias") if "logit_bias" in checkpoint else 0.0
     return {
         "checkpoint": str(Path(path).resolve()),
         "sha256": sha256(path),
         "training_status": status,
         "base_fingerprint": checkpoint["base_fingerprint"],
-        "logit_scale": float(checkpoint["logit_scale"]),
+        "logit_scale": _scalar(checkpoint["logit_scale"], "logit_scale"),
+        "logit_bias": logit_bias,
         "text": text,
         "metadata": checkpoint.get("metadata", {}),
     }
 
 
-def _scalar(value: Any) -> float:
+def _scalar(value: Any, name: str = "logit_scale") -> float:
     """Return a finite Python float from a scalar tensor or number.
 
     Args:
         value: Scalar tensor, Python number, or one-element sequence.
+        name: Parameter name used in error messages.
 
     Returns:
         The scalar as a Python float.
@@ -129,7 +140,7 @@ def _scalar(value: Any) -> float:
 
     result = float(value.detach().cpu()) if hasattr(value, "detach") else float(value)
     if not math.isfinite(result):
-        raise ValueError("logit_scale must be finite.")
+        raise ValueError(f"{name} must be finite.")
     return result
 
 

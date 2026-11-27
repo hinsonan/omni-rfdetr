@@ -37,12 +37,22 @@ class MatchingTest(unittest.TestCase):
         torch.testing.assert_close(target, torch.full((1, 1), -1.0))
         self.assertEqual(stats, {"matched_gt": 0, "unmatched_gt": 1, "matched_queries": 0, "background_queries": 0})
 
-    def test_larger_ground_truth_wins_the_greedy_query(self) -> None:
+    def test_bipartite_matching_maximizes_total_iou(self) -> None:
         query_boxes = torch.tensor([[0.0, 0.0, 0.8, 0.8]])
         gt_boxes = torch.tensor([[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.8, 0.8]])
         target, stats = match_queries(query_boxes, gt_boxes, torch.tensor([0, 1]), 2)
-        torch.testing.assert_close(target, torch.tensor([[1.0, 0.0]]))
+        torch.testing.assert_close(target, torch.tensor([[0.0, 1.0]]))
         self.assertEqual(stats, {"matched_gt": 1, "unmatched_gt": 1, "matched_queries": 1, "background_queries": 0})
+
+    def test_bipartite_matching_beats_greedy_on_overlapping_boxes(self) -> None:
+        # GT0 is larger and has higher IoU with Q0 (0.64) than Q1 (0.56),
+        # while GT1 only reaches match_iou=0.5 with Q0 (1.0) and not Q1 (0.4).
+        # Optimal bipartite matching assigns GT0->Q1 and GT1->Q0 (2 matches).
+        gt_boxes = torch.tensor([[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.8, 0.8]])
+        query_boxes = torch.tensor([[0.0, 0.0, 0.8, 0.8], [0.2, 0.2, 1.0, 1.0]])
+        target, stats = match_queries(query_boxes, gt_boxes, torch.tensor([0, 1]), 2, match_iou=0.5)
+        torch.testing.assert_close(target, torch.tensor([[0.0, 1.0], [1.0, 0.0]]))
+        self.assertEqual(stats, {"matched_gt": 2, "unmatched_gt": 0, "matched_queries": 2, "background_queries": 0})
 
     def test_empty_ground_truth_makes_every_query_background(self) -> None:
         target, stats = match_queries(

@@ -46,7 +46,7 @@ def selection_tag(job: FetchJob) -> str:
 
     Returns:
         The explicit name when set, otherwise a tag of the form
-        ``<split>-<role>-<count|full>-seed<seed>[-excl-<8hex>]``.
+        ``<split>-<role>-<count|full>-seed<seed>[-excl-<8hex>][-cls-<8hex>]``.
     """
     if job.name:
         return job.name
@@ -54,6 +54,9 @@ def selection_tag(job: FetchJob) -> str:
     if job.excluded:
         digest = hashlib.sha256("\n".join(sorted(job.excluded)).encode()).hexdigest()
         tag += f"-excl-{digest[:8]}"
+    if job.required_classes:
+        digest = hashlib.sha256("\n".join(sorted(job.required_classes)).encode()).hexdigest()
+        tag += f"-cls-{digest[:8]}"
     return tag
 
 
