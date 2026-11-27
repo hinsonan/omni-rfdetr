@@ -362,6 +362,13 @@ datasets/depth/omni-pilot-v1/
 
 Preparation checks all selected SHA-256 checksums, RGB and label dimensions, validity masks, COCO relationships and pose identities. It rejects missing or duplicate labels, wrong roles, benchmarks, overlapping image keys and identical RGB bytes across train and valid. Images with under 10% valid depth are listed but kept.
 
+**Portable copies.** The default `--storage symlink` links back into `raw/` and
+`labels/`; it is not a standalone download. Use `--storage copy` to place the
+images and pseudo-depth arrays inside the published dataset, then upload that
+directory with `scripts/upload_depth_labels.py --layout dataset`. A full COCO
+copy adds roughly 88 GB on top of the symlink data root. See the
+[full-run Hugging Face section](../depth/training/FULL_RUN.md#7-publish-a-complete-copy-to-hugging-face).
+
 ### Open Images as an extra corpus
 
 ```bash

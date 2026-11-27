@@ -47,14 +47,17 @@ df -h "$OMNI_DATA_HOME"
 ```
 
 At 312×312, 118,287 float32 inverse-depth arrays plus boolean masks alone are
-about **58 GB** in decimal units, before NPZ headers, receipts, manifests,
-images, benchmark assets, temporary files and model caches. The actual count
-may be lower after exclusions. COCO image transfer and full benchmark sizes vary;
-fetch dry runs cannot predict their total. The DA3 weights use a separate
-Hugging Face cache (about 1.4 GB). Ensure enough space on both filesystems and
-adjust caps to your situation. `--storage symlink` avoids a second image/label
-copy; symlink targets must remain available, and moving the whole data root
-together preserves the relative links.
+about **69 GB** in decimal units (measured at roughly 585 KB per label), before
+NPZ headers, receipts, manifests, images, benchmark assets, temporary files and
+model caches. The actual count may be lower after exclusions. COCO image
+transfer and full benchmark sizes vary; fetch dry runs cannot predict their
+total. A symlink data root is roughly 103 GB including the COCO source and the
+four full benchmarks. A `--storage copy` dataset adds about another 88 GB of
+images and labels, so a full copy run needs a **300 GB+** volume with headroom.
+The DA3 weights use a separate Hugging Face cache (about 1.4 GB). Ensure enough
+space on both filesystems and adjust caps to your situation. `--storage symlink`
+avoids a second image/label copy; symlink targets must remain available, and
+moving the whole data root together preserves the relative links.
 
 ## 2. Fetch the four full held-out sets first
 
@@ -124,8 +127,8 @@ The main recipe is COCO-only. To additionally download the full eligible Open
 Images V7 train list, first reassess transfer, storage and labeling time; this
 can be **much larger** than COCO and the example caps above are not sized for
 it. At the same label settings, every additional million images needs roughly
-487 GB for inverse-depth arrays and masks alone. The fetcher retains upright
-images and records per-image licenses; it does not license-filter them.
+585 GB for float32 inverse-depth arrays and masks alone. The fetcher retains
+upright images and records per-image licenses; it does not license-filter them.
 
 ```bash
 omni data fetch openimages --root "$OMNI_DATA_HOME" --split train --role train --full \
@@ -280,3 +283,66 @@ inputs, protocol fields and metric code are identical: manually verify the two
 run records before interpreting it. `publication_ready` is not a trustworthy
 publication-readiness certification. Do not select or tune checkpoints using
 these held-out results. See the [evaluation and comparison limitations](README.md#held-out-evaluation).
+
+## 7. Publish a complete copy to Hugging Face
+
+The full script defaults to `--storage symlink`, which is efficient locally but
+is not directly portable: the published dataset's image and label files point
+back into `raw/` and `labels/`. For a repository that others can download and
+train from without rebuilding, present the dataset with `--storage copy`.
+
+A copy dataset contains the RGB images and pseudo-depth arrays inside
+`datasets/depth/<name>/`. Upload it as the repository root so that
+`dataset.json`, `train/` and `valid/` sit at the top level:
+
+```bash
+export OMNI_DATA_HOME=/mnt/omni-data
+export MAX_STORAGE_GB=300
+export RESERVE_GB=25
+
+STORAGE=copy HF_REPO_ID=you/omni-depth-coco HF_PRIVATE=1 \
+  bash scripts/download_depth_full.sh
+```
+
+For an existing symlink dataset, reuse its label set and publish a new copy
+dataset name (datasets are immutable; never overwrite the original):
+
+```bash
+omni data prepare depth --root "$OMNI_DATA_HOME" --name coco-depth-full-copy \
+  --train-selection coco/coco-train-full --val-fraction 0.1 --seed 42 \
+  --eval-selection da2k/heldout-full diode/heldout-full \
+                   nyuv2/heldout-full kitti/heldout-full \
+  --label-set coco-depth-full --storage copy
+
+omni data verify --root "$OMNI_DATA_HOME"
+
+python3 scripts/upload_depth_labels.py --root "$OMNI_DATA_HOME" \
+  --name coco-depth-full-copy --repo-id you/omni-depth-coco \
+  --layout dataset --private
+```
+
+`--layout dataset` uploads only the self-contained dataset directory, with
+dataset-relative paths, and generates a root `README.md` from `DATACARD.md` when
+the repo has none. A consumer can then run:
+
+```bash
+hf download you/omni-depth-coco --repo-type dataset --local-dir coco-depth-full
+omni train depth --collection coco-depth-full --dry-run
+```
+
+Caveats:
+
+- The copy dataset has roughly 236k files (118k images + 118k label `.npz`).
+  Hugging Face recommends fewer than 100k files per repo and 10k per folder;
+  the uploader warns. For a public release, consider tar-sharded packaging with
+  a small extraction script.
+- Upload files in bounded commits. The script defaults to about 0.9 GB and
+  1,500 files per commit, below the documented 1 GB regular-file payload limit.
+- Use `--private` first and verify a fresh download before making the repo
+  public.
+- COCO images retain their source terms and Open Images-style per-image licences
+  are not filtered. Review redistribution before publishing images; the
+  labels-only layout (`--layout labels`) is the safer artifact if image rights
+  are unclear.
+- `--layout labels` remains the default for symlink datasets and uploads the
+  label set, manifests and metadata needed to rebuild the collection.
