@@ -55,9 +55,9 @@ def adaptation_loss(
     """Supervise upsampled maps and, when given, a lighter native-grid prediction.
 
     ``prediction``/``target`` are ``[B,H,W]`` (``[B,1,H,W]`` and ``[H,W]`` are also
-    accepted). ``valid`` is boolean. ``native`` is the stride-4 prediction when it
-    differs from the upsampled map; its target is bilinearly downsampled and only
-    cells with fully valid area coverage are supervised.
+    accepted). ``valid`` is boolean. ``native`` is the head's native-resolution
+    prediction when it differs from the upsampled map; its target is bilinearly
+    downsampled and only cells with fully valid area coverage are supervised.
     """
     prediction, target, valid, native = _prepare_inputs(prediction, target, valid, native)
     totals: list[Tensor] = []
@@ -84,7 +84,7 @@ def _prepare_inputs(
         prediction: Predicted map as ``[H,W]``, ``[B,H,W]`` or ``[B,1,H,W]``.
         target: Target map in the same layout as ``prediction``.
         valid: Boolean mask of supervised pixels; ``[H,W]`` is treated as one image.
-        native: Optional stride-4 prediction batch, only reshaped here.
+        native: Optional native-resolution prediction batch, only reshaped here.
 
     Returns:
         ``prediction`` and ``target`` as ``[B,H,W]``.

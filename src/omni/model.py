@@ -43,7 +43,7 @@ class _DepthAnythingHead(nn.Module):
         # Register only the decoder. The teacher's ViT is discarded, not run or saved.
         self.neck = source.neck
         self.head = source.head
-        # Replace hard ReLU with Softplus to prevent dead-zero regions and DA-2K ties.
+        # Replace the final hard ReLU with Softplus to prevent dead-zero regions and DA-2K ties.
         if hasattr(self.head, "activation2"):
             self.head.activation2 = nn.Softplus(beta=1.0)  # type: ignore[assignment]
         # This controls interpolation only (no learned weights). Supply the requested
@@ -112,9 +112,10 @@ class OmniRFDETR(nn.Module):
         if device is not None:
             options["device"] = str(device)
         # RF-DETR checkpoints may include TorchVersion as harmless version
-        # metadata. PyTorch 2.6's weights-only loader rejects it unless explicitly
-        # allowlisted; keep the rest of the checkpoint under weights-only loading
-        # rather than opting into unrestricted pickle deserialization.
+        # metadata. PyTorch's weights-only loader (the default since 2.6) rejects it
+        # unless explicitly allowlisted; keep the rest of the checkpoint under
+        # weights-only loading rather than opting into unrestricted pickle
+        # deserialization.
         with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
             loaded = variants[variant](**options)
         # Upstream has two wrappers: RFDETR.model is a context; context.model is the
@@ -127,10 +128,11 @@ class OmniRFDETR(nn.Module):
         self.means, self.stds = loaded.means, loaded.stds
         self.variant = variant
         # Freezing stops parameter gradients; eval() separately disables training-time
-        # behavior, including extra query groups and BatchNorm running-stat updates.
+        # behavior, including extra query groups and dropout.
         self.base.requires_grad_(False)
-        # All six Seg sizes expose four 384-channel maps. Their spatial grids differ,
-        # but the same DPT decoder accepts each grid without channel adapters.
+        # All six Seg sizes expose four 384-channel maps. Within a variant those maps
+        # share one spatial grid, and the grid differs across sizes; the same DPT
+        # decoder accepts each grid without channel adapters.
         self.depth_head = _DepthAnythingHead(pretrained=depth_pretrained) if depth else None
         query_dim = int(getattr(self.base.transformer, "d_model", 256))
         self.prompt_head = PromptHead(query_dim=query_dim) if prompts else None
@@ -301,8 +303,8 @@ class OmniRFDETR(nn.Module):
         """Return normalized xyxy query boxes [B,Q,4] and pooled 384-d regions [B*Q,384].
 
         Boxes come from the frozen detector and are not regressed here. Regions are
-        pooled from the finest raw encoder map in batch-then-query order, so callers
-        can reshape them to ``[B,Q,384]`` when they need per-image structure.
+        pooled from the final (deepest) raw encoder map in batch-then-query order, so
+        callers can reshape them to ``[B,Q,384]`` when they need per-image structure.
 
         Args:
             images: Normalized ``[B,3,S,S]`` batch; ``S`` must equal ``config.resolution``.
@@ -328,7 +330,8 @@ class OmniRFDETR(nn.Module):
             A tuple ``(boxes, pooled, queries, feature_map)`` where ``boxes`` is
             ``[B,Q,4]`` normalized xyxy clamped to ``[0,1]``, ``pooled`` is ``[B*Q,384]``,
             ``queries`` is ``[B*Q,D]`` final decoder embeddings, and ``feature_map`` is
-            the finest raw encoder map ``[B,384,Hf,Wf]`` for optional GT-box pooling.
+            the final (deepest) raw encoder map ``[B,384,Hf,Wf]`` for optional GT-box
+            pooling.
 
         Raises:
             ValueError: If prompts are disabled or the image batch has the wrong shape.
@@ -349,7 +352,7 @@ class OmniRFDETR(nn.Module):
     def train(self, mode: bool = True) -> "OmniRFDETR":
         """Keep the pretrained base in evaluation mode during sibling-head training."""
         # nn.Module.train() recursively changes every child. Undo that change for the
-        # frozen base; any future trainable sibling heads can still follow `mode`.
+        # frozen base; the trainable depth/prompt heads still follow `mode`.
         super().train(mode)
         self.base.eval()
         return self
@@ -365,10 +368,11 @@ class OmniRFDETR(nn.Module):
 
         Inputs must use the checkpoint's normalization and native square resolution.
         Detector outputs are frozen. ``pred_depth`` is trainable relative inverse
-        depth [B,H/4,W/4], not meters; a transferred head still requires adaptation.
+        depth [B,S,S], not meters; a transferred head still requires adaptation.
         Prompt tasks require cached support and expose per-query cosine scores and
         embeddings. Only adapted embeddings have trainable parameters.
-        B = batch size, Q = object-query count, D = query width, L = decoder layers.
+        B = batch size, S = native square resolution, Q = object-query count,
+        D = query width, L = decoder layers.
         """
         # Accept either "det" or a collection such as {"det", "seg"}. Do not silently
         # return untrained predictions for capabilities that have not been implemented.
@@ -427,7 +431,8 @@ class OmniRFDETR(nn.Module):
             A tuple of:
                 out: Detector outputs keyed ``pred_logits``, ``pred_boxes``, ``queries`` and, for
                     segmentation, ``pred_masks``; empty for depth-only calls.
-                raw_features: Encoder maps ``[B,D,Hf,Wf]``, finest first, that the depth head consumes.
+                raw_features: Encoder maps ``[B,D,Hf,Wf]`` in encoder order, shallowest
+                    first; all four share one grid, and the first feeds the finest DPT scale.
         """
         size = self.config.resolution
         # RF-DETR's NestedTensor bundles images with a padding mask (True = padding).
@@ -493,7 +498,8 @@ class OmniRFDETR(nn.Module):
             # Passing queries[-1:] here would incorrectly run just one spatial block.
             out["pred_masks"] = self.base.segmentation_head(srcs[0], queries, (size, size))[-1]
         # For boxes-only calls, the mask head is never executed (rather than merely
-        # computing masks and discarding them). `queries` is available for future heads.
+        # computing masks and discarding them). `queries` stays in the output for the
+        # prompt/query heads.
         return out, raw_features
 
     @torch.inference_mode()
