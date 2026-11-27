@@ -76,9 +76,8 @@ def test_seeded_depth_split(tmp_path: Path) -> None:
 
 def test_auto_label_dry_run_and_reuse(tmp_path: Path) -> None:
     """Auto-label uses a resumable cache; another dataset may reuse that cache."""
-    from test_collection import FakeTeacher, fake_prepare
-
     from omni import main
+    from tests.data.test_collection import FakeTeacher, fake_prepare
 
     fixture = make_collection_root(tmp_path)
     command = [
@@ -159,11 +158,10 @@ def test_pinned_benchmarks_remain_separate(tmp_path: Path) -> None:
 
 def test_auto_label_resumes_incomplete_cache(tmp_path: Path) -> None:
     """An incomplete cache resumes without rerunning the teacher on cached images."""
-    from test_collection import FakeTeacher, fake_prepare
-
     from omni import main
     from omni.data.label_config import LabelConfig
     from omni.data.pseudo_labels import generate_labels
+    from tests.data.test_collection import FakeTeacher, fake_prepare
 
     fixture = make_collection_root(tmp_path)
     options = LabelConfig(

@@ -510,7 +510,7 @@ for epoch in range(2):
 ## Tests
 
 ```bash
-python -m pytest tests/depth_training -q
+python -m pytest tests/data -q
 ```
 
 CPU-only. No weights or downloads.

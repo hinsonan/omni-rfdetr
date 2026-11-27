@@ -10,7 +10,6 @@ from pathlib import Path
 
 import torch
 from factories import ProbeModel, probe_recipe, sample
-from test_zero_shot_training import _ProbeModel, _recipe, _sample, _text_bank
 
 from omni.core.artifacts import (
     checkpoint_path,
@@ -25,6 +24,7 @@ from omni.core.publish import EpochPublisher
 from omni.core.worker import TERMINAL, ReportWorker, plan_batch
 from omni.depth.training.train import train_depth
 from omni.zero_shot.training.train import train_zero_shot
+from tests.zero_shot.training.test_zero_shot_training import _ProbeModel, _recipe, _sample, _text_bank
 
 CPU = torch.device("cpu")
 

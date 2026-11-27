@@ -10,13 +10,13 @@ import textwrap
 import unittest
 from pathlib import Path
 
-import test_fsod
 from factories import make_collection_root
-from test_standard_builder import coco_selection
 
 from omni import main
 from omni.data.collection import CollectionConfig, prepare_collection
 from omni.data.fsod import prepare_detection
+from tests.data import test_fsod
+from tests.data.test_standard_builder import coco_selection
 
 
 class PrepareLayoutHelpTest(unittest.TestCase):

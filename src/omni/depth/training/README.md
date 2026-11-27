@@ -193,10 +193,10 @@ omni eval compare --student "$OMNI_DATA_HOME/runs/eval/pilot-v3" \
 
 ```bash
 python -m omni train depth --dry-run --collection <collection>
-python -m pytest tests/depth_training/test_training_recipe.py \
-  tests/depth_training/test_training_losses.py \
-  tests/depth_training/test_training_loop.py \
-  tests/depth_training/test_eval_compare.py -q
+python -m pytest tests/depth/training/test_training_recipe.py \
+  tests/depth/training/test_training_losses.py \
+  tests/depth/training/test_training_loop.py \
+  tests/depth/eval/test_eval_compare.py -q
 ```
 
 The loss and loop tests cover SSI invariance, trimming, skipped images, ordinal ordering,

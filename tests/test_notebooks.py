@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK_DIR = REPO_ROOT / "notebooks"
 #: Vendored checkouts and the local data root are not part of this repository's docs.
 IGNORED_NOTEBOOK_DIRS = ("rf-detr", "omni-depth-pilot", ".git")

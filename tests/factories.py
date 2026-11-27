@@ -1,4 +1,4 @@
-"""Shared synthetic fixtures for depth-training tests.
+"""Shared synthetic fixtures for the test suite.
 
 Only CPU fixtures live here: no downloads, model weights or benchmark data.
 """
@@ -92,7 +92,7 @@ class ProbeModel(nn.Module):
 
 
 #: Repository root, for tests that shell out or read packaged files.
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def write_json(path: Path, value: Any) -> None:

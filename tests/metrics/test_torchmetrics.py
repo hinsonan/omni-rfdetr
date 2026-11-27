@@ -10,7 +10,6 @@ from pathlib import Path
 import numpy as np
 import torch
 from factories import ProbeModel, probe_recipe, sample
-from test_zero_shot_training import _ProbeModel, _recipe, _sample, _text_bank
 
 from omni.depth.core.diagnostics import DiagnosticSample, pseudo_label_diagnostics
 from omni.depth.training.train import train_depth
@@ -18,6 +17,7 @@ from omni.metrics.depth import DepthDiagnostics, depth_diagnostics
 from omni.metrics.detection import COCO_MAX_DETECTIONS, detection_map
 from omni.zero_shot.core.metrics import detection_metrics
 from omni.zero_shot.training.train import train_zero_shot
+from tests.zero_shot.training.test_zero_shot_training import _ProbeModel, _recipe, _sample, _text_bank
 
 CPU = torch.device("cpu")
 CLASSES = ["cat", "dog", "bird"]

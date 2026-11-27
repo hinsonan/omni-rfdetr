@@ -8,18 +8,18 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import test_fsod
 import torch
-from test_zero_shot_fsod_eval import _fake_build_text_bank as fake_build_text_bank
-from test_zero_shot_fsod_eval import _StubModel as StubModel
-from test_zero_shot_training import _ProbeModel as ProbeModel
-from test_zero_shot_training import _recipe as recipe
-from test_zero_shot_training import _text_bank as text_bank
 
 from omni.data.fsod import prepare_detection
 from omni.zero_shot.cli import _detect_inputs
 from omni.zero_shot.eval.eval import evaluate_detection
 from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
+from tests.data import test_fsod
+from tests.zero_shot.eval.test_zero_shot_fsod_eval import _fake_build_text_bank as fake_build_text_bank
+from tests.zero_shot.eval.test_zero_shot_fsod_eval import _StubModel as StubModel
+from tests.zero_shot.training.test_zero_shot_training import _ProbeModel as ProbeModel
+from tests.zero_shot.training.test_zero_shot_training import _recipe as recipe
+from tests.zero_shot.training.test_zero_shot_training import _text_bank as text_bank
 
 
 @pytest.fixture
