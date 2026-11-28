@@ -72,6 +72,12 @@ def depth_datacard(
 
     val_frac = split_recipe.get("val_fraction")
     lines.extend(["", f"- Split recipe: `val_fraction={val_frac}`, `seed={split_recipe.get('seed')}`"])
+    duplicate_count = (report.get("exact_duplicates") or {}).get("count", 0)
+    if duplicate_count:
+        lines.append(
+            f"- Exact duplicates: `{duplicate_count}` byte-identical source images dropped "
+            "(the lowest image key of each pair is kept; pairs are listed in `report.json`)"
+        )
     lines.append(f"- Train/val overlap: `{report.get('train_val_overlap', 0)}`")
     if report.get("eval_overlap") is not None:
         lines.append(f"- Eval overlap: `{report.get('eval_overlap')}`")

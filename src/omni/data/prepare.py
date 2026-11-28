@@ -32,6 +32,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--extra-selection", action="append", default=[])
     parser.add_argument("--eval-selection", nargs="+", default=[], help="Held-out benchmark selections to pin")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--dedupe-exact",
+        action="store_true",
+        help="Drop byte-identical source images (keeping the lowest image key) and record them "
+        "in report.json, instead of stopping when the source repeats an image.",
+    )
     labels = parser.add_mutually_exclusive_group(required=True)
     labels.add_argument("--auto-label", action="store_true")
     labels.add_argument("--label-set")
@@ -71,6 +77,7 @@ def run_prepare(args: argparse.Namespace) -> int:
         root=root, name=args.name, train_manifest=train, val_manifest=val,
         test_manifest=test, extra_manifests=extra, eval_manifests=evaluation, label_set=args.label_set,
         storage=args.storage, dry_run=args.dry_run, val_fraction=args.val_fraction, seed=args.seed,
+        dedupe_exact=args.dedupe_exact,
     )
     options = LabelConfig(
         root=root, manifests=(), name=args.label_set or args.name, dry_run=args.dry_run,
@@ -151,7 +158,8 @@ def _dry_run(config: CollectionConfig, *, report: bool = True) -> int:
         paths.append(config.test_manifest)
     paths.extend(config.extra_manifests)
     seen_keys: set[str] = set()
-    seen_hashes: set[str] = set()
+    seen_hashes: dict[str, str] = {}
+    dropped: list[dict[str, str]] = []
     for path in paths:
         source, _ = read_manifest(config.root, path)
         eligible_dataset = {"openimages"} if path in config.extra_manifests else {"coco", "openimages"}
@@ -160,13 +168,12 @@ def _dry_run(config: CollectionConfig, *, report: bool = True) -> int:
             or source.get("role") not in {"train", "dev"}
         ):
             raise ValueError(f"Not an eligible non-benchmark train-source selection: {path}")
-        for sample in source["samples"]:
-            images = [asset for asset in sample["assets"] if asset.get("role", "image") in {"rgb", "image"}]
-            if len(images) != 1 or sample["image_key"] in seen_keys or images[0]["sha256"] in seen_hashes:
-                raise ValueError("Missing or duplicate image key/bytes in selections.")
-            verify_record(config.root, images[0], {})
-            seen_keys.add(sample["image_key"])
-            seen_hashes.add(images[0]["sha256"])
+        for sample in sorted(source["samples"], key=lambda row: row["image_key"]):
+            dropped_row = _check_sample(
+                config.root, sample, seen_keys, seen_hashes, dedupe_exact=config.dedupe_exact
+            )
+            if dropped_row is not None:
+                dropped.append(dropped_row)
         for record in source.get("annotations", []):
             verify_record(config.root, record, {})
     if config.val_fraction is not None:
@@ -182,17 +189,68 @@ def _dry_run(config: CollectionConfig, *, report: bool = True) -> int:
         sources = [read_manifest(config.root, path)[0] for path in config.eval_manifests]
         pin_evaluation(
             config, config.root, sources, used_keys=seen_keys,
-            split_hashes={"train": seen_hashes, "val": set()}, inputs=[], report={},
+            split_hashes={"train": set(seen_hashes), "val": set()}, inputs=[], report={},
         )
     destination = config.root / "datasets/depth" / config.name
     if destination.exists():
         raise ValueError(f"Dataset already exists: {destination}")
     if report:
-        print(f"Dry run: {len(seen_keys)} eligible images; cache reuse or generation, then publish {destination}.")
+        detail = f", dropping {len(dropped)} byte-identical duplicates" if dropped else ""
+        print(
+            f"Dry run: {len(seen_keys)} eligible images{detail}; "
+            f"cache reuse or generation, then publish {destination}."
+        )
         print("Label coverage, geometry and recipe matching require completed labels; "
               "no teacher loaded or files written.")
         print("Physical dataset size cannot be estimated until the labels exist.")
     return 0
+
+
+def _check_sample(
+    root: Path,
+    sample: dict[str, Any],
+    seen_keys: set[str],
+    seen_hashes: dict[str, str],
+    *,
+    dedupe_exact: bool,
+) -> dict[str, str] | None:
+    """Check one selection sample, registering it or reporting a dropped duplicate.
+
+    Args:
+        root: Data root holding the selection assets.
+        sample: One manifest sample.
+        seen_keys: Image keys already kept; updated in place.
+        seen_hashes: Kept RGB digest to image key; updated in place.
+        dedupe_exact: Drop a repeated digest instead of failing.
+
+    Returns:
+        The ``kept``/``dropped``/``sha256`` pair when the sample's bytes repeat,
+        otherwise ``None``.
+
+    Raises:
+        ValueError: If the sample lacks exactly one RGB asset, repeats an image
+            key, or repeats RGB bytes while ``dedupe_exact`` is off.
+    """
+    from omni.core.storage import verify_record
+
+    key = sample["image_key"]
+    images = [asset for asset in sample["assets"] if asset.get("role", "image") in {"rgb", "image"}]
+    if len(images) != 1:
+        raise ValueError(f"Expected exactly one RGB asset in selections: {key}.")
+    if key in seen_keys:
+        raise ValueError(f"Duplicate image key in selections: {key}.")
+    digest = images[0]["sha256"]
+    if digest in seen_hashes:
+        if not dedupe_exact:
+            raise ValueError(
+                f"Duplicate RGB bytes in selections: {key} matches {seen_hashes[digest]}; "
+                "pass --dedupe-exact to drop the later image."
+            )
+        return {"kept": seen_hashes[digest], "dropped": key, "sha256": digest}
+    verify_record(root, images[0], {})
+    seen_keys.add(key)
+    seen_hashes[digest] = key
+    return None
 
 
 def prepare_depth(config: CollectionConfig, *, auto_label: bool, label_options: LabelConfig) -> int:

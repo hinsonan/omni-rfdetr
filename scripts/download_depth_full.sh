@@ -7,6 +7,8 @@
 # STORAGE=symlink (default) or copy. copy publishes a self-contained dataset for upload;
 # it roughly doubles label storage, so budget 300 GB+ for the full COCO run, or 400 GB+
 # when the public shard pack is built too.
+# DEDUPE_EXACT defaults to 1: official COCO repeats a few images byte-for-byte, so the
+# preparation keeps the lowest image key of each identical pair and records the drop.
 # UPLOAD_LAYOUT defaults to shards for copy and labels for symlink. shards publishes the
 # copy dataset as verified tar shards (recommended for public repos); dataset uploads the
 # raw copy-mode directory; labels uploads labels plus metadata.
@@ -64,6 +66,10 @@ omni_run data fetch coco --root "$OMNI_DATA_HOME" --split train --role train --f
     --name coco-train-full --seed 42 "${EXCLUDES[@]}" --accept-terms "${BUDGET[@]}"
 
 # 3. Preflight, then run DA3 inference (--auto-label) and publish the dataset.
+# Official COCO repeats a few images byte-for-byte. DEDUPE_EXACT=1 (default) keeps
+# the lowest image key of each identical pair and records it in report.json;
+# DEDUPE_EXACT=0 stops at the first duplicate instead.
+DEDUPE_EXACT="${DEDUPE_EXACT:-1}"
 DEPTH_ARGS=(
     --root "$OMNI_DATA_HOME" --name "$DATASET"
     --train-selection coco/coco-train-full --val-fraction 0.1 --seed 42
@@ -73,6 +79,9 @@ DEPTH_ARGS=(
     --batch-size 2 --workers 4 --max-storage-gb "$MAX_STORAGE_GB"
     --reserve-gb "$RESERVE_GB" --checkpoint-every 500
 )
+if [[ "$DEDUPE_EXACT" == 1 ]]; then
+    DEPTH_ARGS+=(--dedupe-exact)
+fi
 if [[ "$DRY_RUN" == 1 && ! -f "$OMNI_DATA_HOME/selections/coco/coco-train-full/manifest.json" ]]; then
     echo "Dry run skipped prepare: fetch --dry-run does not write selection manifests."
 else

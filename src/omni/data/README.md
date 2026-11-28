@@ -362,6 +362,14 @@ datasets/depth/omni-pilot-v1/
 
 Preparation checks all selected SHA-256 checksums, RGB and label dimensions, validity masks, COCO relationships and pose identities. It rejects missing or duplicate labels, wrong roles, benchmarks, overlapping image keys and identical RGB bytes across train and valid. Images with under 10% valid depth are listed but kept.
 
+**Byte-identical source images.** Official COCO repeats a small number of images
+byte-for-byte. `--dedupe-exact` resolves that by visiting images in image-key
+order, keeping the lowest key of each identical pair and dropping the rest;
+every pair lands in `report.json` (`exact_duplicates`) and in `DATACARD.md`.
+Without the flag, preparation stops at the first duplicate, because identical
+bytes in two different selections are leakage rather than source repetition.
+Cross-selection and cross-corpus overlap always fails, with or without the flag.
+
 **Portable copies.** The default `--storage symlink` links back into `raw/` and
 `labels/`; it is not a standalone download. Use `--storage copy` to place the
 images and pseudo-depth arrays inside the published dataset, then pack it with

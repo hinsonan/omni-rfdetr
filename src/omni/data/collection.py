@@ -24,6 +24,7 @@ from omni.core.paths import resolve_label_set
 from omni.core.storage import json_bytes, safe_path, verify_record
 from omni.data.collection_rows import (
     LOW_COVERAGE_FRACTION,
+    MAX_LISTED_EXACT_DUPLICATES,
     extra_report,
     extra_rows,
     load_split,
@@ -52,6 +53,7 @@ class CollectionConfig:
     storage: str = "symlink"
     val_fraction: float | None = None
     seed: int = 42
+    dedupe_exact: bool = False
 
 
 def prepare_collection(config: CollectionConfig) -> int:
@@ -110,6 +112,7 @@ class CollectionBuilder:
             "warnings": [],
             "evaluation_policy": "native benchmarks excluded",
             "skipped_empty_supervision": [],
+            "exact_duplicates": {"count": 0, "listed": [], "listed_limit": MAX_LISTED_EXACT_DUPLICATES},
         }
 
     def _note_skipped(self, split: str, skipped: list[str]) -> None:
@@ -125,6 +128,25 @@ class CollectionBuilder:
             self.report["warnings"].append(
                 f"{split}: {len(skipped)} images have no valid non-sky depth and were excluded."
             )
+
+    def _note_duplicates(self, split: str, dropped: list[dict[str, str]]) -> None:
+        """Record byte-identical source images dropped from one partition.
+
+        Args:
+            split: Partition the images belonged to.
+            dropped: Pairs of kept and dropped image keys with their shared digest.
+        """
+        if not dropped:
+            return
+        record = self.report["exact_duplicates"]
+        record["count"] += len(dropped)
+        listed = record["listed"]
+        room = max(0, MAX_LISTED_EXACT_DUPLICATES - len(listed))
+        listed.extend(dropped[:room])
+        self.report["warnings"].append(
+            f"{split}: dropped {len(dropped)} byte-identical source images "
+            f"(kept the lowest image key of each pair; see report.json)."
+        )
 
     def _warn_low_coverage(self, split: str, report: dict[str, Any]) -> None:
         """Warn when a partition retains images below the coverage threshold.
@@ -176,7 +198,7 @@ class CollectionBuilder:
         if self.taxonomy is not None and data.taxonomy != self.taxonomy:
             raise ValueError("Train/val category or keypoint definitions disagree.")
         self.taxonomy = data.taxonomy
-        rows, hashes, low_coverage, skipped = split_rows(
+        rows, hashes, low_coverage, skipped, dropped = split_rows(
             self.root,
             split,
             role,
@@ -186,8 +208,10 @@ class CollectionBuilder:
             self.checked,
             self.used_keys,
             skipped=self.skipped_depth,
+            dedupe_exact=self.config.dedupe_exact,
         )
         self._note_skipped(split, skipped)
+        self._note_duplicates(split, dropped)
         if not rows:
             raise ValueError(f"{split}: no image remains after excluding labels without valid supervision.")
         self.partitions[split] = rows
@@ -390,7 +414,11 @@ def publish_collection(config: CollectionConfig, root: Path, contents: Collectio
         "storage": config.storage, "counts": {}, "files": {}, "annotation_sets": {},
         "inputs": contents.inputs, "depth_recipe": contents.depth["recipe"],
         "teacher": contents.depth["teacher"],
-        "split_recipe": {"val_fraction": config.val_fraction, "seed": config.seed},
+        "split_recipe": {
+            "val_fraction": config.val_fraction,
+            "seed": config.seed,
+            "dedupe_exact": config.dedupe_exact,
+        },
         "detection_coverage": "Only source-annotated images appear in COCO; extra depth-only images are excluded.",
     }
     if contents.evaluation is not None:

@@ -249,6 +249,70 @@ def make_collection_root(root: Path) -> CollectionFixture:
     return CollectionFixture(root, manifests, paths, depth, command, root / "datasets/depth/fixture")
 
 
+def add_duplicate_train_sample(
+    root: Path, manifest_path: Path, depth_path: Path, *, source_id: int = 1, new_id: int = 4
+) -> None:
+    """Add a byte-identical copy of one COCO train sample under a new image id.
+
+    The copy shares its PNG bytes (and so its SHA-256) with ``source_id``, which
+    is what preparation's exact-duplicate checks are meant to reject or dedupe.
+
+    Args:
+        root: Data root populated by ``make_collection_root``.
+        manifest_path: COCO train selection manifest to extend.
+        depth_path: Pseudo-depth manifest to extend with a matching label row.
+        source_id: Existing train image id whose bytes are reused.
+        new_id: New image id for the copy; must not already exist.
+    """
+    manifest = json.loads(manifest_path.read_text())
+    source = next(sample for sample in manifest["samples"] if sample["id"] == source_id)
+    image_path = root / source["assets"][0]["path"]
+    copy_path = image_path.with_name(f"{new_id:012}.png")
+    copy_path.write_bytes(image_path.read_bytes())
+    image = {**source["image"], "id": new_id, "file_name": copy_path.name}
+    key = f"coco2017:train2017/{copy_path.name}"
+    manifest["samples"].append(
+        {"id": new_id, "image_key": key, "status": "complete", "image": image,
+         "assets": [manifest_asset_record(root, copy_path)]}
+    )
+    for filename in ("annotations.json", "person_keypoints.json"):
+        path = manifest_path.parent / filename
+        document = json.loads(path.read_text())
+        document["images"].append(image)
+        copied = [
+            {**annotation, "id": max((a["id"] for a in document["annotations"]), default=0) + 1 + index,
+             "image_id": new_id}
+            for index, annotation in enumerate(
+                annotation for annotation in document["annotations"] if annotation["image_id"] == source_id
+            )
+        ]
+        document["annotations"].extend(copied)
+        write_json(path, document)
+        manifest["annotations"] = [
+            manifest_asset_record(root, path) if Path(asset["path"]).name == filename else asset
+            for asset in manifest["annotations"]
+        ]
+    write_json(manifest_path, manifest)
+
+    depth = json.loads(depth_path.read_text())
+    depth_source = next(sample for sample in depth["samples"] if sample["id"] == source_id)
+    label_path = root / "labels/depth/fixture/labels" / f"{new_id}.npz"
+    label_path.write_bytes((root / depth_source["assets"][1]["path"]).read_bytes())
+    depth["samples"].append(
+        {
+            **depth_source,
+            "id": new_id,
+            "image_key": key,
+            "image": manifest_asset_record(root, copy_path),
+            "assets": [
+                {**manifest_asset_record(root, copy_path), "role": "rgb"},
+                {**manifest_asset_record(root, label_path), "role": "pseudo_inverse_depth"},
+            ],
+        }
+    )
+    write_json(depth_path, depth)
+
+
 def add_openimages(root: Path, depth_path: Path, ids: tuple[str, ...] = ("oi-a", "oi-b")) -> Path:
     """Add a depth-only Open Images selection to an existing collection fixture.
 

@@ -75,6 +75,7 @@ DRY_RUN=1 bash scripts/download_depth_full.sh
 | `UPLOAD_LAYOUT` | `shards` for `copy`, `labels` for `symlink` | `shards` builds and uploads the tar-shard pack (recommended); `dataset` uploads the raw copy directory (~236k files); `labels` uploads labels and metadata only. |
 | `PACK_DIR` | `$OMNI_DATA_HOME/exports/$DATASET` | Shard pack directory for `UPLOAD_LAYOUT=shards`. |
 | `SHARD_GB` | `2` | Approximate size of one tar shard. |
+| `DEDUPE_EXACT` | `1` | `1` passes `--dedupe-exact`: official COCO repeats a few images byte-for-byte, so the lowest image key of each identical pair is kept and the rest are listed in `report.json`. `0` stops at the first duplicate instead. |
 | `HF_REPO_ID` | unset | Target dataset repo. Upload happens only when set. |
 | `HF_TOKEN` | unset | Write-scoped Hugging Face token; required with `HF_REPO_ID`. |
 | `HF_PRIVATE` | `0` | `0` creates a public repo. `1` creates it private; it does not change an existing repo's visibility. |

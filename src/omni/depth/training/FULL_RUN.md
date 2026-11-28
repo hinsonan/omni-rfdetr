@@ -169,7 +169,7 @@ omni data prepare depth --root "$OMNI_DATA_HOME" --name coco-depth-full \
   --auto-label --storage symlink --device cuda --precision auto \
   --process-res 504 --label-size 312 --storage-dtype float32 \
   --batch-size 2 --workers 4 --max-storage-gb "$MAX_STORAGE_GB" \
-  --reserve-gb "$RESERVE_GB" --checkpoint-every 500 --dry-run
+  --reserve-gb "$RESERVE_GB" --checkpoint-every 500 --dedupe-exact --dry-run
 ```
 
 If that succeeds, start the actual label and dataset build:
@@ -182,7 +182,7 @@ omni data prepare depth --root "$OMNI_DATA_HOME" --name coco-depth-full \
   --auto-label --storage symlink --device cuda --precision auto \
   --process-res 504 --label-size 312 --storage-dtype float32 \
   --batch-size 2 --workers 4 --max-storage-gb "$MAX_STORAGE_GB" \
-  --reserve-gb "$RESERVE_GB" --checkpoint-every 500
+  --reserve-gb "$RESERVE_GB" --checkpoint-every 500 --dedupe-exact
 ```
 
 The command repeats the overlap preflight before running the pinned Apache-2.0
@@ -191,6 +191,15 @@ relative inverse-depth arrays and validity masks under
 `labels/depth/coco-depth-full/`, then atomically publishes
 `datasets/depth/coco-depth-full/` with `train/` and `valid/` folders. Teacher
 outputs are relative pseudo-labels, not ground-truth metric depth.
+
+`--dedupe-exact` resolves the one duplicate case the official sources contain:
+COCO repeats a small number of images byte-for-byte. The preflight and the
+build visit images in image-key order, keep the lowest key of each identical
+pair, drop the rest, and list every pair in `report.json` and `DATACARD.md`. The
+default without the flag is to stop at the first duplicate, because identical
+bytes across two different selections are leakage rather than source
+repetition. `scripts/download_depth_full.sh` enables the flag by default; set
+`DEDUPE_EXACT=0` to make the run stop instead.
 
 Auto-label dry run cannot validate labels that have not yet been generated.
 Label caches are independently resumable: if generation is interrupted before

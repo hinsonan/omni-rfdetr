@@ -14,7 +14,13 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from factories import add_openimages, make_collection_root, manifest_asset_record, write_json
+from factories import (
+    add_duplicate_train_sample,
+    add_openimages,
+    make_collection_root,
+    manifest_asset_record,
+    write_json,
+)
 from PIL import Image
 from torch.utils.data import DataLoader
 
@@ -191,6 +197,42 @@ class CollectionTest(unittest.TestCase):
         val.rows[0]["image"] = copy.deepcopy(train.rows[0]["image"])
         with self.assertRaisesRegex(ValueError, "overlap"):
             verify_datasets(train, val)
+
+    def test_exact_duplicate_train_image_needs_dedupe_and_is_recorded(self) -> None:
+        # Appended last but lowest id: the kept representative must follow image-key
+        # order, not manifest order.
+        add_duplicate_train_sample(self.root, self.paths["train"], self.paths["depth"], new_id=0)
+        with self.assertRaisesRegex(ValueError, "Duplicate RGB bytes"):
+            prepare_collection(self.config)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(prepare_collection(replace(self.config, dedupe_exact=True)), 0)
+        metadata = json.loads((self.output / "dataset.json").read_text())
+        self.assertEqual(metadata["counts"], {"train": 2, "valid": 1})
+        self.assertTrue(metadata["split_recipe"]["dedupe_exact"])
+        report = json.loads((self.output / "report.json").read_text())
+        self.assertEqual(report["exact_duplicates"]["count"], 1)
+        self.assertEqual(
+            [(item["kept"], item["dropped"]) for item in report["exact_duplicates"]["listed"]],
+            [
+                ("coco2017:train2017/000000000000.png", "coco2017:train2017/000000000001.png"),
+            ],
+        )
+        self.assertEqual(report["unused_depth_labels"], 1)
+        self.assertTrue(any("byte-identical" in warning for warning in report["warnings"]))
+        coco = json.loads((self.output / "train/_annotations.coco.json").read_text())
+        self.assertEqual(sorted(image["id"] for image in coco["images"]), [0, 2])
+        self.assertIn("Exact duplicates", (self.output / "DATACARD.md").read_text())
+
+    def test_prepare_dry_run_matches_the_dedupe_decision(self) -> None:
+        add_duplicate_train_sample(self.root, self.paths["train"], self.paths["depth"], new_id=0)
+        command = [
+            "data", "prepare", "depth", "--root", str(self.root), "--name", "dedupe-preflight",
+            "--train-selection", "coco/train", "--val-selection", "coco/val",
+            "--auto-label", "--label-size", "4", "--process-res", "28", "--dry-run",
+        ]
+        self.assertEqual(main(command), 1)
+        self.assertEqual(main([*command, "--dedupe-exact"]), 0)
+        self.assertFalse((self.root / "datasets/depth/dedupe-preflight").exists())
 
     def test_prepare_dry_run_reject_existing_and_verify(self) -> None:
         before = {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}

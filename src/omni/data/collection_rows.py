@@ -22,6 +22,8 @@ from omni.depth.core.depth_arrays import read_depth_label, validate_depth_label
 
 #: Below this fraction of valid depth pixels a row is reported, never dropped.
 LOW_COVERAGE_FRACTION = 0.1
+#: Cap on the byte-identical source pairs listed in the collection report.
+MAX_LISTED_EXACT_DUPLICATES = 100
 #: Manifest status for an image the teacher found entirely sky/invalid.
 SKIPPED_SUPERVISION = "skipped_empty_supervision"
 
@@ -134,7 +136,10 @@ def split_rows(
     used_keys: set[str],
     *,
     skipped: Collection[str] = frozenset(),
-) -> tuple[list[dict[str, Any]], set[str], list[dict[str, Any]], list[str]]:
+    dedupe_exact: bool = False,
+) -> tuple[
+    list[dict[str, Any]], set[str], list[dict[str, Any]], list[str], list[dict[str, str]]
+]:
     """Build index rows for one annotated partition, excluding all-sky labels.
 
     Args:
@@ -147,15 +152,24 @@ def split_rows(
         checked: Digest cache of already verified files, updated in place.
         used_keys: Image keys already claimed; updated in place.
         skipped: Image keys whose labels carry no valid non-sky pixels.
+        dedupe_exact: Drop later images with RGB bytes already published in this
+            partition instead of failing. Samples are visited in image-key order,
+            so the lowest key survives independently of manifest order.
 
     Returns:
-        A tuple of rows, RGB digests, low-coverage reports and the skipped keys
-        that actually occurred in this selection.
+        A tuple of rows, RGB digests, low-coverage reports, the skipped keys that
+        actually occurred in this selection, and the dropped byte-identical pairs.
+
+    Raises:
+        ValueError: If an image key repeats, or if RGB bytes repeat while
+            ``dedupe_exact`` is off.
     """
     rows: list[dict[str, Any]] = []
     hashes: set[str] = set()
+    by_hash: dict[str, str] = {}
     low_coverage: list[dict[str, Any]] = []
     skipped_here: list[str] = []
+    dropped: list[dict[str, str]] = []
     for sample in sorted(data.source["samples"], key=lambda s: s["image_key"]):
         key = sample["image_key"]
         if key in used_keys:
@@ -165,14 +179,23 @@ def split_rows(
             skipped_here.append(key)
             continue
         row = collection_row(root, split, role, sample, data, depth_rows, depth, checked)
+        digest = row["image"]["sha256"]
+        if digest in by_hash:
+            if not dedupe_exact:
+                raise ValueError(
+                    f"Duplicate RGB bytes in {split}: {key} matches {by_hash[digest]}; "
+                    "pass --dedupe-exact to drop the later image."
+                )
+            used_keys.discard(key)
+            dropped.append({"kept": by_hash[digest], "dropped": key, "sha256": digest})
+            continue
+        by_hash[digest] = key
+        hashes.add(digest)
         rows.append(row)
-        if row["image"]["sha256"] in hashes:
-            raise ValueError(f"Duplicate RGB bytes in {split}: {key}")
-        hashes.add(row["image"]["sha256"])
         fraction = row["targets"]["depth"]["valid_fraction"]
         if fraction < LOW_COVERAGE_FRACTION:
             low_coverage.append({"sample_id": key, "valid_fraction": fraction})
-    return rows, hashes, low_coverage, skipped_here
+    return rows, hashes, low_coverage, skipped_here, dropped
 
 
 def collection_row(
