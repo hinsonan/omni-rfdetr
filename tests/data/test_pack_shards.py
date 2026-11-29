@@ -133,3 +133,53 @@ def test_pack_records_shard_digests(published: tuple[Path, Path, Path]) -> None:
         payload = (output / entry["path"]).read_bytes()
         assert entry["bytes"] == len(payload)
         assert entry["sha256"] == hashlib.sha256(payload).hexdigest()
+
+
+def test_shard_workers_reproduce_the_single_process_pack(
+    published: tuple[Path, Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Writing each shard in its own run must equal the one-process pack exactly."""
+    symlink, _copy, output = published
+    packer = _load("pack_depth_dataset.py")
+    common_args = [
+        "--root", str(symlink.parents[2]),
+        "--name", DATASET,
+        "--repo-id", "user/repo",
+        "--shard-gb", "0.00000001",
+    ]
+    assert packer.main(common_args + ["--dry-run"]) == 0
+    planned = [line for line in capsys.readouterr().out.splitlines() if line.startswith("  shards/dataset-")]
+    assert len(planned) > 1
+
+    single = tmp_path / "exports" / "single"
+    assert packer.main(common_args + ["--output", str(single)]) == 0
+    assert _members(single) == _members(output)
+
+    staged = tmp_path / "exports" / "staged"
+    staged_args = common_args + ["--output", str(staged)]
+    for index in range(len(planned)):
+        assert packer.main(staged_args + ["--shard-index", str(index)]) == 0
+    assert not staged.exists()
+    assert packer.main(staged_args + ["--finalize"]) == 0
+
+    assert _members(staged) == _members(single)
+    assert (staged / "manifest.json").read_bytes() == (single / "manifest.json").read_bytes()
+    assert not (tmp_path / "exports" / ".staged.progress").exists()
+
+
+def test_finalize_refuses_an_incomplete_pack(
+    published: tuple[Path, Path, Path], tmp_path: Path
+) -> None:
+    """A shard stream the driver never finished blocks publication."""
+    symlink, _copy, _output = published
+    packer = _load("pack_depth_dataset.py")
+    staged_args = [
+        "--root", str(symlink.parents[2]),
+        "--name", DATASET,
+        "--repo-id", "user/repo",
+        "--shard-gb", "0.00000001",
+        "--output", str(tmp_path / "exports" / "staged"),
+    ]
+    assert packer.main(staged_args + ["--shard-index", "0"]) == 0
+    with pytest.raises(SystemExit):
+        packer.main(staged_args + ["--finalize"])
