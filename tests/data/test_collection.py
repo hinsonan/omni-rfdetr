@@ -25,6 +25,7 @@ from PIL import Image
 from torch.utils.data import DataLoader
 
 from omni import main
+from omni.core.storage import json_bytes
 from omni.data.collection import CollectionConfig, prepare_collection
 from omni.data.teacher import PreparedImage
 from omni.depth.training.dataset import OmniDataset
@@ -69,6 +70,37 @@ class CollectionTest(unittest.TestCase):
 
     def prepare(self) -> None:
         self.assertEqual(prepare_collection(self.config), 0)
+
+    def test_published_records_match_the_integrity_receipt(self) -> None:
+        """``dataset.json`` quotes the digest and size the receipt recorded."""
+        self.prepare()
+        dataset = json.loads((self.output / "dataset.json").read_text())
+        receipt = json.loads((self.output / "_omni_assets.json").read_text())["files"]
+        records = list(dataset["files"].values()) + list(dataset["annotation_sets"].values())
+        self.assertTrue(records)
+        for record in records:
+            self.assertEqual(receipt[record["path"]]["sha256"], record["sha256"])
+            self.assertEqual(receipt[record["path"]]["bytes"], record["bytes"])
+
+    def test_streamed_annotations_match_the_canonical_encoder(self) -> None:
+        """A streamed annotation document equals what ``json_bytes`` would produce."""
+        self.prepare()
+        documents = sorted((self.output / "train").glob("*.coco.json"))
+        self.assertTrue(documents)
+        for path in documents:
+            published = path.read_bytes()
+            self.assertEqual(published, json_bytes(json.loads(published)))
+
+    def test_published_index_has_one_line_per_row(self) -> None:
+        """The index is streamed row by row with the final dataset-relative paths."""
+        self.prepare()
+        lines = (self.output / "train/depth.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            row = json.loads(line)
+            self.assertEqual(row["partition"], "train")
+            self.assertTrue(row["image"]["path"].startswith("train/"))
+            self.assertTrue(row["targets"]["depth"]["asset"]["path"].startswith("train/depth/"))
 
     def test_extra_partition_trains_beyond_coco(self) -> None:
         from omni.data.pseudo_labels import LabelConfig, generate_labels

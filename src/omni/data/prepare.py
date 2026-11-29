@@ -357,7 +357,8 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
     manifest_path, recipe_path = directory / "manifest.json", directory / "recipe.json"
     if not manifest_path.is_file() or not recipe_path.is_file():
         return False
-    manifest: dict[str, Any] = json.loads(manifest_path.read_text())
+    with manifest_path.open("r", encoding="utf-8") as handle:
+        manifest: dict[str, Any] = json.load(handle)
     samples = manifest.get("samples") or []
     allowed = {"complete", SKIPPED_SUPERVISION}
     if (

@@ -380,6 +380,19 @@ inside Hugging Face's file limits; uploading the raw copy tree
 symlink data root, and the pack adds about as much again. See the
 [full-run Hugging Face section](../depth/training/FULL_RUN.md#7-publish-a-complete-copy-to-hugging-face).
 
+**How publication streams.** A dataset is written in one pass: each asset is
+copied (or linked) while its SHA-256 is computed, so the digest cache built while
+verifying the rows is reused instead of hashing every file again. Generated
+content — the per-split `depth.jsonl` indexes and the COCO annotation documents —
+is produced straight into the staging directory instead of being assembled in
+memory, and `dataset.json`, which records the digest and size of every payload
+beside it, is written last. Peak memory therefore follows the number of files,
+not the size of the dataset: publishing 118k images holds a few hundred MB
+rather than several GB. `--dry-run` streams the same content into a counter and
+reports the same byte estimate. Free space is checked before a fixed plan is
+written and re-checked while streaming, so exhaustion is reported mid-write
+rather than before the first byte.
+
 ### Open Images as an extra corpus
 
 ```bash

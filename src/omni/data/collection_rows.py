@@ -51,7 +51,8 @@ def read_manifest(root: Path, path: Path, *, allow_skipped: bool = False) -> tup
     path = path.expanduser().resolve()
     if not path.is_relative_to(root):
         raise ValueError("All input manifests must be inside --root.")
-    manifest = json.loads(path.read_text())
+    with path.open("r", encoding="utf-8") as handle:
+        manifest = json.load(handle)
     if manifest.get("schema") != 1 or manifest.get("status") != "complete":
         raise ValueError(f"Expected a complete schema-1 manifest: {path}")
     allowed = {"complete", SKIPPED_SUPERVISION} if allow_skipped else {"complete"}
@@ -102,7 +103,8 @@ def load_split(
         if len(matches) != 1:
             raise ValueError(f"Expected exactly one {filename} annotation asset.")
         asset = matches[0]
-        documents[kind] = json.loads(verify_record(root, asset, checked).read_text())
+        with verify_record(root, asset, checked).open("r", encoding="utf-8") as handle:
+            documents[kind] = json.load(handle)
         annotation_sets[f"coco_{split}_{kind}"] = asset
     taxonomy = {
         "namespace": "coco2017",

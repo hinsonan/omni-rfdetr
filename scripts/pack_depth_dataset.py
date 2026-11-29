@@ -143,11 +143,11 @@ def _load_uploader() -> ModuleType:
     return module
 
 
-def _group(files: list[Path], shard_bytes: float) -> list[list[Path]]:
-    """Split sorted files into consecutive shard groups.
+def _group(entries: list[tuple[Path, int]], shard_bytes: float) -> list[list[tuple[Path, int]]]:
+    """Split sorted, already measured files into consecutive shard groups.
 
     Args:
-        files: Files in sorted order.
+        entries: ``(path, size)`` pairs in sorted order.
         shard_bytes: Approximate maximum bytes per group.
 
     Returns:
@@ -158,12 +158,12 @@ def _group(files: list[Path], shard_bytes: float) -> list[list[Path]]:
     """
     if shard_bytes <= 0:
         raise ValueError("--shard-gb must be positive.")
-    groups: list[list[Path]] = []
-    current: list[Path] = []
+    groups: list[list[tuple[Path, int]]] = []
+    current: list[tuple[Path, int]] = []
     size = 0
-    for path in files:
-        current.append(path)
-        size += path.stat().st_size
+    for entry in entries:
+        current.append(entry)
+        size += entry[1]
         if size >= shard_bytes:
             groups.append(current)
             current, size = [], 0
@@ -172,12 +172,12 @@ def _group(files: list[Path], shard_bytes: float) -> list[list[Path]]:
     return groups
 
 
-def _write_shard(path: Path, files: list[Path], base: Path) -> tuple[int, str, int]:
+def _write_shard(path: Path, files: list[tuple[Path, int]], base: Path) -> tuple[int, str, int]:
     """Write one deterministic tar shard and return its size, SHA-256 and file count.
 
     Args:
         path: Destination ``.tar`` file.
-        files: Files to add, in order.
+        files: ``(path, size)`` pairs to add, in order.
         base: Directory the member names are relative to.
 
     Returns:
@@ -187,9 +187,9 @@ def _write_shard(path: Path, files: list[Path], base: Path) -> tuple[int, str, i
     with path.open("wb") as raw:
         writer = _HashingWriter(raw, digest)
         with tarfile.open(fileobj=writer, mode="w", format=tarfile.PAX_FORMAT) as archive:
-            for source in files:
+            for source, size in files:
                 info = tarfile.TarInfo(source.relative_to(base).as_posix())
-                info.size = source.stat().st_size
+                info.size = size
                 info.mode = 0o644
                 info.mtime = 0
                 info.uid = info.gid = 0
@@ -295,19 +295,20 @@ def main(argv: list[str] | None = None) -> int:
 
     uploader = _load_uploader()
     files, base = uploader.upload_manifest(root, args.name, "dataset")
-    dataset_bytes = sum(path.stat().st_size for path in files)
-    groups = _group(files, args.shard_gb * 1e9)
+    measured = [(path, path.stat().st_size) for path in files]
+    dataset_bytes = sum(size for _path, size in measured)
+    groups = _group(measured, args.shard_gb * 1e9)
     extractor = Path(__file__).resolve().with_name("extract_dataset.py")
     if not extractor.is_file():
         raise SystemExit(f"Missing extractor: {extractor}")
 
     print(f"Dataset: {root / 'datasets' / 'depth' / args.name}")
     print(f"Pack:    {output}")
-    print(f"Files:   {len(files)} ({dataset_bytes / 1e9:.2f} GB)")
+    print(f"Files:   {len(measured)} ({dataset_bytes / 1e9:.2f} GB)")
     print(f"Shards:  {len(groups)} at about {args.shard_gb:g} GB each")
     if args.dry_run:
         for index, group in enumerate(groups):
-            size = sum(path.stat().st_size for path in group)
+            size = sum(group_size for _path, group_size in group)
             print(f"  shards/dataset-{index:03d}.tar: {len(group)} files, {size / 1e9:.2f} GB")
         print("Dry run: nothing written.")
         return 0
@@ -340,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
             "name": args.name,
             "repo_id": args.repo_id,
             "dataset_bytes": dataset_bytes,
-            "dataset_files": len(files),
+            "dataset_files": len(measured),
             "shards": entries,
         }
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -353,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         raise
 
     tar_bytes = sum(entry["bytes"] for entry in entries)
-    print(f"Packed {len(files)} file(s) into {len(entries)} shard(s), {tar_bytes / 1e9:.2f} GB of tar.")
+    print(f"Packed {len(measured)} file(s) into {len(entries)} shard(s), {tar_bytes / 1e9:.2f} GB of tar.")
     print(
         f"Upload with: python3 scripts/upload_depth_labels.py --root {root} --name {args.name} "
         f"--repo-id {args.repo_id} --layout shards --pack-dir {output}"

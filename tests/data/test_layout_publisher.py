@@ -210,3 +210,90 @@ def test_missing_native_primitive_fails_without_fallback(
         loader.assert_not_called()
     else:
         loader.assert_called_once()
+
+
+def test_generated_producer_streams_in_chunks(tmp_path: Path) -> None:
+    """A producer writes straight to disk and is hashed as it goes."""
+    chunks = [b"a" * 10, b"b" * 5]
+
+    def write(stream: object) -> None:
+        for chunk in chunks:
+            stream.write(chunk)  # type: ignore[attr-defined]
+
+    dest = tmp_path / "dataset"
+    size = layout.publish_layout(
+        tmp_path, dest, lambda: iter([("part.bin", layout.Generated(write))]), storage="copy", dry_run=False
+    )
+    payload = b"".join(chunks)
+    receipt = json.loads((dest / "_omni_assets.json").read_text())["files"]
+    assert (dest / "part.bin").read_bytes() == payload
+    assert receipt["part.bin"] == {
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "bytes": len(payload),
+        "kind": "generated",
+    }
+    assert size == len(payload) + len((dest / "_omni_assets.json").read_bytes())
+
+
+def test_plan_callable_is_replayed_for_dry_run_and_write(tmp_path: Path) -> None:
+    """A callable plan is evaluated once per run, so it can stream a large dataset."""
+    source = tmp_path / "raw.jpg"
+    source.write_bytes(b"pixels")
+    calls: list[int] = []
+
+    def plan() -> object:
+        calls.append(1)
+        return iter([("train/raw.jpg", source), ("train/notes.txt", b"n")])
+
+    dest = tmp_path / "dataset"
+    expected = layout.publish_layout(tmp_path, dest, plan, storage="copy", dry_run=True)  # type: ignore[arg-type]
+    actual = layout.publish_layout(tmp_path, dest, plan, storage="copy", dry_run=False)  # type: ignore[arg-type]
+    assert expected == actual
+    assert len(calls) == 2
+    assert (dest / "train/raw.jpg").read_bytes() == b"pixels"
+
+
+def test_known_digests_are_not_rehashed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A digest cache verified earlier in the same run replaces the receipt pass."""
+    source = tmp_path / "raw.jpg"
+    source.write_bytes(b"pixels")
+    digest = hashlib.sha256(b"pixels").hexdigest()
+    monkeypatch.setattr(layout, "sha256", Mock(side_effect=AssertionError("rehashed")))
+    dest = tmp_path / "dataset"
+    layout.publish_layout(
+        tmp_path,
+        dest,
+        {"train/raw.jpg": source},
+        storage="copy",
+        dry_run=False,
+        digests={source.relative_to(tmp_path).as_posix(): digest},
+    )
+    receipt = json.loads((dest / "_omni_assets.json").read_text())["files"]
+    assert receipt["train/raw.jpg"]["sha256"] == digest
+
+
+def test_changed_source_is_detected_while_copying(tmp_path: Path) -> None:
+    """A stale digest fails the copy instead of a separate pre-write pass."""
+    source = tmp_path / "raw.jpg"
+    source.write_bytes(b"pixels")
+    dest = tmp_path / "dataset"
+    with pytest.raises(ValueError, match="Source changed"):
+        layout.publish_layout(
+            tmp_path,
+            dest,
+            {"train/raw.jpg": source},
+            storage="copy",
+            dry_run=False,
+            digests={source.relative_to(tmp_path).as_posix(): "0" * 64},
+        )
+    assert not dest.exists()
+    assert not list(tmp_path.glob(".dataset.staging-*"))
+
+
+@pytest.mark.parametrize("entries", [[("a", b"x"), ("a", b"y")], [("a/b", b"x"), ("a", b"y")]])
+def test_streamed_name_collisions_are_rejected(tmp_path: Path, entries: list[tuple[str, bytes]]) -> None:
+    """Duplicate and file/directory collisions fail in stream order, either way round."""
+    with pytest.raises(ValueError, match="collision"):
+        layout.publish_layout(
+            tmp_path, tmp_path / "dataset", lambda: iter(entries), storage="copy", dry_run=True
+        )

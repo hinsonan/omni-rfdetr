@@ -12,10 +12,10 @@ has passed, so a failed preparation leaves no partial collection behind.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -333,7 +333,7 @@ class CollectionBuilder:
             annotation_sets=self.annotation_sets,
             depth=self.depth,
         )
-        return publish_collection(self.config, self.root, contents)
+        return publish_collection(self.config, self.root, contents, digests=self.checked)
 
 
 def _partition_report(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -402,13 +402,35 @@ class CollectionContents:
     depth: dict[str, Any]
 
 
-def publish_collection(config: CollectionConfig, root: Path, contents: CollectionContents) -> int:
-    """Publish a split-local, portable depth dataset atomically."""
+def publish_collection(
+    config: CollectionConfig,
+    root: Path,
+    contents: CollectionContents,
+    *,
+    digests: Mapping[str, str] | None = None,
+) -> int:
+    """Publish a split-local, portable depth dataset atomically.
+
+    Every asset is streamed into the staging directory while its digest is
+    computed, and the COCO annotations and per-split indexes are produced on
+    demand, so publishing a dataset does not hold its payloads in memory.
+
+    Args:
+        config: Resolved collection recipe naming the destination.
+        root: Data root that contains the source assets.
+        contents: Partitions, metadata and held-out evaluation to publish.
+        digests: Verified SHA-256 per root-relative source path. Reusing the
+            digests confirmed while building the rows avoids hashing every asset
+            a second time.
+
+    Returns:
+        The payload byte count reported by the publication.
+    """
     from omni.data.datacard import depth_datacard
-    from omni.data.layout import publish_layout
+    from omni.data.layout import Deferred, Generated, Source, publish_layout
 
     destination = root / "datasets" / "depth" / config.name
-    files: dict[str, bytes | Path] = {}
+    checked = dict(digests or {})
     metadata: dict[str, Any] = {
         "schema": 1, "kind": "omni-depth-dataset", "name": config.name,
         "storage": config.storage, "counts": {}, "files": {}, "annotation_sets": {},
@@ -421,63 +443,64 @@ def publish_collection(config: CollectionConfig, root: Path, contents: Collectio
         },
         "detection_coverage": "Only source-annotated images appear in COCO; extra depth-only images are excluded.",
     }
+    payloads: list[tuple[str, bytes]] = []
     if contents.evaluation is not None:
-        evaluation = json_bytes(contents.evaluation)
-        files["evaluation.json"] = evaluation
-        metadata["files"]["evaluation"] = _bytes_record("evaluation.json", evaluation)
-    taxonomy = json_bytes(contents.taxonomy)
-    files["taxonomy.json"] = taxonomy
-    metadata["files"]["taxonomy"] = _bytes_record("taxonomy.json", taxonomy)
-    report = json_bytes(contents.report)
-    files["report.json"] = report
-    metadata["files"]["report"] = _bytes_record("report.json", report)
+        payloads.append(("evaluation.json", json_bytes(contents.evaluation)))
+        metadata["files"]["evaluation"] = _bytes_record("evaluation.json", payloads[-1][1])
+    payloads.append(("taxonomy.json", json_bytes(contents.taxonomy)))
+    metadata["files"]["taxonomy"] = _bytes_record("taxonomy.json", payloads[-1][1])
+    payloads.append(("report.json", json_bytes(contents.report)))
+    metadata["files"]["report"] = _bytes_record("report.json", payloads[-1][1])
+
+    splits: list[tuple[str, list[dict[str, Any]]]] = []
+    indexes: list[tuple[str, str]] = []
+    annotations: list[tuple[str, str, list[dict[str, Any]], str]] = []
     for old_split in ("train", "val", "test"):
         if old_split not in contents.partitions:
             continue
         split = "valid" if old_split == "val" else old_split
-        rows = copy.deepcopy(contents.partitions[old_split])
+        rows = list(contents.partitions[old_split])
         if old_split == "train":
-            rows.extend(copy.deepcopy(contents.partitions.get("extra", [])))
-        for row in rows:
-            row["partition"] = split
-            stem = hashlib.sha256(row["sample_id"].encode()).hexdigest()
-            image = row["image"]
-            image_path = f"{split}/{stem}{Path(image['path']).suffix.lower()}"
-            depth = row["targets"]["depth"]["asset"]
-            depth_path = f"{split}/depth/{stem}.npz"
-            files[image_path] = safe_path(root, image["path"])
-            files[depth_path] = safe_path(root, depth["path"])
-            image["path"], depth["path"] = image_path, depth_path
-        index_path = f"{split}/depth.jsonl"
-        index = b"".join((json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode() for row in rows)
-        files[index_path] = index
-        metadata["files"][split] = _bytes_record(index_path, index)
+            rows.extend(contents.partitions.get("extra", []))
         metadata["counts"][split] = len(rows)
+        splits.append((split, rows))
+        indexes.append((split, f"{split}/depth.jsonl"))
         for kind in ("instances", "pose"):
             name = f"coco_{old_split}_{kind}"
             if name not in contents.annotation_sets:
                 continue
-            source = json.loads(verify_record(root, contents.annotation_sets[name], {}).read_text())
-            annotated = [row for row in rows if kind in row["targets"]]
-            by_id = {row["source"]["image_id"]: row for row in annotated}
-            source["images"] = [
-                {**image, "file_name": Path(by_id[image["id"]]["image"]["path"]).name}
-                for image in source["images"] if image["id"] in by_id
-            ]
-            source["annotations"] = [a for a in source["annotations"] if a["image_id"] in by_id]
             filename = "_annotations.coco.json" if kind == "instances" else "_pose.coco.json"
-            annotation_path = f"{split}/{filename}"
-            annotation = json_bytes(source)
-            files[annotation_path] = annotation
-            metadata["annotation_sets"][name] = _bytes_record(annotation_path, annotation)
-    files["dataset.json"] = json_bytes(metadata)
-    files["DATACARD.md"] = depth_datacard(
-        metadata,
-        contents.report,
-        contents.evaluation,
-        selections=_datacard_selections(config, root),
-    )
-    size = publish_layout(root, destination, files, storage=config.storage, dry_run=config.dry_run)
+            annotations.append((name, f"{split}/{filename}", rows, kind))
+
+    def plan() -> Iterator[tuple[str, Any]]:
+        for name, data in payloads:
+            yield name, data
+        for split, rows in splits:
+            for row in rows:
+                stem = hashlib.sha256(row["sample_id"].encode()).hexdigest()
+                image = row["image"]
+                depth = row["targets"]["depth"]["asset"]
+                image_path = f"{split}/{stem}{Path(image['path']).suffix.lower()}"
+                depth_path = f"{split}/depth/{stem}.npz"
+                source_image = safe_path(root, image["path"])
+                source_depth = safe_path(root, depth["path"])
+                row["partition"] = split
+                image["path"], depth["path"] = image_path, depth_path
+                yield image_path, Source(source_image)
+                yield depth_path, Source(source_depth)
+            yield f"{split}/depth.jsonl", Generated(_write_index(rows))
+        for name, path, rows, kind in annotations:
+            source = verify_record(root, contents.annotation_sets[name], checked)
+            yield path, Generated(_write_annotation_document(source, rows, kind))
+        yield "DATACARD.md", depth_datacard(
+            metadata,
+            contents.report,
+            contents.evaluation,
+            selections=_datacard_selections(config, root),
+        )
+        yield "dataset.json", Deferred(_write_metadata(metadata, indexes, annotations))
+
+    size = publish_layout(root, destination, plan, storage=config.storage, dry_run=config.dry_run, digests=checked)
     print(f"{'Would publish' if config.dry_run else 'Published'} {destination}; physical bytes={size}.")
     print(
         f"Validated train={len(contents.partitions['train'])}, "
@@ -488,6 +511,98 @@ def publish_collection(config: CollectionConfig, root: Path, contents: Collectio
     for warning in contents.report["warnings"]:
         print(f"Warning: {warning}")
     return 0
+
+
+def _write_index(rows: list[dict[str, Any]]) -> Any:
+    """Return a producer that streams one split's ``depth.jsonl``.
+
+    Args:
+        rows: Rows of the split, in publication order.
+
+    Returns:
+        A callable writing each row as one JSON line.
+    """
+
+    def write(stream: Any) -> None:
+        for row in rows:
+            stream.write((json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode())
+
+    return write
+
+
+def _write_annotation_document(source: Path, rows: list[dict[str, Any]], kind: str) -> Any:
+    """Return a producer that streams one filtered COCO annotation document.
+
+    Args:
+        source: Completed source annotation JSON for the split.
+        rows: Published rows of the split, with their final asset paths.
+        kind: ``instances`` or ``pose``; only rows carrying it are published.
+
+    Returns:
+        A callable writing the filtered document.
+    """
+    from omni.data.annotation_export import write_filtered_coco
+
+    by_id = {row["source"]["image_id"]: row for row in rows if kind in row["targets"]}
+
+    def map_image(image: dict[str, Any]) -> dict[str, Any] | None:
+        """Rewrite ``file_name`` for a published image, or drop it."""
+        row = by_id.get(image["id"])
+        if row is None:
+            return None
+        return {**image, "file_name": Path(row["image"]["path"]).name}
+
+    def keep_annotation(annotation: dict[str, Any]) -> bool:
+        """Whether an annotation belongs to a published image."""
+        return annotation["image_id"] in by_id
+
+    def write(stream: Any) -> None:
+        write_filtered_coco(source, stream, map_image=map_image, keep_annotation=keep_annotation)
+
+    return write
+
+
+def _write_metadata(
+    metadata: dict[str, Any],
+    indexes: list[tuple[str, str]],
+    annotations: list[tuple[str, str, list[dict[str, Any]], str]],
+) -> Any:
+    """Return a deferred producer for ``dataset.json``.
+
+    The index records the digest and size of every payload generated beside it,
+    which are known only once those files have been written.
+
+    Args:
+        metadata: Dataset document, filled in when the producer runs.
+        indexes: ``(split, path)`` of each generated ``depth.jsonl``.
+        annotations: ``(name, path, rows, kind)`` of each generated document.
+
+    Returns:
+        A callable taking the stream and the receipt of earlier files.
+    """
+
+    def write(stream: Any, receipt: Mapping[str, dict[str, str | int]]) -> None:
+        for split, path in indexes:
+            metadata["files"][split] = _receipt_record(path, receipt)
+        for name, path, _rows, _kind in annotations:
+            metadata["annotation_sets"][name] = _receipt_record(path, receipt)
+        stream.write(json_bytes(metadata))
+
+    return write
+
+
+def _receipt_record(path: str, receipt: Mapping[str, dict[str, str | int]]) -> dict[str, Any]:
+    """Describe one generated file from its publication receipt.
+
+    Args:
+        path: Dataset-relative file name.
+        receipt: Records of every file written before the caller.
+
+    Returns:
+        A mapping with the file's path, digest and size.
+    """
+    record = receipt[path]
+    return {"path": path, "sha256": record["sha256"], "bytes": record["bytes"]}
 
 
 def _bytes_record(path: str, payload: bytes) -> dict[str, Any]:
