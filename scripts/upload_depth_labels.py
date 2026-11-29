@@ -39,6 +39,7 @@ import fnmatch
 import json
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 #: Conservative default below the documented 1 GB regular-file commit payload.
@@ -140,6 +141,10 @@ def _select_files(root: Path, patterns: list[str]) -> list[Path]:
 def _dataset_files(dataset: Path, *, allow_symlink: bool = False) -> list[Path]:
     """List every regular file in a self-contained dataset directory.
 
+    Entries are classified from the directory entry type, so listing a
+    symlink-mode publication does not follow every link; on a network mount that
+    would cost one metadata request per asset.
+
     Args:
         dataset: Published ``datasets/depth/<name>`` directory.
         allow_symlink: Accept a symlink-mode dataset, whose assets resolve inside
@@ -152,13 +157,38 @@ def _dataset_files(dataset: Path, *, allow_symlink: bool = False) -> list[Path]:
     Raises:
         SystemExit: If the dataset contains symlinks and is therefore not a copy.
     """
-    links = sorted(path for path in dataset.rglob("*") if path.is_symlink())
+    files: list[Path] = []
+    links: list[Path] = []
+    for path, is_link in _walk_entries(dataset):
+        if is_link:
+            links.append(path)
+        else:
+            files.append(path)
     if links and not allow_symlink:
         raise SystemExit(
             f"Dataset is not self-contained: {len(links)} symlink(s), first: {links[0]}\n"
             "Republish it with `omni data prepare depth ... --storage copy` and upload again."
         )
-    return sorted(path for path in dataset.rglob("*") if path.is_file() or (allow_symlink and path.is_symlink()))
+    return sorted(files + links if allow_symlink else files)
+
+
+def _walk_entries(directory: Path) -> Iterator[tuple[Path, bool]]:
+    """Yield every non-directory entry under ``directory`` with its link status.
+
+    Args:
+        directory: Directory to walk.
+
+    Yields:
+        ``(path, is_symlink)`` pairs, in filesystem order.
+    """
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                yield from _walk_entries(Path(entry.path))
+            elif entry.is_symlink():
+                yield Path(entry.path), True
+            elif entry.is_file(follow_symlinks=False):
+                yield Path(entry.path), False
 
 
 def _size_gb(paths: list[Path]) -> float:
