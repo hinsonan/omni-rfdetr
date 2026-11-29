@@ -164,10 +164,18 @@ resolves `--device auto`, so it uses CUDA when available and falls back to CPU
 
 ## pack_depth_dataset.py
 
-Turns a self-contained copy dataset into the public-release pack: verified tar
-shards plus a manifest, an extractor, a README and `.gitattributes`. This is
-what keeps the repository inside Hugging Face's limits: ~50 files instead of
-~236k, with no folder above 10k entries.
+Turns a published dataset into the public-release pack: verified tar shards plus
+a manifest, an extractor, a README and `.gitattributes`. This is what keeps the
+repository inside Hugging Face's limits: ~50 files instead of ~236k, with no
+folder above 10k entries.
+
+A `--storage symlink` dataset is packed too: the packer resolves the links, so
+the archive carries the real bytes, and it rewrites `dataset.json`,
+`_omni_assets.json` and `DATACARD.md` to record `storage: "copy"` with fresh
+digests. That makes packing a verified symlink publication the cheapest route to
+a public repository — one read and one write instead of republishing a copy
+first. The result is byte-identical to packing a dataset prepared with
+`--storage copy`.
 
 ```bash
 export OMNI_DATA_HOME=/mnt/omni-data
@@ -180,7 +188,7 @@ python3 scripts/pack_depth_dataset.py \
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--name` | required | Copy dataset under `datasets/depth/`. |
+| `--name` | required | Dataset under `datasets/depth/`, symlink or copy. |
 | `--repo-id` | required | Repository ID used in the generated README commands. |
 | `--root` | `$OMNI_DATA_HOME` or `./omni-depth-full` | Omni data root. |
 | `--output` | `<root>/exports/<name>` | Pack directory; must be empty unless `--force`. |
@@ -189,9 +197,11 @@ python3 scripts/pack_depth_dataset.py \
 | `--force` | off | Replace an existing pack directory. |
 | `--dry-run` | off | Print the shard plan; write nothing. |
 
-The dataset must be published with `--storage copy`; the packer validates it the
-same way the uploader does. Run `omni data verify --root "$OMNI_DATA_HOME"`
+The dataset must be a complete publication; the packer validates its metadata
+the same way the uploader does. Run `omni data verify --root "$OMNI_DATA_HOME"`
 first (the full script does) so the pack is built from checksum-verified files.
+Packing a symlink dataset does not skip verification — it reuses it, because the
+receipt already records the digest of every asset.
 Shards are written deterministically (sorted paths, zero mtime/uid/gid, mode
 0644) and hashed while writing, so the manifest digest is the hash of the bytes
 that were written.
@@ -206,8 +216,9 @@ extract_dataset.py      standalone extractor (copied from this folder)
 shards/dataset-000.tar  dataset-relative files, sorted by path
 ```
 
-Peak disk use is the copy dataset plus the pack, so the full run needs about
-279 GB and is documented for a 400 GB+ volume.
+Peak disk use is the source dataset plus the pack. Packing a symlink dataset
+adds only the pack (~88 GB for a full COCO copy) instead of an intermediate
+copy dataset, which is why a 400 GB volume is comfortable rather than tight.
 
 ## upload_depth_labels.py
 

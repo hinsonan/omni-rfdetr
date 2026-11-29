@@ -137,11 +137,14 @@ def _select_files(root: Path, patterns: list[str]) -> list[Path]:
     return sorted(found)
 
 
-def _dataset_files(dataset: Path) -> list[Path]:
+def _dataset_files(dataset: Path, *, allow_symlink: bool = False) -> list[Path]:
     """List every regular file in a self-contained dataset directory.
 
     Args:
         dataset: Published ``datasets/depth/<name>`` directory.
+        allow_symlink: Accept a symlink-mode dataset, whose assets resolve inside
+            the data root. Only the shard packer uses this, because it copies the
+            resolved bytes into the archive.
 
     Returns:
         Sorted absolute file paths, rooted at ``dataset``.
@@ -150,12 +153,12 @@ def _dataset_files(dataset: Path) -> list[Path]:
         SystemExit: If the dataset contains symlinks and is therefore not a copy.
     """
     links = sorted(path for path in dataset.rglob("*") if path.is_symlink())
-    if links:
+    if links and not allow_symlink:
         raise SystemExit(
             f"Dataset is not self-contained: {len(links)} symlink(s), first: {links[0]}\n"
             "Republish it with `omni data prepare depth ... --storage copy` and upload again."
         )
-    return sorted(path for path in dataset.rglob("*") if path.is_file())
+    return sorted(path for path in dataset.rglob("*") if path.is_file() or (allow_symlink and path.is_symlink()))
 
 
 def _size_gb(paths: list[Path]) -> float:
@@ -227,14 +230,17 @@ def _check_labels_inputs(root: Path, name: str) -> None:
         )
 
 
-def _check_dataset_inputs(dataset: Path) -> None:
-    """Fail early unless ``dataset`` is a complete copy-mode publication.
+def _check_dataset_inputs(dataset: Path, *, allow_symlink: bool = False) -> None:
+    """Fail early unless ``dataset`` is a complete publication of the right mode.
 
     Args:
         dataset: Published ``datasets/depth/<name>`` directory.
+        allow_symlink: Accept a symlink-mode publication, whose assets still
+            resolve inside the data root. Only the shard packer sets it.
 
     Raises:
-        SystemExit: If metadata is absent, malformed, or declares symlink storage.
+        SystemExit: If metadata is absent, malformed, or declares the wrong
+            storage mode.
     """
     dataset_doc = dataset / "dataset.json"
     receipt = dataset / "_omni_assets.json"
@@ -248,7 +254,8 @@ def _check_dataset_inputs(dataset: Path) -> None:
         raise SystemExit(f"Cannot read dataset metadata under {dataset}: {error}") from error
     if metadata.get("kind") != "omni-depth-dataset":
         raise SystemExit(f"Expected an omni-depth-dataset, found kind={metadata.get('kind')!r}.")
-    if metadata.get("storage") != "copy" or payload.get("storage") != "copy":
+    accepted = {"copy", "symlink"} if allow_symlink else {"copy"}
+    if metadata.get("storage") not in accepted or payload.get("storage") not in accepted:
         raise SystemExit(
             "Dataset is not self-contained: dataset.json/_omni_assets.json do not declare storage='copy'.\n"
             "Republish it with `omni data prepare depth ... --storage copy` before uploading --layout dataset."
@@ -459,7 +466,9 @@ def _upload(args: argparse.Namespace, files: list[Path], base: Path) -> int:
     return 0
 
 
-def upload_manifest(root: Path, name: str, layout: str, pack_dir: Path | None = None) -> tuple[list[Path], Path]:
+def upload_manifest(
+    root: Path, name: str, layout: str, pack_dir: Path | None = None, *, allow_symlink: bool = False
+) -> tuple[list[Path], Path]:
     """Select the files one upload layout publishes, with their repository base.
 
     Other tooling (for example ``verify_depth_upload.py``) uses this to compare a
@@ -470,6 +479,8 @@ def upload_manifest(root: Path, name: str, layout: str, pack_dir: Path | None = 
         name: Depth label set and dataset name.
         layout: ``labels``, ``dataset`` or ``shards``.
         pack_dir: Tar-shard pack directory, or ``None`` for ``<root>/exports/<name>``.
+        allow_symlink: Accept symlink assets in the ``dataset`` layout. The packer
+            passes it because it stores the resolved bytes.
 
     Returns:
         The selected files and the base directory for repository-relative paths.
@@ -483,8 +494,8 @@ def upload_manifest(root: Path, name: str, layout: str, pack_dir: Path | None = 
         return _pack_files(pack), pack
     dataset = root / "datasets" / "depth" / name
     if layout == "dataset":
-        _check_dataset_inputs(dataset)
-        return _dataset_files(dataset), dataset
+        _check_dataset_inputs(dataset, allow_symlink=allow_symlink)
+        return _dataset_files(dataset, allow_symlink=allow_symlink), dataset
     _check_labels_inputs(root, name)
     return _select_files(root, _patterns(name)), root
 

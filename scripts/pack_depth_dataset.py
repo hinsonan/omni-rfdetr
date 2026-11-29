@@ -20,6 +20,11 @@ The pack contains:
 ``.gitattributes``
     Marks ``*.tar`` as Git LFS.
 
+A dataset published with ``--storage symlink`` is packed by resolving its links,
+so the archive is self-contained. Its ``dataset.json``, ``_omni_assets.json`` and
+``DATACARD.md`` are rewritten to record ``storage: "copy"`` and re-hashed, because
+the archived dataset really does carry the bytes.
+
 Usage:
     python scripts/pack_depth_dataset.py --root "$OMNI_DATA_HOME" \
         --name coco-depth-full --repo-id you/omni-depth-coco \
@@ -31,6 +36,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -172,13 +178,102 @@ def _group(entries: list[tuple[Path, int]], shard_bytes: float) -> list[list[tup
     return groups
 
 
-def _write_shard(path: Path, files: list[tuple[Path, int]], base: Path) -> tuple[int, str, int]:
+def _json_bytes(value: Any) -> bytes:
+    """Serialize a record exactly as the dataset documents are.
+
+    Args:
+        value: JSON-serializable record.
+
+    Returns:
+        UTF-8 encoded, key-sorted, two-space indented JSON with a trailing newline.
+    """
+    return (json.dumps(value, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+
+
+def _materialize(base: Path) -> dict[str, bytes]:
+    """Return copy-mode replacements for a symlink-mode dataset's metadata.
+
+    Packing resolves the dataset's links, so the archived documents must not
+    claim to be symlinks. Only ``storage`` changes; every asset digest, count and
+    command in the archive stays exactly as published.
+
+    Args:
+        base: Published ``datasets/depth/<name>`` directory.
+
+    Returns:
+        Dataset-relative names mapped to replacement bytes, empty for a copy
+        dataset.
+
+    Raises:
+        SystemExit: If the card does not record symlink storage, or a replacement
+            has no receipt entry.
+    """
+    dataset = json.loads((base / "dataset.json").read_text())
+    if dataset.get("storage") != "symlink":
+        return {}
+    overrides: dict[str, bytes] = {"dataset.json": _copy_metadata(dataset)}
+    card_path = base / "DATACARD.md"
+    if card_path.is_file():
+        overrides["DATACARD.md"] = _flip_card(card_path.read_text()).encode("utf-8")
+    receipt = json.loads((base / "_omni_assets.json").read_text())
+    receipt["storage"] = "copy"
+    records = receipt["files"]
+    for name, payload in overrides.items():
+        record = records.get(name)
+        if record is None:
+            raise SystemExit(f"Receipt has no entry for {name}; repack a freshly published dataset.")
+        record["sha256"] = hashlib.sha256(payload).hexdigest()
+        record["bytes"] = len(payload)
+    overrides["_omni_assets.json"] = _json_bytes(receipt)
+    return overrides
+
+
+def _copy_metadata(dataset: dict[str, Any]) -> bytes:
+    """Mark a dataset document as a self-contained copy.
+
+    Args:
+        dataset: Parsed ``dataset.json``.
+
+    Returns:
+        Serialized document with ``storage`` set to ``copy``.
+    """
+    dataset["storage"] = "copy"
+    return _json_bytes(dataset)
+
+
+def _flip_card(card: str) -> str:
+    """Rewrite the storage notes in a depth datacard.
+
+    The renderer writes the storage mode in exactly two places, the overview row
+    and the reproduction command; both are replaced verbatim and the packed
+    result is asserted equal to a real copy-mode card in the tests.
+
+    Args:
+        card: Published ``DATACARD.md`` contents.
+
+    Returns:
+        Card contents describing copy storage.
+
+    Raises:
+        SystemExit: If either expected sentence is missing.
+    """
+    rows = ("| Storage | `symlink` |", "| Storage | `copy` |")
+    commands = ("--storage symlink", "--storage copy")
+    if rows[0] not in card or commands[0] not in card:
+        raise SystemExit("DATACARD.md does not record symlink storage; refusing to rewrite it.")
+    return card.replace(rows[0], rows[1]).replace(commands[0], commands[1])
+
+
+def _write_shard(
+    path: Path, files: list[tuple[Path, int]], base: Path, overrides: dict[str, bytes]
+) -> tuple[int, str, int]:
     """Write one deterministic tar shard and return its size, SHA-256 and file count.
 
     Args:
         path: Destination ``.tar`` file.
         files: ``(path, size)`` pairs to add, in order.
         base: Directory the member names are relative to.
+        overrides: Dataset-relative names whose archived bytes differ from disk.
 
     Returns:
         A tuple of bytes written, hex digest and member count.
@@ -188,12 +283,22 @@ def _write_shard(path: Path, files: list[tuple[Path, int]], base: Path) -> tuple
         writer = _HashingWriter(raw, digest)
         with tarfile.open(fileobj=writer, mode="w", format=tarfile.PAX_FORMAT) as archive:
             for source, size in files:
-                info = tarfile.TarInfo(source.relative_to(base).as_posix())
-                info.size = size
+                name = source.relative_to(base).as_posix()
+                if name in overrides:
+                    payload = overrides[name]
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                else:
+                    payload = None
+                    info = tarfile.TarInfo(name)
+                    info.size = size
                 info.mode = 0o644
                 info.mtime = 0
                 info.uid = info.gid = 0
                 info.uname = info.gname = ""
+                if payload is not None:
+                    archive.addfile(info, io.BytesIO(payload))
+                    continue
                 with source.open("rb") as handle:
                     archive.addfile(info, handle)
     return path.stat().st_size, digest.hexdigest(), len(files)
@@ -294,8 +399,12 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--shard-gb must be positive.")
 
     uploader = _load_uploader()
-    files, base = uploader.upload_manifest(root, args.name, "dataset")
-    measured = [(path, path.stat().st_size) for path in files]
+    files, base = uploader.upload_manifest(root, args.name, "dataset", allow_symlink=True)
+    overrides = _materialize(base) if not args.dry_run else {}
+    measured: list[tuple[Path, int]] = []
+    for path in files:
+        name = path.relative_to(base).as_posix()
+        measured.append((path, len(overrides[name]) if name in overrides else path.stat().st_size))
     dataset_bytes = sum(size for _path, size in measured)
     groups = _group(measured, args.shard_gb * 1e9)
     extractor = Path(__file__).resolve().with_name("extract_dataset.py")
@@ -326,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
         entries = []
         for index, group in enumerate(groups):
             relative = f"shards/dataset-{index:03d}.tar"
-            size, digest, count = _write_shard(staging / relative, group, base)
+            size, digest, count = _write_shard(staging / relative, group, base, overrides)
             entries.append({"path": relative, "bytes": size, "sha256": digest, "files": count})
             print(f"Wrote {relative}: {count} files, {size / 1e9:.2f} GB")
 
