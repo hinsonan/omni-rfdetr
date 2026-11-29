@@ -427,8 +427,9 @@ Behaviour:
   `<job>.complete` and runs `runpodctl pod remove "$RUNPOD_POD_ID"`.
 - Job failure or unverified upload: leaves the pod running and exits non-zero,
   so you can inspect the log and rerun the upload.
-- `--upload-only --package` packs a copy dataset with `pack_depth_dataset.py`
-  (reusing an existing pack at `PACK_DIR`) and uploads `--layout shards`.
+- `--upload-only --package` packs the dataset with `pack_depth_dataset.py`
+  (reusing an existing pack at `PACK_DIR`) and uploads `--layout shards`. Either
+  storage mode works: the packer resolves a symlink publication.
 - The network volume is never deleted from inside the pod. Remove it after
   confirming the repo:
   ```bash

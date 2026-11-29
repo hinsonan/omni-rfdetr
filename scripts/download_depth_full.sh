@@ -10,8 +10,9 @@
 # DEDUPE_EXACT defaults to 1: official COCO repeats a few images byte-for-byte, so the
 # preparation keeps the lowest image key of each identical pair and records the drop.
 # UPLOAD_LAYOUT defaults to shards for copy and labels for symlink. shards publishes the
-# copy dataset as verified tar shards (recommended for public repos); dataset uploads the
-# raw copy-mode directory; labels uploads labels plus metadata.
+# dataset as verified tar shards (recommended for public repos) and works for either
+# storage mode, because the packer resolves a symlink dataset; dataset uploads the raw
+# copy-mode directory; labels uploads labels plus metadata.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 DATASET="${DATASET:-coco-depth-full}"
@@ -32,10 +33,7 @@ if [[ "$UPLOAD_LAYOUT" != "labels" && "$UPLOAD_LAYOUT" != "dataset" && "$UPLOAD_
     echo "UPLOAD_LAYOUT must be labels, dataset or shards, not $UPLOAD_LAYOUT." >&2
     exit 1
 fi
-if [[ "$UPLOAD_LAYOUT" == "shards" && "$STORAGE" != "copy" ]]; then
-    echo "UPLOAD_LAYOUT=shards needs STORAGE=copy; a symlink dataset cannot be packed." >&2
-    exit 1
-fi
+
 
 if [[ -n "$HF_REPO_ID" && "$DRY_RUN" != 1 && -z "${HF_TOKEN:-}" ]]; then
     echo "Set HF_TOKEN to a write-scoped Hugging Face token before running with HF_REPO_ID=$HF_REPO_ID." >&2

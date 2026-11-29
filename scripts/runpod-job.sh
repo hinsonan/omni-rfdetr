@@ -129,15 +129,16 @@ preflight() {
         [[ -n "$VERIFY_ROOT" ]] || die "Set OMNI_DATA_HOME (or VERIFY_ROOT) for --upload-only."
         [[ -n "$VERIFY_REPO_ID" ]] || die "Set HF_REPO_ID (or VERIFY_REPO_ID) for --upload-only."
         [[ -n "${HF_TOKEN:-}" ]] || die "Set HF_TOKEN to a write-scoped Hugging Face token."
-        if [[ "$VERIFY_LAYOUT" == "auto" ]]; then
+        # --package always publishes the shard pack; the packer resolves a
+        # symlink dataset too, so no storage mode is required.
+        if [[ "$PACKAGE" == 1 ]]; then
+            VERIFY_LAYOUT="shards"
+        elif [[ "$VERIFY_LAYOUT" == "auto" ]]; then
             if [[ -f "$PACK_DIR/manifest.json" ]]; then
                 VERIFY_LAYOUT="shards"
             else
                 VERIFY_LAYOUT="$(resolve_layout)"
             fi
-        fi
-        if [[ "$PACKAGE" == 1 && "$VERIFY_LAYOUT" != "shards" ]]; then
-            die "--package needs a --storage copy dataset; resolved layout is $VERIFY_LAYOUT."
         fi
     fi
     if [[ "$PACKAGE" == 1 && "$UPLOAD_ONLY" != 1 ]]; then
