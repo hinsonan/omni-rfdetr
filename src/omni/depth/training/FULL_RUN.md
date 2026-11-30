@@ -371,8 +371,10 @@ Caveats:
   ~88 GB, so the full public path peaks near 279 GB. Use a **400 GB+** volume;
   the packer refuses to start below the dataset size plus `RESERVE_GB`.
 - The shard pack is not a Parquet/WebDataset export, so the Hugging Face dataset
-  viewer does not index it. This is intentional: the exact Omni directory must
-  survive so `omni train depth --collection` works after extraction.
+  viewer does not index the shards themselves. `scripts/make_depth_preview.py`
+  adds a 1,000-row Parquet preview and a `configs:` block so the dataset page is
+  browsable; the pack stays the authoritative copy so
+  `omni train depth --collection` works after extraction.
 - Upload files in bounded commits. Small metadata is committed first; each shard
   (2 GB by default) is its own commit and LFS object. An interrupted upload
   resumes by skipping shards already in the repo.

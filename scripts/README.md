@@ -24,6 +24,7 @@ Run scripts with `bash scripts/<name>.sh` from anywhere in the repository, or
 | `upload_depth_labels.py` | Publish depth labels, a copy dataset, or a shard pack to Hugging Face (public by default) | CPU | No |
 | `verify_depth_upload.py` | Check a Hugging Face repo against the local upload manifest | CPU | No |
 | `extract_dataset.py` | Verify and extract a published shard pack (standalone, standard library only) | CPU | No |
+| `make_depth_preview.py` | Write a small Parquet preview and the matching README so the Hugging Face viewer can browse a shard pack | CPU | No |
 | `runpod-job.sh` | Run any command on a pod, verify the upload, then release the pod | Per command | Per command |
 | `common.sh` | Shared defaults; sourced by the shell scripts, never run directly | - | - |
 
@@ -219,6 +220,46 @@ shards/dataset-000.tar  dataset-relative files, sorted by path
 Peak disk use is the source dataset plus the pack. Packing a symlink dataset
 adds only the pack (~88 GB for a full COCO copy) instead of an intermediate
 copy dataset, which is why a 400 GB volume is comfortable rather than tight.
+
+The pack's README records the full repository and dataset trees. It never
+advertises symlink storage: a symlinked publication is flipped to
+`storage: "copy"` before the page is written, matching the archived documents.
+
+## make_depth_preview.py
+
+Hugging Face's dataset viewer only indexes Parquet, JSON/CSV and WebDataset, so
+a tar-shard pack is not browsable on its own. This script adds the smallest
+thing that makes the dataset page work: the first 1,000 samples as
+`preview/dataset-preview.parquet`, plus a regenerated `README.md` whose YAML
+`configs:` block points the viewer at that file and whose Preview section says
+what it is and is not.
+
+```bash
+python3 scripts/make_depth_preview.py \
+  --pack-dir "$OMNI_DATA_HOME/exports/coco-depth-full" --rows 1000
+
+hf upload you/omni-depth-coco "$OMNI_DATA_HOME/exports/coco-depth-full/preview" \
+  preview --repo-type dataset
+hf upload you/omni-depth-coco "$OMNI_DATA_HOME/exports/coco-depth-full/README.md" \
+  README.md --repo-type dataset
+```
+
+Columns: `key`, `split`, `image` (the published JPEG, unchanged), `depth` (an
+8-bit inferno render of `inverse_depth` through `valid_mask`, black where the
+teacher had no supervision) and `depth_valid_fraction`.
+
+- Requires `pip install datasets pyarrow`; `matplotlib` supplies the inferno
+  ramp and the render falls back to grayscale without it.
+- The preview is a display artifact. Training targets stay the float `.npz`
+  files in the shards; the PNG is lossy and not normalized like the label.
+- It covers the first samples of one split only. The README states the
+  percentage (about 0.85% of a full COCO copy) and that benchmarks are excluded.
+- The scan pairs images with labels across shards, so keep at least the first
+  shard and the shard where `train/depth/` starts in the pack directory.
+- A later `pack_depth_dataset.py` run rewrites `README.md`; re-run this script
+  afterwards, or the page loses its viewer configuration.
+- The uploader and verifier ignore `preview/`: `verify_depth_upload.py` only
+  reports expected files that are missing, so extra repository files pass.
 
 ## upload_depth_labels.py
 

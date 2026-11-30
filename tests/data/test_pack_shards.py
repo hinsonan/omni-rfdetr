@@ -135,6 +135,22 @@ def test_pack_records_shard_digests(published: tuple[Path, Path, Path]) -> None:
         assert entry["sha256"] == hashlib.sha256(payload).hexdigest()
 
 
+def test_readme_records_copy_storage_and_the_published_trees(published: tuple[Path, Path, Path]) -> None:
+    """A resolved symlink pack must not advertise symlink storage it no longer has."""
+    _symlink, _copy, output = published
+    readme = (output / "README.md").read_text()
+
+    assert "| Storage | `copy` |" in readme
+    assert "`symlink`" not in readme
+    assert "## Repository layout" in readme
+    assert "## Extracted dataset layout" in readme
+    assert "shards/" in readme
+    assert "*.tar" in readme
+    assert "depth/" in readme
+    assert ".jpg" in readme
+    assert "configs:" not in readme
+
+
 def test_shard_workers_reproduce_the_single_process_pack(
     published: tuple[Path, Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

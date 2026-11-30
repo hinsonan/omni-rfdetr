@@ -16,9 +16,13 @@ The pack contains:
 ``extract_dataset.py``
     Standalone extractor that verifies every shard before writing.
 ``README.md``
-    Dataset card plus download and extraction commands.
+    Dataset card plus the repository and dataset trees and the download steps.
 ``.gitattributes``
     Marks ``*.tar`` as Git LFS.
+
+``make_depth_preview.py`` can add ``preview/dataset-preview.parquet`` afterwards
+and regenerate the README with the viewer configuration; the packer itself stays
+standard-library only and never writes a preview.
 
 A dataset published with ``--storage symlink`` is packed by resolving its links,
 so the archive is self-contained. Its ``dataset.json``, ``_omni_assets.json`` and
@@ -56,6 +60,8 @@ DEFAULT_SHARD_GB = 2.0
 DEFAULT_RESERVE_GB = 10.0
 #: Read size while writing tar members.
 CHUNK = 1024 * 1024
+#: Files sharing a suffix that still fit one tree row each instead of ``*.suffix``.
+FILE_GROUP_LIMIT = 8
 
 
 class _HashingWriter:
@@ -325,21 +331,206 @@ def _write_shard(
     return path.stat().st_size, digest.hexdigest(), len(files)
 
 
-def _build_readme(repo_id: str, name: str, datacard: bytes, shard_count: int) -> bytes:
-    """Compose the repository README with download and extraction instructions.
+def build_readme(
+    repo_id: str,
+    name: str,
+    datacard: bytes,
+    shards: list[dict[str, Any]],
+    dataset_files: list[tuple[str, int]] | None = None,
+    preview: dict[str, Any] | None = None,
+) -> bytes:
+    """Compose the repository README: card, preview, trees and download steps.
 
     Args:
         repo_id: Hugging Face dataset repository ID.
         name: Depth dataset name.
-        datacard: Dataset card contents.
-        shard_count: Number of tar shards.
+        datacard: Dataset card contents, already recording copy storage.
+        shards: Manifest records for the published tar shards.
+        dataset_files: ``(relative path, bytes)`` for every extracted dataset
+            file, or ``None`` to omit the extracted tree.
+        preview: Preview record with ``path``, ``rows``, ``bytes``, ``samples``
+            and ``split``, or ``None`` when the pack has no viewer preview.
 
     Returns:
         UTF-8 encoded README bytes.
     """
     head = datacard.decode("utf-8").rstrip() if datacard else f"# {name}"
-    usage = f"""
-## Download and extract
+    title, body = _split_card(head)
+    sections = [_preview_front_matter(preview)] if preview else []
+    sections.append(title)
+    if preview:
+        sections.append(_preview_section(preview))
+    if body:
+        sections.append(body)
+    sections.append(_repository_section(name, shards, preview))
+    if dataset_files:
+        sections.append(_dataset_section(name, dataset_files))
+    sections.append(_download_section(repo_id, name, len(shards), preview is not None))
+    return ("\n\n".join(section.strip("\n") for section in sections) + "\n").encode("utf-8")
+
+
+def _split_card(card: str) -> tuple[str, str]:
+    """Split a dataset card into its title block and its remaining sections.
+
+    Args:
+        card: Dataset card contents.
+
+    Returns:
+        The title block and the body, either of which may be empty.
+    """
+    lines = card.splitlines()
+    for index, line in enumerate(lines[1:], start=1):
+        if line.startswith("## "):
+            return "\n".join(lines[:index]).rstrip(), "\n".join(lines[index:]).strip("\n")
+    return card, ""
+
+
+def _preview_front_matter(preview: dict[str, Any]) -> str:
+    """Return the YAML block that points the dataset viewer at the preview.
+
+    Args:
+        preview: Preview record describing the Parquet files.
+
+    Returns:
+        A YAML front matter document naming one ``preview`` configuration.
+    """
+    directory = Path(preview["path"]).parent.as_posix()
+    return (
+        "---\n"
+        "configs:\n"
+        "  - config_name: preview\n"
+        "    data_files:\n"
+        f"      - split: {preview['split']}\n"
+        f"        path: {directory}/*.parquet\n"
+        "---"
+    )
+
+
+def _preview_section(preview: dict[str, Any]) -> str:
+    """Explain what the preview holds and what it is not.
+
+    Args:
+        preview: Preview record describing the Parquet files.
+
+    Returns:
+        Markdown describing the preview columns and limits.
+    """
+    share = 100.0 * preview["rows"] / preview["samples"] if preview["samples"] else 0.0
+    return f"""## Preview
+
+This repository is browsable. `{preview['path']}` holds the first
+{preview['rows']:,} samples of the `{preview['split']}` split, {share:.2f}% of the
+{preview['samples']:,} samples in the dataset, so the Hugging Face dataset viewer on
+this page can render RGB/depth pairs without downloading the shards.
+
+| Column | Contents |
+|---|---|
+| `key` | sample key, the same SHA-256 stem used inside the shards |
+| `split` | `{preview['split']}` |
+| `image` | the published RGB image, unchanged JPEG bytes |
+| `depth` | 8-bit render of `inverse_depth` through `valid_mask`: inferno ramp, black where unsupervised |
+| `depth_valid_fraction` | share of pixels carrying a valid label |
+
+The `depth` column is a **rendering for display only**. The training target is the
+float `.npz` inside the shards (`inverse_depth`, `valid_mask`, `sky_mask`,
+`original_wh`, `teacher_hw`); do not train on the preview image. The preview covers
+`{preview['split']}` only: the `valid` split, the COCO annotation sets and the
+held-out benchmarks are not in it. `scripts/make_depth_preview.py` builds it and
+regenerates this page; the shard packer itself writes the same page without it."""
+
+
+def _repository_section(name: str, shards: list[dict[str, Any]], preview: dict[str, Any] | None) -> str:
+    """Render the repository tree and explain each entry.
+
+    Args:
+        name: Depth dataset name.
+        shards: Manifest records for the published tar shards.
+        preview: Preview record, or ``None`` when the pack has no preview.
+
+    Returns:
+        Markdown describing the repository layout.
+    """
+    entries: list[tuple[str, int | None]] = [
+        ("README.md", None),
+        ("manifest.json", None),
+        ("extract_dataset.py", None),
+        (".gitattributes", None),
+    ]
+    if preview:
+        entries.append((preview["path"], preview["bytes"]))
+    entries.extend((record["path"], record["bytes"]) for record in shards)
+    tree = "\n".join(_tree_lines(entries, f"{name}-repo"))
+    rows = [
+        "| Path | Contents |",
+        "|---|---|",
+        "| `manifest.json` | shard paths, byte sizes, SHA-256 digests and file counts |",
+        "| `extract_dataset.py` | integrity-checking extractor, standard library only |",
+        "| `.gitattributes` | marks `*.tar` and `*.parquet` as Git LFS objects |",
+        "| `shards/dataset-NNN.tar` | dataset-relative assets, in sorted path order |",
+    ]
+    if preview:
+        rows.append(
+            "| `preview/dataset-preview.parquet` | "
+            f"{preview['rows']:,} browsable samples for the dataset viewer, not the training target |"
+        )
+    return "## Repository layout\n\n```\n" + tree + "\n```\n\n" + "\n".join(rows)
+
+
+def _dataset_section(name: str, dataset_files: list[tuple[str, int]]) -> str:
+    """Render the extracted dataset tree and explain each entry.
+
+    Args:
+        name: Depth dataset name, used as the tree root.
+        dataset_files: ``(relative path, bytes)`` for every dataset file.
+
+    Returns:
+        Markdown describing the extracted layout.
+    """
+    tree = "\n".join(_tree_lines(dataset_files, name))
+    table = """| Path | Contents |
+|---|---|
+| `DATACARD.md` | this dataset card, written for copy storage |
+| `dataset.json` | `kind`, `schema`, counts, split recipe, detection coverage, depth recipe |
+| `_omni_assets.json` | per-file SHA-256 and byte receipt, read by `omni data verify` |
+| `report.json` | dropped duplicates, low-supervision samples, revisions |
+| `taxonomy.json` | detection class taxonomy |
+| `evaluation.json` | pinned held-out benchmarks; references only, never copied into the dataset |
+| `<split>/depth.jsonl` | per-sample index: `sample_id`, asset receipts, geometry, `valid_fraction` |
+| `<split>/<sha256>.jpg` | RGB image, unchanged from the COCO source |
+| `<split>/depth/<sha256>.npz` | depth label: `inverse_depth`, `valid_mask`, `sky_mask`, `original_wh`, `teacher_hw` |
+| `<split>/_annotations.coco.json` | COCO detection annotations for the split's images |
+| `<split>/_pose.coco.json` | COCO pose annotations carried over from the source; unused by depth training |
+
+`inverse_depth` is relative inverse depth: larger means nearer, `0` marks pixels
+without supervision, and values are neither metric nor min/max normalized. Read
+`.npz` with `np.load(path, allow_pickle=False)` and apply the same full-image
+geometry to RGB and target."""
+    return (
+        "## Extracted dataset layout\n\n"
+        "`extract_dataset.py` restores exactly this tree; nothing outside it is required.\n\n"
+        "```\n" + tree + "\n```\n\n" + table
+    )
+
+
+def _download_section(repo_id: str, name: str, shard_count: int, preview: bool) -> str:
+    """Compose the download and extraction commands.
+
+    Args:
+        repo_id: Hugging Face dataset repository ID.
+        name: Depth dataset name.
+        shard_count: Number of tar shards.
+        preview: Whether the repository also carries a viewer preview.
+
+    Returns:
+        Markdown with the download, extraction and training commands.
+    """
+    viewer = (
+        "The dataset viewer on this page reads the Parquet preview above; the tar\n"
+        "shards themselves are not indexed. Use the extractor for the full dataset."
+        if preview
+        else "Hugging Face's dataset viewer does not index tar shards; use the extractor above."
+    )
+    return f"""## Download and extract
 
 This repository ships the dataset as {shard_count} tar shard(s) to stay within
 Hugging Face's file limits. `manifest.json` records each shard's SHA-256, and
@@ -352,19 +543,100 @@ omni train depth --collection {name} --dry-run
 omni train depth --collection {name} --output runs/{name}
 ```
 
-## Repository layout
-
-- `shards/dataset-NNN.tar`: dataset-relative images, pseudo-depth arrays and metadata.
-- `manifest.json`: shard paths, sizes, SHA-256 digests and file counts.
-- `extract_dataset.py`: integrity-checking extractor (standard library only).
-- `.gitattributes`: marks the shards as Git LFS objects.
+{viewer}
 
 The extracted dataset is self-contained (`"storage": "copy"`), so no `raw/` or
 `labels/` tree is required. Targets are relative inverse-depth pseudo-labels
-from DA3, not metric ground truth. Hugging Face's dataset viewer does not index
-tar shards; use the extractor above.
-"""
-    return (head + "\n" + usage).encode("utf-8")
+from DA3, not metric ground truth."""
+
+
+def _tree_lines(entries: list[tuple[str, int | None]], root: str) -> list[str]:
+    """Render one directory tree, collapsing sibling files with the same suffix.
+
+    Args:
+        entries: ``(relative path, bytes or None)`` pairs.
+        root: Label for the tree's top-level directory.
+
+    Returns:
+        The tree as one line per entry, ready for a fenced code block.
+    """
+    tree: dict[str, Any] = {"dirs": {}, "files": []}
+    for path, size in entries:
+        parts = path.split("/")
+        node = tree
+        for part in parts[:-1]:
+            node = node["dirs"].setdefault(part, {"dirs": {}, "files": []})
+        node["files"].append((parts[-1], size))
+    lines = [f"{root}/"]
+    _render_tree_node(tree, "", lines)
+    return lines
+
+
+def _render_tree_node(node: dict[str, Any], prefix: str, lines: list[str]) -> None:
+    """Append one tree level, then recurse into its directories.
+
+    Sibling files sharing a suffix collapse into one ``*.suffix`` row once the
+    group is larger than :data:`FILE_GROUP_LIMIT`; smaller groups keep their
+    names, so the layout stays readable without hiding the metadata files.
+
+    Args:
+        node: Tree node holding ``dirs`` and ``files``.
+        prefix: Indentation marking the node's ancestors.
+        lines: Output lines appended in place.
+    """
+    groups: dict[str, list[tuple[str, int | None]]] = {}
+    for name, size in node["files"]:
+        suffix = name[name.index(".") :] if "." in name else name
+        groups.setdefault(suffix, []).append((name, size))
+    rows: list[tuple[str, str, dict[str, Any] | None]] = []
+    for child in node["dirs"]:
+        rows.append((f"{child}/", "", node["dirs"][child]))
+    for suffix in groups:
+        members = groups[suffix]
+        if len(members) > FILE_GROUP_LIMIT:
+            total = sum(size or 0 for _name, size in members)
+            rows.append((f"*{suffix}", _format_detail(len(members), total), None))
+            continue
+        for name, size in members:
+            rows.append((name, "" if size is None else _format_bytes(size), None))
+    rows.sort(key=lambda row: row[0])
+    width = max((len(label) for label, _detail, _child in rows), default=0)
+    for index, (label, detail, child) in enumerate(rows):
+        last = index == len(rows) - 1
+        head = f"{prefix}{'└── ' if last else '├── '}{label.ljust(width)}"
+        lines.append(f"{head}  {detail}".rstrip())
+        if child is not None:
+            _render_tree_node(child, prefix + ("    " if last else "│   "), lines)
+
+
+def _format_detail(count: int, size: int) -> str:
+    """Describe a file group as a count and a size.
+
+    Args:
+        count: Number of files in the group.
+        size: Total bytes in the group.
+
+    Returns:
+        A human-readable description such as ``2,048 files, 3.1 GB``.
+    """
+    if count == 1:
+        return _format_bytes(size)
+    return f"{count:,} files, {_format_bytes(size)}"
+
+
+def _format_bytes(size: int) -> str:
+    """Format a byte count with decimal units.
+
+    Args:
+        size: Size in bytes.
+
+    Returns:
+        The size with one decimal place and a unit such as ``MB``.
+    """
+    for unit, scale in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("kB", 1e3)):
+        if size >= scale:
+            return f"{size / scale:.1f} {unit}"
+    return f"{size} B"
 
 
 def _staging(output: Path) -> Path:
@@ -608,8 +880,11 @@ def _write_pack_metadata(staging: Path, plan: _Plan, args: argparse.Namespace, e
     shutil.copyfile(plan.extractor, staging / "extract_dataset.py")
     (staging / ".gitattributes").write_text("*.tar filter=lfs diff=lfs merge=lfs -text\n")
     datacard = plan.base / "DATACARD.md"
-    card_bytes = datacard.read_bytes() if datacard.is_file() else b""
-    (staging / "README.md").write_bytes(_build_readme(args.repo_id, args.name, card_bytes, len(entries)))
+    card = plan.overrides.get("DATACARD.md")
+    card_bytes = card if card is not None else (datacard.read_bytes() if datacard.is_file() else b"")
+    measured = [(path.relative_to(plan.base).as_posix(), size) for path, size in plan.measured]
+    readme = build_readme(args.repo_id, args.name, card_bytes, entries, measured)
+    (staging / "README.md").write_bytes(readme)
     manifest = {
         "schema": 1,
         "kind": "omni-depth-shards",
