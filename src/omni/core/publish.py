@@ -7,6 +7,7 @@ worker and resume both ignore.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -36,13 +37,21 @@ class EpochPublisher:
         self._keep = keep_checkpoints
         self._reporter = reporter
 
-    def commit(self, epoch: int, *, history_rows: int, best_epoch: int) -> list[int]:
+    def commit(
+        self,
+        epoch: int,
+        *,
+        history_rows: int,
+        best_epoch: int,
+        protected: Iterable[int] | None = None,
+    ) -> list[int]:
         """Publish one finished epoch and prune old checkpoints.
 
         Args:
             epoch: Zero-based epoch just finished; its checkpoint and history row exist.
             history_rows: Number of history rows on disk, recorded in the job.
-            best_epoch: Epoch of the best validation loss, protected from pruning.
+            best_epoch: Epoch of the best validation metric, protected from pruning.
+            protected: Additional epochs to protect from pruning (for example top-k best).
 
         Returns:
             Epochs whose periodic checkpoints were deleted.
@@ -59,7 +68,9 @@ class EpochPublisher:
         )
         if self._reporter is not None:
             self._reporter.submit(epoch)
-        return prune_checkpoints(self._output, keep_last=self._keep, protected={best_epoch})
+        keep_protected = set(protected) if protected is not None else set()
+        keep_protected.add(best_epoch)
+        return prune_checkpoints(self._output, keep_last=self._keep, protected=keep_protected)
 
     def finish(self, *, status: str, final_epoch: int | None, best_epoch: int | None) -> dict[str, Any]:
         """Stop the worker, record the final state and update ``run.json``.

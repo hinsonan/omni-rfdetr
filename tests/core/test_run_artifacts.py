@@ -16,11 +16,14 @@ from omni.core.artifacts import (
     prune_checkpoints,
     run_identity,
     start_manifest,
+    state_checkpoint_path,
+    top_best_epochs,
     verify_resume,
     write_json,
 )
 from omni.core.plots import render_plots
 from omni.core.publish import EpochPublisher
+from omni.core.run_paths import resolve_run_output
 from omni.core.worker import TERMINAL, ReportWorker, plan_batch
 from omni.depth.training.train import train_depth
 from omni.zero_shot.training.train import train_zero_shot
@@ -75,10 +78,37 @@ class RetentionTest(unittest.TestCase):
             (output / "checkpoints").mkdir()
             for epoch in range(6):
                 checkpoint_path(output, epoch).write_bytes(b"x")
+                state_checkpoint_path(output, epoch).write_bytes(b"s")
             removed = prune_checkpoints(output, keep_last=2, protected={1})
             self.assertEqual(removed, [0, 2, 3])
             remaining = sorted(path.name for path in (output / "checkpoints").iterdir())
-            self.assertEqual(remaining, ["epoch-0001.pt", "epoch-0004.pt", "epoch-0005.pt"])
+            self.assertEqual(
+                remaining,
+                [
+                    "epoch-0001.pt",
+                    "epoch-0004.pt",
+                    "epoch-0005.pt",
+                    "state-0001.pt",
+                    "state-0004.pt",
+                    "state-0005.pt",
+                ],
+            )
+
+    def test_top_best_epochs_selects_best_five_for_min_and_max_metrics(self) -> None:
+        rows = [
+            {"epoch": 0, "monitored_loss": 0.9, "val_map50": 0.1},
+            {"epoch": 1, "monitored_loss": 0.4, "val_map50": 0.6},
+            {"epoch": 2, "monitored_loss": 0.8, "val_map50": 0.2},
+            {"epoch": 3, "monitored_loss": 0.2, "val_map50": 0.8},
+            {"epoch": 4, "monitored_loss": 0.5, "val_map50": 0.5},
+            {"epoch": 5, "monitored_loss": 0.7, "val_map50": 0.3},
+            {"epoch": 6, "monitored_loss": 0.1, "val_map50": 0.9},
+            {"epoch": 7, "monitored_loss": 0.3, "val_map50": 0.7},
+        ]
+        self.assertEqual(top_best_epochs(rows, keep_best=5, metric="monitored_loss"), {6, 3, 7, 1, 4})
+        self.assertEqual(
+            top_best_epochs(rows, keep_best=5, metric="val_map50", higher_is_better=True), {6, 3, 7, 1, 4}
+        )
 
     def test_rejects_zero_retention_and_missing_directory_is_noop(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -230,6 +260,7 @@ class TrainerArtifactTest(unittest.TestCase):
                 output,
                 device=CPU,
                 keep_checkpoints=2,
+                keep_best=1,
                 provenance={"collection": {"counts": {"train": 4}}, "variant": "seg-nano"},
             )
             manifest = json.loads((output / "run.json").read_text())
@@ -241,7 +272,14 @@ class TrainerArtifactTest(unittest.TestCase):
             kept = sorted(path.name for path in (output / "checkpoints").iterdir())
             rows = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
             best = max(row["epoch"] for row in rows if row["improved"])
-            self.assertEqual(kept, sorted({f"epoch-{e:04d}.pt" for e in {2, 3, best}}))
+            expected_epochs = sorted({2, 3, best})
+            self.assertEqual(
+                kept,
+                sorted(
+                    [f"epoch-{e:04d}.pt" for e in expected_epochs]
+                    + [f"state-{e:04d}.pt" for e in expected_epochs]
+                ),
+            )
 
             self.assertEqual(len(list((output / "jobs").glob("epoch-*.json"))), 4)
             self.assertEqual(json.loads((output / "jobs" / "final.json").read_text())["status"], "completed")
@@ -312,6 +350,90 @@ class TrainerArtifactTest(unittest.TestCase):
             self.assertEqual(len(manifest["resume_overrides"]), 1)
             self.assertEqual(manifest["status"], "completed")
             self.assertEqual(manifest["final_epoch"], 1)
+
+    def test_stores_best_five_checkpoints_and_supports_rollback_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            model = ProbeModel()
+            train_rows = [sample(index) for index in range(4)]
+            val_rows = [sample(index) for index in range(2)]
+            result = train_depth(
+                model,
+                train_rows,
+                val_rows,
+                probe_recipe(epochs=7, patience=10),
+                output,
+                device=CPU,
+                keep_checkpoints=1,
+                report=False,
+            )
+            rows = result["history"]
+            expected_best_5 = top_best_epochs(rows, keep_best=5, metric="monitored_loss")
+            self.assertEqual(len(expected_best_5), 5)
+            kept_epochs = {
+                int(path.stem.split("-")[1]) for path in (output / "checkpoints").glob("epoch-*.pt")
+            }
+            kept_states = {
+                int(path.stem.split("-")[1]) for path in (output / "checkpoints").glob("state-*.pt")
+            }
+            self.assertTrue(expected_best_5 <= kept_epochs)
+            self.assertEqual(kept_epochs, kept_states)
+            self.assertIn(6, kept_epochs)  # Newest periodic checkpoint is also kept.
+
+            # Roll back to an earlier kept checkpoint (e.g. epoch 2 if kept, else earliest kept < 6).
+            rollback_epoch = min(kept_epochs)
+            self.assertLess(rollback_epoch, 6)
+            rollback_ckpt = checkpoint_path(output, rollback_epoch)
+            self.assertEqual(resolve_run_output(None, rollback_ckpt), output)
+            self.assertEqual(resolve_run_output(output, state_checkpoint_path(output, rollback_epoch)), output)
+
+            restarted = train_depth(
+                ProbeModel(),
+                train_rows,
+                val_rows,
+                probe_recipe(epochs=7, patience=10),
+                output,
+                device=CPU,
+                resume=rollback_ckpt,
+                keep_checkpoints=1,
+                report=False,
+            )
+            self.assertEqual(len(restarted["history"]), 7)
+            self.assertEqual([row["epoch"] for row in restarted["history"]], list(range(7)))
+            self.assertEqual(json.loads((output / "run.json").read_text())["status"], "completed")
+
+    def test_zero_shot_rollback_restores_head_and_restarts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            data = [_sample(0), _sample(1)]
+            bank = _text_bank(("cat", "dog"))
+            train_zero_shot(
+                _ProbeModel(),
+                data,
+                data,
+                bank,
+                _recipe(batch_size=1, epochs=4, patience=10),
+                output,
+                device=CPU,
+                keep_checkpoints=1,
+                report=False,
+            )
+            rollback_state = state_checkpoint_path(output, 1)
+            self.assertTrue(rollback_state.is_file())
+            restarted = train_zero_shot(
+                _ProbeModel(),
+                data,
+                data,
+                bank,
+                _recipe(batch_size=1, epochs=4, patience=10),
+                output,
+                device=CPU,
+                resume=rollback_state,
+                keep_checkpoints=1,
+                report=False,
+            )
+            self.assertEqual([row["epoch"] for row in restarted["history"]], [0, 1, 2, 3])
+            self.assertEqual(json.loads((output / "run.json").read_text())["status"], "completed")
 
 if __name__ == "__main__":
     unittest.main()

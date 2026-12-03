@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import random
+import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -21,8 +22,10 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from omni.core.artifacts import CHECKPOINT_DIR, checkpoint_path, state_checkpoint_path
 from omni.core.optim import ModelEMA, WarmupCosine
 from omni.core.storage import atomic_torch
+from omni.core.worker import JOBS
 
 
 class RunRecipe(Protocol):
@@ -105,15 +108,20 @@ def _fresh_run(output: Path, recipe: RunRecipe) -> RunState:
 
 
 def _resume_run(output: Path, resume: Path, recipe: RunRecipe) -> RunState:
-    """Restore run state from ``training_state.pt`` of a previous run.
+    """Restore run state from ``training_state.pt`` or a per-epoch state snapshot.
+
+    When resuming from an earlier checkpoint (rollback) or after a crash mid-commit,
+    history rows and job files beyond ``state["epoch"]`` are truncated so the run
+    continues cleanly from ``state["epoch"] + 1``.
 
     Args:
-        output: Run directory to continue; must be the directory holding the state file.
-        resume: Previous run directory or its ``training_state.pt``.
+        output: Run directory to continue; must be the directory holding the run.
+        resume: Previous run directory, its ``training_state.pt``, or a
+            checkpoint under ``checkpoints/``.
         recipe: Recipe the saved state must still agree with.
 
     Returns:
-        Run state positioned after the last finished epoch, with the best loss and history loaded.
+        Run state positioned after the restored epoch, with the best loss and history loaded.
 
     Raises:
         FileNotFoundError: If the state file is missing.
@@ -123,32 +131,118 @@ def _resume_run(output: Path, resume: Path, recipe: RunRecipe) -> RunState:
     if not state_path.is_file():
         raise FileNotFoundError(state_path)
     output = output.expanduser().resolve()
-    if output != state_path.parent:
+    if output != _run_dir_from_state_path(state_path):
         raise ValueError("When resuming, --output must be the run directory containing training_state.pt.")
     state = load_training_state(state_path)
     _validate_state(state, recipe)
+    resumed_epoch = int(state["epoch"])
+    history = _truncate_history(output, resumed_epoch)
+    _truncate_jobs(output, resumed_epoch)
+    root_state = output / "training_state.pt"
+    if state_path != root_state:
+        _copy_atomic(state_path, root_state)
     return RunState(
         output=output,
-        start_epoch=int(state["epoch"]) + 1,
+        start_epoch=resumed_epoch + 1,
         best=float(state["best_loss"]),
         best_epoch=int(state["best_epoch"]),
-        history=_read_history(output),
+        history=history,
         state=state,
         state_path=state_path,
     )
 
 
 def _state_path(resume: Path) -> Path:
-    """Resolve the ``training_state.pt`` path for a resume argument.
+    """Resolve the training state path for a resume argument.
 
     Args:
-        resume: Run directory, or a path already naming the state file.
+        resume: Run directory, ``training_state.pt``, or a checkpoint under ``checkpoints/``.
 
     Returns:
         The state file path, whether or not it exists yet.
     """
     path = resume.expanduser().resolve()
-    return path if path.suffix == ".pt" else path / "training_state.pt"
+    if path.suffix != ".pt":
+        return path / "training_state.pt"
+    if path.parent.name == CHECKPOINT_DIR and path.name.startswith("epoch-"):
+        epoch_tag = path.stem.split("-")[1]
+        return path.parent / f"state-{epoch_tag}.pt"
+    return path
+
+
+def _run_dir_from_state_path(state_path: Path) -> Path:
+    """Return the run root directory owning ``state_path``.
+
+    Args:
+        state_path: Resolved ``training_state.pt`` or ``checkpoints/state-NNNN.pt``.
+
+    Returns:
+        The run root directory.
+    """
+    if state_path.parent.name == CHECKPOINT_DIR:
+        return state_path.parent.parent
+    return state_path.parent
+
+
+def _copy_atomic(source: Path, destination: Path) -> None:
+    """Copy a file to ``destination`` atomically via a temporary sibling.
+
+    Args:
+        source: Existing file to copy.
+        destination: Target path to replace.
+    """
+    temporary = destination.with_name(destination.name + ".tmp")
+    shutil.copy2(source, temporary)
+    temporary.replace(destination)
+
+
+def _truncate_history(output: Path, max_epoch: int) -> list[dict[str, Any]]:
+    """Load ``history.jsonl`` and drop any rows beyond ``max_epoch``.
+
+    Args:
+        output: Run directory holding ``history.jsonl``.
+        max_epoch: Highest epoch index to retain.
+
+    Returns:
+        Retained history rows in file order.
+    """
+    rows = _read_history(output)
+    kept = [row for row in rows if int(row.get("epoch", -1)) <= max_epoch]
+    if len(kept) != len(rows):
+        path = output / "history.jsonl"
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text("".join(json.dumps(row, sort_keys=True, allow_nan=False) + "\n" for row in kept))
+        temporary.replace(path)
+    return kept
+
+
+def _truncate_jobs(output: Path, max_epoch: int) -> None:
+    """Remove job files beyond ``max_epoch`` and ``final.json`` on rollback/resume.
+
+    Args:
+        output: Run directory holding ``jobs/``.
+        max_epoch: Highest epoch index to retain.
+    """
+    jobs_dir = output / JOBS
+    if not jobs_dir.is_dir():
+        return
+    (jobs_dir / "final.json").unlink(missing_ok=True)
+    for job in jobs_dir.glob("epoch-*.json"):
+        if int(job.stem.split("-")[1]) > max_epoch:
+            job.unlink()
+
+
+def restore_best_head(output: Path, filename: str, best_epoch: int) -> None:
+    """Restore the best-head artifact from its per-epoch snapshot when available.
+
+    Args:
+        output: Run directory holding ``checkpoints/`` and ``filename``.
+        filename: Best-head filename (``depth_head.pt`` or ``detection_head.pt``).
+        best_epoch: Best epoch recorded by the resumed state.
+    """
+    snapshot = checkpoint_path(output, best_epoch)
+    if snapshot.is_file():
+        _copy_atomic(snapshot, output / filename)
 
 
 def _validate_state(state: dict[str, Any], recipe: RunRecipe) -> None:
@@ -229,26 +323,25 @@ def save_training_state(
         best_epoch: Zero-based epoch of the best validation loss.
         scaler: FP16 gradient scaler; its state is saved only when it is enabled.
     """
-    atomic_torch(
-        output / "training_state.pt",
-        {
-            "schema": 1,
-            "epoch": epoch,
-            "best_loss": best_loss,
-            "best_epoch": best_epoch,
-            "recipe": recipe.to_dict(),
-            "head": {name: value.detach().cpu().clone() for name, value in head.state_dict().items()},
-            "ema": ema.state_dict(),
-            "ema_updates": ema.num_updates,
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "scaler": scaler.state_dict() if scaler is not None and scaler.is_enabled() else {},
-            "python_random": random.getstate(),
-            "numpy_rng": _pack_numpy_rng(np.random.get_state()),
-            "torch_rng": torch.get_rng_state(),
-            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
-        },
-    )
+    payload = {
+        "schema": 1,
+        "epoch": epoch,
+        "best_loss": best_loss,
+        "best_epoch": best_epoch,
+        "recipe": recipe.to_dict(),
+        "head": {name: value.detach().cpu().clone() for name, value in head.state_dict().items()},
+        "ema": ema.state_dict(),
+        "ema_updates": ema.num_updates,
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "scaler": scaler.state_dict() if scaler is not None and scaler.is_enabled() else {},
+        "python_random": random.getstate(),
+        "numpy_rng": _pack_numpy_rng(np.random.get_state()),
+        "torch_rng": torch.get_rng_state(),
+        "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+    }
+    atomic_torch(output / "training_state.pt", payload)
+    atomic_torch(state_checkpoint_path(output, epoch), payload)
 
 
 def restore_rng(state: dict[str, Any]) -> None:

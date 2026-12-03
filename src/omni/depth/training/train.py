@@ -36,6 +36,8 @@ from omni.core.artifacts import (
     reset_memory_peak,
     run_identity,
     start_manifest,
+    top_best_epochs,
+    update_manifest,
     verify_resume,
 )
 from omni.core.optim import ModelEMA, WarmupCosine
@@ -44,6 +46,7 @@ from omni.core.run_state import (
     RunState,
     append_history,
     open_run,
+    restore_best_head,
     restore_rng,
     save_training_state,
     using_state,
@@ -75,6 +78,7 @@ def train_depth(
     resume: Path | None = None,
     provenance: dict[str, Any] | None = None,
     keep_checkpoints: int = 3,
+    keep_best: int = 5,
     report: bool = True,
     allow_mismatch: bool = False,
     depth_pretrained: bool = True,
@@ -82,8 +86,9 @@ def train_depth(
     """Adapt ``model.depth_head`` and return the run summary.
 
     ``output`` must be a fresh directory unless ``resume`` points at a previous
-    run (directory or ``training_state.pt``), in which case ``output`` must be
-    that run's directory. Existing checkpoints are never overwritten silently.
+    run (directory, ``training_state.pt``, or ``checkpoints/state-NNNN.pt``), in
+    which case ``output`` must be that run's directory. Existing checkpoints are
+    never overwritten silently.
 
     Args:
         model: Detector with the frozen base and the depth head.
@@ -93,9 +98,11 @@ def train_depth(
         output: Fresh run directory, or the directory being resumed.
         device: Device training runs on.
         precision: Requested arithmetic mode.
-        resume: Previous run directory or its ``training_state.pt``.
+        resume: Previous run directory, ``training_state.pt``, or a checkpoint
+            under ``checkpoints/``.
         provenance: Collection provenance recorded in ``run.json`` and checkpoints.
-        keep_checkpoints: Newest periodic checkpoints to keep; the best is always kept.
+        keep_checkpoints: Newest periodic checkpoints to keep; the best epochs are always kept.
+        keep_best: Best epochs by validation loss to keep for rollback/restart.
         report: Whether to run the background plot worker.
         allow_mismatch: Resume even when the recorded identity differs; recorded in ``run.json``.
         depth_pretrained: Whether the depth head started from transferred DA-V2 weights;
@@ -105,6 +112,8 @@ def train_depth(
         History, best loss and epoch, output path, resume source, and base identity.
     """
     validate_fit_args(device, precision)
+    if keep_best < 1:
+        raise ValueError("keep_best must be at least 1.")
     if not depth_pretrained:
         recipe = recipe.replace(adapt_only_epochs=0, lr_preserve=recipe.lr)
     head = submodule(model, "depth_head")
@@ -113,6 +122,7 @@ def train_depth(
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
     base_fingerprint = freeze_base(model)
     if run.state is not None:
+        restore_best_head(run.output, "depth_head.pt", run.best_epoch)
         _validate_resume_base(run.output, base_fingerprint, getattr(model, "variant", None))
     identity = run_identity(
         variant=getattr(model, "variant", None), precision=precision, recipe=recipe.to_dict(), provenance=provenance
@@ -121,13 +131,14 @@ def train_depth(
         start_manifest(run.output, identity=identity, environment=environment_state(device))
     else:
         verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
+        update_manifest(run.output, status="running")
     (run.output / CHECKPOINT_DIR).mkdir(exist_ok=True)
     model.to(device)
     seed_all(recipe.seed)
     plan = plan_epoch(train_data, recipe, recipe.epochs)
     reporter = ReportWorker(run.output) if report else None
     publisher = EpochPublisher(run.output, keep_checkpoints=keep_checkpoints, reporter=reporter)
-    objects = _build_training(head, recipe, plan, device, precision, run, publisher)
+    objects = _build_training(head, recipe, plan, device, precision, run, publisher, keep_best)
     status = "failed"
     if reporter is not None:
         reporter.start()
@@ -192,6 +203,7 @@ class _TrainingObjects:
     ema: ModelEMA
     scaler: torch.amp.GradScaler
     publisher: EpochPublisher
+    keep_best: int
 
 
 def _build_training(
@@ -202,6 +214,7 @@ def _build_training(
     precision: str,
     run: RunState,
     publisher: EpochPublisher,
+    keep_best: int,
 ) -> _TrainingObjects:
     """Build the optimizer, schedule, EMA and scaler, restoring them when resuming.
 
@@ -233,7 +246,7 @@ def _build_training(
         if scaler.is_enabled() and run.state.get("scaler"):
             scaler.load_state_dict(run.state["scaler"])
         restore_rng(run.state)
-    return _TrainingObjects(optimizer, scheduler, ema, scaler, publisher)
+    return _TrainingObjects(optimizer, scheduler, ema, scaler, publisher, keep_best)
 
 
 
@@ -395,11 +408,6 @@ def _run_epoch(
         recipe, run, train_stats, validation, diagnostics, objects.optimizer, stage, epoch, improved, started
     )
     row.update(memory)
-    run.history.append(row)
-    append_history(run, row)
-    _log_epoch(
-        recipe, row, train_stats, validation, diagnostics, row["lr"], row["lr_preserve"], row["elapsed_seconds"]
-    )
     save_training_state(
         run.output,
         recipe,
@@ -412,7 +420,13 @@ def _run_epoch(
         best_epoch=run.best_epoch,
         scaler=objects.scaler,
     )
-    objects.publisher.commit(epoch, history_rows=len(run.history), best_epoch=run.best_epoch)
+    run.history.append(row)
+    append_history(run, row)
+    _log_epoch(
+        recipe, row, train_stats, validation, diagnostics, row["lr"], row["lr_preserve"], row["elapsed_seconds"]
+    )
+    protected = top_best_epochs(run.history, keep_best=objects.keep_best, metric="monitored_loss")
+    objects.publisher.commit(epoch, history_rows=len(run.history), best_epoch=run.best_epoch, protected=protected)
     return _should_stop(recipe, run, epoch)
 
 

@@ -16,7 +16,13 @@ def add_artifact_arguments(parser: argparse.ArgumentParser) -> None:
         "--keep-checkpoints",
         type=int,
         default=3,
-        help="Newest periodic epoch checkpoints to keep; the best epoch is always kept (default 3)",
+        help="Newest periodic epoch checkpoints to keep; the best epochs are always kept (default 3)",
+    )
+    parser.add_argument(
+        "--keep-best",
+        type=int,
+        default=5,
+        help="Best epochs by validation metric to keep for rollback/restart (default 5)",
     )
     parser.add_argument(
         "--no-report", action="store_true", help="Skip the background plot worker (plots can be rebuilt later)"
@@ -35,15 +41,18 @@ def artifact_options(args: argparse.Namespace) -> dict[str, Any]:
         args: Parsed namespace.
 
     Returns:
-        ``keep_checkpoints``, ``report`` and ``allow_mismatch``.
+        ``keep_checkpoints``, ``keep_best``, ``report`` and ``allow_mismatch``.
 
     Raises:
-        ValueError: If ``--keep-checkpoints`` is below 1.
+        ValueError: If ``--keep-checkpoints`` or ``--keep-best`` is below 1.
     """
     if args.keep_checkpoints < 1:
         raise ValueError("--keep-checkpoints must be at least 1.")
+    if args.keep_best < 1:
+        raise ValueError("--keep-best must be at least 1.")
     return {
         "keep_checkpoints": args.keep_checkpoints,
+        "keep_best": args.keep_best,
         "report": not args.no_report,
         "allow_mismatch": args.allow_mismatch,
     }

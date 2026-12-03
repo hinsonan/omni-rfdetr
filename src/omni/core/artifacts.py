@@ -12,7 +12,7 @@ import os
 import platform
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -224,13 +224,60 @@ def checkpoint_path(output: Path, epoch: int) -> Path:
     return output / CHECKPOINT_DIR / f"epoch-{epoch:04d}.pt"
 
 
+def state_checkpoint_path(output: Path, epoch: int) -> Path:
+    """Path of the per-epoch resumable training state snapshot.
+
+    Args:
+        output: Run directory.
+        epoch: Zero-based epoch index.
+
+    Returns:
+        ``checkpoints/state-NNNN.pt``.
+    """
+    return output / CHECKPOINT_DIR / f"state-{epoch:04d}.pt"
+
+
+def top_best_epochs(
+    history: Sequence[dict[str, Any]],
+    *,
+    keep_best: int,
+    metric: str = "monitored_loss",
+    higher_is_better: bool = False,
+) -> set[int]:
+    """Select the top ``keep_best`` epochs from ``history`` by validation metric.
+
+    Args:
+        history: Recorded per-epoch history rows.
+        keep_best: Maximum number of top epochs to protect; must be at least 1.
+        metric: History key to rank epochs by.
+        higher_is_better: Whether larger values of ``metric`` are better.
+
+    Returns:
+        Set of epoch indices for the top ``keep_best`` epochs.
+
+    Raises:
+        ValueError: If ``keep_best`` is below 1.
+    """
+    if keep_best < 1:
+        raise ValueError("keep_best must be at least 1.")
+    by_epoch: dict[int, float] = {}
+    for row in history:
+        if "epoch" not in row or metric not in row:
+            continue
+        by_epoch[int(row["epoch"])] = float(row[metric])
+    ranked = sorted(by_epoch.items(), key=lambda item: item[1], reverse=higher_is_better)
+    return {epoch for epoch, _ in ranked[:keep_best]}
+
+
 def prune_checkpoints(output: Path, *, keep_last: int, protected: Iterable[int]) -> list[int]:
     """Delete periodic checkpoints beyond the newest ``keep_last``, keeping protected epochs.
+
+    Removes both ``epoch-NNNN.pt`` and its paired ``state-NNNN.pt``.
 
     Args:
         output: Run directory.
         keep_last: Number of newest checkpoints to keep; must be at least 1.
-        protected: Epochs never removed (for example the best epoch).
+        protected: Epochs never removed (for example the best epochs).
 
     Returns:
         Epochs whose checkpoint files were removed, ascending.
@@ -248,6 +295,11 @@ def prune_checkpoints(output: Path, *, keep_last: int, protected: Iterable[int])
     removed = [epoch for epoch in epochs if epoch not in keep]
     for epoch in removed:
         checkpoint_path(output, epoch).unlink()
+        state_checkpoint_path(output, epoch).unlink(missing_ok=True)
+    for state_file in directory.glob("state-*.pt"):
+        state_epoch = int(state_file.stem.split("-")[1])
+        if state_epoch not in keep:
+            state_file.unlink()
     return removed
 
 
