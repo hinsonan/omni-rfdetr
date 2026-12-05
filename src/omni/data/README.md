@@ -23,8 +23,7 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 
 | Module | Responsibility |
 |---|---|
-| `sources.py` | Catalog, URLs, versions, licences, selection profiles |
-| `catalog.py` | One verified record per raw file |
+| `sources.py` | URLs, versions, licences, selection profiles, split names; raw-file catalog (one verified record per raw file) |
 | `transfer.py` | Resumable downloads, byte ranges, receipts, budgets |
 | `subset.py` | `FetchJob`, `SubsetWriter`, selection names, deterministic sampling |
 | `fetch.py` | Per-dataset fetchers (COCO, LVIS, DA-2K) and dispatch |
@@ -32,10 +31,11 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 | `diode.py`, `nyuv2.py`, `kitti.py` | Benchmark inventories and extraction |
 | `teacher.py` | Pinned DA3MONO-LARGE preprocessing, inference, provenance |
 | `pseudo_labels.py` | Label recipe, manifest, `generate_labels` |
+| `label_config.py` | `LabelConfig` recipe (kept torch-free so dry runs never import models) |
 | `label_session.py` | Resumable label scan, batching, checkpoints |
 | `prepare.py` | Depth selections; chains `--auto-label` before collection build |
 | `collection.py`, `collection_rows.py` | Joins COCO annotations, labels and held-out manifests |
-| `detection.py` | Normalized native detection boxes |
+| `detection.py` | `DetectionConfig` recipe; normalized native detection boxes |
 | `standard.py` | Supervised COCO-format split datasets |
 | `layout.py` | Atomic publication with integrity receipts |
 | `taxonomy.py` | Open Images to COCO synonyms, blocklist, class split |
@@ -215,7 +215,7 @@ $OMNI_DATA_HOME/
 ## Downloads
 
 Supported: COCO 2017, LVIS v1, DA-2K, DIODE validation, NYUv2 official 654-image test,
-and KITTI Eigen (697 raw or 652 improved).
+and KITTI Eigen 652 improved.
 
 ```bash
 omni data list
@@ -235,8 +235,7 @@ Subsets do not mean small downloads for all sources:
 | DA-2K (`test`) | 50 | ~681 MB ZIP, even for one image |
 | DIODE (`val`) | 40 | ~2.77 GB depth archive + ~0.8 MB enumeration |
 | NYUv2 (`test`) | 20 (`depth-smoke`) | Selected arrays from the ~2.97 GB HDF5 via byte ranges |
-| KITTI (`eigen`) | 5 (`depth-smoke`) | Selected ZIP members via ranges |
-| KITTI improved (`eigen_benchmark`) | explicit | Selected RGB and GT PNGs via ranges |
+| KITTI improved (`eigen_benchmark`) | 5 (`depth-smoke`); explicit for full | Selected RGB and GT PNGs via ranges |
 
 - The `smoke` profile selects DA-2K, DIODE, NYUv2 and KITTI subsets. DIODE interleaves indoor and outdoor samples.
 - COCO, LVIS, DA-2K and DIODE cache full source packages. NYUv2 and KITTI use validator-pinned HTTP ranges. A ranged read fails rather than silently downloading a whole container.
@@ -246,7 +245,7 @@ Subsets do not mean small downloads for all sources:
 ```bash
 python -m pip install -e '.[data]'
 omni data fetch nyuv2 --split test --max-images 20 --accept-terms
-omni data fetch kitti --split eigen --max-images 5 --accept-terms
+omni data fetch kitti --split eigen_benchmark --max-images 5 --accept-terms
 omni data fetch --profile depth-smoke --accept-terms
 
 # Complete evaluation selections.
@@ -256,8 +255,7 @@ omni data fetch kitti --split eigen_benchmark --full --role eval --accept-terms
 ```
 
 - **NYUv2:** the 654 `testNdxs` images. Writes 640×480 RGB PNGs and float `depths` in meters, with validity masks. Targets are the original inpainted, RGB-aligned depths. No training data.
-- **KITTI Eigen 697:** Velodyne forward-x meters, rectified projection, nearest depth at duplicates, zero invalid. Native inputs are kept for audit. Split lists come from Monodepth2; its code is not imported.
-- **KITTI improved 652:** official accumulated-LiDAR PNGs, decoded as value / 256 meters, zero invalid. Public evaluation split, not the hidden test set. Original 50-image subsets are not overwritten.
+- **KITTI improved 652:** official accumulated-LiDAR PNGs, decoded as value / 256 meters, zero invalid. Public evaluation split, not the hidden test set. Split lists come from Monodepth2; its code is not imported. Original 50-image subsets are not overwritten.
 - **DIODE:** the official validation archive has 771 complete triples (325 indoor, 446 outdoor). `--full` inventories the native archive, so the 159 images missing from the devkit JSON are included.
 - Results are comparable only with matching split, GT recipe, crop, valid range and alignment.
 - Manifests record remote sizes, validators and retained-file SHA-256, not a whole-container hash.

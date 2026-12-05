@@ -125,7 +125,7 @@ Outputs: `recipe.json`, `history.jsonl`, `depth_head.pt` (best EMA), `training_s
 | `--collection` | Pinned held-out bundle from a collection |
 | `--checkpoint` | Omni depth-head checkpoint |
 | `--model` | `omni` or `da3` teacher |
-| `--kitti-split` | `eigen_benchmark` (improved 652, default) or `eigen` (raw 697) |
+| `--kitti-crop` | `none` (default, Eigen-652 ground truth), `garg` or `eigen` crop |
 | `--max-images` | Deterministic per-benchmark limit; marked partial |
 | `--previews`, `--save-predictions` | Optional artifacts |
 | `--fail-fast`, `--dry-run` | Stop on first failure, or validate only |

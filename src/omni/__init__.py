@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from importlib import import_module
+from typing import Any
 
 __version__ = "0.1.0.dev0"
+_LAZY_EXPORTS = {
+    "OmniRFDETR": "omni.model",
+    "PromptSupport": "omni.prompts",
+    "OmniDataset": "omni.depth.training.dataset",
+}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -21,21 +28,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     return run(args)
 
 
-def __getattr__(name: str) -> type:
+def __getattr__(name: str) -> Any:
     """Load the torch model lazily so version/CLI access stays lightweight."""
-    if name == "OmniRFDETR":
-        from omni.model import OmniRFDETR
-
-        return OmniRFDETR
-    if name == "PromptSupport":
-        from omni.prompts import PromptSupport
-
-        return PromptSupport
-    if name == "OmniDataset":
-        from omni.depth.training.dataset import OmniDataset
-
-        return OmniDataset
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = _LAZY_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(module), name)
 
 
-__all__ = ["OmniRFDETR", "OmniDataset", "PromptSupport", "__version__", "main"]
+__all__ = [*_LAZY_EXPORTS, "__version__", "main"]

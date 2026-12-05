@@ -8,21 +8,18 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from types import ModuleType
 
 from omni.data import cli as data_cli
 from omni.depth.eval import cli as eval_cli
 from omni.depth.training import cli as train_cli
 
-MODULES = (data_cli, eval_cli, train_cli)
-RUNNERS: dict[str, Callable[[argparse.Namespace], int]] = {
-    "data": data_cli.run,
-    "eval": eval_cli.run,
-    "train": train_cli.run,
-}
+COMMANDS: dict[str, ModuleType] = {"data": data_cli, "eval": eval_cli, "train": train_cli}
+RUNNERS: dict[str, Callable[[argparse.Namespace], int]] = {name: module.run for name, module in COMMANDS.items()}
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    for module in MODULES:
+    for module in COMMANDS.values():
         module.add_parser(subparsers)
 
 

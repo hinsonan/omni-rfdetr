@@ -9,8 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from omni.core.storage import extract_stream, safe_path
-from omni.data.catalog import record_source
-from omni.data.sources import DIODE, DIODE_INDEX, raw_location
+from omni.data.sources import DIODE, DIODE_INDEX, raw_location, record_source
 from omni.data.subset import FetchJob, SubsetWriter, sample_rows
 from omni.data.transfer import download
 

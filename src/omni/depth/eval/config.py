@@ -33,7 +33,6 @@ class EvalConfig:
     device: str = "auto"
     precision: str = "fp32"
     process_res: int = 504
-    kitti_split: str = "eigen_benchmark"
     kitti_crop: str | None = None
     nyuv2_crop: str = "standard"
     max_images: int | None = None

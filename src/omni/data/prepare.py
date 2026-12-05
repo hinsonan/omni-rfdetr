@@ -15,11 +15,13 @@ import math
 import re
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from omni.core.paths import label_set_dir, resolve_label_set, resolve_selection
 from omni.data.collection import CollectionConfig
-from omni.data.label_config import LabelConfig
+
+if TYPE_CHECKING:
+    from omni.data.label_config import LabelConfig
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -50,19 +52,32 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--write-workers", type=int, default=2)
     parser.add_argument("--prefetch", type=int, default=16)
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--devices", type=_devices, default=())
+    parser.add_argument("--devices", type=device_list, default=())
     parser.add_argument("--sky-threshold", type=float, default=0.3)
     parser.add_argument("--max-storage-gb", type=float, default=30)
     parser.add_argument("--reserve-gb", type=float, default=1)
     parser.add_argument("--checkpoint-every", type=int, default=50)
 
 
-def _devices(value: str) -> tuple[int, ...]:
-    """Parse a comma-separated list of CUDA device indices."""
+def device_list(value: str) -> tuple[int, ...]:
+    """Parse a comma-separated CUDA device list such as ``0,1,2,3``.
+
+    Args:
+        value: Raw ``--devices`` argument.
+
+    Returns:
+        The device indices in the order given.
+
+    Raises:
+        argparse.ArgumentTypeError: If the list is empty or a field is not an integer.
+    """
     try:
-        return tuple(int(item) for item in value.split(","))
+        devices = tuple(int(field) for field in value.split(",") if field.strip())
     except ValueError as error:
-        raise argparse.ArgumentTypeError("Expected comma-separated CUDA device indices.") from error
+        raise argparse.ArgumentTypeError(f"Expected comma-separated integers, got {value!r}.") from error
+    if not devices:
+        raise argparse.ArgumentTypeError("At least one device index is required.")
+    return devices
 
 
 def run_prepare(args: argparse.Namespace) -> int:
@@ -79,6 +94,8 @@ def run_prepare(args: argparse.Namespace) -> int:
         storage=args.storage, dry_run=args.dry_run, val_fraction=args.val_fraction, seed=args.seed,
         dedupe_exact=args.dedupe_exact,
     )
+    from omni.data.label_config import LabelConfig
+
     options = LabelConfig(
         root=root, manifests=(), name=args.label_set or args.name, dry_run=args.dry_run,
         process_res=args.process_res, label_size=args.label_size, storage_dtype=args.storage_dtype,
@@ -348,7 +365,7 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
         ``True`` when the existing manifest is complete and its recipe records
         the same inputs, teacher and label settings.
     """
-    from omni.core.provenance import code_fingerprint
+    from omni.core.artifacts import code_fingerprint
     from omni.core.runtime import library_versions, resolve_device_precision
     from omni.data.collection_rows import SKIPPED_SUPERVISION
     from omni.data.teacher import CODE_REVISION, MODEL_REVISION, TEACHER

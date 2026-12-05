@@ -6,7 +6,7 @@ truth. They are reported for monitoring only and never select a checkpoint.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -71,6 +71,20 @@ def pseudo_label_diagnostics(samples: Sequence[DiagnosticSample]) -> dict[str, f
         for key, value in metrics.items():
             totals[key] = totals.get(key, 0.0) + value
         counted += 1
+    return mean_diagnostics(totals, counted, failures)
+
+
+def mean_diagnostics(totals: Mapping[str, float], counted: float, failures: float) -> dict[str, float]:
+    """Turn per-metric sums over scored images into means with the image counts.
+
+    Args:
+        totals: Sum of each metric over the scored images.
+        counted: Number of scored images.
+        failures: Number of images that could not be scored.
+
+    Returns:
+        ``images`` and ``failures`` plus each metric's mean; only the two counts when nothing was scored.
+    """
     if counted == 0:
         return {"images": 0.0, "failures": float(failures)}
     return {

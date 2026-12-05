@@ -87,9 +87,9 @@ omni data fetch kitti --root "$OMNI_DATA_HOME" --split eigen_benchmark --role ev
 ```
 
 The expected full counts are DA-2K **1,033 images / 2,068 annotated pairs**,
-DIODE **771**, NYUv2 **654** and improved KITTI Eigen **652**. The default KITTI
-protocol uses the improved accumulated-LiDAR ground truth, not the separate
-legacy Eigen-697 raw projection. NYUv2 and KITTI use ranged reads; if the host
+DIODE **771**, NYUv2 **654** and KITTI Eigen **652**. KITTI uses the improved
+accumulated-LiDAR ground truth; the legacy raw Eigen-697 path has been removed.
+NYUv2 and KITTI use ranged reads; if the host
 stops supporting ranges, fetching fails rather than silently downloading an
 entire container. See the [data guide](../../data/README.md) for source details.
 

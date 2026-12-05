@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 from omni.core.storage import safe_path
-from omni.data.catalog import record_source
 from omni.data.sources import (
     DATASETS,
     OPENIMAGES_BOXES,
@@ -26,6 +25,7 @@ from omni.data.sources import (
     OPENIMAGES_HOST,
     Source,
     raw_location,
+    record_source,
 )
 from omni.data.subset import (
     FetchJob,

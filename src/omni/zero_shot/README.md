@@ -51,7 +51,7 @@ Only the adapter trains. Novel classes enter only at evaluation, through a swapp
 | `training/train.py` | `train_zero_shot`: frozen base, optimizer, EMA, selection |
 | `training/configs/zsd-adapt.yaml` | Default recipe |
 | `eval/eval.py` | `detect_open_vocab`, `score_rows`, `evaluate_detection` |
-| `eval/eval_config.py` | `ZeroShotEvalConfig` |
+| `eval/common.py` | Shared eval helpers and `ZeroShotEvalConfig` |
 | `eval/fsod.py` | Few-shot evaluation and support prototypes |
 | `cli.py` | `omni train detect`, `omni eval detect` |
 
@@ -270,7 +270,7 @@ flowchart TD
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "kind": "omni-zero-shot-head",
   "variant": "seg-nano",
   "base_fingerprint": "...",

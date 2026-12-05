@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from omni import __version__
-from omni.core.provenance import code_fingerprint
+from omni.core.artifacts import code_fingerprint
 from omni.core.runtime import library_versions, resolve_device_precision
 from omni.core.storage import (
     Budget,

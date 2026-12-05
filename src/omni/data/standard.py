@@ -25,7 +25,7 @@ from omni.core.paths import resolve_selection
 from omni.core.storage import json_bytes, verify_record
 from omni.data.collection_rows import read_manifest
 from omni.data.layout import publish_layout
-from omni.data.sources import OPENIMAGES_BOXES, OPENIMAGES_CLASSES
+from omni.data.sources import OPENIMAGES_BOXES, OPENIMAGES_CLASSES, TEST, TRAIN, VALID
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -50,9 +50,9 @@ def run_prepare(args: argparse.Namespace) -> int:
     categories: dict[str, str] = {}
     skipped_degenerate_boxes = 0
     for split, reference in (
-        ("train", args.train_selection),
-        ("valid", args.val_selection),
-        ("test", args.test_selection),
+        (TRAIN, args.train_selection),
+        (VALID, args.val_selection),
+        (TEST, args.test_selection),
     ):
         if reference is None:
             continue
@@ -74,7 +74,7 @@ def run_prepare(args: argparse.Namespace) -> int:
     size = publish_layout(root, destination, files, storage=args.storage, dry_run=args.dry_run)
     print(f"{'Would publish' if args.dry_run else 'Published'} {destination} ({size} payload bytes)")
     print("Splits: " + ", ".join(f"{split}={len(rows)}" for split, rows in splits.items()))
-    if "test" not in splits:
+    if TEST not in splits:
         print("Test split unavailable.")
     return 0
 
@@ -183,7 +183,7 @@ def _category(categories: dict[str, str], name: str) -> str:
     return key
 
 
-def _clamp_edge(value: float, limit: float, eps: float = 1e-3) -> float:
+def clamp_edge(value: float, limit: float, eps: float = 1e-3) -> float:
     """Clamp a pixel coordinate within ``eps`` of ``[0, limit]`` onto the boundary.
 
     Args:
@@ -258,10 +258,10 @@ def _clamp_coco_box(annotation: dict[str, Any], image: dict[str, Any]) -> bool:
     if len(box) != 4 or not all(math.isfinite(float(v)) for v in box):
         raise ValueError("Invalid COCO bounding box.")
     width, height = float(image["width"]), float(image["height"])
-    x1 = _clamp_edge(float(box[0]), width)
-    y1 = _clamp_edge(float(box[1]), height)
-    x2 = _clamp_edge(float(box[0]) + float(box[2]), width)
-    y2 = _clamp_edge(float(box[1]) + float(box[3]), height)
+    x1 = clamp_edge(float(box[0]), width)
+    y1 = clamp_edge(float(box[1]), height)
+    x2 = clamp_edge(float(box[0]) + float(box[2]), width)
+    y2 = clamp_edge(float(box[1]) + float(box[3]), height)
     box_w, box_h = x2 - x1, y2 - y1
     if box_w <= 0 or box_h <= 0:
         return False
@@ -310,10 +310,10 @@ def _oi_box(box: dict[str, Any], width: int, height: int) -> dict[str, Any] | No
     raw = (float(box["XMin"]), float(box["XMax"]), float(box["YMin"]), float(box["YMax"]))
     if not all(math.isfinite(value) for value in raw):
         raise ValueError("Invalid Open Images bounding box.")
-    x1 = _clamp_edge(raw[0] * width, float(width))
-    x2 = _clamp_edge(raw[1] * width, float(width))
-    y1 = _clamp_edge(raw[2] * height, float(height))
-    y2 = _clamp_edge(raw[3] * height, float(height))
+    x1 = clamp_edge(raw[0] * width, float(width))
+    x2 = clamp_edge(raw[1] * width, float(width))
+    y1 = clamp_edge(raw[2] * height, float(height))
+    y2 = clamp_edge(raw[3] * height, float(height))
     if x1 < 0 or y1 < 0 or x2 > width or y2 > height:
         raise ValueError("Open Images box is outside image bounds.")
     box_w, box_h = x2 - x1, y2 - y1
@@ -377,18 +377,18 @@ def _assign_splits(
         identities.add(identity)
         hashes.add(row["asset"]["sha256"])
     train = sorted(
-        selected["train"], key=lambda row: hashlib.sha256(f"{recipe['seed']}:{row['key']}".encode()).digest()
+        selected[TRAIN], key=lambda row: hashlib.sha256(f"{recipe['seed']}:{row['key']}".encode()).digest()
     )
     val_count = int(len(train) * (recipe["val_fraction"] or 0))
     test_count = int(len(train) * (recipe["test_fraction"] or 0))
     if recipe["val_fraction"] is not None:
-        selected["valid"] = train[:val_count]
+        selected[VALID] = train[:val_count]
     if recipe["test_fraction"] is not None:
-        selected["test"] = train[val_count : val_count + test_count]
-    selected["train"] = train[val_count + test_count :]
-    if not selected.get("train") or not selected.get("valid"):
+        selected[TEST] = train[val_count : val_count + test_count]
+    selected[TRAIN] = train[val_count + test_count :]
+    if not selected.get(TRAIN) or not selected.get(VALID):
         raise ValueError("Train and validation splits must be nonempty.")
-    if "test" in selected and not selected["test"]:
+    if TEST in selected and not selected[TEST]:
         raise ValueError("Requested test split is empty.")
     return {split: sorted(rows, key=lambda row: row["key"]) for split, rows in selected.items()}
 

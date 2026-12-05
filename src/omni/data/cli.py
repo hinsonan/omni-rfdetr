@@ -22,6 +22,7 @@ from typing import Any
 from omni.core.paths import resolve_selection
 from omni.core.storage import safe_path, sha256
 from omni.data import sources
+from omni.data.prepare import device_list
 
 #: Images fetched when ``--max-images``/``--full`` are omitted for one dataset.
 DEFAULT_MAX_IMAGES = 100
@@ -501,7 +502,7 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
     fetch.add_argument("dataset", nargs="?", choices=sorted(sources.DATASETS))
     fetch.add_argument("--profile", choices=sorted(sources.PROFILES))
     fetch.add_argument("--root", type=Path, default=Path(default_root))
-    fetch.add_argument("--split", choices=["train", "val", "test", "eigen", "eigen_benchmark"])
+    fetch.add_argument("--split", choices=["train", "val", "test", "eigen_benchmark"])
     selection = fetch.add_mutually_exclusive_group()
     selection.add_argument(
         "--max-images", type=int, help=f"Image count for a single dataset (default: {DEFAULT_MAX_IMAGES})"
@@ -704,27 +705,6 @@ def _excluded_keys(root: Path, args: argparse.Namespace) -> set[str]:
     return excluded
 
 
-def _device_list(value: str) -> tuple[int, ...]:
-    """Parse a comma-separated CUDA device list such as ``0,1,2,3``.
-
-    Args:
-        value: Raw ``--devices`` argument.
-
-    Returns:
-        The device indices in the order given.
-
-    Raises:
-        argparse.ArgumentTypeError: If the list is empty or a field is not an integer.
-    """
-    try:
-        devices = tuple(int(field) for field in value.split(",") if field.strip())
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(f"Expected comma-separated integers, got {value!r}.") from error
-    if not devices:
-        raise argparse.ArgumentTypeError("At least one device index is required.")
-    return devices
-
-
 def _add_label_parser(commands: Any, default_root: str) -> None:
     """Register the ``label-depth`` subcommand with its teacher and label flags.
 
@@ -751,7 +731,7 @@ def _add_label_parser(commands: Any, default_root: str) -> None:
     placement.add_argument("--device", default="auto")
     placement.add_argument(
         "--devices",
-        type=_device_list,
+        type=device_list,
         help="Comma-separated CUDA indices; fans out one child process per device",
     )
     labels.add_argument("--shards", type=int, default=1, help="Deterministic rank count; pair with --shard-rank")

@@ -15,8 +15,10 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from factories import (
+    FakeTeacher,
     add_duplicate_train_sample,
     add_openimages,
+    fake_prepare,
     make_collection_root,
     manifest_asset_record,
     write_json,
@@ -27,27 +29,7 @@ from torch.utils.data import DataLoader
 from omni import main
 from omni.core.storage import json_bytes
 from omni.data.collection import CollectionConfig, prepare_collection
-from omni.data.teacher import PreparedImage
 from omni.depth.training.dataset import OmniDataset
-
-
-class FakeTeacher:
-    """Constant fully valid teacher used by auto-label tests."""
-
-    def __init__(self, device: object, precision: str) -> None:
-        self.provenance = {"model": "fixture", "license": "Apache-2.0"}
-
-    def predict(self, batch: list[object], label_size: int, sky_threshold: float) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ones for inverse depth and an all-true validity mask."""
-        del sky_threshold
-        shape = (len(batch), label_size, label_size)
-        return torch.ones(shape), torch.ones(shape, dtype=torch.bool)
-
-
-def fake_prepare(row: dict[str, object], root: Path, resolution: int) -> PreparedImage:
-    """Prepare a label row without decoding a real image."""
-    del root, resolution
-    return PreparedImage(row=row, tensor=torch.zeros(3, 28, 28), original_wh=(8, 6))
 
 
 class CollectionTest(unittest.TestCase):

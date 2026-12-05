@@ -1,63 +1,17 @@
 """Synthetic COCO and Open Images supervised dataset fixtures."""
 
 import argparse
-import io
 import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from factories import coco_selection, image_bytes, write_file
 
 from omni.core.storage import file_record
 from omni.data import standard
 from omni.data.sources import OPENIMAGES_BOXES, OPENIMAGES_CLASSES
-
-
-def write_file(root: Path, relative: str, data: bytes) -> dict:
-    path = root / relative
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    return file_record(root, path)
-
-
-def image_bytes(color: int) -> bytes:
-    stream = io.BytesIO()
-    Image.new("RGB", (12, 10), (color, 0, 0)).save(stream, format="PNG")
-    return stream.getvalue()
-
-
-def coco_selection(root: Path, name: str, ids: list[int]) -> None:
-    samples, images, annotations = [], [], []
-    for image_id in ids:
-        asset = write_file(root, f"raw/coco/{image_id}.png", image_bytes(image_id))
-        samples.append({"id": image_id, "image_key": f"coco:{image_id}", "status": "complete", "assets": [asset]})
-        images.append({"id": image_id, "width": 12, "height": 10, "file_name": f"{image_id}.png"})
-        if image_id % 2:
-            annotations.append(
-                {
-                    "id": image_id,
-                    "image_id": image_id,
-                    "category_id": 9,
-                    "bbox": [1, 2, 4, 5],
-                    "area": 20,
-                    "iscrowd": 0,
-                    "segmentation": [[1, 2, 5, 2, 5, 7, 1, 7]],
-                }
-            )
-    document = {"images": images, "annotations": annotations, "categories": [{"id": 9, "name": "cat"}]}
-    annotation = write_file(root, f"selections/coco/{name}/annotations.json", json.dumps(document).encode())
-    manifest = {
-        "schema": 1,
-        "status": "complete",
-        "dataset": "coco",
-        "version": "2017",
-        "split": "train",
-        "samples": samples,
-        "annotations": [annotation],
-    }
-    write_file(root, f"selections/coco/{name}/manifest.json", json.dumps(manifest).encode())
 
 
 def oi_selection(root: Path) -> None:

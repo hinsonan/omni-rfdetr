@@ -13,17 +13,16 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from omni import __version__
-from omni.core.provenance import code_fingerprint
+from omni.core.artifacts import code_fingerprint
 from omni.core.storage import (
     Budget,
     extract_stream,
     safe_path,
     write_lock,
 )
-from omni.data.catalog import record_source
 from omni.data.diode import fetch_diode
 from omni.data.openimages import fetch_openimages
-from omni.data.sources import DA2K, DATASETS, GB, Source, raw_location
+from omni.data.sources import DA2K, DATASETS, GB, Source, raw_location, record_source
 from omni.data.subset import (
     FetchJob,
     SubsetWriter,

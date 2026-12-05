@@ -106,18 +106,21 @@ def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False
         or not isinstance(text["dim"], int)
     ):
         raise ValueError("Zero-shot checkpoint has malformed text-bank provenance.")
-    if not isinstance(checkpoint.get("adapter_state_dict"), dict) or "logit_scale" not in checkpoint:
-        raise ValueError("Zero-shot checkpoint is missing adapter state or logit_scale.")
+    if (
+        not isinstance(checkpoint.get("adapter_state_dict"), dict)
+        or "logit_scale" not in checkpoint
+        or "logit_bias" not in checkpoint
+    ):
+        raise ValueError("Zero-shot checkpoint is missing adapter state, logit_scale or logit_bias.")
     json.dumps(checkpoint.get("metadata", {}), allow_nan=False)
     model.prompt_head.load_state_dict(checkpoint["adapter_state_dict"], strict=True)
-    logit_bias = _scalar(checkpoint["logit_bias"], "logit_bias") if "logit_bias" in checkpoint else 0.0
     return {
         "checkpoint": str(Path(path).resolve()),
         "sha256": sha256(path),
         "training_status": status,
         "base_fingerprint": checkpoint["base_fingerprint"],
         "logit_scale": _scalar(checkpoint["logit_scale"], "logit_scale"),
-        "logit_bias": logit_bias,
+        "logit_bias": _scalar(checkpoint["logit_bias"], "logit_bias"),
         "text": text,
         "metadata": checkpoint.get("metadata", {}),
     }

@@ -12,15 +12,13 @@ from PIL import Image
 
 from omni.core.storage import file_record, verify_record
 from omni.depth.core.metrics import native_mask, pairwise_metrics
-from omni.depth.eval.assets import asset_for_role, load_ground_truth
 from omni.depth.eval.config import EvalConfig, Selection
+from omni.depth.eval.io import asset_for_role, load_ground_truth
 
-#: Benchmark name -> manifest split. KITTI's split also depends on ``--kitti-split``.
-BENCHMARKS = {"da2k": "test", "diode": "val", "nyuv2": "test", "kitti": "eigen"}
-#: Benchmark name -> official full-image count, for the default KITTI protocol.
+#: Benchmark name -> manifest split; KITTI uses the Eigen-652 improved ground truth.
+BENCHMARKS = {"da2k": "test", "diode": "val", "nyuv2": "test", "kitti": "eigen_benchmark"}
+#: Benchmark name -> official full-image count.
 FULL_COUNTS = {"da2k": 1033, "diode": 771, "nyuv2": 654, "kitti": 652}
-#: Full-image count for the legacy raw Eigen-697 KITTI targets.
-KITTI_RAW_FULL_COUNT = 697
 
 
 def preflight(config: EvalConfig, root: Path) -> list[Selection]:
@@ -30,7 +28,7 @@ def preflight(config: EvalConfig, root: Path) -> list[Selection]:
     seen: set[str] = set()
     for name in config.benchmarks:
         path, manifest, full_count = _select_manifest(name, config, candidates[name])
-        _validate_manifest(name, config, manifest, path)
+        _validate_manifest(name, manifest, path)
         rows = _validated_rows(config, manifest, path)
         pairs, annotation_records, index_count = _prepare_extras(name, config, manifest, root, checked)
         _verify_samples(name, config, rows, pairs, root, checked, seen)
@@ -69,7 +67,7 @@ def _group_candidates(
 
     Args:
         paths: Candidate manifest paths.
-        config: Resolved evaluation config; supplies the benchmarks and KITTI split.
+        config: Resolved evaluation config; supplies the requested benchmarks.
         root: Resolved data root every manifest must live under.
 
     Returns:
@@ -89,9 +87,9 @@ def _group_candidates(
             if config.manifest:
                 raise ValueError(f"Explicit manifest is not a requested held-out benchmark: {path}")
             continue
-        if name == "kitti" and manifest.get("split") != config.kitti_split:
+        if name == "kitti" and manifest.get("split") != BENCHMARKS[name]:
             if config.manifest:
-                raise ValueError(f"KITTI manifest does not match --kitti-split {config.kitti_split}: {path}")
+                raise ValueError(f"KITTI manifest is not the {BENCHMARKS[name]} split: {path}")
             continue
         candidates[name].append((path, manifest))
     return candidates
@@ -118,7 +116,7 @@ def _select_manifest(
     Raises:
         ValueError: If no single manifest can be chosen.
     """
-    expected_full = _expected_full(name, config)
+    expected_full = FULL_COUNTS[name]
     if len(matches) > 1 and not config.manifest:
         full = [
             (path, manifest)
@@ -136,27 +134,11 @@ def _select_manifest(
     return path, manifest, expected_full
 
 
-def _expected_full(name: str, config: EvalConfig) -> int:
-    """Return the official full-image count for a benchmark's protocol.
-
-    Args:
-        name: Benchmark name.
-        config: Resolved evaluation config; only KITTI's split changes the count.
-
-    Returns:
-        The number of images in the full benchmark for this protocol.
-    """
-    if name == "kitti" and config.kitti_split != "eigen_benchmark":
-        return KITTI_RAW_FULL_COUNT
-    return FULL_COUNTS[name]
-
-
-def _validate_manifest(name: str, config: EvalConfig, manifest: dict[str, Any], path: Path) -> None:
+def _validate_manifest(name: str, manifest: dict[str, Any], path: Path) -> None:
     """Check a manifest's schema, role, split and selected samples.
 
     Args:
         name: Benchmark the manifest must belong to.
-        config: Resolved evaluation config; supplies the expected KITTI split.
         manifest: Manifest document to check.
         path: Manifest path, used in error messages.
 
@@ -164,7 +146,7 @@ def _validate_manifest(name: str, config: EvalConfig, manifest: dict[str, Any], 
         ValueError: If the manifest is not a complete eval-role manifest for the
             expected split, has incomplete samples, or is the wrong KITTI version.
     """
-    expected_split = config.kitti_split if name == "kitti" else BENCHMARKS[name]
+    expected_split = BENCHMARKS[name]
     if manifest.get("schema") != 1:
         raise ValueError(f"Expected a schema-1 manifest: {path}")
     if manifest.get("status") != "complete":
@@ -177,10 +159,8 @@ def _validate_manifest(name: str, config: EvalConfig, manifest: dict[str, Any], 
         raise ValueError(f"Expected selected samples: {path}")
     if any(sample.get("status") != "complete" for sample in manifest["samples"]):
         raise ValueError(f"Expected complete selected samples: {path}")
-    if name == "kitti":
-        prefix = "eigen-benchmark-652-improved" if config.kitti_split == "eigen_benchmark" else "eigen-697-raw"
-        if not manifest.get("version", "").startswith(prefix):
-            raise ValueError(f"This KITTI protocol requires prepared {prefix} targets; no raw/improved substitution.")
+    if name == "kitti" and not manifest.get("version", "").startswith("eigen-benchmark-652-improved"):
+        raise ValueError("The KITTI protocol requires prepared eigen-benchmark-652-improved targets.")
 
 
 def _validated_rows(config: EvalConfig, manifest: dict[str, Any], path: Path) -> list[dict[str, Any]]:
@@ -281,7 +261,7 @@ def _verify_samples(
     Raises:
         ValueError: If a key repeats, an asset is invalid, or shapes disagree.
     """
-    kitti_crop = config.kitti_crop or ("none" if config.kitti_split == "eigen_benchmark" else "garg")
+    kitti_crop = config.kitti_crop or "none"
     for row in rows:
         if row["image_key"] in seen:
             raise ValueError("Duplicate image keys across benchmark inputs.")

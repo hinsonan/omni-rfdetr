@@ -1,4 +1,4 @@
-"""Run artifacts shared by every task trainer: manifest, atomic JSON, memory counters and retention.
+"""Run artifacts shared by every task trainer: manifest, atomic JSON, fingerprints, memory counters and retention.
 
 Nothing here touches the model. ``torch`` is imported lazily, so the manifest and
 retention helpers stay usable from the CPU-only report worker.
@@ -17,7 +17,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from omni.core.storage import sha256
+
 MANIFEST = "run.json"
+HISTORY = "history.jsonl"
 CHECKPOINT_DIR = "checkpoints"
 
 
@@ -50,6 +53,21 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text())
 
 
+def read_history(output: Path) -> list[dict[str, Any]]:
+    """Load the per-epoch history rows of a run in file order.
+
+    Args:
+        output: Run directory holding ``history.jsonl``.
+
+    Returns:
+        One dict per finished epoch; empty when the file is missing.
+    """
+    path = output / HISTORY
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
 def digest(payload: Any) -> str:
     """Return the SHA-256 of a canonical JSON encoding.
 
@@ -60,6 +78,22 @@ def digest(payload: Any) -> str:
         Hex digest that is stable across key order.
     """
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def code_fingerprint(paths: Sequence[Path]) -> str:
+    """Hash the contents of ``paths`` in a path-independent, deterministic order.
+
+    A fingerprint covers every module that can change the artifact, not just the file
+    that happened to call ``Path(__file__)``. The value stays a single SHA256 hex string.
+
+    Args:
+        paths: Source files that produce the artifact.
+
+    Returns:
+        Hex digest over the sorted per-file digests.
+    """
+    digests = sorted(sha256(Path(path)) for path in paths)
+    return hashlib.sha256("\n".join(digests).encode()).hexdigest()
 
 
 def run_identity(

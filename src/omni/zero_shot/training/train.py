@@ -66,7 +66,7 @@ from omni.zero_shot.training.epoch import (
     train_epoch,
     validate_epoch,
 )
-from omni.zero_shot.training.recipe import ZeroShotHead, ZeroShotRecipe
+from omni.zero_shot.training.recipe import ZeroShotHead, ZeroShotRecipe, logit_scale_parameter
 
 Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
 
@@ -235,24 +235,6 @@ def _validate_resume_inputs(output: Path, expected: str | None, variant: str | N
         or not torch.equal(saved.embeddings, text.embeddings.detach().cpu())
     ):
         raise ValueError("Detection resume text bank differs from the original run.")
-
-
-def _logit_scale(head: nn.Module) -> nn.Parameter:
-    """Return the learnable log-temperature stored on a zero-shot head.
-
-    Args:
-        head: Module holding a ``logit_scale`` parameter.
-
-    Returns:
-        The scalar parameter.
-
-    Raises:
-        ValueError: If the module has no ``logit_scale`` parameter.
-    """
-    value = getattr(head, "logit_scale", None)
-    if not isinstance(value, nn.Parameter):
-        raise ValueError("Zero-shot head has no logit_scale parameter.")
-    return value
 
 
 def _logit_bias(head: nn.Module) -> nn.Parameter:
@@ -540,7 +522,7 @@ def _train_and_validate(
         objects.scaler,
         device,
         precision,
-        scale=_logit_scale(head),
+        scale=logit_scale_parameter(head),
         bias=_logit_bias(head),
         epoch=epoch,
     )
@@ -554,7 +536,7 @@ def _train_and_validate(
             recipe,
             device,
             precision,
-            scale=_logit_scale(head),
+            scale=logit_scale_parameter(head),
             bias=_logit_bias(head),
         )
     if not math.isfinite(validation.loss):

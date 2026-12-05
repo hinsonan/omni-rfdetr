@@ -22,7 +22,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from omni.core.artifacts import CHECKPOINT_DIR, checkpoint_path, state_checkpoint_path
+from omni.core.artifacts import CHECKPOINT_DIR, checkpoint_path, read_history, state_checkpoint_path
 from omni.core.optim import ModelEMA, WarmupCosine
 from omni.core.storage import atomic_torch
 from omni.core.worker import JOBS
@@ -206,7 +206,7 @@ def _truncate_history(output: Path, max_epoch: int) -> list[dict[str, Any]]:
     Returns:
         Retained history rows in file order.
     """
-    rows = _read_history(output)
+    rows = read_history(output)
     kept = [row for row in rows if int(row.get("epoch", -1)) <= max_epoch]
     if len(kept) != len(rows):
         path = output / "history.jsonl"
@@ -268,21 +268,6 @@ def _validate_state(state: dict[str, Any], recipe: RunRecipe) -> None:
     # Extending the epoch horizon is allowed; changing the objective or optimizer is not.
     if saved_plan != current_plan or recipe.epochs < int(saved.get("epochs", 0)):
         raise ValueError("training_state.pt recipe does not match this run.")
-
-
-def _read_history(output: Path) -> list[dict[str, Any]]:
-    """Load previously written history rows so a resumed run keeps one log.
-
-    Args:
-        output: Run directory holding ``history.jsonl``.
-
-    Returns:
-        Parsed rows in file order, or an empty list when the file does not exist.
-    """
-    path = output / "history.jsonl"
-    if not path.is_file():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def append_history(state: RunState, row: dict[str, Any]) -> None:

@@ -15,12 +15,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from omni.core.cli import add_artifact_arguments, artifact_options
-from omni.core.paths import resolve_dataset
-from omni.core.resolution import NATIVE_RESOLUTION
-from omni.core.run_paths import resolve_run_output
-from omni.core.runtime import resolve_device_precision
+from omni.core.paths import resolve_dataset, resolve_run_output
+from omni.core.runtime import NATIVE_RESOLUTION, resolve_device_precision
 from omni.zero_shot.core.index import read_published_classes, validate_published_splits
-from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
+from omni.zero_shot.eval.common import ZeroShotEvalConfig
 
 if TYPE_CHECKING:
     from omni.zero_shot.core.text import TextBank

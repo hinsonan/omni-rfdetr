@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import torch
 from torchmetrics import Metric
 
-from omni.depth.core.diagnostics import DiagnosticSample, image_diagnostics
+from omni.depth.core.diagnostics import DiagnosticSample, image_diagnostics, mean_diagnostics
 
 DEPTH_KEYS = ("abs_rel", "delta1", "delta2", "delta3", "log10", "rmse", "rmse_log", "sq_rel")
 
@@ -48,14 +48,9 @@ class DepthDiagnostics(Metric):
         Returns:
             Tensors keyed by metric name, ``images`` and ``failures``.
         """
-        if float(self.counted) == 0.0:
-            return {"images": self.counted.clone(), "failures": self.failures.clone()}
-        result: dict[str, torch.Tensor] = {
-            key: self.totals[index] / self.counted for index, key in enumerate(DEPTH_KEYS)
-        }
-        result["images"] = self.counted.clone()
-        result["failures"] = self.failures.clone()
-        return result
+        totals = {key: float(self.totals[index]) for index, key in enumerate(DEPTH_KEYS)}
+        summary = mean_diagnostics(totals, float(self.counted), float(self.failures))
+        return {key: torch.tensor(value, dtype=torch.float64) for key, value in summary.items()}
 
 
 def depth_diagnostics(samples: Sequence[DiagnosticSample]) -> dict[str, float]:

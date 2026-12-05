@@ -30,16 +30,12 @@ class EvaluationError(ValueError):
         self.code = code
 
 
-def protocol(kitti_crop: str = "garg", nyuv2_crop: str = "standard", kitti_split: str = "eigen") -> dict[str, Any]:
+def protocol(kitti_crop: str = "none", nyuv2_crop: str = "standard") -> dict[str, Any]:
     """Return every numerical/crop/aggregation convention saved with a run."""
-    if (
-        kitti_crop not in {"garg", "eigen", "none"}
-        or nyuv2_crop not in {"standard", "none"}
-        or kitti_split not in {"eigen", "eigen_benchmark"}
-    ):
+    if kitti_crop not in {"garg", "eigen", "none"} or nyuv2_crop not in {"standard", "none"}:
         raise ValueError("Unsupported benchmark crop.")
     return {
-        "version": f"{PROTOCOL_VERSION}-improved-kitti" if kitti_split == "eigen_benchmark" else PROTOCOL_VERSION,
+        "version": f"{PROTOCOL_VERSION}-improved-kitti",
         "claim": "relative depth; ground-truth-assisted per-image alignment, not metric depth",
         "alignment": (
             "float64 centered OLS, then up to "
@@ -56,12 +52,8 @@ def protocol(kitti_crop: str = "garg", nyuv2_crop: str = "standard", kitti_split
         "ranges_m": DEPTH_RANGES_M,
         "kitti": {
             "crop": kitti_crop,
-            "split": kitti_split,
-            "target": (
-                "Eigen-652 official accumulated-LiDAR camera-z PNG/256, NOT original raw forward-x"
-                if kitti_split == "eigen_benchmark"
-                else "original Eigen-697 raw LiDAR forward-x, NOT 652 improved GT"
-            ),
+            "split": "eigen_benchmark",
+            "target": "Eigen-652 official accumulated-LiDAR camera-z PNG/256, NOT original raw forward-x",
             "garg_fraction_yxyx": [0.40810811, 0.99189189, 0.03594771, 0.96405229],
             "eigen_fraction_yxyx": [0.3324324, 0.91351351, 0.0359477, 0.96405229],
             "rounding": "floor each fractional bound, half-open slices",
@@ -91,7 +83,7 @@ def native_mask(
     depth: Any,
     source_mask: Any,
     *,
-    kitti_crop: str = "garg",
+    kitti_crop: str = "none",
     nyuv2_crop: str = "standard",
 ) -> NDArray[np.bool_]:
     """Construct the evaluation support using ground truth alone."""

@@ -657,7 +657,6 @@ def pin_evaluation(
     names = [manifest["dataset"] for manifest in eval_sources]
     if len(set(names)) != len(names) or set(names) - {"da2k", "diode", "nyuv2", "kitti"}:
         raise ValueError("Pin at most one selection per supported depth benchmark.")
-    kitti_split = next((m["split"] for m in eval_sources if m["dataset"] == "kitti"), "eigen_benchmark")
     selections = preflight(
         EvalConfig(
             root=root,
@@ -665,8 +664,7 @@ def pin_evaluation(
             benchmarks=tuple(names),
             manifest=tuple(config.eval_manifests),
             max_images=None,
-            kitti_split=kitti_split,
-            kitti_crop="none" if kitti_split == "eigen_benchmark" else "garg",
+            kitti_crop="none",
             nyuv2_crop="standard",
         ),
         root,

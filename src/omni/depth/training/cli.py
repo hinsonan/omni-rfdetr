@@ -16,10 +16,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from omni.core.cli import add_artifact_arguments, artifact_options
-from omni.core.paths import resolve_dataset
-from omni.core.resolution import NATIVE_RESOLUTION
-from omni.core.run_paths import resolve_run_output
-from omni.core.storage import safe_path
+from omni.core.paths import resolve_run_output
+from omni.core.runtime import NATIVE_RESOLUTION
+from omni.depth.training.collection import collection_path
 from omni.depth.training.recipe import DepthRecipe
 
 if TYPE_CHECKING:
@@ -85,7 +84,7 @@ def run(args: argparse.Namespace) -> int:
         device, precision = _device_precision(args)
         # Seed before construction so `--random-head` initialization is reproducible.
         seed_all(recipe.seed)
-        collection = _collection_path(args.collection, args.root)
+        collection = collection_path(args.collection, args.root)
         size = NATIVE_RESOLUTION[args.variant]
         train_data, val_data = build_datasets(
             collection,
@@ -153,27 +152,6 @@ def _recipe(args: argparse.Namespace) -> DepthRecipe:
     return DepthRecipe.from_dict(payload)
 
 
-def _collection_path(collection: str | Path, root: Path) -> Path:
-    """Resolve a dataset name, directory or document to ``collection.json``.
-
-    Args:
-        collection: Existing dataset directory, existing document, or a bare
-            name resolved under ``<root>/datasets/depth/``.
-        root: Data root used only for bare names.
-
-    Returns:
-        The absolute path to ``collection.json``.
-
-    Raises:
-        ValueError: If a bare name matches no prepared depth dataset.
-    """
-    path = Path(collection).expanduser()
-    if path.exists():
-        path = path.resolve()
-        return path / "dataset.json" if path.is_dir() else path
-    return resolve_dataset(root.expanduser().resolve(), collection)
-
-
 def _device_precision(args: argparse.Namespace, purpose: str = "depth training") -> tuple[torch.device, str]:
     """Resolve the training device and precision, importing torch lazily.
 
@@ -238,37 +216,6 @@ def _provenance(collection: Path, variant: str) -> dict[str, Any]:
     }
 
 
-def _data_provenance(root: Path, inputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Record every corpus a run's labels came from, with its terms and licence mix.
-
-    Args:
-        root: Data root that resolves the recorded manifest paths.
-        inputs: Collection ``inputs`` receipts, one per manifest.
-
-    Returns:
-        One record per manifest, sorted by dataset then version, carrying the terms,
-        the image count, the per-licence counts when recorded, and the teacher when
-        the manifest is a pseudo-label run.
-    """
-    records: list[dict[str, Any]] = []
-    for record in inputs:
-        manifest = json.loads(safe_path(root, record["path"]).read_text())
-        entry = {
-            "dataset": manifest.get("dataset"),
-            "kind": manifest.get("kind"),
-            "version": manifest.get("version"),
-            "terms": manifest.get("terms"),
-            "license_note": manifest.get("license_note"),
-            "images": len(manifest.get("samples", [])),
-        }
-        if manifest.get("licenses"):
-            entry["licenses"] = manifest["licenses"]
-        if manifest.get("teacher"):
-            entry["teacher"] = manifest["teacher"]
-        records.append(entry)
-    return sorted(records, key=lambda entry: (str(entry["dataset"]), str(entry["version"])))
-
-
 def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     """Validate the collection header and print the resolved recipe.
 
@@ -286,7 +233,7 @@ def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     """
     if args.collection is None:
         raise ValueError("Dry-run requires --collection.")
-    path = _collection_path(args.collection, args.root)
+    path = collection_path(args.collection, args.root)
     payload = json.loads(path.read_text())
     if payload.get("schema") != 1 or payload.get("kind") != "omni-depth-dataset":
         raise ValueError("Expected an Omni schema-1 depth dataset.")

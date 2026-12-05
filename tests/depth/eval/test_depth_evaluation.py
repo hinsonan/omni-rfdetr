@@ -231,14 +231,7 @@ class EvaluatorTest(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertEqual(self.run_mock(["--manifest", *map(str, self.manifests.values())]), 0)
 
-    def test_improved_protocol_is_separate_from_legacy(self) -> None:
-        self.command[self.command.index("--kitti-split") + 1] = "eigen_benchmark"
-        self.assertEqual(self.run_mock(), 1)
-        manifest_path = self.manifests["kitti"]
-        manifest = json.loads(manifest_path.read_text())
-        manifest.update(split="eigen_benchmark", version="eigen-benchmark-652-improved-fixture")
-        manifest["benchmark"]["full_count"] = 652
-        write_json(manifest_path, manifest)
+    def test_default_protocol_is_eigen_652_improved(self) -> None:
         self.assertEqual(self.run_mock(), 0)
         settings = json.loads((self.output / "protocol.json").read_text())
         self.assertEqual(settings["version"], "omni-relative-depth-v4-improved-kitti")
@@ -247,7 +240,12 @@ class EvaluatorTest(unittest.TestCase):
         summary = json.loads((self.output / "summary.json").read_text())
         self.assertEqual(summary["datasets"]["kitti"]["benchmark_full_count"], 652)
 
-    def test_preflight_kitti_crop_matches_eigen_benchmark_default(self) -> None:
+    def test_legacy_kitti_split_flag_is_removed(self) -> None:
+        with self.assertRaises(SystemExit):
+            self.run_mock(["--kitti-split", "eigen"])
+        self.assertFalse(self.output.exists())
+
+    def test_preflight_kitti_crop_defaults_to_none(self) -> None:
         from omni.depth.eval.config import EvalConfig
         from omni.depth.eval.preflight import preflight
 
@@ -261,7 +259,6 @@ class EvaluatorTest(unittest.TestCase):
             output=self.output,
             model="da3",
             benchmarks=("kitti",),
-            kitti_split="eigen_benchmark",
             kitti_crop=None,
         )
         seen_crops: list[str] = []
@@ -311,8 +308,6 @@ class EvaluatorTest(unittest.TestCase):
             "--output",
             str(self.output),
             "--dry-run",
-            "--kitti-split",
-            "eigen",
         ]
         self.assertEqual(main(arguments), 1)
         self.assertEqual(main([*arguments, "--allow-untrained"]), 0)

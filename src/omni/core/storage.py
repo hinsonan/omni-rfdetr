@@ -95,7 +95,11 @@ def atomic_json(
     ensure_ascii: bool = False,
     allow_nan: bool = True,
 ) -> None:
-    """Atomically update a tool-owned manifest or receipt within the data root."""
+    """Atomically update a tool-owned manifest or receipt within the data root.
+
+    Unlike ``omni.core.artifacts.write_json`` this charges writes to ``budget`` when
+    given, which data-root manifests need; run artifacts use ``write_json`` (fsync).
+    """
     payload = json_bytes(value, sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=allow_nan)
     if budget is None:
         path.parent.mkdir(parents=True, exist_ok=True)

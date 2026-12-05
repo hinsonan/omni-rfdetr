@@ -1,10 +1,25 @@
-"""Official dataset sources, licences and selection profiles."""
+"""Official dataset sources, licences, selection profiles and the raw-source catalog.
+
+The catalog lives beside the raw bytes so a fetch can prove what it already
+holds without trusting directory listings or receipts alone.
+"""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
+from omni.core.paths import raw_dir
+from omni.core.storage import atomic_json, utc_now
+
+#: Partition names every published dataset uses.
+TRAIN = "train"
+VALID = "valid"
+TEST = "test"
+SPLITS = (TRAIN, VALID, TEST)
 GB = 1_000_000_000
 COCO_HOST = "https://s3.amazonaws.com/images.cocodataset.org"
 
@@ -58,13 +73,6 @@ NYUV2_SPLIT = Source(
     "nyuv2_splits.mat",
     2626,
     sha256="6e081404491a8bfba2f066beaa9713ef6046f9007aa5f799f2a350506a580cee",
-)
-KITTI_INDEX = Source(
-    "https://raw.githubusercontent.com/nianticlabs/monodepth2/"
-    "b017a8164fae339b0ce01f3a9e5048104d5abd0e/splits/eigen/test_files.txt",
-    "kitti_eigen_697_test_files.txt",
-    35547,
-    sha256="e226d4ca16e0e6e9695435014347dcf973588531330536fd8a68d298ef091a6b",
 )
 KITTI_IMPROVED_INDEX = Source(
     "https://raw.githubusercontent.com/nianticlabs/monodepth2/"
@@ -154,12 +162,12 @@ DATASETS: dict[str, DatasetSpec] = {
         "are saved. Small official split metadata is also downloaded. No whole-file fallback.",
     ),
     "kitti": DatasetSpec(
-        version="eigen-697-raw-b017a816",
+        version="eigen-benchmark-652-improved-b017a816",
         terms="https://www.cvlibs.net/datasets/kitti/",
         license_note="KITTI CC BY-NC-SA 3.0; split metadata from Monodepth2. Evaluation-only project policy.",
-        sources={"eigen": KITTI_INDEX, "eigen_benchmark": KITTI_IMPROVED_INDEX},
+        sources={"eigen_benchmark": KITTI_IMPROVED_INDEX},
         raw_version="eigen-b017a816",
-        download_note="Primary source is the split list only; native RGB/raw or improved GT use HTTP ZIP ranges. "
+        download_note="Primary source is the split list only; improved GT uses HTTP ZIP ranges. "
         "eigen_benchmark uses official accumulated-LiDAR PNGs, not raw reprojection. No whole-drive fallback.",
     ),
     "openimages": DatasetSpec(
@@ -194,3 +202,83 @@ def raw_location(dataset: str) -> tuple[str, str]:
     spec = DATASETS[dataset]
     version = spec.raw_version or spec.version
     return version, f"raw/{dataset}/{version}"
+
+
+def record_source(root: Path, dataset: str, version: str, record: dict[str, Any]) -> None:
+    """Add or refresh one source record in a raw dataset catalog.
+
+    Records are keyed by filename, so fetching the same source twice updates one
+    entry instead of appending a duplicate.
+
+    Args:
+        root: Data root holding the ``raw/`` layer.
+        dataset: Dataset name such as ``openimages``.
+        version: Short raw version such as ``v7``.
+        record: Source receipt fields, including ``url``, ``bytes``, ``sha256``,
+            ``path`` and ``status``.
+
+    Raises:
+        ValueError: If the record names neither a filename nor a path.
+    """
+    filename = _source_filename(record)
+    catalog = read_catalog(root, dataset, version)
+    previous = catalog["sources"].get(filename, {})
+    created = previous.get("created_utc") or record.get("created_utc") or utc_now()
+    catalog["sources"][filename] = {
+        **record,
+        "status": record.get("status", "complete"),
+        "created_utc": created,
+    }
+    atomic_json(_catalog_path(root, dataset, version), catalog)
+
+
+def read_catalog(root: Path, dataset: str, version: str) -> dict[str, Any]:
+    """Read one raw dataset catalog, returning an empty schema-1 catalog if absent.
+
+    Args:
+        root: Data root holding the ``raw/`` layer.
+        dataset: Dataset name such as ``openimages``.
+        version: Short raw version such as ``v7``.
+
+    Returns:
+        The parsed catalog document.
+
+    Raises:
+        ValueError: If an existing catalog is not schema 1 or names another
+            dataset/version.
+    """
+    path = _catalog_path(root, dataset, version)
+    if not path.is_file():
+        return {"schema": 1, "dataset": dataset, "version": version, "sources": {}}
+    catalog: dict[str, Any] = json.loads(path.read_text())
+    if catalog.get("schema") != 1:
+        raise ValueError(f"Unsupported raw catalog schema: {path}")
+    if catalog.get("dataset") != dataset or catalog.get("version") != version:
+        raise ValueError(f"Raw catalog belongs to another dataset version: {path}")
+    return catalog
+
+
+def _catalog_path(root: Path, dataset: str, version: str) -> Path:
+    """Return the catalog file for one raw dataset version."""
+    return raw_dir(root, dataset, version) / "catalog.json"
+
+
+def _source_filename(record: dict[str, Any]) -> str:
+    """Return the catalog key for a raw source record.
+
+    Args:
+        record: Source receipt with a ``filename`` or ``path``.
+
+    Returns:
+        The explicit filename, or the basename of ``path``.
+
+    Raises:
+        ValueError: If neither key holds a non-empty string.
+    """
+    filename = record.get("filename")
+    if isinstance(filename, str) and filename:
+        return filename
+    path = record.get("path")
+    if isinstance(path, str) and path:
+        return Path(path).name
+    raise ValueError("A source record needs a 'filename' or 'path'.")

@@ -74,25 +74,27 @@ def detection_metrics(
 
 
 def iou_matrix(boxes_a: Tensor, boxes_b: Tensor) -> Tensor:
-    """Return the pairwise IoU of two sets of absolute ``xyxy`` boxes.
+    """Return pairwise IoU ``[A,B]`` for absolute or normalized xyxy boxes, including empties.
 
     Args:
-        boxes_a: Boxes of shape ``[N, 4]``.
-        boxes_b: Boxes of shape ``[M, 4]``.
+        boxes_a: Boxes of shape ``[A, 4]`` (any leading shape reshaped to ``[-1, 4]``).
+        boxes_b: Boxes of shape ``[B, 4]``.
 
     Returns:
-        An ``[N, M]`` tensor; degenerate boxes with zero union score zero.
+        An ``[A, B]`` tensor; pairs with zero union score zero.
     """
-    if boxes_a.numel() == 0 or boxes_b.numel() == 0:
-        return boxes_a.new_zeros((boxes_a.shape[0], boxes_b.shape[0]))
-    top_left = torch.maximum(boxes_a[:, None, :2], boxes_b[None, :, :2])
-    bottom_right = torch.minimum(boxes_a[:, None, 2:], boxes_b[None, :, 2:])
+    a = boxes_a.reshape(-1, 4)
+    b = boxes_b.reshape(-1, 4)
+    if len(a) == 0 or len(b) == 0:
+        return a.new_zeros((len(a), len(b)))
+    top_left = torch.maximum(a[:, None, :2], b[None, :, :2])
+    bottom_right = torch.minimum(a[:, None, 2:], b[None, :, 2:])
     size = (bottom_right - top_left).clamp_min(0)
     intersection = size[..., 0] * size[..., 1]
-    area_a = (boxes_a[:, 2:] - boxes_a[:, :2]).clamp_min(0).prod(dim=1)
-    area_b = (boxes_b[:, 2:] - boxes_b[:, :2]).clamp_min(0).prod(dim=1)
+    area_a = (a[:, 2:] - a[:, :2]).clamp_min(0).prod(dim=1)
+    area_b = (b[:, 2:] - b[:, :2]).clamp_min(0).prod(dim=1)
     union = area_a[:, None] + area_b[None, :] - intersection
-    return torch.where(union > 0, intersection / union.clamp_min(1e-12), torch.zeros_like(union))
+    return torch.where(union > 0, intersection / union, torch.zeros_like(intersection))
 
 
 def average_precision(scores: Tensor, matched: Tensor, num_gt: int, iou: float) -> float:

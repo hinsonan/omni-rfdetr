@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from omni.core.resolution import NATIVE_RESOLUTION
+from omni.core.runtime import NATIVE_RESOLUTION
 
 __all__ = ["NATIVE_RESOLUTION", "DepthRecipe"]
 

@@ -13,11 +13,12 @@ from typing import Any
 from unittest.mock import patch
 
 import torch
+from factories import FEW_SHOT_FEATURE_KEY, StubFewShotModel, fake_build_text_bank
 from PIL import Image
 
 from omni.prompts import SIGLIP_MODEL, PromptSupport
+from omni.zero_shot.eval.common import ZeroShotEvalConfig
 from omni.zero_shot.eval.eval import detect_open_vocab
-from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
 from omni.zero_shot.eval.fsod import (
     _check_disjoint,
     evaluate_fsod,
@@ -25,60 +26,7 @@ from omni.zero_shot.eval.fsod import (
     support_prototypes,
 )
 
-FEATURE_KEY = "seg-nano:312:test"
 METRIC_KEYS = {"mAP50", "mAP50_95", "per_class_ap50", "num_images", "num_gt", "num_detections"}
-
-
-class _IdentityHead:
-    """Return pooled regions unchanged as already-normalized embeddings."""
-
-    def __call__(self, features: torch.Tensor) -> torch.Tensor:
-        return features
-
-
-class _StubModel:
-    """Deterministic stand-in for the frozen detector and adapted support encoder."""
-
-    feature_key = FEATURE_KEY
-
-    def __init__(self, vectors: dict[str, torch.Tensor] | None = None) -> None:
-        self.prompt_head = _IdentityHead()
-        self._vectors = vectors or {"cat": torch.tensor([1.0, 0.0]), "dog": torch.tensor([0.0, 1.0])}
-        self.calls: list[dict[str, Any]] = []
-
-    def prepare_image(self, image: Image.Image | str | Path) -> tuple[Image.Image, torch.Tensor]:
-        """Return a fixed RGB image and a placeholder normalized tensor."""
-        del image
-        return Image.new("RGB", (100, 50)), torch.zeros(3, 8, 8)
-
-    def encode_queries(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return one query box and the fixed pooled region."""
-        del images
-        return torch.tensor([[[0.0, 0.0, 0.5, 0.5]]]), torch.tensor([[1.0, 0.0]])
-
-    def encode_support(
-        self,
-        images: list[str],
-        boxes: list[list[list[float]]],
-        labels: list[list[str]],
-        *,
-        space: str = "raw",
-        aggregate: str = "per_box",
-    ) -> PromptSupport:
-        """Return prototypes in reversed first-appearance order."""
-        self.calls.append(
-            {"images": list(images), "boxes": boxes, "labels": labels, "space": space, "aggregate": aggregate}
-        )
-        names = list(dict.fromkeys(label for row in labels for label in row))
-        ordered = list(reversed(names))
-        return PromptSupport(
-            tuple(ordered),
-            torch.stack([self._vectors[name] for name in ordered]),
-            "siglip2",
-            FEATURE_KEY,
-            "stub-adapter",
-            "visual",
-        )
 
 
 def _row(
@@ -124,7 +72,7 @@ class NestedSupportRowsTest(unittest.TestCase):
 
 class SupportPrototypesTest(unittest.TestCase):
     def test_reorders_reversed_classes_and_converts_boxes(self) -> None:
-        model = _StubModel()
+        model = StubFewShotModel()
         rows = [
             _row("cat-image", ("cat",), ((10.0, 20.0, 30.0, 40.0),)),
             _row("dog-image", ("dog",), ((1.0, 2.0, 3.0, 4.0),)),
@@ -133,7 +81,7 @@ class SupportPrototypesTest(unittest.TestCase):
         self.assertEqual(prototypes.labels, ("cat", "dog"))
         self.assertEqual(prototypes.embeddings.tolist(), [[1.0, 0.0], [0.0, 1.0]])
         self.assertEqual(prototypes.space, "siglip2")
-        self.assertEqual(prototypes.feature_key, FEATURE_KEY)
+        self.assertEqual(prototypes.feature_key, FEW_SHOT_FEATURE_KEY)
         self.assertEqual(prototypes.adapter_key, "stub-adapter")
         self.assertEqual(prototypes.source, "visual")
         self.assertEqual(len(model.calls), 1)
@@ -146,7 +94,7 @@ class SupportPrototypesTest(unittest.TestCase):
         rows = [_row("cat-image", ("cat",), ((1.0, 1.0, 2.0, 2.0),))]
         rows[0]["targets"]["detection"]["boxes"][0]["class"] = "dog"
         with self.assertRaisesRegex(ValueError, "has no 'cat' box"):
-            support_prototypes(_StubModel(), rows, ("cat",), 1, 42)
+            support_prototypes(StubFewShotModel(), rows, ("cat",), 1, 42)
 
 
 def _published_fsod(root: Path) -> Path:
@@ -215,30 +163,6 @@ class EvaluateFsodLeakTest(unittest.TestCase):
             self.assertFalse(output.exists())
 
 
-class _Bank:
-    """Stand-in text bank exposing the support wrapper used by evaluation."""
-
-    def __init__(self, names: tuple[str, ...]) -> None:
-        self.names = names
-
-    def support(self, model: object) -> PromptSupport:
-        """Return one deterministic prompt vector per class."""
-        del model
-        return PromptSupport(
-            self.names,
-            torch.tensor([[1.0, 0.0], [0.0, 1.0]]),
-            "siglip2",
-            FEATURE_KEY,
-            source=SIGLIP_MODEL,
-        )
-
-
-def _fake_build_text_bank(names: tuple[str, ...], template: str = "a photo of a {class}", **kwargs: object) -> _Bank:
-    """Build a deterministic bank without loading SigLIP."""
-    del template, kwargs
-    return _Bank(tuple(str(name) for name in names))
-
-
 class EvaluateFsodArtifactsTest(unittest.TestCase):
     def test_run_writes_nested_shot_blocks_and_protocol(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -257,10 +181,10 @@ class EvaluateFsodArtifactsTest(unittest.TestCase):
                 precision="fp32",
                 previews=0,
             )
-            model = _StubModel({"cat": torch.tensor([0.0, 1.0]), "dog": torch.tensor([1.0, 0.0])})
+            model = StubFewShotModel({"cat": torch.tensor([0.0, 1.0]), "dog": torch.tensor([1.0, 0.0])})
             with patch(
                 "omni.zero_shot.core.text.build_text_bank",
-                new=_fake_build_text_bank,
+                new=fake_build_text_bank,
             ):
                 self.assertEqual(evaluate_fsod(config, model), 0)
             summary = json.loads((output / "summary.json").read_text())
@@ -287,7 +211,7 @@ class EvaluateFsodArtifactsTest(unittest.TestCase):
 
 class AlphaBlendTest(unittest.TestCase):
     def test_alpha_blends_text_and_visual_with_one_label_order(self) -> None:
-        model = _StubModel({"cat": torch.tensor([0.0, 1.0]), "dog": torch.tensor([1.0, 0.0])})
+        model = StubFewShotModel({"cat": torch.tensor([0.0, 1.0]), "dog": torch.tensor([1.0, 0.0])})
         rows = [
             _row("cat-image", ("cat",), ((1.0, 1.0, 2.0, 2.0),)),
             _row("dog-image", ("dog",), ((1.0, 1.0, 2.0, 2.0),)),
@@ -297,7 +221,7 @@ class AlphaBlendTest(unittest.TestCase):
             ("cat", "dog"),
             torch.tensor([[1.0, 0.0], [0.0, 1.0]]),
             "siglip2",
-            FEATURE_KEY,
+            FEW_SHOT_FEATURE_KEY,
             source=SIGLIP_MODEL,
         )
         self.assertEqual(text.labels, visual.labels)
@@ -325,7 +249,7 @@ class AlphaBlendTest(unittest.TestCase):
         self.assertAlmostEqual(float(visual_heavy["scores"][0]), 0.75, places=6)
 
     def test_support_prototypes_excludes_iscrowd_and_supports_raw_space(self) -> None:
-        model = _StubModel()
+        model = StubFewShotModel()
         rows = [
             {
                 "sample_id": "cat-image",
@@ -401,7 +325,7 @@ class AlphaBlendTest(unittest.TestCase):
                 previews=0,
             )
 
-            class _CountingModel(_StubModel):
+            class _CountingModel(StubFewShotModel):
                 def __init__(self) -> None:
                     super().__init__({"cat": torch.tensor([0.0, 1.0]), "dog": torch.tensor([1.0, 0.0])})
                     self.query_calls = 0
@@ -411,7 +335,7 @@ class AlphaBlendTest(unittest.TestCase):
                     return super().encode_queries(images)
 
             model = _CountingModel()
-            with patch("omni.zero_shot.core.text.build_text_bank", new=_fake_build_text_bank):
+            with patch("omni.zero_shot.core.text.build_text_bank", new=fake_build_text_bank):
                 self.assertEqual(evaluate_fsod(config, model), 0)
             # 1 query image evaluated across 2 shot counts -> encode_queries called once!
             self.assertEqual(model.query_calls, 1)
