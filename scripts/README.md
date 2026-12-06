@@ -258,8 +258,9 @@ teacher had no supervision) and `depth_valid_fraction`.
   shard and the shard where `train/depth/` starts in the pack directory.
 - A later `pack_depth_dataset.py` run rewrites `README.md`; re-run this script
   afterwards, or the page loses its viewer configuration.
-- The uploader and verifier ignore `preview/`: `verify_depth_upload.py` only
-  reports expected files that are missing, so extra repository files pass.
+- Once added, the preview is uploaded with the pack and checked like any other
+  file. `verify_depth_upload.py` only reports expected files that are missing, so
+  extra repository files pass.
 
 ## upload_depth_labels.py
 
@@ -457,6 +458,7 @@ Options:
 | `SHARD_GB` | `2` | Target shard size for `--package`. |
 | `SELF_TERMINATE` | `1` | `0` leaves the pod running. |
 | `POD_ACTION` | `remove` | `remove`, `stop` or `none`. |
+| `JOB_NAME` | `job-<UTC timestamp>` | Log file and `.complete` marker name. |
 | `JOB_LOG_DIR` | `/workspace/logs` | Log directory; falls back to `./.runpod-logs`. |
 | `RUNPODCTL` | `runpodctl` | Binary used to release the pod. |
 | `DRY_RUN` | `0` | `1` skips verification and release. |

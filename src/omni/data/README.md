@@ -26,7 +26,7 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 | `sources.py` | URLs, versions, licences, selection profiles, split names; raw-file catalog (one verified record per raw file) |
 | `transfer.py` | Resumable downloads, byte ranges, receipts, budgets |
 | `subset.py` | `FetchJob`, `SubsetWriter`, selection names, deterministic sampling |
-| `fetch.py` | Per-dataset fetchers (COCO, LVIS, DA-2K) and dispatch |
+| `fetch.py` | Per-dataset fetchers (COCO, LVIS, DA-2K, DIODE, NYUv2, KITTI, Open Images) and dispatch |
 | `openimages.py` | Open Images V7 RGB images and boxable CSVs |
 | `diode.py`, `nyuv2.py`, `kitti.py` | Benchmark inventories and extraction |
 | `teacher.py` | Pinned DA3MONO-LARGE preprocessing, inference, provenance |
@@ -98,7 +98,7 @@ omni data prepare standard --name coco-detection \
 
 # Novel-class selection.
 omni data fetch openimages --split train --role train --max-images 2000 --seed 42 \
-  --name train-novel-2000-seed42 --require-classes configs/novel-classes.txt --accept-terms
+  --name train-novel-2000-seed42 --require-classes novel-classes.txt --accept-terms
 
 # Zero-shot and few-shot share boxes; only the shot count differs.
 omni data prepare detection --protocol zsd --name oi-coco-zsd \
@@ -110,7 +110,7 @@ omni data prepare detection --protocol fsod --name oi-coco-5shot --shots 5 --see
 ```
 
 - Detection never loads the depth teacher.
-- `--class-split auto` (default) derives base/novel classes from the novel selection, `--min-instances` and the taxonomy. Pass a JSON file (`base`, `novel`, optional `synonyms`, `excluded`) to pin a split.
+- `--class-split` is off by default: the split is derived from the novel selection, `--min-instances` and the taxonomy. Pass a JSON file (`base`, `novel`, optional `synonyms`, `excluded`) to pin a split.
 - Base data gives train and validation. Novel data is reserved for evaluation.
 - Few-shot: exactly `K` support images per novel class, and disjoint support and query images.
 - Use the Omni evaluator for novel classes (see [zero_shot/README.md](../zero_shot/README.md)). An ordinary RF-DETR COCO loader uses the training-class mapping and cannot evaluate an unseen class bank.
@@ -155,7 +155,7 @@ fail the audit. Novel-class boxes dropped from base and validation are counted i
 | `verify` | Rehash every recorded artifact |
 | `view` | Browse a published depth or detection dataset in a local Gradio app |
 
-Download and listing commands never import torch or load weights. Only `label-depth` loads the teacher.
+Download and listing commands never import torch or load weights. Only the labeling paths (`label-depth`, or `prepare depth --auto-label`) load the teacher.
 
 ### Dataset viewer
 
@@ -193,13 +193,13 @@ $OMNI_DATA_HOME/
 
 | Task | Command | `dataset.json` kind (`schema`) | Training inputs & formatting |
 |---|---|---|---|
-| Depth | `omni train depth` | `omni-depth-dataset` (`1`) | `train/depth.jsonl` and `valid/depth.jsonl`; RGB images + uncompressed `.npz` labels (`inverse_depth` float32/float16, `valid_mask` bool, `original_wh`, `teacher_hw`). Relative inverse depth (larger = nearer, invalid = `0`, no per-image min/max norm), matching full-image RGB geometry with no crop. See [depth/training/README.md](../depth/training/README.md#dataset-layout). |
+| Depth | `omni train depth` | `omni-depth-dataset` (`1`) | `train/depth.jsonl` and `valid/depth.jsonl`; RGB images + uncompressed `.npz` labels (`inverse_depth` float32/float16, `valid_mask` bool, optional `sky_mask` bool, `original_wh`, `teacher_hw`). Relative inverse depth (larger = nearer, invalid = `0`, no per-image min/max norm) on a square label grid mapped from the whole image with no crop. See [depth/training/README.md](../depth/training/README.md#dataset-layout). |
 | Zero-shot / few-shot detection | `omni train detect` | `omni-detection-dataset` (`2`) | Root-level `train.jsonl`, `valid.jsonl` (base classes only), `classes.json`, and `<split>/<sha256>.<ext>` RGB images. Boxes are native-pixel `xywh` (`width > 0`, `height > 0`, within image bounds); `DetectionDataset` resizes to square and normalizes to `[0,1]` `xyxy`. See [zero_shot/README.md](../zero_shot/README.md#dataset-format). |
-| Standard COCO | — | `omni-standard-dataset` (`1`) | `<split>/_annotations.coco.json` + `<split>/` images for supervised RF-DETR training. |
+| Standard COCO | — | `schema: 1`, `task: "standard"` | `<split>/_annotations.coco.json` + `<split>/` images for supervised RF-DETR training. |
 
 ## Safety rules
 
-- Train and dev inputs must be COCO, LVIS or Open Images `train` selections with role `train` or `dev`.
+- Train and dev inputs must be COCO or Open Images `train` selections with role `train` or `dev`; label generation also accepts LVIS.
 - Benchmark splits are rejected for training labels and are never pseudo-labeled.
 - Train/val overlap by image key or identical RGB bytes is rejected.
 - Dense benchmark ground truth never labels or selects a training sample.
@@ -237,7 +237,7 @@ Subsets do not mean small downloads for all sources:
 | NYUv2 (`test`) | 20 (`depth-smoke`) | Selected arrays from the ~2.97 GB HDF5 via byte ranges |
 | KITTI improved (`eigen_benchmark`) | 5 (`depth-smoke`); explicit for full | Selected RGB and GT PNGs via ranges |
 
-- The `smoke` profile selects DA-2K, DIODE, NYUv2 and KITTI subsets. DIODE interleaves indoor and outdoor samples.
+- The `smoke` profile selects COCO, LVIS, DA-2K and DIODE subsets. The `depth-smoke` profile selects DA-2K, DIODE, NYUv2 and KITTI subsets. DIODE interleaves indoor and outdoor samples.
 - COCO, LVIS, DA-2K and DIODE cache full source packages. NYUv2 and KITTI use validator-pinned HTTP ranges. A ranged read fails rather than silently downloading a whole container.
 
 ### NYUv2 and KITTI
@@ -363,9 +363,10 @@ Preparation checks all selected SHA-256 checksums, RGB and label dimensions, val
 **Byte-identical source images.** Official COCO repeats a small number of images
 byte-for-byte. `--dedupe-exact` resolves that by visiting images in image-key
 order, keeping the lowest key of each identical pair and dropping the rest;
-every pair lands in `report.json` (`exact_duplicates`) and in `DATACARD.md`.
 Without the flag, preparation stops at the first duplicate, because identical
 bytes in two different selections are leakage rather than source repetition.
+`report.json` records the total count and lists up to 100 pairs
+(`exact_duplicates.listed_limit`); `DATACARD.md` records the count only.
 Cross-selection and cross-corpus overlap always fails, with or without the flag.
 
 **Portable copies.** The default `--storage symlink` links back into `raw/` and
@@ -476,7 +477,7 @@ omni data prepare depth --name omni-pilot-v3 --auto-label \
 ```
 
 - Labeling time ≈ `ceil(images / GPUs) / rate + merge`, where `rate` is measured in step 0.
-- Disk: 25,000 images need about 6 GB of RGB and about 19 GB of labels at 504² float16.
+- Disk: 25,000 images need about 6 GB of RGB and about 25 GB of labels at 504² float16.
 
 ## Held-out depth suite
 
@@ -529,7 +530,7 @@ for epoch in range(2):
 - Requesting `masks` requires `pycocotools` (`pip install -e '.[train]'`). Boxes, pose and depth do not.
 - Index, taxonomy and annotation checksums are verified at construction. Run `omni data verify` for full payload integrity.
 - Depth-only loading reads no instance or keypoint files.
-- Targets share one full-image resize and horizontal flip, with no crop. Depth is valid-weighted bilinear. Masks use nearest-neighbour. Keypoint flips swap left and right joints.
+- Targets share one full-image resize and horizontal flip, with no crop. Depth and masks use nearest-neighbour interpolation. Keypoint flips swap left and right joints.
 - Flips are reproducible by seed, epoch and sample. Persistent workers do not get `set_epoch` updates, so leave `persistent_workers=False`.
 - `instances`: absolute xyxy boxes, original `category_ids`, contiguous `labels`, `annotation_ids`, `area`, `iscrowd`, supervision state, optional masks.
 - `pose`: `[N,17,3]` xyv keypoints and `valid_keypoints`. Rows with no labeled joints are kept, not read as negatives.

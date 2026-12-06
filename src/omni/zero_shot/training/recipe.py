@@ -28,7 +28,7 @@ SCHEMA = 1
 class ZeroShotRecipe:
     """JSON/YAML-safe zero-shot adaptation configuration.
 
-    ``match_iou`` and ``ignore_iou`` define the greedy query assignment band.
+    ``match_iou`` and ``ignore_iou`` define the Hungarian query assignment band.
     ``proto_weight`` is reserved for episodic prototype training and must stay
     zero until that phase is implemented.
     """

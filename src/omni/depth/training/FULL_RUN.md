@@ -195,7 +195,8 @@ outputs are relative pseudo-labels, not ground-truth metric depth.
 `--dedupe-exact` resolves the one duplicate case the official sources contain:
 COCO repeats a small number of images byte-for-byte. The preflight and the
 build visit images in image-key order, keep the lowest key of each identical
-pair, drop the rest, and list every pair in `report.json` and `DATACARD.md`. The
+pair, drop the rest, and record the count in `report.json` and `DATACARD.md`
+(`report.json` lists up to 100 pairs). The
 default without the flag is to stop at the first duplicate, because identical
 bytes across two different selections are leakage rather than source
 repetition. `scripts/download_depth_full.sh` enables the flag by default; set
@@ -207,7 +208,7 @@ dataset publication, rerun the same command with the same inputs and settings.
 A stale recipe or incompatible cache is rejected; choose a fresh name rather
 than overwriting it. Once the dataset directory exists, preparation refuses to
 overwrite it. For multiple GPUs, replace `--device cuda` with e.g.
-`--devices 0,1`; see the [labeling guide](../../data/README.md#da3-pseudo-label-generation)
+`--devices 0,1`; see the [labeling guide](../../data/README.md#da3-pseudo-labels)
 for sharding, performance, and cache-identity limitations.
 
 After preparation, run the full asset check (this rehashes recorded files and
@@ -238,8 +239,10 @@ to select the EMA checkpoint at
 `runs/depth/coco-depth-full/depth_head.pt`. Validation diagnostics compare to
 DA3 pseudo-labels and are **not independent benchmark scores**.
 
-Training resume is experimental and does not restore all RNG/scaler state or
-bind the original data and precision. Read the [resume limitations](README.md#resume)
+Training resume is experimental. It checks the collection identity, variant,
+precision and recipe, and restores RNG and FP16 scaler state, but an
+interrupted-and-resumed GPU run has not been validated against an uninterrupted
+one. Read the [resume limitations](README.md#resume-experimental)
 before relying on it; use a fresh output directory for a new run.
 
 ## 6. Evaluate all four held-out sets

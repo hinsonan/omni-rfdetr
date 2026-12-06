@@ -99,6 +99,21 @@ def test_depth_dataset_infers_kind_and_reads_scalar_metadata(depth_root: Path) -
     assert view.summary == {"name": "demo"}
 
 
+def test_published_depth_layout_is_read(depth_root: Path) -> None:
+    folder = depth_root / "datasets" / "depth" / "demo"
+    (folder / "train").mkdir()
+    (folder / "train.jsonl").rename(folder / "train" / "depth.jsonl")
+    (folder / "collection.json").unlink()
+    (folder / "dataset.json").write_text(
+        json.dumps({"schema": 1, "kind": "omni-depth-dataset", "name": "demo"})
+    )
+    view = readers.open_dataset(depth_root, "demo")
+    assert list(view.splits) == ["train"]
+    assert view.summary == {"schema": 1, "kind": "omni-depth-dataset", "name": "demo"}
+    meta, _, _, _ = app.depth_outputs(view, "train", 0)
+    assert meta["sample_id"] == "coco2017:a.jpg"
+
+
 def test_depth_label_and_stats_match_the_stored_arrays(depth_root: Path) -> None:
     view = readers.open_dataset(depth_root, "demo", "depth")
     row = view.splits["train"][0]
