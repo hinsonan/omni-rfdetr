@@ -9,29 +9,30 @@ from pathlib import Path
 
 import pytest
 import torch
+from factories import (
+    DetectionSelections,
+    StubFewShotModel,
+    ZeroShotProbeModel,
+    fake_build_text_bank,
+    zero_shot_recipe,
+    zero_shot_text_bank,
+)
 
 from omni.data.fsod import prepare_detection
 from omni.zero_shot.cli import _detect_inputs
+from omni.zero_shot.eval.common import ZeroShotEvalConfig
 from omni.zero_shot.eval.eval import evaluate_detection
-from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
-from tests.data import test_fsod
-from tests.zero_shot.eval.test_zero_shot_fsod_eval import _fake_build_text_bank as fake_build_text_bank
-from tests.zero_shot.eval.test_zero_shot_fsod_eval import _StubModel as StubModel
-from tests.zero_shot.training.test_zero_shot_training import _ProbeModel as ProbeModel
-from tests.zero_shot.training.test_zero_shot_training import _recipe as recipe
-from tests.zero_shot.training.test_zero_shot_training import _text_bank as text_bank
 
 
 @pytest.fixture
-def selections() -> test_fsod.DetectionDatasetTest:
-    fixture = test_fsod.DetectionDatasetTest()
-    fixture.setUp()
-    yield fixture
-    fixture.doCleanups()
+def selections(tmp_path: Path) -> DetectionSelections:
+    fixture = DetectionSelections()
+    fixture.populate(tmp_path / "source")
+    return fixture
 
 
 def test_published_fsod_is_standalone_and_indexes_agree(
-    selections: test_fsod.DetectionDatasetTest, tmp_path: Path
+    selections: DetectionSelections, tmp_path: Path
 ) -> None:
     config = replace(selections.config("layout", "fsod", shots=1), storage="copy")
     assert prepare_detection(config) == 0
@@ -65,7 +66,7 @@ def test_published_fsod_is_standalone_and_indexes_agree(
     assert not eval_config.output.exists()
 
 
-def test_split_determinism_symlinks_and_dry_run(selections: test_fsod.DetectionDatasetTest) -> None:
+def test_split_determinism_symlinks_and_dry_run(selections: DetectionSelections) -> None:
     config = selections.config("first", "zsd")
     assert prepare_detection(replace(config, name="dry", dry_run=True)) == 0
     assert not (selections.root / "datasets").exists()
@@ -82,7 +83,7 @@ def test_split_determinism_symlinks_and_dry_run(selections: test_fsod.DetectionD
         prepare_detection(config)
 
 
-def test_reject_class_overlap_and_duplicate_bytes(selections: test_fsod.DetectionDatasetTest) -> None:
+def test_reject_class_overlap_and_duplicate_bytes(selections: DetectionSelections) -> None:
     split = selections.root / "classes.json"
     split.write_text(json.dumps({"base": ["car"], "novel": ["Automobile"]}))
     with pytest.raises(ValueError, match="disjoint"):
@@ -95,7 +96,7 @@ def test_reject_class_overlap_and_duplicate_bytes(selections: test_fsod.Detectio
         prepare_detection(selections.config("bytes", "zsd"))
 
 
-def test_optional_novel_and_explicit_validation(selections: test_fsod.DetectionDatasetTest) -> None:
+def test_optional_novel_and_explicit_validation(selections: DetectionSelections) -> None:
     manifest = json.loads(selections.base_manifest.read_text())
     base = selections.base_manifest.parent / "train-manifest.json"
     valid = selections.base_manifest.parent / "valid-manifest.json"
@@ -114,7 +115,7 @@ def test_optional_novel_and_explicit_validation(selections: test_fsod.DetectionD
 
 
 def test_published_layout_one_epoch_and_few_shot_evaluation(
-    selections: test_fsod.DetectionDatasetTest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    selections: DetectionSelections, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omni.zero_shot.core.dataset import DetectionDataset
     from omni.zero_shot.eval.fsod import evaluate_fsod
@@ -123,12 +124,12 @@ def test_published_layout_one_epoch_and_few_shot_evaluation(
     assert prepare_detection(replace(selections.config("fit", "fsod", shots=1), storage="copy")) == 0
     dataset = selections.root / "datasets/detection/fit"
     _, classes, train, valid = _detect_inputs(dataset / "dataset.json")
-    model = ProbeModel()
+    model = ZeroShotProbeModel()
     names = tuple(classes["base"])
     train_data = DetectionDataset(train, names, 32, model.means, model.stds, root=dataset)
     valid_data = DetectionDataset(valid, names, 32, model.means, model.stds, root=dataset)
-    result = train_zero_shot(model, train_data, valid_data, text_bank(names),
-                             recipe(batch_size=1), tmp_path / "run",
+    result = train_zero_shot(model, train_data, valid_data, zero_shot_text_bank(names),
+                             zero_shot_recipe(batch_size=1), tmp_path / "run",
                              device=torch.device("cpu"))
     assert result["base_unchanged"]
     assert (tmp_path / "run/detection_head.pt").is_file()
@@ -137,7 +138,7 @@ def test_published_layout_one_epoch_and_few_shot_evaluation(
                                 output=tmp_path / "eval", mode="fsod", shots=(1,), previews=0,
                                 device="cpu", precision="fp32")
     vectors = {"telescope": torch.tensor([1.0, 0.0]), "wheelchair": torch.tensor([0.0, 1.0])}
-    fake = StubModel(vectors)
+    fake = StubFewShotModel(vectors)
     monkeypatch.setattr("omni.zero_shot.core.text.build_text_bank", fake_build_text_bank)
     assert evaluate_fsod(config, fake) == 0
     summary = json.loads((config.output / "summary.json").read_text())

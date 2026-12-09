@@ -2,9 +2,9 @@
 
 Trains one small open-vocabulary adapter on COCO base classes. The frozen RF-DETR
 detector's pooled region features are projected into the frozen SigLIP 2 text space.
-At evaluation the class bank is swapped for novel class names, so no novel image is
-needed. The same checkpoint serves few-shot evaluation: support prototypes replace
-text vectors, with no second training run.
+At evaluation the class bank is swapped for novel class names, so no novel
+training image is needed. The same checkpoint serves few-shot evaluation: support
+prototypes are blended with text vectors, with no second training run.
 
 - Data preparation & formats: [../data/README.md](../data/README.md#detection-datasets-zero-shot-and-few-shot)
 - Sibling depth head: [../depth/README.md](../depth/README.md) ([training/README.md](../depth/training/README.md))
@@ -33,7 +33,7 @@ flowchart TD
     TB --> EV
 ```
 
-Only the adapter trains. Novel classes enter only at evaluation, through a swapped text bank.
+Only the prompt head (adapter, log-temperature and logit bias) trains. Novel classes enter only at evaluation, through a swapped text bank.
 
 ## Layout
 
@@ -51,7 +51,7 @@ Only the adapter trains. Novel classes enter only at evaluation, through a swapp
 | `training/train.py` | `train_zero_shot`: frozen base, optimizer, EMA, selection |
 | `training/configs/zsd-adapt.yaml` | Default recipe |
 | `eval/eval.py` | `detect_open_vocab`, `score_rows`, `evaluate_detection` |
-| `eval/eval_config.py` | `ZeroShotEvalConfig` |
+| `eval/common.py` | Shared eval helpers and `ZeroShotEvalConfig` |
 | `eval/fsod.py` | Few-shot evaluation and support prototypes |
 | `cli.py` | `omni train detect`, `omni eval detect` |
 
@@ -111,18 +111,18 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 |---|---|
 | `--dataset` | Dataset name, directory or `dataset.json` |
 | `--output` | New run directory (required unless `--resume`) |
-| `--config` | Recipe YAML or JSON (default `training/configs/zsd-adapt.yaml`) |
+| `--config` | Recipe YAML or JSON; the built-in defaults mirror `training/configs/zsd-adapt.yaml` |
 | `--variant` | Seg variant; must match the checkpoint's frozen base |
 | `--epochs`, `--batch-size`, `--accumulation` | Run length and effective batch |
 | `--lr`, `--weight-decay`, `--warmup-fraction`, `--min-lr`, `--ema-decay` | Optimizer and schedule |
 | `--template` | Replace the default template set with one prompt containing `{class}` |
 | `--use-synonyms` | Add each class's synonyms as extra prompts |
-| `--match-iou`, `--ignore-iou` | Greedy assignment band |
+| `--match-iou`, `--ignore-iou` | Hungarian assignment band |
 | `--focal-alpha`, `--focal-gamma` | Sigmoid focal loss |
 | `--patience` | Early stop on the base validation split |
 | `--proto-weight`, `--ways`, `--shots` | Reserved; keep `proto-weight` at 0 |
 | `--limit-samples`, `--limit-batches` | Smoke limits |
-| `--dry-run` | Validate indexes and rehash images; writes nothing, but reads all assets |
+| `--dry-run` | Validate indexes and image receipts; writes nothing |
 
 ```bash
 omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd --dry-run
@@ -270,7 +270,7 @@ flowchart TD
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "kind": "omni-zero-shot-head",
   "variant": "seg-nano",
   "base_fingerprint": "...",
@@ -285,10 +285,10 @@ flowchart TD
 
 | Training file | Contents |
 |---|---|
-| `recipe.json` | Resolved recipe and text-bank provenance |
+| `recipe.json` | Resolved recipe |
 | `history.jsonl` | Per-epoch loss, val mAP50, LR, match counts, timing |
 | `detection_head.pt` | Best EMA adapter, base fingerprint, metadata |
-| `training_state.pt` | Raw adapter, EMA, optimizer, scheduler, RNG, epoch |
+| `training_state.pt` | Raw adapter, EMA, optimizer, scheduler, scaler, RNG, recipe and epoch |
 | `text_bank.pt` | Base-class bank used in training |
 
 Evaluation writes `summary.json`, `protocol.json`, `run.json`, `per_image.jsonl`,
@@ -328,6 +328,6 @@ In the top-level `notebooks/` directory:
 - Known novel-class boxes in base selections are counted in `dataset.json` (`known_novel_boxes_in_base`) and dropped from base targets. Validation warns when the count is nonzero. Not a closed-world guarantee, even at zero.
 - Generalized evaluation needs base boxes on COCO novel test images and no crowd boxes. Omni's AP does not model crowd ignore regions, so no mode on crowd data should be treated as official COCO AP.
 - Validation is a base-class holdout from the same selection. It can contain near-duplicates. Use a separate COCO dev selection for stricter selection when available.
-- The CLI builds the randomly initialized adapter before the trainer applies the recipe seed. The seed alone does not reproduce the initial weights.
-- Resume checks the recipe, variant, base fingerprint and saved text-bank embeddings. It cannot verify the original split or precision, and CUDA gradient-scaler state is not restored. Use identical data and settings. Experimental.
+- The CLI seeds Python, NumPy and Torch before it builds the randomly initialized adapter, so `--seed` fixes the initial weights.
+- Resume checks the recipe, variant, precision, base fingerprint and saved text-bank embeddings. It restores RNG and gradient-scaler state but cannot verify the original split. Use identical data and settings. Experimental.
 - `omni/zero_shot` imports shared helpers from `omni.core`.

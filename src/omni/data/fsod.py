@@ -25,9 +25,10 @@ from omni.core.storage import (
     verify_record,
 )
 from omni.data.collection_rows import read_manifest
-from omni.data.detection import detection_labels
-from omni.data.detection_config import DetectionConfig
+from omni.data.detection import DetectionConfig, detection_labels
 from omni.data.leakage import load_held_out
+from omni.data.sources import TEST, TRAIN, VALID
+from omni.data.standard import clamp_edge
 from omni.data.taxonomy import DEFAULT_SYNONYMS, build_class_split, canonical_name
 
 #: Detection datasets index metadata only; generated files never hit a real cap.
@@ -104,7 +105,7 @@ class DetectionBuilder:
         self.config, self.root, self.budget = config, root, budget
         self.checked: dict[str, str] = {}
         self.sources: dict[str, tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], Path]] = {}
-        for role, path in (("base", config.base_manifest), ("valid", config.val_manifest),
+        for role, path in (("base", config.base_manifest), (VALID, config.val_manifest),
                            ("novel", config.novel_manifest)):
             if path is not None:
                 manifest, receipt = read_manifest(root, path)
@@ -154,7 +155,7 @@ class DetectionBuilder:
                 if digest in digests:
                     raise ValueError(f"Duplicate/overlapping image bytes: {key}")
                 digests.add(digest)
-                if held_out is not None and role in {"base", "valid"} and held_out.contains(
+                if held_out is not None and role in {"base", VALID} and held_out.contains(
                     str(manifest["dataset"]), source_id, digest
                 ):
                     raise ValueError(f"Held-out image used for training or selection: {key}")
@@ -191,8 +192,8 @@ class DetectionBuilder:
         """Build split-local COCO, indexes and protocol metadata without writing."""
         novel_set = set(self.novel_classes)
         base = self._rows("base", self.base_classes, exclude_classes=novel_set)
-        if "valid" in self.sources:
-            train, valid = base, self._rows("valid", self.base_classes, exclude_classes=novel_set)
+        if VALID in self.sources:
+            train, valid = base, self._rows(VALID, self.base_classes, exclude_classes=novel_set)
         else:
             fraction = 0.1 if self.config.val_fraction is None else self.config.val_fraction
             ordered = sorted(base, key=lambda row: hashlib.sha256(
@@ -203,7 +204,7 @@ class DetectionBuilder:
             raise ValueError("Both base train and valid splits must contain annotated images.")
         if any(not any(row["targets"]["detection"]["boxes"] for row in rows) for rows in (train, valid)):
             raise ValueError("Both base train and valid splits require at least one positive image.")
-        partitions = {"train": train, "valid": valid}
+        partitions = {TRAIN: train, VALID: valid}
         if "novel" in self.sources:
             # Keep base annotations on fully annotated COCO test images for generalized evaluation.
             source = self.sources["novel"][0]["dataset"]
@@ -213,7 +214,7 @@ class DetectionBuilder:
                 rows = [row for row in rows if _row_classes(row) & novel_set]
             if not rows or not any(_row_classes(row) & novel_set for row in rows):
                 raise ValueError("Novel test split contains no eligible annotated images.")
-            partitions["test"] = rows
+            partitions[TEST] = rows
         return self._outputs(partitions)
 
     def _outputs(self, partitions: dict[str, list[dict[str, Any]]]) -> dict[str, bytes | Path]:
@@ -246,7 +247,7 @@ class DetectionBuilder:
                     annotation.setdefault("area", width * height)
                     annotations.append(annotation)
             split_classes = (
-                self.base_classes if split in {"train", "valid"} else self.base_classes + self.novel_classes
+                self.base_classes if split in {TRAIN, VALID} else self.base_classes + self.novel_classes
             )
             categories = [{"id": self.ids[name] + 1, "name": name} for name in split_classes]
             files[f"{split}/_annotations.coco.json"] = json_bytes(
@@ -254,14 +255,14 @@ class DetectionBuilder:
             files[f"{split}.jsonl"] = _jsonl_bytes(rows)
         counts = {name: len(rows) for name, rows in partitions.items()}
         test_source = self.sources.get("novel")
-        test_boxes = [box for row in partitions.get("test", []) for box in row["targets"]["detection"]["boxes"]]
+        test_boxes = [box for row in partitions.get(TEST, []) for box in row["targets"]["detection"]["boxes"]]
         generalized = bool(
             test_source
             and test_source[0]["dataset"] == "coco"
             and any(box["class"] in self.base_classes for box in test_boxes)
         )
         if self.config.protocol == "fsod":
-            novel = partitions["test"]
+            novel = partitions[TEST]
             support = _sample_shots(novel, self.novel_classes, self.config.shots, self.config.seed)
             query = _query_rows(novel, support)
             _check_gates(support, query, self.novel_classes, self.config.shots, generalized=generalized)
@@ -281,14 +282,14 @@ class DetectionBuilder:
         source_info = {role: {"selection": _selection_name(self.root, source[3]),
                               "manifest_sha256": source[1]["sha256"], "dataset": source[0]["dataset"]}
                        for role, source in self.sources.items()}
-        novel_in_base = sum(1 for role in ("base", "valid") if role in self.sources
+        novel_in_base = sum(1 for role in ("base", VALID) if role in self.sources
                             for label in self.sources[role][2] if label["canonical_name"] in self.novel_classes)
         document = {"schema": 2, "kind": "omni-detection-dataset", "task": "detection", "name": self.config.name,
                     "protocol": self.config.protocol, "storage": self.config.storage,
                     "seed": self.config.seed, "shots": self.config.shots if self.config.protocol == "fsod" else None,
                     "class_split": "classes.json", "counts": counts, "sources": source_info,
                     "splits": {name: {"index": f"{name}.jsonl",
-                                      "role": "novel-test" if name == "test" else "base-" + name}
+                                      "role": "novel-test" if name == TEST else "base-" + name}
                                for name in partitions},
                     "split_recipe": {"val_fraction": None if self.config.val_manifest else
                                      (0.1 if self.config.val_fraction is None else self.config.val_fraction),
@@ -301,7 +302,7 @@ class DetectionBuilder:
                         "skipped_degenerate_boxes": self.skipped_degenerate_boxes},
                     "conventions": {
                         "boxes": "native pixels xywh",
-                        "test": "novel test pool; COCO sources also keep base annotations and "
+                        TEST: "novel test pool; COCO sources also keep base annotations and "
                                 "unannotated images for generalized evaluation; never used for selection",
                         "upstream_novel_eval": False}}
         from omni.data.datacard import detection_datacard
@@ -490,24 +491,6 @@ def _index_boxes(labels: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]
     return grouped
 
 
-def _clamp_edge(value: float, limit: float, eps: float = 1e-3) -> float:
-    """Clamp a pixel coordinate within ``eps`` of ``[0, limit]`` onto the boundary.
-
-    Args:
-        value: Coordinate in pixels.
-        limit: Upper image extent (width or height).
-        eps: Boundary tolerance in pixels.
-
-    Returns:
-        The clamped coordinate when within ``eps`` of an edge, else ``value``.
-    """
-    if -eps <= value < 0.0:
-        return 0.0
-    if limit < value <= limit + eps:
-        return limit
-    return value
-
-
 def _native_box(box: dict[str, Any], width: int, height: int) -> list[float] | None:
     """Convert one normalized box to native pixels with top-left origin.
 
@@ -523,10 +506,10 @@ def _native_box(box: dict[str, Any], width: int, height: int) -> list[float] | N
     Returns:
         ``[x, y, w, h]`` in pixels rounded to four decimals, or ``None`` if degenerate.
     """
-    x1 = _clamp_edge(float(box["XMin"]) * width, float(width))
-    x2 = _clamp_edge(float(box["XMax"]) * width, float(width))
-    y1 = _clamp_edge(float(box["YMin"]) * height, float(height))
-    y2 = _clamp_edge(float(box["YMax"]) * height, float(height))
+    x1 = clamp_edge(float(box["XMin"]) * width, float(width))
+    x2 = clamp_edge(float(box["XMax"]) * width, float(width))
+    y1 = clamp_edge(float(box["YMin"]) * height, float(height))
+    y2 = clamp_edge(float(box["YMax"]) * height, float(height))
     if not all(math.isfinite(value) for value in (x1, x2, y1, y2)):
         return None
     x = round(x1, 4)

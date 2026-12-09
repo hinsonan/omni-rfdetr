@@ -14,23 +14,20 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from omni.core.artifacts import code_fingerprint, write_json
 from omni.core.paths import resolve_dataset
-from omni.core.provenance import code_fingerprint
 from omni.core.storage import file_record, safe_path, sha256, verify_record
 from omni.depth.core.metrics import DEPTH_RANGES_M, aligned_metrics, native_mask, pairwise_metrics, protocol
 from omni.depth.eval import predictors
-from omni.depth.eval.assets import asset_for_role, load_ground_truth
 from omni.depth.eval.config import EvalConfig, Selection
+from omni.depth.eval.io import asset_for_role, load_ground_truth, write_preview
 from omni.depth.eval.predictors import Predictor
 from omni.depth.eval.preflight import preflight
-from omni.depth.eval.preview import write_preview
-from omni.depth.eval.report import summarize_run, write_json
+from omni.depth.eval.report import summarize_run
 
 #: Data-root subdirectories that hold source or derived assets; never write reports there.
-RESERVED_ASSET_DIRS = frozenset({"images", "datasets", "manifests", "derived", "downloads", "collections"})
-#: Legacy collections live at ``<root>/collections/<name>/collection.json``.
-COLLECTIONS_DIR = "collections"
-#: Layered collections live at ``<root>/datasets/depth/<name>/collection.json``.
+RESERVED_ASSET_DIRS = frozenset({"images", "datasets", "manifests", "derived", "downloads"})
+#: Collections live at ``<root>/datasets/depth/<name>/``.
 DEPTH_DATASETS_DIR = "depth"
 
 
@@ -40,7 +37,7 @@ def evaluate(config: EvalConfig) -> int:
         config = _validated_config(config)
         root = config.root
         output = config.output
-        settings = protocol(config.kitti_crop or "none", config.nyuv2_crop, config.kitti_split)
+        settings = protocol(config.kitti_crop or "none", config.nyuv2_crop)
         selections = preflight(config, root)
         if config.dry_run:
             print("Dry run complete: inputs verified; no torch/model import, download or output writes.")
@@ -68,7 +65,7 @@ def _validated_config(config: EvalConfig) -> EvalConfig:
     _validate_flags(config)
     root = config.root.expanduser().resolve()
     output, checkpoint, base_weights = _resolve_paths(config, root)
-    kitti_crop = config.kitti_crop or ("none" if config.kitti_split == "eigen_benchmark" else "garg")
+    kitti_crop = config.kitti_crop or "none"
     manifest = _resolve_collection(config, root)
     return replace(
         config,
@@ -142,7 +139,7 @@ def _resolve_collection(config: EvalConfig, root: Path) -> tuple[Path, ...] | No
 
     Args:
         config: Flags supplying the collection name or path and requested benchmarks.
-        root: Resolved data root that owns ``datasets/depth/`` and ``collections/``.
+        root: Resolved data root that owns ``datasets/depth/``.
 
     Returns:
         Verified manifest paths in ``config.benchmarks`` order; the explicit
@@ -156,23 +153,14 @@ def _resolve_collection(config: EvalConfig, root: Path) -> tuple[Path, ...] | No
     if config.manifest:
         raise ValueError("Choose --collection or --manifest, not both.")
     collection_path = _collection_document(config.collection, root)
-    if collection_path.parent.parent not in (
-        root / "datasets" / DEPTH_DATASETS_DIR,
-        root / COLLECTIONS_DIR,
-    ):
-        raise ValueError(
-            f"The collection must be under {root / 'datasets' / DEPTH_DATASETS_DIR}/<name> "
-            f"or {root / COLLECTIONS_DIR}/<name>."
-        )
+    if collection_path.parent.parent != root / "datasets" / DEPTH_DATASETS_DIR:
+        raise ValueError(f"The collection must be under {root / 'datasets' / DEPTH_DATASETS_DIR}/<name>.")
     collection = json.loads(collection_path.read_text())
-    if collection.get("schema") != 1 or collection.get("kind") not in {
-        "omni-training-collection", "omni-depth-dataset"
-    }:
+    if collection.get("schema") != 1 or collection.get("kind") != "omni-depth-dataset":
         raise ValueError("Expected an Omni depth dataset with a pinned evaluation bundle.")
     if "evaluation" not in collection.get("files", {}):
         raise ValueError("No pinned benchmark bundle; provide --manifest or prepare with --eval-selection.")
-    bundle_root = collection_path.parent if collection["kind"] == "omni-depth-dataset" else root
-    bundle_path = verify_record(bundle_root, collection["files"]["evaluation"], {})
+    bundle_path = verify_record(collection_path.parent, collection["files"]["evaluation"], {})
     bundle = json.loads(bundle_path.read_text())
     if bundle.get("schema") != 1 or bundle.get("kind") != "omni-held-out-depth" or bundle.get("role") != "eval":
         raise ValueError("Invalid held-out evaluation bundle.")
@@ -301,8 +289,7 @@ def _run_metadata(
                 Path(__file__).with_name("preflight.py"),
                 Path(__file__).with_name("predictors.py"),
                 Path(__file__).with_name("report.py"),
-                Path(__file__).with_name("preview.py"),
-                Path(__file__).with_name("assets.py"),
+                Path(__file__).with_name("io.py"),
             ]
         ),
         "metrics_sha256": code_fingerprint(

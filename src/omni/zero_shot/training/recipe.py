@@ -19,7 +19,7 @@ from torch import nn
 
 from omni.zero_shot.core.text import DEFAULT_TEMPLATES
 
-__all__ = ["ZeroShotHead", "ZeroShotRecipe", "load_recipe"]
+__all__ = ["ZeroShotHead", "ZeroShotRecipe", "load_recipe", "logit_scale_parameter"]
 
 SCHEMA = 1
 
@@ -28,7 +28,7 @@ SCHEMA = 1
 class ZeroShotRecipe:
     """JSON/YAML-safe zero-shot adaptation configuration.
 
-    ``match_iou`` and ``ignore_iou`` define the greedy query assignment band.
+    ``match_iou`` and ``ignore_iou`` define the Hungarian query assignment band.
     ``proto_weight`` is reserved for episodic prototype training and must stay
     zero until that phase is implemented.
     """
@@ -243,3 +243,21 @@ class ZeroShotHead(nn.Module):
             if logit_bias is not None
             else nn.Parameter(torch.tensor(float(logit_bias_init), dtype=torch.float32))
         )
+
+
+def logit_scale_parameter(head: nn.Module) -> nn.Parameter:
+    """Return the learnable log-temperature stored on a zero-shot head.
+
+    Args:
+        head: Module holding a ``logit_scale`` parameter.
+
+    Returns:
+        The scalar parameter.
+
+    Raises:
+        ValueError: If the module has no ``logit_scale`` parameter.
+    """
+    value = getattr(head, "logit_scale", None)
+    if not isinstance(value, nn.Parameter):
+        raise ValueError("Zero-shot head has no logit_scale parameter.")
+    return value

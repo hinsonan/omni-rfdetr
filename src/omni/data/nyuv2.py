@@ -9,10 +9,9 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from omni.core.provenance import code_fingerprint
+from omni.core.artifacts import code_fingerprint
 from omni.core.storage import cached_file, extract_stream, safe_path, save_npy_array
-from omni.data.catalog import record_source
-from omni.data.sources import NYUV2, NYUV2_SPLIT, raw_location
+from omni.data.sources import NYUV2, NYUV2_SPLIT, raw_location, record_source
 from omni.data.subset import FetchJob, SubsetWriter, sample_rows
 from omni.data.transfer import RangeReader, download
 

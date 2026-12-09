@@ -415,7 +415,7 @@ class TeacherAndLabelSessionFixesTest(unittest.TestCase):
         self.assertEqual(skipped, {"k_sky"})
 
     def test_merge_aggregates_part_teacher_provenance_and_fingerprint_includes_label_session(self) -> None:
-        from omni.core.provenance import code_fingerprint
+        from omni.core.artifacts import code_fingerprint
         from omni.data import label_session as ls_mod
         from omni.data import pseudo_labels as pl_mod
         from omni.data import teacher as t_mod

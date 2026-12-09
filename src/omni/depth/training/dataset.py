@@ -24,6 +24,7 @@ from torchvision.transforms import functional as tvf  # type: ignore[import-unty
 
 from omni.core.coco import index_annotations
 from omni.core.storage import verify_record
+from omni.depth.training.collection import collection_path
 
 
 class OmniDataset(Dataset[dict[str, Any]]):
@@ -48,7 +49,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
         crop_ratio: tuple[float, float] = (0.75, 1.33),
         seed: int = 42,
     ) -> None:
-        path = _collection_path(collection)
+        path = collection_path(collection)
         self.root = path.parent
         self.collection: dict[str, Any] = json.loads(path.read_text())
         if self.collection.get("schema") != 1 or self.collection.get("kind") != "omni-depth-dataset":
@@ -624,56 +625,6 @@ def _load_annotations(
         _, indexed = index_annotations(json.loads(annotation_path.read_text()))
         annotations[name] = indexed
     return annotations
-
-
-def _data_root(collection_path: Path) -> Path:
-    """Return the data root for a layered or legacy collection document.
-
-    Args:
-        collection_path: ``collection.json`` to locate.
-
-    Returns:
-        ``<root>`` for ``<root>/datasets/depth/<name>/collection.json`` or the
-        legacy ``<root>/collections/<name>/collection.json``.
-
-    Raises:
-        ValueError: If the document is not in either layout, with a migration hint.
-    """
-    parent = collection_path.parent
-    if parent.parent.name == "depth" and parent.parent.parent.name == "datasets":
-        return collection_path.parents[3]
-    if parent.parent.name == "collections":
-        return collection_path.parents[2]
-    raise ValueError(
-        f"Expected <root>/datasets/depth/<name>/collection.json (or legacy "
-        f"<root>/collections/<name>/collection.json), got {collection_path}."
-    )
-
-
-def _collection_path(collection: str | Path) -> Path:
-    """Resolve a collection argument to its ``collection.json``.
-
-    Args:
-        collection: Directory holding the collection, or the document itself.
-
-    Returns:
-        The resolved ``collection.json`` path.
-    """
-    path = Path(collection).expanduser().resolve()
-    return path / "dataset.json" if path.is_dir() else path
-
-
-def collection_partitions(collection: str | Path) -> tuple[str, ...]:
-    """Partition names a collection records, in reading order.
-
-    Args:
-        collection: Directory holding the collection, or the document itself.
-
-    Returns:
-        The subset of ``train``, ``val`` and ``extra`` present in the collection.
-    """
-    files = json.loads(_collection_path(collection).read_text()).get("files", {})
-    return tuple(name for name in ("train", "valid", "test") if name in files)
 
 
 def dataset_asset_path(root: Path, collection: dict[str, Any], relative: str) -> Path:

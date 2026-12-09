@@ -14,7 +14,8 @@ from typing import Any
 
 from PIL import Image
 
-SPLITS = ("train", "valid", "test")
+from omni.data.sources import SPLITS, TEST, TRAIN, VALID
+
 FSOD_SPLITS = ("support", "query")
 #: Hamming distance on 64-bit difference hashes below which images are reported as near-duplicates.
 NEAR_DUPLICATE_BITS = 5
@@ -81,12 +82,12 @@ def audit_detection(dataset: Path, held_out: HeldOut | None) -> dict[str, Any]:
     generalized = bool(document["annotation_coverage"]["generalized_test"])
     dropped = int(document["annotation_coverage"].get("known_novel_boxes_in_base", 0))
     facts = {
-        name: [_facts(dataset, name, row) for row in _read_index(dataset / f"{name}.jsonl")]
+        name: [_facts(dataset, name, row) for row in read_jsonl(dataset / f"{name}.jsonl")]
         for name in SPLITS
         if (dataset / f"{name}.jsonl").exists()
     }
     fsod_facts = {
-        name: [_facts(dataset, name, row) for row in _read_index(dataset / f"{name}.jsonl")]
+        name: [_facts(dataset, name, row) for row in read_jsonl(dataset / f"{name}.jsonl")]
         for name in FSOD_SPLITS
         if (dataset / f"{name}.jsonl").exists()
     }
@@ -97,7 +98,7 @@ def audit_detection(dataset: Path, held_out: HeldOut | None) -> dict[str, Any]:
     pixels = _cross_split(facts, lambda item: item["pixel_sha256"])
     # Support/query are drawn from the test pool, so that overlap is expected.
     # Compare them with train and valid, where any shared image is a leak.
-    audited = {name: items for name, items in (*facts.items(), *fsod_facts.items()) if name != "test" and items}
+    audited = {name: items for name, items in (*facts.items(), *fsod_facts.items()) if name != TEST and items}
     reported_identity, reported_pixels = set(identity), set(pixels)
     held_out_identity = [
         key
@@ -116,8 +117,8 @@ def audit_detection(dataset: Path, held_out: HeldOut | None) -> dict[str, Any]:
     hits = []
     if held_out is not None:
         for name, items in (
-            ("train", facts.get("train", [])),
-            ("valid", facts.get("valid", [])),
+            (TRAIN, facts.get(TRAIN, [])),
+            (VALID, facts.get(VALID, [])),
             ("support", fsod_facts.get("support", [])),
         ):
             hits += [
@@ -128,7 +129,7 @@ def audit_detection(dataset: Path, held_out: HeldOut | None) -> dict[str, Any]:
     violations += hits
     novel_in_training = [
         f"{name}: novel-class box in {item['sample_id']}"
-        for name in ("train", "valid")
+        for name in (TRAIN, VALID)
         for item in facts.get(name, [])
         if item["classes"] & novel
     ]
@@ -137,7 +138,7 @@ def audit_detection(dataset: Path, held_out: HeldOut | None) -> dict[str, Any]:
         []
         if generalized
         else [
-            f"test: base-class box in {item['sample_id']}" for item in facts.get("test", []) if item["classes"] - novel
+            f"test: base-class box in {item['sample_id']}" for item in facts.get(TEST, []) if item["classes"] - novel
         ]
     )
     violations += base_in_test
@@ -190,16 +191,26 @@ def run_audit(root: Path, name: str, held_out_path: Path | None) -> int:
     return 0 if report["passed"] else 1
 
 
-def _read_index(path: Path) -> list[dict[str, Any]]:
-    """Read one JSONL split index.
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read one JSONL file as object rows, preserving file order.
 
     Args:
-        path: JSONL file with one row per image.
+        path: JSONL file to read.
 
     Returns:
-        The parsed rows in file order.
+        Parsed rows.
+
+    Raises:
+        ValueError: If a line is not a JSON object.
     """
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            value = json.loads(line)
+            if not isinstance(value, dict):
+                raise ValueError(f"Row is not an object: {path}")
+            rows.append(value)
+    return rows
 
 
 def _facts(dataset: Path, split: str, row: dict[str, Any]) -> dict[str, Any]:

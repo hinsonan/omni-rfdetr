@@ -1,39 +1,13 @@
-"""Evaluation aggregation and summary construction."""
+"""Evaluation aggregation, run summaries and teacher-gap report formatting."""
 
 from __future__ import annotations
 
-import json
 from collections import Counter
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from omni.depth.eval.config import Selection
-
-
-def write_json(path: Path, value: Any) -> None:
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("x") as stream:
-        json.dump(value, stream, indent=2, sort_keys=True, allow_nan=False)
-        stream.write("\n")
-    temporary.replace(path)
-
-
-def aggregate_dataset(records: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
-    successful = [r for r in records if r["status"] == "ok"]
-    if not successful:
-        return None
-    if name == "da2k":
-        pairs = sum(r["result"]["pairs"] for r in successful)
-        correct = sum(r["result"]["correct_pairs"] for r in successful)
-        return {
-            "pair_accuracy": correct / pairs,
-            "pairs": pairs,
-            "correct_pairs": correct,
-            "ties": sum(r["result"]["ties"] for r in successful),
-        }
-    return {key: float(np.mean([r["result"][key] for r in successful])) for key in successful[0]["result"]}
 
 
 def summarize_run(selections: list[Selection], records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -75,3 +49,49 @@ def summarize_run(selections: list[Selection], records: list[dict[str, Any]]) ->
         "warning": "Aligned relative-depth scores use GT-assisted alignment, not metric depth. "
         "Subset results are not full-benchmark results. Do not select checkpoints on held-out scores.",
     }
+
+
+def aggregate_dataset(records: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    successful = [r for r in records if r["status"] == "ok"]
+    if not successful:
+        return None
+    if name == "da2k":
+        pairs = sum(r["result"]["pairs"] for r in successful)
+        correct = sum(r["result"]["correct_pairs"] for r in successful)
+        return {
+            "pair_accuracy": correct / pairs,
+            "pairs": pairs,
+            "correct_pairs": correct,
+            "ties": sum(r["result"]["ties"] for r in successful),
+        }
+    return {key: float(np.mean([r["result"][key] for r in successful])) for key in successful[0]["result"]}
+
+
+def format_report(report: dict[str, Any]) -> str:
+    lines = [
+        f"comparable={report['comparable']} passed={report['passed']} publication_ready={report['publication_ready']}"
+    ]
+    if report.get("reason"):
+        lines.append(str(report["reason"]))
+    for name, dataset in report.get("datasets", {}).items():
+        coverage = dataset["coverage"]
+        lines.append(
+            f"{name}: passed={dataset['passed']} paired={dataset['paired_images']} "
+            f"student_ok={coverage['student_successful']}/{coverage['student_selected']} "
+            f"teacher_ok={coverage['teacher_successful']}/{coverage['teacher_selected']} "
+            f"full={dataset['full_benchmark']} complete={dataset['complete_both']}"
+        )
+        for key, row in {**dataset["gates"], **dataset["reported"]}.items():
+            mark = "PASS" if row.get("passed") else "FAIL"
+            detail = (
+                f"relative_gap={row['relative_gap']:.4f}"
+                if "relative_gap" in row
+                else f"absolute_drop={row['absolute_drop']:.4f}"
+            )
+            lines.append(
+                f"  {key:16} {mark:4} student={row['student']:.4f} teacher={row['teacher']:.4f} "
+                f"{detail} allowance={row['allowance']}"
+            )
+    lines.append("Paired gates are computed on images both runs scored; see coverage above.")
+    lines.append("Literature tables are orientation only and are not comparable to this protocol.")
+    return "\n".join(lines)

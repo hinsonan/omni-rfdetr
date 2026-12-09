@@ -10,13 +10,10 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from factories import make_collection_root
+from factories import coco_selection, make_collection_root
 
 from omni import main
 from omni.data.collection import CollectionConfig, prepare_collection
-from omni.data.fsod import prepare_detection
-from tests.data import test_fsod
-from tests.data.test_standard_builder import coco_selection
 
 
 class PrepareLayoutHelpTest(unittest.TestCase):
@@ -68,12 +65,6 @@ class PrepareLayoutHelpTest(unittest.TestCase):
             self.assertEqual(prepare_collection(config), 0)
             self.assertEqual(main(["data", "verify", "--root", str(root)]), 0)
 
-    def test_verify_zero_shot_dataset_with_linked_assets(self) -> None:
-        fixture = test_fsod.DetectionDatasetTest()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        self.assertEqual(prepare_detection(fixture.config("layout", "zsd")), 0)
-        self.assertEqual(main(["data", "verify", "--root", str(fixture.root)]), 0)
 
 
 if __name__ == "__main__":

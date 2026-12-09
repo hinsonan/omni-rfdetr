@@ -14,7 +14,7 @@ from omni import main
 from omni.depth.core.metrics import protocol
 from omni.depth.eval.compare import compare_runs, load_run, protocol_identity
 
-SETTINGS = protocol("none", "standard", "eigen_benchmark")
+SETTINGS = protocol("none", "standard")
 
 
 def _dense_row(sample: str, abs_rel: float, delta1: float, status: str = "ok") -> dict[str, Any]:
@@ -154,12 +154,12 @@ class CompareTest(unittest.TestCase):
             root = Path(directory)
             student = _write_run(root / "student", rows, complete=True, protocol_payload=SETTINGS)
             teacher = _write_run(
-                root / "teacher", rows, complete=True, protocol_payload=protocol("garg", "standard", "eigen")
+                root / "teacher", rows, complete=True, protocol_payload=protocol("garg", "standard")
             )
             report = compare_runs(load_run(student), load_run(teacher))
             self.assertFalse(report["comparable"])
             self.assertFalse(report["passed"])
-            self.assertNotEqual(protocol_identity(SETTINGS), protocol_identity(protocol("garg", "standard", "eigen")))
+            self.assertNotEqual(protocol_identity(SETTINGS), protocol_identity(protocol("garg", "standard")))
 
     def test_da2k_pairs_are_summed_on_the_paired_subset(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

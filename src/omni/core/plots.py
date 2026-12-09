@@ -6,11 +6,12 @@ the renderer. Epochs are plotted one-based to match the console output.
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+
+from omni.core.artifacts import read_history
 
 Series = list[tuple[float, float]]
 
@@ -24,7 +25,7 @@ def render_plots(output: Path) -> list[Path]:
     Returns:
         Paths of the figures written; empty when there is no history yet.
     """
-    rows = _history(output)
+    rows = read_history(output)
     if not rows:
         return []
     directory = output / "plots"
@@ -35,21 +36,6 @@ def render_plots(output: Path) -> list[Path]:
         if _draw_figure(path, rows, draw):
             written.append(path)
     return written
-
-
-def _history(output: Path) -> list[dict[str, Any]]:
-    """Parse ``history.jsonl`` in file order.
-
-    Args:
-        output: Run directory.
-
-    Returns:
-        One dict per finished epoch; empty when the file is missing.
-    """
-    path = output / "history.jsonl"
-    if not path.is_file():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def _draw_figure(path: Path, rows: list[dict[str, Any]], draw: Callable[..., bool]) -> bool:

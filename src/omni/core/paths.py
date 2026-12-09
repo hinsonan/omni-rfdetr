@@ -10,6 +10,8 @@ from __future__ import annotations
 import difflib
 from pathlib import Path, PurePosixPath
 
+from omni.core.artifacts import CHECKPOINT_DIR
+
 #: Top-level layers of a data root, in pipeline order.
 LAYERS = ("raw", "selections", "labels", "datasets", "runs")
 
@@ -154,3 +156,39 @@ def _closest_names(base: Path, filename: str, value: str) -> list[str]:
         return matches
     by_leaf = {PurePosixPath(name).name: name for name in names}
     return [by_leaf[match] for match in difflib.get_close_matches(query, list(by_leaf), n=5)]
+
+
+def resolve_run_output(output: Path | None, resume: Path | None) -> Path:
+    """Resolve the run directory, which a resume pins.
+
+    Both trainers treat ``--output`` and ``--resume`` identically: a resume
+    fixes the directory to the one holding ``training_state.pt`` (or the run
+    root when resuming from ``checkpoints/state-NNNN.pt``), and an explicit
+    ``--output`` must agree with it.
+
+    Args:
+        output: Requested run directory, or ``None`` when only resuming.
+        resume: Previous run directory, its ``training_state.pt``, or a
+            checkpoint under ``checkpoints/``.
+
+    Returns:
+        The absolute run directory.
+
+    Raises:
+        ValueError: If no directory can be derived, or ``--output`` disagrees
+            with ``--resume``.
+    """
+    if resume is not None:
+        run = Path(resume).expanduser().resolve()
+        if run.is_dir() or run.suffix != ".pt":
+            resume_dir = run
+        elif run.parent.name == CHECKPOINT_DIR:
+            resume_dir = run.parent.parent
+        else:
+            resume_dir = run.parent
+        if output is not None and Path(output).expanduser().resolve() != resume_dir:
+            raise ValueError("--output must equal the directory containing --resume.")
+        return resume_dir
+    if output is None:
+        raise ValueError("Training requires --output (or --resume).")
+    return Path(output).expanduser().resolve()

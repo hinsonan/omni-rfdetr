@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,28 @@ from omni.data.collection_rows import read_manifest
 from omni.data.sources import OPENIMAGES_BOXES, OPENIMAGES_CLASSES
 from omni.data.subset import generated_json, generated_jsonl
 from omni.data.taxonomy import DEFAULT_SYNONYMS, canonical_name
+
+
+@dataclass(frozen=True)
+class DetectionConfig:
+    """Fully resolved ``omni data prepare --kind detection`` flags."""
+
+    root: Path
+    name: str
+    protocol: str
+    base_manifest: Path
+    novel_manifest: Path | None
+    class_split: Path | None = None
+    min_instances: int = 20
+    shots: int = 5
+    episodes: int | None = None
+    seed: int = 42
+    dry_run: bool = False
+    val_manifest: Path | None = None
+    val_fraction: float | None = None
+    storage: str = "symlink"
+    held_out: Path | None = None
+
 
 
 def detection_labels(

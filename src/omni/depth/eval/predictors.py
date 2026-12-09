@@ -11,8 +11,8 @@ from omni.core.storage import sha256
 from omni.data.teacher import Teacher, prepare_image
 from omni.depth.core.checkpoint import load_depth_head
 from omni.depth.core.metrics import EvaluationError
-from omni.depth.eval.assets import asset_for_role
 from omni.depth.eval.config import EvalConfig
+from omni.depth.eval.io import asset_for_role
 
 #: ``predict(image_path, row)`` returns an HxW float inverse-depth array.
 Predictor = Callable[[Path, dict[str, Any]], Any]

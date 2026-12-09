@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from omni.core.resolution import NATIVE_RESOLUTION
+from omni.core.runtime import NATIVE_RESOLUTION
 from omni.depth.eval.config import CompareConfig, EvalConfig
 from omni.depth.eval.preflight import BENCHMARKS
 
@@ -61,15 +61,7 @@ def _add_depth_parser(commands: Any) -> None:
     depth.add_argument("--device", default="auto")
     depth.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="fp32")
     depth.add_argument("--process-res", type=int, default=504, help="DA3 longest side, multiple of 14")
-    depth.add_argument(
-        "--kitti-split",
-        choices=("eigen_benchmark", "eigen"),
-        default="eigen_benchmark",
-        help="Default: improved Eigen-652; eigen selects legacy raw Eigen-697",
-    )
-    depth.add_argument(
-        "--kitti-crop", choices=("garg", "eigen", "none"), help="Default: none for improved GT; garg for legacy raw GT"
-    )
+    depth.add_argument("--kitti-crop", choices=("garg", "eigen", "none"), help="Default: none for Eigen-652 GT")
     depth.add_argument("--nyuv2-crop", choices=("standard", "none"), default="standard")
     depth.add_argument(
         "--max-images", type=int, help="Deterministic per-benchmark smoke limit, explicitly marked partial"
@@ -129,7 +121,6 @@ def _eval_config(args: argparse.Namespace) -> EvalConfig:
         device=args.device,
         precision=args.precision,
         process_res=args.process_res,
-        kitti_split=args.kitti_split,
         kitti_crop=args.kitti_crop,
         nyuv2_crop=args.nyuv2_crop,
         max_images=args.max_images,
@@ -188,7 +179,7 @@ def _run_compare(config: CompareConfig) -> int:
     """
     from omni.core.storage import atomic_json
     from omni.depth.eval.compare import compare_runs, load_run
-    from omni.depth.eval.compare_report import format_report
+    from omni.depth.eval.report import format_report
 
     try:
         if config.bootstrap < 0:

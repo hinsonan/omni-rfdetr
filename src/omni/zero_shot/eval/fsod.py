@@ -7,9 +7,8 @@ of the same dataset build. Importing this module does not import torch; scoring
 imports it lazily through ``omni.zero_shot.eval.eval``.
 
 The run artifacts mirror ``omni.zero_shot.eval.eval``: ``summary.json``, ``protocol.json``,
-``run.json``, ``per_image.jsonl``, ``failures.json`` and previews. The helper
-copies below stay local because ``omni.zero_shot.eval.eval`` keeps them private and this
-module must not import private names across modules.
+``run.json``, ``per_image.jsonl``, ``failures.json`` and previews. The shared
+row helpers live in ``omni.zero_shot.eval.common``.
 """
 
 from __future__ import annotations
@@ -18,15 +17,26 @@ import hashlib
 import json
 import sys
 from collections.abc import Sequence
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from omni.core.artifacts import write_json
 from omni.core.paths import resolve_dataset
 from omni.core.storage import sha256
-from omni.depth.eval.report import write_json
 from omni.zero_shot.core.index import read_published_classes, read_published_partition, validate_published_splits
-from omni.zero_shot.eval.common import benchmark_block, classes_path, dataset_name, sample_id, write_preview
+from omni.zero_shot.eval.common import (
+    ZeroShotEvalConfig,
+    benchmark_block,
+    classes_path,
+    configuration_document,
+    dataset_name,
+    image_record,
+    limited_rows,
+    row_ground_truth,
+    sample_id,
+    write_preview,
+)
 from omni.zero_shot.eval.eval import (
     decode_query_scores,
     encode_image_queries,
@@ -34,7 +44,6 @@ from omni.zero_shot.eval.eval import (
     score_banks,
     summarize,
 )
-from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
 
 if TYPE_CHECKING:
     from omni.prompts import PromptSupport
@@ -74,7 +83,7 @@ def evaluate_fsod(config: ZeroShotEvalConfig, model: Any | None = None) -> int:
             model, checkpoint = _load_model(config, device)
         else:
             checkpoint = _caller_checkpoint(config, model)
-        query_rows = _limited_rows(query_rows, config.limit_samples)
+        query_rows = limited_rows(query_rows, config.limit_samples)
         text = _text_bank(model, classes, config, checkpoint, device)
         absolute_support = _absolute_rows(support_rows, dataset.parent)
         visual = {
@@ -431,19 +440,6 @@ def _absolute_rows(rows: Sequence[dict[str, Any]], root: Path) -> list[dict[str,
     return absolute
 
 
-def _limited_rows(rows: list[dict[str, Any]], limit: int | None) -> list[dict[str, Any]]:
-    """Apply the optional deterministic query cap.
-
-    Args:
-        rows: Query partition rows.
-        limit: Maximum rows to keep, or ``None`` for every row.
-
-    Returns:
-        The first ``limit`` rows, or every row when no cap is set.
-    """
-    return rows[:limit] if limit is not None else rows
-
-
 def _protocol(
     config: ZeroShotEvalConfig,
     checkpoint: dict[str, Any],
@@ -528,23 +524,11 @@ def _run_document(
         "query_path": str(query_path),
         "query_sha256": sha256(query_path),
         "checkpoint": checkpoint,
-        "configuration": _configuration(config),
+        "configuration": configuration_document(config),
         "annotation_coverage": document.get("annotation_coverage"),
         "runtime": runtime_metadata(device, precision, seed=seed, cpu_threads=1),
         "base_fingerprint": str(checkpoint.get("base_fingerprint", "")),
     }
-
-
-def _configuration(config: ZeroShotEvalConfig) -> dict[str, Any]:
-    """Return a JSON-safe copy of every config field.
-
-    Args:
-        config: Validated evaluation config.
-
-    Returns:
-        Field values with ``Path`` objects converted to strings.
-    """
-    return {key: str(value) if isinstance(value, Path) else value for key, value in asdict(config).items()}
 
 
 def _score_shots(
@@ -581,10 +565,12 @@ def _score_shots(
         Per-benchmark metric blocks keyed ``fsod-<k>shot``, and failure records.
     """
     cached = _cache_query_features(model, rows, config.dataset.parent, classes)
-    raw_scale = checkpoint.get("logit_scale")
-    raw_bias = checkpoint.get("logit_bias")
-    logit_scale = float(raw_scale) if raw_scale is not None else None
-    logit_bias = float(raw_bias) if raw_bias is not None else None
+    if checkpoint["training_status"] == "caller-provided":
+        logit_scale: float | None = None
+        logit_bias: float | None = None
+    else:
+        logit_scale = float(checkpoint["logit_scale"])
+        logit_bias = float(checkpoint["logit_bias"])
     benchmarks: dict[str, dict[str, Any]] = {}
     failures: list[dict[str, Any]] = []
     previews = config.previews
@@ -625,7 +611,7 @@ def _score_shots(
                 truth = entry["truth"]
                 detections.append(det)
                 ground_truth.append(truth)
-                record = _image_record(row, result)
+                record = image_record(row, result)
                 stream.write(json.dumps({"benchmark": name, **record}, sort_keys=True, allow_nan=False) + "\n")
                 if previews > 0:
                     image_path = config.dataset.parent / str(row["image"]["path"])
@@ -665,7 +651,7 @@ def _cache_query_features(
         image_path = Path(root) / str(row["image"]["path"])
         try:
             image_size, boxes, adapted, raw = encode_image_queries(model, image_path)
-            truth = _ground_truth(row, torch, keep=classes)
+            truth = row_ground_truth(row, torch, keep=classes)
             cached.append(
                 {
                     "row": row,
@@ -682,58 +668,6 @@ def _cache_query_features(
         except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
             cached.append({"row": row, "error": str(error)})
     return cached
-
-
-def _ground_truth(
-    row: dict[str, Any],
-    torch_module: Any,
-    *,
-    keep: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """Convert one row's native xywh boxes to absolute xyxy ground truth.
-
-    Crowd regions and annotations outside ``keep`` are omitted so FSOD AP is
-    computed over the novel bank the prototypes actually target.
-
-    Args:
-        row: Detection partition row.
-        torch_module: Imported torch module used to build the box tensor.
-        keep: Optional class bank; annotations outside it are omitted.
-
-    Returns:
-        Mapping with ``[M,4]`` absolute xyxy ``boxes`` and string ``labels``.
-    """
-    allowed = set(keep) if keep is not None else None
-    boxes: list[list[float]] = []
-    labels: list[str] = []
-    for target in row["targets"]["detection"]["boxes"]:
-        name = str(target["class"])
-        if target.get("iscrowd") or (allowed is not None and name not in allowed):
-            continue
-        x, y, width, height = (float(value) for value in target["bbox"])
-        boxes.append([x, y, x + width, y + height])
-        labels.append(name)
-    tensor = torch_module.tensor(boxes, dtype=torch_module.float32).reshape(-1, 4)
-    return {"boxes": tensor, "labels": labels}
-
-
-def _image_record(row: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
-    """Build the compact per-image record streamed to ``per_image.jsonl``.
-
-    Args:
-        row: Detection partition row.
-        result: Output of ``decode_query_scores``.
-
-    Returns:
-        Sample id, detection count and score-ordered detections.
-    """
-    detections = [
-        {"class": str(name), "score": float(score), "box": [float(value) for value in box]}
-        for name, score, box in zip(
-            result["label_names"], result["scores"].tolist(), result["boxes"].tolist(), strict=True
-        )
-    ]
-    return {"sample_id": sample_id(row), "num_detections": len(detections), "detections": detections}
 
 
 def _support_image_count(

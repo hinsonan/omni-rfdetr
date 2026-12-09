@@ -10,7 +10,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from factories import add_openimages, make_collection_root, make_eval_root
+from factories import (
+    FakeTeacher,
+    add_openimages,
+    fake_prepare,
+    make_collection_root,
+    make_eval_root,
+)
 
 from omni.data.collection import CollectionConfig, prepare_collection
 from omni.depth.training.build import build_datasets, verify_datasets
@@ -77,7 +83,6 @@ def test_seeded_depth_split(tmp_path: Path) -> None:
 def test_auto_label_dry_run_and_reuse(tmp_path: Path) -> None:
     """Auto-label uses a resumable cache; another dataset may reuse that cache."""
     from omni import main
-    from tests.data.test_collection import FakeTeacher, fake_prepare
 
     fixture = make_collection_root(tmp_path)
     command = [
@@ -156,12 +161,49 @@ def test_pinned_benchmarks_remain_separate(tmp_path: Path) -> None:
     assert all(not row["sample_id"].startswith("da2k:") for row in [*train.rows, *valid.rows])
 
 
+def test_collection_must_live_in_the_datasets_depth_layer(tmp_path: Path) -> None:
+    """Only ``datasets/depth/<name>`` is a collection; the retired ``collections/`` layer is refused."""
+    from omni.depth.eval.config import EvalConfig
+    from omni.depth.eval.run import _resolve_collection
+
+    fixture = make_collection_root(tmp_path)
+    benchmarks = make_eval_root(tmp_path)
+    config = CollectionConfig(
+        root=tmp_path, name="pinned", train_manifest=fixture.paths["train"], val_manifest=fixture.paths["val"],
+        depth_manifest=fixture.paths["depth"], eval_manifests=(benchmarks.manifests["da2k"],),
+    )
+    assert prepare_collection(config) == 0
+    legacy = tmp_path / "collections/pinned"
+    shutil.copytree(tmp_path / "datasets/depth/pinned", legacy)
+    eval_config = EvalConfig(root=tmp_path, output=tmp_path / "results", benchmarks=("da2k",), collection=legacy)
+    with pytest.raises(ValueError, match="datasets"):
+        _resolve_collection(eval_config, tmp_path)
+
+
+def test_collection_path_resolves_names_and_directories(tmp_path: Path) -> None:
+    """A bare name resolves under the data root; a directory resolves to its document."""
+    from omni.depth.training.collection import collection_path
+
+    fixture = make_collection_root(tmp_path)
+    config = CollectionConfig(
+        root=tmp_path, name="named", train_manifest=fixture.paths["train"], val_manifest=fixture.paths["val"],
+        depth_manifest=fixture.paths["depth"],
+    )
+    assert prepare_collection(config) == 0
+    directory = tmp_path / "datasets/depth/named"
+    expected = (directory / "dataset.json").resolve()
+    assert collection_path(directory) == expected
+    assert collection_path(expected) == expected
+    assert collection_path("named", tmp_path) == expected
+    assert collection_path(directory, tmp_path) == expected
+
+
 def test_auto_label_resumes_incomplete_cache(tmp_path: Path) -> None:
     """An incomplete cache resumes without rerunning the teacher on cached images."""
     from omni import main
     from omni.data.label_config import LabelConfig
     from omni.data.pseudo_labels import generate_labels
-    from tests.data.test_collection import FakeTeacher, fake_prepare
+
 
     fixture = make_collection_root(tmp_path)
     options = LabelConfig(

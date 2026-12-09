@@ -12,19 +12,29 @@ import json
 import math
 import sys
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
+from omni.core.artifacts import write_json
 from omni.core.paths import resolve_dataset
 from omni.core.storage import sha256
-from omni.depth.eval.report import write_json
 from omni.zero_shot.core.checkpoint import load_zero_shot_head
 from omni.zero_shot.core.index import read_published_classes, read_published_partition, validate_published_splits
-from omni.zero_shot.eval.common import benchmark_block, classes_path, dataset_name, sample_id, write_preview
-from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
+from omni.zero_shot.eval.common import (
+    ZeroShotEvalConfig,
+    benchmark_block,
+    classes_path,
+    configuration_document,
+    dataset_name,
+    image_record,
+    limited_rows,
+    row_ground_truth,
+    sample_id,
+    write_preview,
+)
 
 if TYPE_CHECKING:
     from omni.prompts import PromptSupport
@@ -373,8 +383,8 @@ def score_rows(
                 "labels": result["label_names"],
             }
         )
-        ground_truth.append(_ground_truth(row, torch, keep=keep))
-        records.append(_image_record(row, result))
+        ground_truth.append(row_ground_truth(row, torch, keep=keep))
+        records.append(image_record(row, result))
     return detections, ground_truth, records
 
 
@@ -709,7 +719,7 @@ def _jobs(
     template, templates = resolve_eval_templates(config.template, checkpoint)
     if config.mode == "zsd":
         novel = tuple(str(name) for name in classes["novel"])
-        rows = _limited_rows(config, "test")
+        rows = _partition_rows(config, "test")
         novel_bank = build_text_bank(novel, template, templates=templates, device=device)
         jobs = [_BenchmarkJob("novel", rows, {"text": novel_bank.support(model)}, novel)]
         if config.generalized:
@@ -735,12 +745,12 @@ def _jobs(
             )
         return jobs
     base = tuple(str(name) for name in classes["base"])
-    rows = _limited_rows(config, "valid")
+    rows = _partition_rows(config, "valid")
     base_bank = build_text_bank(base, template, templates=templates, device=device)
     return [_BenchmarkJob("base", rows, {"text": base_bank.support(model)}, base)]
 
 
-def _limited_rows(config: ZeroShotEvalConfig, partition: str) -> list[dict[str, Any]]:
+def _partition_rows(config: ZeroShotEvalConfig, partition: str) -> list[dict[str, Any]]:
     """Read one partition and apply the optional deterministic row cap.
 
     Args:
@@ -751,8 +761,7 @@ def _limited_rows(config: ZeroShotEvalConfig, partition: str) -> list[dict[str, 
         The first ``limit_samples`` rows, or every row when no cap is set.
     """
     document = json.loads(config.dataset.read_text())
-    rows = read_published_partition(config.dataset, document, partition)
-    return rows[: config.limit_samples] if config.limit_samples is not None else rows
+    return limited_rows(read_published_partition(config.dataset, document, partition), config.limit_samples)
 
 
 def _score_jobs(
@@ -778,10 +787,8 @@ def _score_jobs(
     Returns:
         Per-benchmark metric blocks keyed by benchmark name, and failure records.
     """
-    raw_scale = checkpoint.get("logit_scale")
-    raw_bias = checkpoint.get("logit_bias")
-    logit_scale = float(raw_scale) if raw_scale is not None else None
-    logit_bias = float(raw_bias) if raw_bias is not None else None
+    logit_scale = float(checkpoint["logit_scale"])
+    logit_bias = float(checkpoint["logit_bias"])
     benchmarks: dict[str, dict[str, Any]] = {}
     failures: list[dict[str, Any]] = []
     previews = config.previews
@@ -942,26 +949,11 @@ def _run_document(
         "classes_path": str(classes_file),
         "classes_sha256": sha256(classes_file),
         "checkpoint": checkpoint,
-        "configuration": _configuration(config),
+        "configuration": configuration_document(config),
         "annotation_coverage": document.get("annotation_coverage"),
         "evaluation_split": "valid (checkpoint-selection set)" if config.mode == "standard" else "test",
         "runtime": runtime_metadata(device, precision, seed=0, cpu_threads=1),
         "base_fingerprint": checkpoint["base_fingerprint"],
-    }
-
-
-def _configuration(config: ZeroShotEvalConfig) -> dict[str, Any]:
-    """Return a JSON-safe copy of every config field.
-
-    Args:
-        config: Validated evaluation config.
-
-    Returns:
-        Field values with ``Path`` objects converted to strings.
-    """
-    return {
-        key: str(value) if isinstance(value, Path) else value
-        for key, value in asdict(config).items()
     }
 
 
@@ -1002,59 +994,3 @@ def _bank_scores(embeddings: Any, bank: Any) -> Any:
         raise ValueError("Prompt bank embeddings must match the query embedding width.")
     return embeddings @ vectors.T
 
-
-def _ground_truth(
-    row: dict[str, Any],
-    torch_module: Any,
-    *,
-    keep: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """Convert one row's native xywh boxes to absolute xyxy ground truth.
-
-    Crowd regions are skipped because detections never target them, matching the
-    training and support handling.
-
-    Args:
-        row: Detection partition row.
-        torch_module: Imported torch module used to build the box tensor.
-        keep: Optional class bank; annotations outside it are omitted.
-
-    Returns:
-        A mapping with ``[M,4]`` absolute xyxy ``boxes`` and class-name
-        ``labels`` in annotation order.
-    """
-    allowed = set(keep) if keep is not None else None
-    boxes: list[list[float]] = []
-    labels: list[str] = []
-    for target in row["targets"]["detection"]["boxes"]:
-        name = str(target["class"])
-        if target.get("iscrowd") or (allowed is not None and name not in allowed):
-            continue
-        x, y, width, height = (float(value) for value in target["bbox"])
-        boxes.append([x, y, x + width, y + height])
-        labels.append(name)
-    tensor = torch_module.tensor(boxes, dtype=torch_module.float32).reshape(-1, 4)
-    return {"boxes": tensor, "labels": labels}
-
-
-def _image_record(row: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
-    """Build the compact per-image record streamed to ``per_image.jsonl``.
-
-    Args:
-        row: Detection partition row.
-        result: Output of ``detect_open_vocab``.
-
-    Returns:
-        The sample id, detection count and score-ordered top detections.
-    """
-    boxes = result["boxes"].tolist()
-    scores = result["scores"].tolist()
-    detections = [
-        {"class": str(name), "score": float(score), "box": [float(value) for value in box]}
-        for name, score, box in zip(result["label_names"], scores, boxes, strict=True)
-    ]
-    return {
-        "sample_id": sample_id(row),
-        "num_detections": len(detections),
-        "detections": detections,
-    }

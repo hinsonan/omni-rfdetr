@@ -12,21 +12,7 @@ import torch
 from scipy.optimize import linear_sum_assignment  # type: ignore[import-untyped]
 from torch import Tensor
 
-
-def iou_matrix(boxes_a: Tensor, boxes_b: Tensor) -> Tensor:
-    """Return pairwise IoU ``[A,B]`` for normalized xyxy boxes, including empties."""
-    a = boxes_a.reshape(-1, 4)
-    b = boxes_b.reshape(-1, 4)
-    if len(a) == 0 or len(b) == 0:
-        return a.new_zeros((len(a), len(b)))
-    lower = torch.maximum(a[:, None, :2], b[None, :, :2])
-    upper = torch.minimum(a[:, None, 2:], b[None, :, 2:])
-    overlap = (upper - lower).clamp(min=0)
-    intersection = overlap[..., 0] * overlap[..., 1]
-    area_a = (a[:, 2] - a[:, 0]).clamp(min=0) * (a[:, 3] - a[:, 1]).clamp(min=0)
-    area_b = (b[:, 2] - b[:, 0]).clamp(min=0) * (b[:, 3] - b[:, 1]).clamp(min=0)
-    union = area_a[:, None] + area_b[None, :] - intersection
-    return torch.where(union > 0, intersection / union, torch.zeros_like(intersection))
+from omni.zero_shot.core.metrics import iou_matrix
 
 
 def match_queries(

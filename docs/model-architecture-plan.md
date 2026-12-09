@@ -66,7 +66,7 @@ through its own trainable ROI branch; it does not modify or require the mask hea
 - **Depth:** project four same-resolution encoder feature maps to a starting width of 128,
   reassemble/fuse them, and predict inverse depth at input stride 4. Use scale-and-shift-invariant
   depth loss plus gradient matching. The experimental loop is `omni.depth` (`da-adapt`);
-  see [the training guide](../src/omni/depth/TRAINING.md).
+  see [the training guide](../src/omni/depth/training/README.md).
 - **Masks:** retain the upstream spatial blocks and query projection with all pretrained
   weights. First reproduce the full upstream computation. Only then optimize selected-query
   mask generation, preserving every spatial block and verifying final-mask parity; passing

@@ -255,7 +255,7 @@ class OmniRFDETR(nn.Module):
 
     @torch.no_grad()
     def encode_text(self, labels: Sequence[str], *, allow_untrained: bool = False) -> PromptSupport:
-        """Cache SigLIP 2 text vectors; alignment to our region adapter is untrained.
+        """Encode SigLIP 2 text vectors; alignment to our region adapter is untrained.
 
         Explicit opt-in prevents presenting random projection scores as pretrained
         zero-shot detection. This release does not supply a trained prompt adapter.

@@ -64,7 +64,7 @@ prediction = model.predict(
 - Support: boxed examples only; same-label examples average into one prototype. No support masks.
 - `space="raw"` (default): training-free visual baseline. **Not validated novel-object detection.**
 - `space="siglip2"`: uses a **randomly initialized**, trainable adapter. `encode_text(..., allow_untrained=True)` gives text scores that are arbitrary until the adapter is trained. **Not pretrained zero-shot detection.**
-- Text encoding loads the frozen SigLIP 2 text tower on CPU and caches vectors. No image encoder runs in Omni.
+- Text encoding loads the frozen SigLIP 2 text tower on CPU and returns L2-normalized vectors. No image encoder runs in Omni.
 - Scores are cosine values, **not probabilities** unless a trained checkpoint's calibration is applied. Every query/class pair above `prompt_threshold` is kept, then class-aware NMS.
 - Visual supports must be re-encoded after adapter updates. Text vectors stay reusable.
 - Train only the prompt head plus the scalar log-temperature and logit bias. Save and load with `state_dict()` / `load_state_dict()`.

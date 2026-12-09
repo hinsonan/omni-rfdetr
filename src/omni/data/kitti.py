@@ -1,8 +1,7 @@
-"""KITTI Eigen raw and improved ground-truth preparation.
+"""KITTI Eigen benchmark (652 improved ground-truth) preparation.
 
 No evaluator crops, scale alignment or depth clipping are applied here. Numeric
 targets retain their documented convention; benchmark metrics belong in evaluators.
-KITTI projection is implemented using calibration matrices, not imported vendor code.
 """
 
 from __future__ import annotations
@@ -16,15 +15,14 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from omni.core.provenance import code_fingerprint
+from omni.core.artifacts import code_fingerprint
 from omni.core.storage import (
     cached_file,
     extract_stream,
     safe_path,
     save_npy_array,
 )
-from omni.data.catalog import record_source
-from omni.data.sources import KITTI_IMPROVED_INDEX, KITTI_INDEX, raw_location
+from omni.data.sources import KITTI_IMPROVED_INDEX, raw_location, record_source
 from omni.data.subset import FetchJob, SubsetWriter, sample_rows
 from omni.data.transfer import RangeReader, download
 
@@ -38,29 +36,14 @@ KITTI_ANNOTATED_URL = "https://s3.eu-central-1.amazonaws.com/avg-kitti/data_dept
 KITTI_ANNOTATED_SIZE = 14241086697
 
 
-#: Official Eigen benchmark frame count (improved ground truth) and legacy raw count.
+#: Official Eigen benchmark frame count (improved ground truth).
 KITTI_IMPROVED_COUNT = 652
 
 
-KITTI_RAW_COUNT = 697
-
-
-#: Camera directory -> the ``P_rect_XX`` id used by that camera's calibration.
-CAMERA_PROJECTION_IDS = {"image_02": "02", "image_03": "03"}
-
-
-CAM_CALIB_FIELDS = frozenset({"R_rect_00", "P_rect_02", "P_rect_03"})
-VELO_CALIB_FIELDS = frozenset({"R", "T"})
-
-
 def fetch_kitti(job: FetchJob, writer: SubsetWriter) -> None:
-    if job.split == "eigen_benchmark":
-        fetch_kitti_improved(job, writer)
-        return
-    if job.split == "eigen":
-        fetch_kitti_raw(job, writer)
-        return
-    raise ValueError(f"Unknown KITTI split {job.split!r}; use 'eigen' or 'eigen_benchmark'.")
+    if job.split != "eigen_benchmark":
+        raise ValueError(f"Unknown KITTI split {job.split!r}; use 'eigen_benchmark'.")
+    fetch_kitti_improved(job, writer)
 
 
 def fetch_kitti_improved(job: FetchJob, writer: SubsetWriter) -> None:
@@ -105,46 +88,6 @@ def fetch_kitti_improved(job: FetchJob, writer: SubsetWriter) -> None:
                     if completed % 25 == 0:
                         print(f"KITTI improved: {completed}/{len(writer.manifest['samples'])} complete.", flush=True)
                         writer.write()
-    writer.write()
-
-
-def fetch_kitti_raw(job: FetchJob, writer: SubsetWriter) -> None:
-    """Fetch selected original 697-frame Eigen RGB/LiDAR/calibration and project GT."""
-    version, raw = raw_location('kitti')
-    index = download(KITTI_INDEX, f"{raw}/{KITTI_INDEX.filename}", writer.budget)
-    writer.manifest["sources"].append(index)
-    record_source(writer.budget.root, "kitti", version, index)
-    lines = safe_path(writer.budget.root, index["path"]).read_text().splitlines()
-    rows = kitti_rows(lines, KITTI_RAW_COUNT)
-    writer.manifest["samples"] = sample_rows(rows, job.count, job.seed, job.excluded)
-    writer.manifest["benchmark"] = {
-        "name": "KITTI original Eigen 697 raw LiDAR",
-        "full_count": KITTI_RAW_COUNT,
-        "units": "meters",
-        "target": "Velodyne forward-x depth, rounded projection minus one pixel, nearest depth per pixel; v1",
-        "invalid": "depth == 0",
-        "crop": "none; evaluator must select Eigen/Garg crop and depth range explicitly",
-        "not_equivalent_to": "652-frame eigen_benchmark improved/densified ground truth",
-    }
-    writer.manifest["backend_sha256"] = code_fingerprint([Path(__file__), Path(__file__).with_name("transfer.py")])
-    writer.write()
-    groups = _group_by_folder(writer.manifest["samples"])
-    for folder, samples in groups.items():
-        date, drive = folder.split("/")
-        calib_url = f"{KITTI_RAW_BASE_URL}/{date}_calib.zip"
-        with RangeReader(calib_url, writer.budget) as reader, zipfile.ZipFile(reader) as archive:
-            cam = _zip_asset(archive, reader, f"{date}/calib_cam_to_cam.txt", writer.budget)
-            velo = _zip_asset(archive, reader, f"{date}/calib_velo_to_cam.txt", writer.budget)
-            writer.manifest.setdefault("remote_archives", []).append(
-                {"url": reader.url, "bytes": reader.size, "validator": reader.validator}
-            )
-        drive_url = f"{KITTI_RAW_BASE_URL}/{drive.removesuffix('_sync')}/{drive}.zip"
-        with RangeReader(drive_url, writer.budget) as reader, zipfile.ZipFile(reader) as archive:
-            writer.manifest["remote_archives"].append(
-                {"url": reader.url, "bytes": reader.size, "validator": reader.validator}
-            )
-            for sample in samples:
-                _extract_raw_sample(sample, folder, archive, reader, cam, velo, writer)
     writer.write()
 
 
@@ -247,77 +190,6 @@ def _zip_asset(
     return {**asset, "zip_crc32": f"{info.CRC:08x}"}
 
 
-def _calibration(path: Path, required_fields: frozenset[str]) -> dict[str, Any]:
-    """Read only the numeric rigid transforms and projection matrices we need.
-
-    Args:
-        path: Calibration text file to parse.
-        required_fields: Field names that must be present in ``path``.
-
-    Returns:
-        Mapping from field name to parsed 1-D numeric array.
-
-    Raises:
-        ValueError: If any field in ``required_fields`` is missing.
-    """
-    values: dict[str, Any] = {}
-    for line in path.read_text().splitlines():
-        key, separator, value = line.partition(":")
-        if separator and key in required_fields:
-            values[key] = np.fromstring(value, sep=" ")
-    missing = required_fields - values.keys()
-    if missing:
-        raise ValueError(f"Calibration {path} is missing {sorted(missing)}.")
-    return values
-
-
-def _project_lidar(
-    lidar: Path,
-    camera_calib: Path,
-    velo_calib: Path,
-    camera: str,
-    width: int,
-    height: int,
-) -> Any:
-    """Rasterize sparse raw-Eigen targets: Velodyne forward-x meters, nearest per pixel.
-
-    Points that are non-finite, behind the camera, or outside the image are dropped,
-    and the smallest forward-x wins where several points land on one pixel.
-
-    Args:
-        lidar: Velodyne ``.bin`` file of float32 x/y/z/intensity rows.
-        camera_calib: ``calib_cam_to_cam.txt`` of the drive.
-        velo_calib: ``calib_velo_to_cam.txt`` of the drive.
-        camera: Native camera directory (``image_02`` or ``image_03``) selecting the projection.
-        width: Output width in pixels.
-        height: Output height in pixels.
-
-    Returns:
-        A (H, W) float32 target in meters; pixels without a LiDAR return are 0, which
-        callers treat as invalid.
-    """
-    camera_data = _calibration(camera_calib, CAM_CALIB_FIELDS)
-    velo_data = _calibration(velo_calib, VELO_CALIB_FIELDS)
-    rigid, rectify = np.eye(4), np.eye(4)
-    rigid[:3, :3], rigid[:3, 3] = velo_data["R"].reshape(3, 3), velo_data["T"]
-    rectify[:3, :3] = camera_data["R_rect_00"].reshape(3, 3)
-    projection = camera_data[f"P_rect_{CAMERA_PROJECTION_IDS[camera]}"].reshape(3, 4) @ rectify @ rigid
-    points = np.fromfile(lidar, dtype="<f4").reshape(-1, 4)
-    points = points[np.isfinite(points).all(1) & (points[:, 0] > 0)]
-    homogeneous = np.ones((len(points), 4))
-    homogeneous[:, :3] = points[:, :3]
-    projected = homogeneous @ projection.T
-    forward = np.isfinite(projected).all(1) & (projected[:, 2] > 0)
-    projected, points = projected[forward], points[forward]
-    pixels = np.rint(projected[:, :2] / projected[:, 2:]).astype(np.int64) - 1
-    inside = (pixels[:, 0] >= 0) & (pixels[:, 0] < width) & (pixels[:, 1] >= 0) & (pixels[:, 1] < height)
-    pixels, distances = pixels[inside], points[inside, 0]
-    depth = np.full((height, width), np.inf, dtype=np.float32)
-    np.minimum.at(depth, (pixels[:, 1], pixels[:, 0]), distances)
-    depth[~np.isfinite(depth)] = 0
-    return depth
-
-
 def _group_by_folder(samples: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Group selected frames by drive folder so each archive is opened once."""
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -368,50 +240,4 @@ def _extract_improved_sample(
     sample["status"] = "complete"
 
 
-def _extract_raw_sample(
-    sample: dict[str, Any],
-    folder: str,
-    archive: zipfile.ZipFile,
-    reader: RangeReader,
-    cam: dict[str, Any],
-    velo: dict[str, Any],
-    writer: SubsetWriter,
-) -> None:
-    """Extract one raw Eigen sample and rasterize its LiDAR depth target.
 
-    Args:
-        sample: Sample row updated in place with assets and status.
-        folder: Drive folder of the frame, used to locate the Velodyne scan.
-        archive: Raw drive archive holding the RGB frame and LiDAR scan.
-        reader: Range reader for the raw drive archive.
-        cam: Already extracted camera calibration asset.
-        velo: Already extracted LiDAR calibration asset.
-        writer: Subset writer supplying the data root and budget.
-    """
-    rgb = _zip_asset(archive, reader, f"{sample['id']}.png", writer.budget)
-    lidar = _zip_asset(archive, reader, f"{folder}/velodyne_points/data/{sample['frame']:010d}.bin", writer.budget)
-    sample["assets"] = [
-        {**asset, "role": role}
-        for asset, role in (
-            (rgb, "rgb"),
-            (lidar, "lidar"),
-            (cam, "camera_calibration"),
-            (velo, "lidar_calibration"),
-        )
-    ]
-    with Image.open(safe_path(writer.budget.root, rgb["path"])) as image:
-        width, height = image.size
-    depth = _project_lidar(
-        safe_path(writer.budget.root, lidar["path"]),
-        safe_path(writer.budget.root, cam["path"]),
-        safe_path(writer.budget.root, velo["path"]),
-        sample["camera"],
-        width,
-        height,
-    )
-    prefix = f"{raw_location('kitti')[1]}/eigen/{sample['id']}"
-    source = "kitti-eigen-raw-forward-x-v1:" + ":".join(asset["sha256"] for asset in sample["assets"])
-    for values, suffix, role in ((depth, "depth", "depth"), (depth > 0, "valid", "valid_mask")):
-        asset = save_npy_array(values, f"{prefix}_{suffix}.npy", source, writer.budget)
-        sample["assets"].append({**asset, "role": role})
-    sample["status"] = "complete"

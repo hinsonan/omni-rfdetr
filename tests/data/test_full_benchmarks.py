@@ -187,28 +187,7 @@ class FullBenchmarkTest(unittest.TestCase):
         with zipfile.ZipFile(stream) as archive, self.assertRaises(ValueError):
             improved_member(archive, rows[0])
 
-    def test_kitti_calibration_split_fields_lidar_x_gt_zero_and_signed_depth_guard(self) -> None:
-        from omni.data.kitti import _project_lidar
-
-        cam_calib = self.root / "calib_cam_to_cam.txt"
-        cam_calib.write_text(
-            "R_rect_00: 1 0 0 0 1 0 0 0 1\n"
-            "P_rect_02: 1 0 2 0 0 1 1 0 0 0 1 0\n"
-            "P_rect_03: 1 0 2 0 0 1 1 0 0 0 1 0\n"
-        )
-        velo_calib = self.root / "calib_velo_to_cam.txt"
-        velo_calib.write_text(
-            "R: 0 -1 0 0 0 -1 1 0 0\n"
-            "T: 0 0 0\n"
-        )
-        # First point has x=0 (must be dropped by x > 0), second has x=5.0 -> camera z=5, u=2-1=1, v=1-1=0.
-        lidar = self.root / "scan.bin"
-        pts = np.array([[0.0, 0.0, 0.0, 1.0], [5.0, 0.0, 0.0, 1.0]], dtype="<f4")
-        lidar.write_bytes(pts.tobytes())
-        depth = _project_lidar(lidar, cam_calib, velo_calib, "image_02", 4, 3)
-        self.assertEqual(float(depth[0, 1]), 5.0)
-        self.assertEqual(int((depth > 0).sum()), 1)
-
+    def test_kitti_signed_depth_guard(self) -> None:
         # Signed integer array with a negative entry must be rejected by decode_improved_depth.
         path = self.root / "signed.png"
         Image.fromarray(np.array([[0, 256], [512, 1024]], dtype=np.uint16)).save(path)

@@ -30,7 +30,10 @@ def add_artifact_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-mismatch",
         action="store_true",
-        help="Resume even if the collection, variant, precision or recipe identity differs; recorded in run.json",
+        help=(
+            "Resume even if the collection or precision identity differs; "
+            "variant and recipe changes are still refused; recorded in run.json"
+        ),
     )
 
 

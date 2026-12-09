@@ -9,7 +9,15 @@ import unittest
 from pathlib import Path
 
 import torch
-from factories import ProbeModel, probe_recipe, sample
+from factories import (
+    ProbeModel,
+    ZeroShotProbeModel,
+    probe_recipe,
+    sample,
+    zero_shot_recipe,
+    zero_shot_sample,
+    zero_shot_text_bank,
+)
 
 from omni.core.artifacts import (
     checkpoint_path,
@@ -21,13 +29,12 @@ from omni.core.artifacts import (
     verify_resume,
     write_json,
 )
+from omni.core.paths import resolve_run_output
 from omni.core.plots import render_plots
 from omni.core.publish import EpochPublisher
-from omni.core.run_paths import resolve_run_output
 from omni.core.worker import TERMINAL, ReportWorker, plan_batch
 from omni.depth.training.train import train_depth
 from omni.zero_shot.training.train import train_zero_shot
-from tests.zero_shot.training.test_zero_shot_training import _ProbeModel, _recipe, _sample, _text_bank
 
 CPU = torch.device("cpu")
 
@@ -299,9 +306,10 @@ class TrainerArtifactTest(unittest.TestCase):
     def test_zero_shot_run_writes_the_same_artifact_layout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "run"
-            data = [_sample(0), _sample(1)]
+            data = [zero_shot_sample(0), zero_shot_sample(1)]
             train_zero_shot(
-                _ProbeModel(), data, data, _text_bank(("cat", "dog")), _recipe(batch_size=1, epochs=2),
+                ZeroShotProbeModel(), data, data, zero_shot_text_bank(("cat", "dog")),
+                zero_shot_recipe(batch_size=1, epochs=2),
                 output, device=CPU, keep_checkpoints=1,
             )
             self.assertEqual(json.loads((output / "run.json").read_text())["status"], "completed")
@@ -405,14 +413,14 @@ class TrainerArtifactTest(unittest.TestCase):
     def test_zero_shot_rollback_restores_head_and_restarts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "run"
-            data = [_sample(0), _sample(1)]
-            bank = _text_bank(("cat", "dog"))
+            data = [zero_shot_sample(0), zero_shot_sample(1)]
+            bank = zero_shot_text_bank(("cat", "dog"))
             train_zero_shot(
-                _ProbeModel(),
+                ZeroShotProbeModel(),
                 data,
                 data,
                 bank,
-                _recipe(batch_size=1, epochs=4, patience=10),
+                zero_shot_recipe(batch_size=1, epochs=4, patience=10),
                 output,
                 device=CPU,
                 keep_checkpoints=1,
@@ -421,11 +429,11 @@ class TrainerArtifactTest(unittest.TestCase):
             rollback_state = state_checkpoint_path(output, 1)
             self.assertTrue(rollback_state.is_file())
             restarted = train_zero_shot(
-                _ProbeModel(),
+                ZeroShotProbeModel(),
                 data,
                 data,
                 bank,
-                _recipe(batch_size=1, epochs=4, patience=10),
+                zero_shot_recipe(batch_size=1, epochs=4, patience=10),
                 output,
                 device=CPU,
                 resume=rollback_state,

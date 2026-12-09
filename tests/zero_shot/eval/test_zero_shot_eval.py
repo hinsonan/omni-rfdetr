@@ -14,13 +14,13 @@ from PIL import Image
 from torch.nn import functional as F  # noqa: N812
 
 from omni.prompts import SIGLIP_MODEL, PromptSupport
+from omni.zero_shot.eval.common import ZeroShotEvalConfig
 from omni.zero_shot.eval.eval import (
     detect_open_vocab,
     evaluate_detection,
     score_rows,
     summarize,
 )
-from omni.zero_shot.eval.eval_config import ZeroShotEvalConfig
 
 DIM = 768
 HALF = DIM // 2
@@ -315,6 +315,7 @@ class EvaluateDetectionTest(unittest.TestCase):
                 "training_status": "trained",
                 "base_fingerprint": "b" * 64,
                 "logit_scale": 2.0,
+                "logit_bias": -4.6,
                 "text": {"model": SIGLIP_MODEL, "template": "a photo of a {class}", "dim": DIM},
                 "metadata": {},
             }

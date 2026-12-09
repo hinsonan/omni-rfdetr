@@ -35,7 +35,7 @@ from omni.zero_shot.training.losses import (
     focal_alignment_loss,
     prototype_alignment_loss,
 )
-from omni.zero_shot.training.recipe import ZeroShotHead, ZeroShotRecipe
+from omni.zero_shot.training.recipe import ZeroShotHead, ZeroShotRecipe, logit_scale_parameter
 
 Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
 
@@ -324,24 +324,6 @@ def _prompt_head(model: nn.Module) -> nn.Module:
     if not isinstance(head, nn.Module):
         raise ValueError("Model has no prompt head.")
     return head
-
-
-def _logit_scale(head: nn.Module) -> nn.Parameter:
-    """Return the learnable log-temperature stored on a zero-shot head.
-
-    Args:
-        head: Module holding a ``logit_scale`` parameter.
-
-    Returns:
-        The scalar parameter.
-
-    Raises:
-        ValueError: If the module has no ``logit_scale`` parameter.
-    """
-    value = getattr(head, "logit_scale", None)
-    if not isinstance(value, nn.Parameter):
-        raise ValueError("Zero-shot head has no logit_scale parameter.")
-    return value
 
 
 def _query_embeddings(
@@ -672,7 +654,7 @@ def _opt_step(
     else:
         optimizer.step()
     scheduler.step()
-    scale = _logit_scale(head)
+    scale = logit_scale_parameter(head)
     with torch.no_grad():
         scale.clamp_(1.0, math.log(100.0))
     ema.update(head)

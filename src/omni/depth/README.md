@@ -44,7 +44,7 @@ Test and eval manifests are pinned for `omni eval depth` and are never read by t
 | `core/` | Checkpoints, metrics, diagnostics, depth array contracts |
 | `training/` | Recipe, losses, optimizer, dataset, epochs, training run, `configs/da-adapt.yaml` |
 | `eval/` | Preflight, predictors, run, reports, previews, teacher-gap compare |
-| `../core/` | Storage, runtime, provenance, paths, COCO indexing; shared training helpers (optimizer, schedule, run state, artifacts, plots, report worker, trainer helpers) |
+| `../core/` | Storage, runtime, provenance/artifacts, paths, COCO indexing; shared training helpers (optimizer, schedule, run state, artifacts, plots, report worker, trainer helpers) |
 | `../data/` | Sources, transfer, fetching, DA3 labels, collections, leakage audit |
 
 ## Install
@@ -86,7 +86,8 @@ omni eval compare --student evals/pilot --teacher evals/da3
 ```
 
 Every command that downloads, loads a model or writes files supports `--dry-run`
-(validates inputs, no network access or writes).
+(validates inputs, no network access or writes), except `omni eval compare`,
+which has no dry run.
 
 ## CLI
 
@@ -108,7 +109,7 @@ Every command that downloads, loads a model or writes files supports `--dry-run`
 | `--collection`, `--dataset` | Prepared dataset directory, `dataset.json`, or bare name with `--root` |
 | `--output` | New run directory (or the resumed one) |
 | `--resume` | Continue from `training_state.pt` |
-| `--config` | Recipe YAML (default `training/configs/da-adapt.yaml`) |
+| `--config` | Recipe YAML; the built-in defaults mirror `training/configs/da-adapt.yaml` |
 | `--variant` | Seg variant; sets the native square size |
 | `--space` | `inverse` (default) or `depth` objective |
 | `--limit-samples`, `--limit-batches` | Deterministic smoke limits |
@@ -125,7 +126,7 @@ Outputs: `recipe.json`, `history.jsonl`, `depth_head.pt` (best EMA), `training_s
 | `--collection` | Pinned held-out bundle from a collection |
 | `--checkpoint` | Omni depth-head checkpoint |
 | `--model` | `omni` or `da3` teacher |
-| `--kitti-split` | `eigen_benchmark` (improved 652, default) or `eigen` (raw 697) |
+| `--kitti-crop` | `none` (default, Eigen-652 ground truth), `garg` or `eigen` crop |
 | `--max-images` | Deterministic per-benchmark limit; marked partial |
 | `--previews`, `--save-predictions` | Optional artifacts |
 | `--fail-fast`, `--dry-run` | Stop on first failure, or validate only |
@@ -162,7 +163,7 @@ depth-only view used by the trainer.
 - Datasets and manifests are immutable; existing outputs are never overwritten.
 - Checkpoint selection uses EMA collection-validation loss only.
 - Evaluation failures are explicit; primary metrics are `null` unless every selected image succeeds.
-- Every run records protocol, code and runtime provenance.
+- Evaluation runs record protocol, code and runtime provenance; training runs record identity, code and environment provenance in `run.json`.
 - `omni --help` and every subcommand help are model-free.
 
 ## Known limitations

@@ -16,9 +16,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 from omni.core.storage import safe_path
+from omni.data.leakage import read_jsonl
 from omni.zero_shot.core.index import read_published_classes, read_published_partition
 
-DEPTH_SPLITS = ("train", "val", "extra")
+DEPTH_SPLITS = ("train", "valid", "val", "test", "extra")
 DETECTION_SPLITS = ("train", "valid", "test", "support", "query")
 
 
@@ -129,14 +130,20 @@ def _open_depth(root: Path, name: str) -> DatasetView:
         ValueError: If the folder has no split files.
     """
     folder = root / "datasets" / "depth" / name
-    splits = {
-        split: _read_jsonl(folder / f"{split}.jsonl")
-        for split in DEPTH_SPLITS
-        if (folder / f"{split}.jsonl").is_file()
-    }
+    splits = {}
+    for split in DEPTH_SPLITS:
+        # Published datasets keep per-split indexes under ``<split>/depth.jsonl``;
+        # the older collection layout kept them at the dataset root.
+        for path in (folder / split / "depth.jsonl", folder / f"{split}.jsonl"):
+            if path.is_file():
+                splits[split] = read_jsonl(path)
+                break
     if not splits:
         raise ValueError(f"No depth split files in {folder}.")
-    summary = _scalars(_read_json(folder / "collection.json"))
+    metadata = folder / "dataset.json"
+    if not metadata.is_file():
+        metadata = folder / "collection.json"
+    summary = _scalars(_read_json(metadata)) if metadata.is_file() else {}
     return DatasetView("depth", name, root, "", splits, summary=summary)
 
 
@@ -169,28 +176,6 @@ def _open_detection(root: Path, name: str) -> DatasetView:
     summary = {**_scalars(document), "classes": {"base": len(base), "novel": len(novel)}}
     prefix = f"datasets/detection/{name}/"
     return DatasetView("detection", name, root, prefix, splits, base + novel, frozenset(novel), summary)
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Read one JSONL file as object rows, preserving file order.
-
-    Args:
-        path: JSONL file to read.
-
-    Returns:
-        Parsed rows.
-
-    Raises:
-        ValueError: If a line is not a JSON object.
-    """
-    rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            value = json.loads(line)
-            if not isinstance(value, dict):
-                raise ValueError(f"Row is not an object: {path}")
-            rows.append(value)
-    return rows
 
 
 def _read_json(path: Path) -> dict[str, Any]:
