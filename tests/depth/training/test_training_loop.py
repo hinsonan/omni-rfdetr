@@ -123,7 +123,7 @@ class LoopTest(unittest.TestCase):
 
             loaded = load_depth_head(model, output / "depth_head.pt")
             self.assertEqual(loaded["training_status"], "trained")
-            self.assertIn("EMA collection validation", str(loaded["metadata"]["selection"]))
+            self.assertIn("EMA training-split validation", str(loaded["metadata"]["selection"]))
             self.assertIn("diagnostics", loaded["metadata"])
 
             resumed = train_depth(
@@ -293,3 +293,60 @@ for argv in (["--help"], ["data", "prepare", "depth", "--help"], ["train", "dept
             check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_images_dry_run_writes_nothing_and_validates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "images"
+            root.mkdir()
+            for index in range(60):
+                (root / f"{index:04d}.jpg").write_bytes(b"x" * (10 + index))
+            cache = Path(directory) / "cache"
+            self.assertEqual(
+                main([
+                    "train", "depth", "--dry-run", "--images", str(root),
+                    "--holdout-fraction", "0.25", "--cache", str(cache),
+                ]),
+                0,
+            )
+            self.assertFalse(cache.exists(), "a dry run must not create the cache")
+
+    def test_images_rejects_conflicting_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "images"
+            root.mkdir()
+            (root / "0000.jpg").write_bytes(b"x")
+            base = ["train", "depth", "--dry-run", "--images", str(root),
+                    "--holdout-fraction", "0.5"]
+            self.assertEqual(main(base + ["--collection", str(root)]), 1)
+            self.assertEqual(main(base + ["--split", str(root)]), 1)
+            self.assertEqual(main(base + ["--teacher-resolution", "0"]), 1)
+
+    def test_images_dry_run_is_model_free(self) -> None:
+        script = """
+import sys
+blocked = ("torch", "rfdetr", "torchvision", "transformers")
+class Blocker:
+    def find_spec(self, name, path, target=None):
+        if name in blocked or name.split(".")[0] in blocked:
+            raise ImportError(name)
+        return None
+sys.meta_path.insert(0, Blocker())
+from omni import main
+raise SystemExit(main(["train", "depth", "--dry-run", "--images", sys.argv[1],
+                       "--holdout-fraction", "0.25"]))
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "images"
+            root.mkdir()
+            for index in range(40):
+                (root / f"{index:04d}.jpg").write_bytes(b"x" * (10 + index))
+            completed = subprocess.run(
+                [sys.executable, "-c", script, str(root)],
+                cwd=REPO_ROOT,
+                env={"PYTHONPATH": "src", "PYTHONDONTWRITEBYTECODE": "1"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertFalse((Path(f"{root}.cache")).exists())

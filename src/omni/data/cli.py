@@ -41,6 +41,7 @@ def add_parser(subparsers: Any) -> None:
     audit.add_argument("--root", type=Path, default=Path(default_root))
     audit.add_argument("--name", required=True, help="Published detection dataset name")
     audit.add_argument("--held-out", type=Path, help="Held-out registry JSON, as passed to prepare")
+    _add_cache_parser(commands)
     _add_fetch_parser(commands, default_root)
     _add_label_parser(commands, default_root)
     _add_prepare_parser(commands, default_root)
@@ -70,6 +71,8 @@ def run(args: argparse.Namespace) -> int:
             )
         if args.data_command in {"status", "verify"}:
             return _status(args.root.expanduser().resolve(), args.data_command == "verify")
+        if args.data_command == "cache":
+            return _cache_command(args)
         if args.data_command == "fetch":
             return _run_fetch(args, args.root.expanduser().resolve())
         if args.data_command == "view":
@@ -489,6 +492,185 @@ def _list_datasets() -> int:
         print(f"{name:12} SUPPORTED  {dataset.version}  splits={','.join(dataset.sources)}")
         print(f"  {dataset.license_note} {dataset.terms}")
     return 0
+
+
+def _add_cache_parser(commands: Any) -> None:
+    """Register the ``omni data cache`` operations on a teacher cache.
+
+    Args:
+        commands: Subparser group that owns ``omni data`` commands.
+    """
+    cache = commands.add_parser("cache", help="Inspect or prune a depth teacher cache")
+    subs = cache.add_subparsers(dest="cache_command", required=True)
+    for name, help_text in (
+        ("status", "Report the recorded index and on-disk size"),
+        ("verify", "Re-check every entry against the split manifest"),
+        ("prune", "Delete orphaned or old entries"),
+    ):
+        sub = subs.add_parser(name, help=help_text)
+        sub.add_argument("--cache", type=Path, required=True, help="Teacher cache directory")
+        sub.add_argument("--older-than", type=float, default=None, help="Age in days for --prune")
+        if name == "prune":
+            sub.add_argument("--orphans", action="store_true", help="Delete entries no split references")
+            sub.add_argument("--force", action="store_true", help="Required to delete anything")
+
+
+def _cache_command(args: argparse.Namespace) -> int:
+    """Run one ``omni data cache`` subcommand.
+
+    Args:
+        args: Parsed flags carrying ``cache_command`` and ``--cache``.
+
+    Returns:
+        Process exit status.
+    """
+    from omni.data import teacher_cache
+
+    cache = args.cache.expanduser().resolve()
+    index = teacher_cache.load_index(cache)
+    if args.cache_command == "status":
+        entries = list((cache / "entries").rglob("*.npz")) if (cache / "entries").is_dir() else []
+        total = sum(path.stat().st_size for path in entries)
+        print(f"cache={cache}")
+        print(f"kind={index.get('kind')} schema={index.get('schema')} root={index.get('image_root')}")
+        teacher = index.get("teacher") or {}
+        print(
+            f"teacher={teacher.get('model')} revision={teacher.get('revision')} "
+            f"precision={teacher.get('precision')} preprocess={index.get('preprocess')}"
+        )
+        print(f"entries={len(entries)} bytes={total} ({total / 2**30:.2f} GiB)")
+        return 0
+    if args.cache_command == "verify":
+        return _cache_verify(cache, index)
+    return _cache_prune(args, cache, index)
+
+
+def _cache_verify(cache: Path, index: dict[str, Any]) -> int:
+    """Re-check cached entries against the split manifest.
+
+    Args:
+        cache: Cache directory.
+        index: Parsed cache index.
+
+    Returns:
+        ``0`` when every referenced entry is present and fresh, else ``1``.
+    """
+    from omni.data import teacher_cache
+
+    spec = _cache_spec(cache, index)
+    rows = _cache_rows(cache, spec)
+    if not rows:
+        raise ValueError(
+            f"No split manifest under {cache / 'splits'}; run training once, or pass a cache that has one."
+        )
+    report = teacher_cache.verify_cache(cache, rows)
+    print(json.dumps(report, indent=2))
+    healthy = report["missing"] == 0 and report["stale"] == 0 and report["corrupt"] == 0
+    return 0 if healthy else 1
+
+
+def _cache_prune(args: argparse.Namespace, cache: Path, index: dict[str, Any]) -> int:
+    """Delete orphaned or old cache entries.
+
+    Args:
+        args: Parsed flags carrying ``--orphans``, ``--older-than`` and ``--force``.
+        cache: Cache directory.
+        index: Parsed cache index.
+
+    Returns:
+        ``0`` after the requested deletions.
+    """
+    if not args.force:
+        raise ValueError("Refusing to delete cache entries without --force.")
+    import time
+
+
+    entries_root = cache / "entries"
+    if not entries_root.is_dir():
+        print("No entries directory; nothing to prune.")
+        return 0
+    referenced: set[str] = set()
+    if args.orphans:
+        spec = _cache_spec(cache, index)
+        referenced = {spec.key_for(row["sample_id"]) for row in _cache_rows(cache, spec)}
+    cutoff = time.time() - args.older_than * 86400 if args.older_than is not None else None
+    deleted = 0
+    for path in entries_root.rglob("*.npz"):
+        if args.orphans and path.stem in referenced:
+            continue
+        if cutoff is not None and path.stat().st_mtime > cutoff:
+            continue
+        path.unlink()
+        deleted += 1
+    print(f"deleted={deleted} cache={cache}")
+    return 0
+
+
+def _cache_spec(cache: Path, index: dict[str, Any]) -> Any:
+    """Rebuild a cache identity from an index file.
+
+    Args:
+        cache: Cache directory.
+        index: Parsed cache index.
+
+    Returns:
+        A ``CacheSpec`` matching the recorded teacher.
+
+    Raises:
+        ValueError: If the directory is not an Omni teacher cache.
+    """
+    from omni.data.teacher_cache import CacheSpec
+
+    teacher = index.get("teacher") or {}
+    if index.get("kind") != "omni-teacher-cache" or not teacher.get("revision"):
+        raise ValueError(f"Not an Omni teacher cache: {cache}")
+    return CacheSpec(
+        root=Path(index["image_root"]),
+        cache=cache,
+        teacher_revision=str(teacher["revision"]),
+        code_revision=str(teacher["code_revision"]) if teacher.get("code_revision") is not None else "",
+        teacher_precision=str(teacher["precision"]) if teacher.get("precision") is not None else "bf16",
+        sky_threshold=float(teacher["sky_threshold"]) if teacher.get("sky_threshold") is not None else 0.3,
+        preprocess=str(index.get("preprocess") or "da3-upper-bound-504"),
+        storage_dtype=str(index["dtype"]) if index.get("dtype") is not None else "float16",
+    )
+
+
+def _cache_rows(cache: Path, spec: Any) -> list[dict[str, Any]]:
+    """Rebuild verification rows from the split manifest and a stat per image.
+
+    Args:
+        cache: Cache directory.
+        spec: Cache identity used to derive keys.
+
+    Returns:
+        Rows naming each expected entry, its source stat and its split.
+    """
+    rows: list[dict[str, Any]] = []
+    for split, name in (("train", "train"), ("val", "valid")):
+        listing = cache / "splits" / f"{split}.txt"
+        if not listing.is_file():
+            continue
+        for line in listing.read_text(encoding="utf-8").splitlines():
+            relpath = line.strip()
+            if not relpath:
+                continue
+            source = spec.root / relpath
+            try:
+                stat = source.stat()
+            except OSError:
+                continue
+            key = spec.key_for(relpath)
+            rows.append(
+                {
+                    "path": str(spec.path_for(key)),
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "split": name,
+                    "key": key,
+                }
+            )
+    return rows
 
 
 def _add_fetch_parser(commands: Any, default_root: str) -> None:

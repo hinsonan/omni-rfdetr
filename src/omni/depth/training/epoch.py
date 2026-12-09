@@ -4,21 +4,22 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence, Sized
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, RandomSampler, Sampler, SequentialSampler
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from omni.core.optim import ModelEMA, WarmupCosine, trainable
 from omni.core.trainer import BatchPlan, require_finite, seed_worker, set_base_eval
 from omni.depth.core.diagnostics import DiagnosticSample
+from omni.depth.training.fill import batch_sampler_for
 from omni.depth.training.losses import LossResult, adaptation_loss
 from omni.depth.training.recipe import DepthRecipe
 
@@ -36,10 +37,22 @@ class EpochSummary:
     samples: list[DiagnosticSample] = field(default_factory=list)
 
 
-def plan_epoch(data: Any, recipe: DepthRecipe, epochs: int = 1) -> BatchPlan:
-    """Count samples, batches and optimizer steps without touching the data."""
+def plan_epoch(data: Any, recipe: DepthRecipe, epochs: int = 1, *, apply_limit: bool = True) -> BatchPlan:
+    """Count samples, batches and optimizer steps without touching the data.
+
+    Args:
+        data: Dataset or sequence being planned.
+        recipe: Recipe supplying the sample and batch caps.
+        epochs: Number of epochs the plan spans.
+        apply_limit: Whether ``recipe.limit_samples`` applies. Validation over a
+            teacher-cache dataset is deliberately not truncated, so its count must
+            not be either.
+
+    Returns:
+        The sample, batch and step counts the epoch loop will actually produce.
+    """
     samples = len(data)
-    if recipe.limit_samples is not None:
+    if apply_limit and recipe.limit_samples is not None:
         samples = min(samples, recipe.limit_samples)
     batches = math.ceil(samples / recipe.batch_size)
     if recipe.limit_batches is not None:
@@ -166,7 +179,7 @@ def validate_epoch(
     val_recipe = recipe.replace(ssi_trim=0.0)
     loader = _iter_batches(data, val_recipe, epoch, train=False, device=device)
     ranking_generator = torch.Generator(device=device).manual_seed(val_recipe.seed + 10_000)
-    plan = plan_epoch(data, val_recipe)
+    plan = plan_epoch(data, val_recipe, apply_limit=not getattr(data, "needs_fill", False))
     planned_samples = (
         plan.samples
         if val_recipe.limit_batches is None
@@ -359,22 +372,40 @@ def _iter_batches(
     """
     if isinstance(data, Dataset):
         source: Dataset[dict[str, Any]] = data
-        if recipe.limit_samples is not None:
-            source = LimitedDataset(data, recipe.limit_samples)
         if hasattr(source, "set_epoch"):
             source.set_epoch(epoch)
+        needs_fill = bool(getattr(source, "needs_fill", False))
+        generator = torch.Generator().manual_seed(recipe.seed + epoch)
+        if train:
+            # The pre-refactor loader consumed one int64 from this generator as its
+            # base seed before shuffling; keep that draw so the same seed replays
+            # the same epoch order as before.
+            torch.empty((), dtype=torch.int64).random_(generator=generator)
+        sized = cast(Sized, source)
+        base: Any = RandomSampler(sized, generator=generator) if train else SequentialSampler(sized)
+        if recipe.limit_samples is not None and (train or not needs_fill):
+            base = _LimitedSampler(base, recipe.limit_samples)
+        sampler = batch_sampler_for(
+            source,
+            base,
+            batch_size=recipe.batch_size,
+            needs_fill=needs_fill,
+        )
+        worker_init = partial(seed_worker, seed=recipe.seed + epoch) if recipe.workers else None
+        workers = recipe.workers
         return DataLoader(
             source,
-            batch_size=recipe.batch_size,
-            shuffle=train,
-            num_workers=recipe.workers,
+            batch_sampler=sampler,
+            num_workers=workers,
             # The collate list is stacked on the main thread, which produces a
             # pageable tensor, so pinning individual samples cannot enable an
             # asynchronous copy.
             collate_fn=getattr(source, "collate_fn", _identity),
             persistent_workers=False,
-            worker_init_fn=partial(seed_worker, seed=recipe.seed + epoch) if recipe.workers else None,
-            generator=torch.Generator().manual_seed(recipe.seed + epoch),
+            worker_init_fn=worker_init,
+            # A cache-filling dataset already blocks on the teacher per batch; a
+            # second prefetch level would run several fills before the first step.
+            prefetch_factor=(1 if needs_fill else 2) if workers else None,
         )
     rows = list(data)
     if recipe.limit_samples is not None:
@@ -384,6 +415,29 @@ def _iter_batches(
         random.Random(recipe.seed + epoch).shuffle(order)
         rows = [rows[index] for index in order]
     return (rows[start : start + recipe.batch_size] for start in range(0, len(rows), recipe.batch_size))
+
+
+class _LimitedSampler(Sampler[int]):
+    """Yield at most ``limit`` indices from a base sampler.
+
+    Replacing the ``LimitedDataset`` wrapper keeps ``needs_fill`` visible to the batch
+    sampler, which the wrapper hid.
+    """
+
+    def __init__(self, base: Any, limit: int) -> None:
+        self.base = base
+        self.limit = max(0, int(limit))
+
+    def __iter__(self) -> Iterator[int]:
+        """Yield the first ``limit`` indices, in the base sampler's order."""
+        for position, index in enumerate(self.base):
+            if position >= self.limit:
+                return
+            yield int(index)
+
+    def __len__(self) -> int:
+        """Number of indices this sampler can yield."""
+        return min(self.limit, len(self.base))
 
 
 
@@ -553,23 +607,3 @@ def as_batch_maps(value: Tensor) -> Tensor:
 def _identity(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return the collated batch unchanged, the default when a dataset has no collate."""
     return batch
-
-
-class LimitedDataset(Dataset[dict[str, Any]]):
-    def __init__(self, base: Dataset[dict[str, Any]], limit: int) -> None:
-        self.base = base
-        self.limit = min(limit, len(base))  # type: ignore[arg-type]
-
-    def __len__(self) -> int:
-        return self.limit
-
-    def __getitem__(self, index: int) -> dict[str, Any]:
-        return self.base[index]
-
-    def set_epoch(self, epoch: int) -> None:
-        if hasattr(self.base, "set_epoch"):
-            self.base.set_epoch(epoch)
-
-    @staticmethod
-    def collate_fn(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return batch

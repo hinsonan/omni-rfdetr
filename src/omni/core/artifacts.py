@@ -102,25 +102,30 @@ def run_identity(
     """Describe what a run was trained on, for resume checks.
 
     The collection path is excluded: the same data mounted elsewhere, for example
-    on a different RunPod volume, is still the same collection.
+    on a different RunPod volume, is still the same collection. The image-directory
+    root **is** included, because a different directory is a different dataset.
 
     Args:
         variant: Native-resolution variant being trained.
         precision: Requested arithmetic mode.
         recipe: JSON-safe recipe payload.
-        provenance: Collection provenance block recorded by the CLI, or ``None``.
+        provenance: Collection or image-directory provenance block, or ``None``.
 
     Returns:
         Identity fields compared on resume.
     """
     collection = dict((provenance or {}).get("collection") or {})
     collection.pop("path", None)
+    images = dict((provenance or {}).get("images") or {})
+    images.pop("cache", None)
     plan = {key: value for key, value in recipe.items() if key != "epochs"}
     return {
         "variant": variant,
         "precision": precision,
         "recipe_sha256": digest(plan),
-        "collection_sha256": digest({"collection": collection, "data": (provenance or {}).get("data")}),
+        "collection_sha256": digest(
+            {"collection": collection, "data": (provenance or {}).get("data"), "images": images}
+        ),
     }
 
 
@@ -179,13 +184,24 @@ def git_state(directory: Path) -> dict[str, Any]:
     }
 
 
-def start_manifest(output: Path, *, identity: dict[str, Any], environment: dict[str, Any]) -> None:
+def start_manifest(
+    output: Path,
+    *,
+    identity: dict[str, Any],
+    environment: dict[str, Any],
+    provenance: dict[str, Any] | None = None,
+) -> None:
     """Write ``run.json`` once, when a fresh run starts.
+
+    ``identity`` is what a resume compares; ``provenance`` is the audit record of
+    what the run actually read, kept verbatim so the split and cache identity can be
+    recovered later without trusting files that may have changed since.
 
     Args:
         output: Fresh run directory.
         identity: Identity fields from ``run_identity``.
         environment: Hardware and software block from ``environment_state``.
+        provenance: Collection or image-directory provenance block, or ``None``.
     """
     write_json(
         output / MANIFEST,
@@ -198,6 +214,7 @@ def start_manifest(output: Path, *, identity: dict[str, Any], environment: dict[
             "identity": identity,
             "identity_sha256": digest(identity),
             "environment": environment,
+            "provenance": provenance or {},
             "resume_overrides": [],
         },
     )

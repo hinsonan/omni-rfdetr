@@ -128,7 +128,12 @@ def train_depth(
         variant=getattr(model, "variant", None), precision=precision, recipe=recipe.to_dict(), provenance=provenance
     )
     if run.state is None:
-        start_manifest(run.output, identity=identity, environment=environment_state(device))
+        start_manifest(
+        run.output,
+        identity=identity,
+        environment=environment_state(device),
+        provenance=provenance,
+    )
     else:
         verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
         update_manifest(run.output, status="running")
@@ -334,7 +339,7 @@ def _head_payload(
         head: Depth head whose EMA shadow is written.
         ema: EMA shadow installed for the save and always restored.
         epoch: Zero-based index of the epoch the snapshot describes.
-        best: Best collection-validation loss so far.
+        best: Best validation loss so far.
         stage: Adaptation stage name for the epoch.
         diagnostics: Teacher-label diagnostics for the epoch.
 
@@ -346,7 +351,7 @@ def _head_payload(
         "epoch": epoch,
         "best_val_loss": best,
         "stage": stage,
-        "selection": "EMA collection validation loss; never NYUv2, KITTI, DA-2K or DIODE",
+        "selection": "EMA training-split validation loss; never NYUv2, KITTI, DA-2K or DIODE",
         "weights": "ema",
         "diagnostics": diagnostics,
         "provenance": provenance or {},
@@ -463,7 +468,7 @@ def _log_epoch(
     tqdm.write(f"  train loss parts: {_format_parts(train_stats.loss_parts)}")
     tqdm.write(f"  val loss parts:   {_format_parts(validation.loss_parts)}")
     if diagnostics:
-        tqdm.write(f"  collection-val teacher-label diagnostics: {_format_parts(diagnostics)}")
+        tqdm.write(f"  validation teacher-label diagnostics: {_format_parts(diagnostics)}")
 
 
 def _format_parts(parts: dict[str, float]) -> str:
@@ -537,7 +542,7 @@ def _train_and_validate(
 
 
 def _should_stop(recipe: DepthRecipe, run: RunState, epoch: int) -> bool:
-    """Decide whether patience on the collection-validation loss is exhausted.
+    """Decide whether patience on the validation loss is exhausted.
 
     Args:
         recipe: Recipe supplying the patience in epochs.
@@ -550,7 +555,7 @@ def _should_stop(recipe: DepthRecipe, run: RunState, epoch: int) -> bool:
     if epoch - run.best_epoch < recipe.patience:
         return False
     tqdm.write(
-        f"Early stopping after epoch {epoch + 1}; best collection-validation loss "
+        f"Early stopping after epoch {epoch + 1}; best validation loss "
         f"was at epoch {run.best_epoch + 1}."
     )
     return True

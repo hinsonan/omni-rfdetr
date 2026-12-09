@@ -58,6 +58,39 @@ def add_parser(subparsers: Any) -> None:
     depth.add_argument("--limit-samples", type=int)
     depth.add_argument("--limit-batches", type=int)
     depth.add_argument("--dry-run", action="store_true", help="Validate the collection and recipe; no model download")
+    depth.add_argument("--images", type=Path, help="Directory of images to train on; DA3 labels them into --cache")
+    depth.add_argument(
+        "--cache",
+        type=Path,
+        help="Teacher cache directory; defaults to the sibling <images>.cache",
+    )
+    depth.add_argument("--split", type=Path, help="Reuse a previously written split directory (train.txt/val.txt)")
+    depth.add_argument("--holdout", type=Path, help="Newline-separated validation paths, relative to --images")
+    depth.add_argument(
+        "--holdout-fraction", type=float, default=None, help="Fraction held out when no --holdout is given"
+    )
+    depth.add_argument("--strict-split", action="store_true", help="Refuse identical byte sizes across train and val")
+    depth.add_argument(
+        "--rescan",
+        action="store_true",
+        help="Ignore --split, walk the image directory again and rewrite <cache>/splits",
+    )
+    depth.add_argument("--verify-bytes", action="store_true", help="Upgrade the cache with per-image digests")
+    depth.add_argument(
+        "--teacher-device", default=None, help="CUDA device for the DA3 teacher; defaults to the training device"
+    )
+    depth.add_argument(
+        "--teacher-precision", choices=("auto", "fp32", "fp16", "bf16"), default="auto",
+        help="Precision for the in-loop teacher",
+    )
+    depth.add_argument(
+        "--teacher-resolution", type=int, default=504,
+        help="Maximum teacher input side, ceiled to a multiple of 14",
+    )
+    depth.add_argument(
+        "--allow-benchmark-path", action="store_true",
+        help="Permit an image directory that looks like a pinned benchmark bundle",
+    )
     add_artifact_arguments(depth)
     from omni.zero_shot.cli import add_train_parser
 
@@ -73,8 +106,10 @@ def run(args: argparse.Namespace) -> int:
         recipe = _recipe(args)
         if args.dry_run:
             return _dry_run(args, recipe)
+        if args.images is not None:
+            return _run_images(args, recipe)
         if args.collection is None:
-            raise ValueError("Training requires --collection.")
+            raise ValueError("Training requires --collection or --images.")
         output = resolve_run_output(args.output, args.resume)
         from omni.core.trainer import seed_all
         from omni.depth.training.build import build_datasets
@@ -118,7 +153,7 @@ def run(args: argparse.Namespace) -> int:
         print(f"Best collection-val loss {result['best_loss']:.5f} at epoch {result['best_epoch'] + 1}.")
         print(f"Checkpoint: {output / 'depth_head.pt'}")
         return 0
-    except (ValueError, OSError, KeyError, RuntimeError, FileNotFoundError) as error:
+    except (ValueError, OSError, KeyError, RuntimeError, FileNotFoundError, ImportError) as error:
         print(f"Train error: {error}", file=sys.stderr)
         return 1
 
@@ -216,6 +251,467 @@ def _provenance(collection: Path, variant: str) -> dict[str, Any]:
     }
 
 
+def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
+    """Train on a directory of images, filling the teacher cache on the first pass.
+
+    Every flag is validated before the first write, so a bad device or an impossible
+    resolution cannot leave a half-built cache behind.
+
+    Args:
+        args: Parsed flags carrying ``--images``, ``--cache`` and the teacher options.
+        recipe: The resolved depth recipe.
+
+    Returns:
+        Process exit code.
+    """
+    if args.collection is not None:
+        raise ValueError("Use either --collection or --images, not both.")
+    _validate_image_args(args)
+    output = resolve_run_output(args.output, args.resume)
+    from omni.core.trainer import seed_all
+    from omni.data.teacher_cache import CacheSpec
+    from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION
+    from omni.depth.training.fill import attach_teacher, make_teacher_factory
+    from omni.depth.training.imgdir import build_imgdir_datasets
+    from omni.depth.training.train import train_depth
+    from omni.model import OmniRFDETR
+
+    device, precision = _device_precision(args)
+    teacher_device = _device_or_none(args.teacher_device)
+    teacher_precision = _teacher_precision(args, teacher_device or device)
+    seed_all(recipe.seed)
+    root = args.images.resolve()
+    if not root.is_dir():
+        raise ValueError(f"--images is not a directory: {root}")
+    cache = _cache_path(args, root)
+    spec = CacheSpec(
+        root=root,
+        cache=cache,
+        teacher_revision=MODEL_REVISION,
+        code_revision=CODE_REVISION,
+        teacher_precision=teacher_precision,
+        sky_threshold=0.3,
+        preprocess=f"da3-upper-bound-{args.teacher_resolution}",
+        verify_bytes=bool(args.verify_bytes),
+    )
+    rows = _rows_for(args, root, cache, recipe.seed, publish=True)
+    size = NATIVE_RESOLUTION[args.variant]
+    _ensure_cache_index(cache, spec)
+    train_data, val_data = build_imgdir_datasets(rows, spec, image_size=size, recipe=recipe)
+    factory = make_teacher_factory(device, teacher_device, teacher_precision)
+    attach_teacher(train_data, factory)
+    attach_teacher(val_data, factory)
+    _preflight_vram(device, args, rows, spec, teacher_device)
+    model = OmniRFDETR(
+        args.variant,
+        weights=args.base_weights,
+        device=device,
+        depth=True,
+        depth_pretrained=not args.random_head,
+    )
+    result = train_depth(
+        model,
+        train_data,
+        val_data,
+        recipe,
+        output,
+        device=device,
+        precision=precision,
+        resume=args.resume,
+        provenance=_images_provenance(args, root, cache, rows, spec),
+        depth_pretrained=not args.random_head,
+        **artifact_options(args),
+    )
+    _write_cache_stats(output, train_data, cache, result)
+    print(f"Best validation loss {result['best_loss']:.5f} at epoch {result['best_epoch'] + 1}.")
+    print(f"Checkpoint: {output / 'depth_head.pt'}")
+    if train_data.failures:
+        print(f"{len(train_data.failures)} images could not be labelled; records in {cache / 'sessions'}.")
+    return 0
+
+
+def _validate_image_args(args: argparse.Namespace) -> None:
+    """Reject flag combinations that would otherwise be silently ignored.
+
+    Args:
+        args: Parsed flags.
+
+    Raises:
+        ValueError: If a device, resolution or split flag is unusable.
+    """
+    if args.split is not None and (args.holdout is not None or args.holdout_fraction is not None):
+        raise ValueError("--split already carries both lists; drop --holdout/--holdout-fraction.")
+    if args.teacher_resolution < 14:
+        raise ValueError("--teacher-resolution must be at least 14 (the DA3 patch size).")
+    if args.teacher_device:
+        chosen = _device_or_none(args.teacher_device)
+        if chosen is not None and chosen.type != "cuda":
+            raise ValueError("--teacher-device must name a CUDA device; there is no CPU teacher path.")
+    if str(args.device) == "cpu":
+        raise ValueError("Depth training with --images needs a CUDA device for the in-loop teacher.")
+
+
+def _write_cache_stats(output: Path, train_data: Any, cache: Path, result: Any) -> None:
+    """Record what the fill did, and the per-image failures, beside the run.
+
+    Args:
+        output: Run directory.
+        train_data: Training dataset holding the failure list and shared counters.
+        cache: Cache directory that receives the session log.
+        result: Value returned by ``train_depth``.
+    """
+    payload = {
+        "cache": str(cache),
+        "fill": dict(getattr(train_data, "fill_stats", {})),
+        "failures": len(getattr(train_data, "failures", [])),
+        "best_loss": result.get("best_loss"),
+        "best_epoch": result.get("best_epoch"),
+    }
+    (output / "cache-stats.json").write_text(json.dumps(payload, indent=2) + "\n")
+    failures = getattr(train_data, "failures", [])
+    if not failures:
+        return
+    sessions = cache / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    with (sessions / f"{output.name}.jsonl").open("w", encoding="utf-8") as stream:
+        for failure in failures:
+            stream.write(json.dumps(failure) + "\n")
+
+
+def _ensure_cache_index(cache: Path, spec: Any) -> None:
+    """Record the cache identity once so a later ``omni data cache`` can read it.
+
+    ``index.json`` has a single writer of record: this run. Counters are advisory.
+
+    Args:
+        cache: Cache directory.
+        spec: Cache identity for this run.
+
+    Raises:
+        ValueError: If the directory already holds a different image root.
+    """
+    from omni.data import teacher_cache
+    from omni.data.teacher_pins import TEACHER
+
+    existing = teacher_cache.load_index(cache)
+    recorded_root = existing.get("image_root")
+    if recorded_root and Path(recorded_root) != spec.root:
+        raise ValueError(
+            f"Cache {cache} belongs to image root {recorded_root}, not {spec.root}. "
+            "Use a different --cache or the matching images."
+        )
+    teacher_cache.update_index(
+        cache,
+        schema=3,
+        kind="omni-teacher-cache",
+        image_root=str(spec.root),
+        teacher={
+            "model": TEACHER,
+            "revision": spec.teacher_revision,
+            "code_revision": spec.code_revision,
+            "precision": spec.teacher_precision,
+            "sky_threshold": spec.sky_threshold,
+        },
+        preprocess=spec.preprocess,
+        dtype=spec.storage_dtype,
+        key_version="omni-depth-teacher-v3-root",
+    )
+
+
+def _images_provenance(
+    args: argparse.Namespace,
+    root: Path,
+    cache: Path,
+    rows: list[dict[str, Any]],
+    spec: Any,
+) -> dict[str, Any]:
+    """Describe a directory run well enough to reproduce its split and cache.
+
+    Args:
+        args: Parsed flags.
+        root: Resolved image directory.
+        cache: Resolved cache directory.
+        rows: Scanned rows for both splits.
+        spec: Cache identity used for this run.
+
+    Returns:
+        A provenance mapping that ``run_identity`` digests on resume.
+    """
+    import torch
+
+    split_dir = args.split if args.split is not None and not args.rescan else cache / "splits"
+    manifest = split_dir / "manifest.json"
+    payload = json.loads(manifest.read_text()) if manifest.is_file() else {}
+    return {
+        "images": {
+            "root": str(root),
+            "cache": str(cache),
+            "counts": {
+                "train": sum(1 for row in rows if row["partition"] == "train"),
+                "valid": sum(1 for row in rows if row["partition"] == "valid"),
+            },
+            "train_txt_sha256": payload.get("train_txt_sha256") or _list_digest(split_dir / "train.txt"),
+            "val_txt_sha256": payload.get("val_txt_sha256") or _list_digest(split_dir / "val.txt"),
+            "stat_sha256": _stat_digest(rows),
+            "teacher": {
+                "revision": spec.teacher_revision,
+                "code_revision": spec.code_revision,
+                "precision": spec.teacher_precision,
+                "preprocess": spec.preprocess,
+                "sky_threshold": spec.sky_threshold,
+            },
+        },
+        "variant": args.variant,
+        "python": platform.python_version(),
+        "torch": str(torch.__version__),
+    }
+
+
+def _list_digest(path: Path) -> str | None:
+    """Digest one split list so a resume can detect an edited partition.
+
+    Args:
+        path: Split list path.
+
+    Returns:
+        Hexadecimal SHA-256, or ``None`` when the file is absent.
+    """
+    if not path.is_file():
+        return None
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _stat_digest(rows: list[dict[str, Any]]) -> str:
+    """Digest every image's path, size and mtime so an in-place edit is detectable.
+
+    Args:
+        rows: Scanned rows for both splits.
+
+    Returns:
+        Hexadecimal SHA-256 over the sorted stat triples.
+    """
+    import hashlib
+
+    digest = hashlib.sha256()
+    for row in sorted(rows, key=lambda item: item["sample_id"]):
+        image = row["image"]
+        digest.update(f"{row['sample_id']}\t{image['size']}\t{image['mtime_ns']}\n".encode())
+    return digest.hexdigest()
+
+
+def _rows_for(
+    args: argparse.Namespace, root: Path, cache: Path, seed: int, *, publish: bool
+) -> list[dict[str, Any]]:
+    """Load the split, reusing a written manifest unless a rescan was requested.
+
+    Args:
+        args: Parsed flags carrying ``--split``, ``--holdout`` and ``--rescan``.
+        root: Resolved image directory.
+        cache: Resolved cache directory.
+        seed: Recipe seed.
+        publish: Whether the scan may write the split lists. A dry run passes
+            ``False`` so it stays free of side effects.
+
+    Returns:
+        Index rows for both partitions.
+    """
+    from omni.data.image_source import read_split, scan_image_directory
+
+    if args.split is not None and not args.rescan:
+        return read_split(args.split, root)
+    return scan_image_directory(
+        root,
+        holdout=args.holdout,
+        holdout_fraction=0.05 if args.holdout_fraction is None else args.holdout_fraction,
+        seed=seed,
+        split_out=cache / "splits" if publish else None,
+        allow_benchmark_path=bool(args.allow_benchmark_path),
+        strict_split=bool(args.strict_split),
+    )
+
+
+def _cache_path(args: argparse.Namespace, root: Path) -> Path:
+    """Resolve the cache directory, defaulting to the sibling ``<images>.cache``.
+
+    Args:
+        args: Parsed flags carrying ``--cache``.
+        root: Resolved image directory.
+
+    Returns:
+        The cache directory, created if absent.
+    """
+    cache = (args.cache or Path(f"{root}.cache")).resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    if not os.access(cache, os.W_OK):
+        raise ValueError(f"Cache directory is not writable: {cache}. Pass --cache.")
+    return cache
+
+
+def _teacher_precision(args: argparse.Namespace, device: torch.device) -> str:
+    """Resolve the teacher autocast precision for this device.
+
+    Args:
+        args: Parsed flags carrying ``--teacher-precision``.
+        device: Resolved training device.
+
+    Returns:
+        ``bf16``, ``fp16`` or ``fp32``.
+    """
+    choice = getattr(args, "teacher_precision", "auto")
+    if choice != "auto":
+        return str(choice)
+    if device.type != "cuda":
+        return "fp32"
+    import torch
+
+    with torch.cuda.device(device):
+        return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
+
+
+def _device_or_none(name: str | None) -> torch.device | None:
+    """Turn an optional device string into a torch device.
+
+    Args:
+        name: Device string, or ``None``.
+
+    Returns:
+        The device, or ``None`` when the caller did not override it.
+    """
+    if not name:
+        return None
+    device = torch.device(name)
+    if device.type != "cuda":
+        raise ValueError("--teacher-device must name a CUDA device; there is no CPU teacher path.")
+    return device
+
+
+def _preflight_vram(
+    device: torch.device,
+    args: argparse.Namespace,
+    rows: list[dict[str, Any]],
+    spec: Any,
+    teacher_device: torch.device | None,
+) -> None:
+    """Refuse a cold fill that cannot fit alongside the student on this card.
+
+    Warmth is decided by comparing the number of entry files with the number of
+    images, not by a sample, so a partly warm cache cannot slip through.
+
+    Args:
+        device: Resolved training device.
+        args: Parsed flags carrying ``--variant``, ``--batch-size`` and the teacher options.
+        rows: Scanned rows for both splits.
+        spec: Cache identity.
+        teacher_device: Resolved teacher device, or ``None`` when co-located.
+
+    Raises:
+        ValueError: If the free VRAM is below the estimate for this configuration.
+    """
+    if device.type != "cuda":
+        return
+    entries_root = spec.cache / "entries"
+    existing = sum(1 for _ in entries_root.rglob("*.npz")) if entries_root.is_dir() else 0
+    if existing >= len(rows):
+        return
+    import torch
+
+    co_located = teacher_device is None or teacher_device == device
+    free_mb = torch.cuda.mem_get_info(device)[0] // (1024 * 1024)
+    needed = _vram_hint_mb(
+        args.variant,
+        batch_size=max(1, args.batch_size or 4),
+        teacher_resolution=args.teacher_resolution,
+        co_located=co_located,
+    )
+    if free_mb >= needed:
+        return
+    where = "co-located with the student" if co_located else "on its own device"
+    raise ValueError(
+        f"A cold fill for {args.variant} needs about {needed} MB free ({where}); "
+        f"this device reports {free_mb} MB. Use --teacher-device cuda:1, a smaller "
+        "--batch-size, a smaller --variant, or a larger GPU."
+    )
+
+
+def _vram_hint_mb(
+    variant: str, *, batch_size: int, teacher_resolution: int, co_located: bool
+) -> int:
+    """Estimate VRAM for one configuration, in megabytes.
+
+    The student term scales with batch size, the teacher term with the square of its
+    resolution; both are planning numbers, replaced by measurement once a run reports
+    ``peak_vram_*`` in ``cache-stats.json``.
+
+    Args:
+        variant: Seg variant name.
+        batch_size: Micro-batch size.
+        teacher_resolution: Requested teacher resolution.
+        co_located: Whether the teacher shares the student's device.
+
+    Returns:
+        Estimated megabytes.
+    """
+    student = {
+        "seg-nano": 7000,
+        "seg-small": 10000,
+        "seg-medium": 12000,
+        "seg-large": 16000,
+        "seg-xlarge": 24000,
+        "seg-2xlarge": 36000,
+    }.get(variant, 16000)
+    student = int(student * max(1.0, batch_size / 4))
+    teacher = 0 if not co_located else int(5000 * (teacher_resolution / 504) ** 1.5)
+    return student + teacher
+
+
+def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
+    """Report the split and cache coverage for an image directory without torch.
+
+    Nothing is written: the scan runs with ``publish=False`` so the split lists are
+    computed and reported but not stored.
+
+    Args:
+        args: Parsed flags carrying ``--images`` and the split options.
+        recipe: The recipe a real run would use.
+
+    Returns:
+        ``0`` once the split is valid.
+    """
+    from omni.data import teacher_cache
+    from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION
+
+    _validate_image_args(args)
+    root = args.images.resolve()
+    cache = (args.cache or Path(f"{root}.cache")).resolve()
+    rows = _rows_for(args, root, cache, recipe.seed, publish=False)
+    train = sum(1 for row in rows if row["partition"] == "train")
+    valid = sum(1 for row in rows if row["partition"] == "valid")
+    spec = teacher_cache.CacheSpec(
+        root=root,
+        cache=cache,
+        teacher_revision=MODEL_REVISION,
+        code_revision=CODE_REVISION,
+        teacher_precision=args.teacher_precision if args.teacher_precision != "auto" else "bf16",
+        sky_threshold=0.3,
+        preprocess=f"da3-upper-bound-{args.teacher_resolution}",
+        verify_bytes=bool(args.verify_bytes),
+    )
+    print(f"recipe={recipe.name} variant={args.variant} native={NATIVE_RESOLUTION[args.variant]}")
+    print(f"images={root} train={train} val={valid} cache={cache}")
+    print(
+        f"space={recipe.space} effective_batch={recipe.effective_batch_size} "
+        f"epochs={recipe.epochs} selection=holdout-loss"
+    )
+    covered = teacher_cache.coverage(rows, spec)
+    share = 0.0 if not covered["total"] else 100.0 * covered["present"] / covered["total"]
+    print(f"cache_coverage={covered['present']}/{covered['total']} ({share:.1f}%)")
+    print(f"split_would_be_written_to={cache / 'splits'}")
+    print("No model was loaded and no checkpoint was written.")
+    return 0
+
+
 def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     """Validate the collection header and print the resolved recipe.
 
@@ -231,8 +727,12 @@ def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     Raises:
         ValueError: If the collection is missing, not schema-1, or lacks train/val/taxonomy.
     """
-    if args.collection is None:
-        raise ValueError("Dry-run requires --collection.")
+    if args.collection is not None and args.images is not None:
+        raise ValueError("Use either --collection or --images, not both.")
+    if args.collection is None and args.images is None:
+        raise ValueError("Dry-run requires --collection or --images.")
+    if args.images is not None:
+        return _dry_run_image_path(args, recipe)
     path = collection_path(args.collection, args.root)
     payload = json.loads(path.read_text())
     if payload.get("schema") != 1 or payload.get("kind") != "omni-depth-dataset":

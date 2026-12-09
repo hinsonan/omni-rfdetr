@@ -372,8 +372,8 @@ Cross-selection and cross-corpus overlap always fails, with or without the flag.
 **Portable copies.** The default `--storage symlink` links back into `raw/` and
 `labels/`; it is not a standalone download. Use `--storage copy` to place the
 images and pseudo-depth arrays inside the published dataset, then pack it with
-`scripts/pack_depth_dataset.py` and upload the pack with
-`scripts/upload_depth_labels.py --layout shards`. Tar shards keep the repository
+`scripts/upload_depth.py`, which packs an image directory and its teacher cache into
+tar shards and uploads them. Tar shards keep the repository
 inside Hugging Face's file limits; uploading the raw copy tree
 (`--layout dataset`) does not. A full COCO copy adds roughly 88 GB on top of the
 symlink data root, and the pack adds about as much again. See the

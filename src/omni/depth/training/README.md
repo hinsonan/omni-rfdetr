@@ -47,6 +47,37 @@ omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 --benchmarks nyuv
 The RF-DETR encoder is frozen. Only the transferred DPT decoder trains, and the
 checkpoint stores only that head.
 
+### Two data sources
+
+`--collection` reads a published dataset as above. `--images DIR` trains straight from a
+directory of images: the pinned DA3 teacher runs inside the training process and writes
+each prediction to a cache, so only the first pass pays teacher cost.
+
+```bash
+omni train depth --images /data/frames --cache /data/frames.cache \
+    --variant seg-nano --epochs 10 --output runs/depth/imgdir-01
+```
+
+| Flag | Meaning |
+|---|---|
+| `--cache` | Teacher cache; defaults to the sibling `<images>.cache` |
+| `--split` | Reuse `<cache>/splits/{train,val}.txt` and skip the directory walk |
+| `--holdout`, `--holdout-fraction` | Explicit validation paths, or the deterministic fraction (default 0.05) |
+| `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement and label grid |
+| `--verify-bytes` | Upgrade entries with per-image digests, enabling a byte-level freshness check |
+| `--strict-split` | Refuse train/valid images that share an exact byte size |
+
+The scan writes `<cache>/splits/{train.txt,val.txt,manifest.json}` from a single pass, so
+the partition is auditable and reproducible. `run.json` records the two list digests.
+
+The cache is keyed on the resolved image root, the relative path, the teacher revision and
+code revision, the teacher precision, the sky threshold, the preprocessing identity and
+the storage dtype. A change to any of them is a different entry, never a stale hit. It
+stores only float16 inverse depth (`0` where invalid); the mask is `depth > 0`.
+
+Checkpoints are still selected on the validation split of the *training* data, now a
+directory holdout. Never select on NYUv2, KITTI, DA-2K or DIODE.
+
 ```mermaid
 flowchart TD
     A["dataset.json<br/>train + valid"] --> B["OmniDataset<br/>RGB [0,1] + inverse depth"]
@@ -213,3 +244,7 @@ resume. They run on synthetic CPU fixtures and do not measure NYUv2 or DA-2K.
 - `--dry-run` checks collection metadata only. Use `omni data prepare depth --dry-run` or `omni data verify` for data preflight.
 - No real optimization, T4 memory test, or trained benchmark quality is established by the synthetic tests. Memory on a 16 GB T4 at `seg-nano`, 312, batch 4 × accumulation 4 is an intended starting point, not a measured guarantee. Reduce the batch size if needed.
 - Source image rights remain unresolved.
+- The image-directory path keys the cache on path and stat, not on image bytes. A rename is a miss; a same-size in-place edit that preserves the modification time is served stale. Add `--verify-bytes` for a corpus that is restored or copied rather than written once.
+- A second GPU (`--teacher-device cuda:1`) removes VRAM contention but not serialisation: the fill runs synchronously inside the batch sampler on the main thread, so the training step still waits for each fill.
+- `mtime_ns` granularity is a filesystem property. On a 1-second-tick network volume, two writes with equal size in the same tick are indistinguishable. Measure before relying on sub-second freshness.
+- A teacher cache is not append-only across settings: changing `--teacher-precision`, `--teacher-resolution` or the sky threshold writes a disjoint key set into the same tree. `omni data cache prune` reports those entries as orphans.

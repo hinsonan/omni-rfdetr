@@ -161,7 +161,8 @@ depth-only view used by the trainer.
 
 - Held-out NYUv2, KITTI, DA-2K and DIODE images never train or select a checkpoint.
 - Datasets and manifests are immutable; existing outputs are never overwritten.
-- Checkpoint selection uses EMA collection-validation loss only.
+- Checkpoint selection uses EMA validation loss only — a collection's `valid` split, or the
+  directory holdout written by `omni train depth --images`. Never a held-out benchmark.
 - Evaluation failures are explicit; primary metrics are `null` unless every selected image succeeds.
 - Evaluation runs record protocol, code and runtime provenance; training runs record identity, code and environment provenance in `run.json`.
 - `omni --help` and every subcommand help are model-free.
@@ -169,4 +170,5 @@ depth-only view used by the trainer.
 ## Known limitations
 
 - Trainer, resume and teacher-gap comparison are experimental. See [training/README.md](training/README.md#limitations).
-- `omni train depth --dry-run` checks metadata only. Use `omni data prepare depth --dry-run` or `omni data verify` for data preflight.
+- `omni train depth --dry-run` checks metadata and, with `--images`, scans the directory (writing
+  nothing). Use `omni data prepare depth --dry-run` or `omni data verify` for full data preflight.
