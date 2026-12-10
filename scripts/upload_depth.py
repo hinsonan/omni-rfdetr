@@ -77,6 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     files = list(_iter_payload(sources, overrides))
     if not files:
         raise SystemExit("Nothing to pack: the selected directories are empty.")
+    _check_split_coverage(splits_dir, files, images)
     total = sum(item[2] for item in files)
     print(f"Packing {len(files)} file(s), {total / 2**30:.2f} GiB from {images}")
     if cache is not None:
@@ -255,6 +256,50 @@ def _portable_splits(splits_dir: Path | None) -> dict[Path, bytes]:
     document["train_txt_sha256"] = _file_digest(splits_dir / "train.txt")
     document["val_txt_sha256"] = _file_digest(splits_dir / "val.txt")
     return {path: (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()}
+
+
+def _check_split_coverage(
+    splits_dir: Path | None, files: list[tuple[str, str, int, Path]], images: Path
+) -> None:
+    """Refuse a split directory whose lists name images this pack does not carry.
+
+    A published split is a promise about the packed payload. Checking it here costs
+    one pass over two text lists and turns a consumer-side failure, after a long
+    download, into a refusal before the first shard is written.
+
+    Args:
+        splits_dir: Split directory being packed, or ``None``.
+        files: Packed payload entries of ``(top, relative, size, path)``.
+        images: Image root the payload was walked from.
+
+    Raises:
+        SystemExit: If a list names an unpacked path, or a path is in both lists.
+    """
+    if splits_dir is None:
+        return
+    packed = {relative for top, relative, _size, _path in files if top == "images"}
+    lists: dict[str, list[str]] = {}
+    for name in ("train.txt", "val.txt"):
+        text = (splits_dir / name).read_text(encoding="utf-8")
+        lists[name] = [line.strip() for line in text.splitlines() if line.strip()]
+    missing = [path for paths in lists.values() for path in paths if path not in packed]
+    if missing:
+        raise SystemExit(
+            f"--splits {splits_dir} names {len(missing)} image(s) that {images} does not contain, "
+            f"e.g. {missing[:3]}. Pack the images or rescan the split."
+        )
+    overlap = set(lists["train.txt"]) & set(lists["val.txt"])
+    if overlap:
+        raise SystemExit(
+            f"--splits {splits_dir} lists {len(overlap)} image(s) in both train.txt and val.txt, "
+            f"e.g. {sorted(overlap)[:3]}."
+        )
+    unassigned = packed - set(lists["train.txt"]) - set(lists["val.txt"])
+    if unassigned:
+        print(
+            f"Warning: {len(unassigned)} packed image(s) are in neither split, "
+            f"e.g. {sorted(unassigned)[:3]}."
+        )
 
 
 def _file_digest(path: Path) -> str:

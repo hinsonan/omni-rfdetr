@@ -185,6 +185,47 @@ def test_without_cache_packs_images_and_splits_only(tmp_path: Path) -> None:
     assert packed["val_txt_sha256"] == hashlib.sha256(b"0002.jpg\n").hexdigest()
 
 
+def test_splits_naming_unpacked_images_are_refused(tmp_path: Path) -> None:
+    """A split list that names an image outside the pack fails before any shard is written."""
+    images, cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    (cache / "splits" / "train.txt").write_text("0000.jpg\n0001.jpg\n9999.jpg\n")
+    out = tmp_path / "repo"
+    with pytest.raises(SystemExit, match="does not contain"):
+        upload.main([
+            "--images", str(images), "--splits", str(cache / "splits"), "--out", str(out),
+        ])
+    assert not out.exists()
+
+
+def test_splits_listing_one_image_twice_are_refused(tmp_path: Path) -> None:
+    """A path in both lists is a contradiction the pack refuses to ship."""
+    images, cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    (cache / "splits" / "val.txt").write_text("0001.jpg\n0002.jpg\n")
+    out = tmp_path / "repo"
+    with pytest.raises(SystemExit, match="in both train.txt and val.txt"):
+        upload.main([
+            "--images", str(images), "--splits", str(cache / "splits"), "--out", str(out),
+        ])
+    assert not out.exists()
+
+
+def test_packed_images_outside_the_splits_are_reported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An image in neither list is a warning, not a refusal: a held-out file is legitimate."""
+    images, cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    out = tmp_path / "repo"
+    assert upload.main([
+        "--images", str(images), "--splits", str(cache / "splits"), "--out", str(out),
+    ]) == 0
+    output = capsys.readouterr().out
+    assert "1 packed image(s) are in neither split" in output
+    assert "0003.jpg" in output
+
+
 def test_no_upload_stages_the_repo_id_and_skips_the_network(tmp_path: Path) -> None:
     """``--no-upload`` records the target repository but stops before uploading."""
     images, _cache = _dataset(tmp_path)
