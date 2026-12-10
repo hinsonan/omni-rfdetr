@@ -6,9 +6,10 @@ labels it. Both go into one dataset repository as tar shards, because a warm cac
 tens of thousands of small files and repositories handle a handful of large files far
 better than a directory tree.
 
-The cache is keyed on the *absolute* image root, so the consumer must mount the images
-at the same path the producer used. The script enforces that instead of shipping a
-cache that will silently miss every entry on the other side.
+When a cache is shipped it is keyed on the *absolute* image root, so the consumer must
+mount the images at the same path the producer used. The script enforces that instead
+of shipping a cache that will silently miss every entry on the other side. No
+train/val split is packed: the trainer partitions the image directory itself.
 
 Usage:
     HF_TOKEN=hf_... python scripts/upload_depth.py \\
@@ -50,6 +51,9 @@ CHUNK = 1024 * 1024
 #: Directories and suffixes that never belong in a published shard.
 SKIP_NAMES = {"__pycache__", "tmp"}
 SKIP_SUFFIXES = (".lock", ".tmp", ".pyc")
+#: Image suffixes the trainer scans for; other files under the image root are
+#: packed but are not counted as images on the card.
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -97,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "schema": 1,
         "kind": "omni-depth-shards",
-        "name": args.repo_id.split("/")[-1],
+        "name": args.repo_id.split("/")[-1] or images.name,
         "repo_id": args.repo_id,
         "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "command": shlex.join(sys.argv if argv is None else ["upload_depth.py", *argv]),
@@ -235,7 +239,11 @@ def _check_cache_root(cache: Path, images: Path) -> None:
 
 
 def _iter_payload(sources: list[tuple[str, Path]]) -> Iterator[tuple[str, str, int, Path]]:
-    """Yield every publishable file, deterministically and without following symlinks.
+    """Yield every publishable file, deterministically, without following directory symlinks.
+
+    File symlinks are dereferenced (their target's bytes are packed), because an
+    image directory assembled as a symlink farm is still the dataset the trainer
+    scans; directory symlinks are not descended into, so a cycle cannot loop.
 
     Args:
         sources: ``(name, directory)`` pairs that become top-level shard directories.
@@ -251,7 +259,7 @@ def _iter_payload(sources: list[tuple[str, Path]]) -> Iterator[tuple[str, str, i
                 if name.endswith(SKIP_SUFFIXES):
                     continue
                 path = Path(directory) / name
-                if path.is_symlink() or not path.is_file():
+                if not path.is_file():
                     continue
                 found.append((path.relative_to(root).as_posix(), path.stat().st_size, path))
         for relative, size, path in sorted(found):
@@ -270,6 +278,12 @@ def _staging_dir(args: argparse.Namespace) -> Path:
     images = args.images.expanduser().resolve()
     staging = (args.out or Path(f"{images}.export")).expanduser().resolve()
     if staging.exists():
+        if any(staging.iterdir()) and not (staging / "manifest.json").is_file() \
+                and not list(staging.glob("shard-*.tar")):
+            raise SystemExit(
+                f"Refusing to clear {staging}: it is not empty and holds no earlier pack "
+                "(manifest.json/shard-*.tar). Pass a dedicated --out staging directory."
+            )
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
     return staging
@@ -370,14 +384,15 @@ def _readme(
     """Render the repository card from the packed payload and the cache's own records.
 
     The card describes what was actually packed: counts come from the payload, and
-    the teacher, cache schema and split recipe come from ``index.json`` and the split
-    manifest, so the card cannot drift from the data beside it.
+    the teacher and cache schema come from ``index.json``, so the card cannot drift
+    from the data beside it. No train/val split is shipped: the trainer partitions
+    the image directory itself when it first scans it.
 
     Args:
         repo_id: Target repository.
         cache: Cache directory that was packed, or ``None``.
         manifest: Manifest written beside the shards.
-        summary: Payload counts and the cache/split records read from disk.
+        summary: Payload counts and the cache record read from disk.
         preview: Preview record from ``_write_preview``, or ``None``.
 
     Returns:
@@ -513,10 +528,10 @@ def _summarise(files: list[tuple[str, str, int, Path]], cache: Path | None) -> d
     images_info = {"files": 0, "bytes": 0}
     entries = 0
     for top, relative, size, _path in files:
-        if top == "images":
+        if top == "images" and Path(relative).suffix.lower() in IMAGE_SUFFIXES:
             images_info["files"] += 1
             images_info["bytes"] += size
-        elif relative.startswith("entries/") and relative.endswith(".npz"):
+        elif top == "cache" and relative.startswith("entries/") and relative.endswith(".npz"):
             entries += 1
     summary: dict[str, Any] = {"images": images_info, "entries": entries}
     if cache is not None:
@@ -560,7 +575,6 @@ def _write_preview(
             break
         row: dict[str, Any] = {
             "key": relative,
-            "split": "train",
             "image": path.read_bytes(),
             "depth": None,
             "depth_valid_fraction": None,
@@ -573,10 +587,10 @@ def _write_preview(
         rows.append(row)
     with_depth = kind != "none"
     if with_depth and not rows:
-            raise SystemExit(
-                "No preview sample had a depth label from the configured source "
-                f"({kind}); check --cache/--preview-labels, or drop --preview-rows."
-            )
+        raise SystemExit(
+            "No preview sample had a depth label from the configured source "
+            f"({kind}); check --cache/--preview-labels, or drop --preview-rows."
+        )
     path = staging / "preview" / "dataset-preview.parquet"
     _write_parquet(rows, path, with_depth)
     print(f"Preview: {len(rows):,} row(s), {path.stat().st_size / 1e6:.1f} MB (depth source: {kind})")
@@ -584,7 +598,6 @@ def _write_preview(
         "path": path.relative_to(staging).as_posix(),
         "rows": len(rows),
         "bytes": path.stat().st_size,
-        "split": "train",
         "with_depth": with_depth,
     }
 
@@ -602,7 +615,11 @@ def _preview_candidates(
         ``(relative path, image path)`` pairs stride-first, then the remainder in
         dataset order, so a caller can stop once it has enough complete samples.
     """
-    images = {relative: path for top, relative, _size, path in files if top == "images"}
+    images = {
+        relative: path
+        for top, relative, _size, path in files
+        if top == "images" and Path(relative).suffix.lower() in IMAGE_SUFFIXES
+    }
     pool = sorted(images)
     if not pool:
         return []
@@ -732,10 +749,9 @@ def _write_parquet(rows: list[dict[str, Any]], path: Path, with_depth: bool) -> 
         raise SystemExit("Install the preview dependency: pip install pyarrow") from error
 
     image_type = pa.struct([pa.field("bytes", pa.binary()), pa.field("path", pa.string())])
-    fields = [pa.field("key", pa.string()), pa.field("split", pa.string()), pa.field("image", image_type)]
+    fields = [pa.field("key", pa.string()), pa.field("image", image_type)]
     data: dict[str, Any] = {
         "key": pa.array([row["key"] for row in rows], pa.string()),
-        "split": pa.array([row["split"] for row in rows], pa.string()),
         "image": pa.array([{"bytes": row["image"], "path": None} for row in rows], image_type),
     }
     if with_depth:
@@ -792,11 +808,17 @@ def _upload(staging: Path, repo_id: str, private: bool) -> None:
 
     api = HfApi()
     api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True)
+    packed = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
+    message = (
+        "Publish image directory and teacher cache as shards"
+        if packed.get("includes_cache")
+        else "Publish image directory as shards (no cache shipped)"
+    )
     api.upload_folder(
         folder_path=str(staging),
         repo_id=repo_id,
         repo_type="dataset",
-        commit_message="Publish image directory and teacher cache as shards",
+        commit_message=message,
     )
     print(f"Uploaded {staging} to https://huggingface.co/datasets/{repo_id}")
 

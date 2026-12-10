@@ -35,6 +35,12 @@ flowchart TD
 Data is prepared once. Training reads only the collection's train and val splits.
 Test and eval manifests are pinned for `omni eval depth` and are never read by the trainer.
 
+Training also accepts a plain image directory (`omni train depth --images <dir>
+--cache <dir>.cache`): the pinned DA3 teacher then runs inside the training process,
+caches each prediction on disk, and the first scan writes the train/valid partition
+beside the cache. No published collection is involved in that path; see
+[training/README.md](training/README.md#two-data-sources).
+
 ## Layout
 
 | Path | Contents |
@@ -100,13 +106,18 @@ which has no dry run.
 | `label-depth` | Generate resumable DA3 pseudo-labels |
 | `prepare standard\|depth\|detection` | Publish split-folder datasets |
 | `audit` | Recheck a detection dataset for leakage |
+| `cache status\|verify\|prune` | Inspect, re-check or prune a depth teacher cache |
 | `status` / `verify` | Show state / rehash every recorded artifact |
+| `view` | Browse a published depth or detection dataset locally |
 
 ### `omni train depth`
 
 | Flag | Meaning |
 |---|---|
 | `--collection`, `--dataset` | Prepared dataset directory, `dataset.json`, or bare name with `--root` |
+| `--images`, `--cache` | Image directory to train on directly, with the teacher cache (defaults to the sibling `<images>.cache`) |
+| `--split`, `--holdout`, `--holdout-fraction`, `--rescan` | Reuse the cache's written split, force validation paths, draw the holdout fraction (default 0.05), or rescan |
+| `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement, precision and label grid for `--images` runs |
 | `--output` | New run directory (or the resumed one) |
 | `--resume` | Continue from `training_state.pt` |
 | `--config` | Recipe YAML; the built-in defaults mirror `training/configs/da-adapt.yaml` |

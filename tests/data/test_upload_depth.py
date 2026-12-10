@@ -215,7 +215,7 @@ def test_no_upload_stages_the_repo_id_and_skips_the_network(tmp_path: Path) -> N
 
 
 def test_preview_renders_depth_from_a_labels_directory(tmp_path: Path) -> None:
-    """The preview parquet carries RGB plus a rendered depth for the train samples."""
+    """The preview parquet carries RGB plus a rendered depth for the samples."""
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
     images, cache = _dataset(tmp_path)
@@ -234,6 +234,7 @@ def test_preview_renders_depth_from_a_labels_directory(tmp_path: Path) -> None:
     table = pq.read_table(out / "preview" / "dataset-preview.parquet")
     assert pa.types.is_struct(table.schema.field("image").type)
     assert table.num_rows == 2
+    assert "split" not in table.column_names
     assert table.column("depth_valid_fraction").to_pylist() == [0.75, 0.75]
     assert table.column("depth").to_pylist()[0]["bytes"]
 
@@ -242,7 +243,6 @@ def test_preview_renders_depth_from_a_labels_directory(tmp_path: Path) -> None:
         "path": "preview/dataset-preview.parquet",
         "rows": 2,
         "bytes": (out / "preview" / "dataset-preview.parquet").stat().st_size,
-        "split": "train",
         "with_depth": True,
     }
     card = (out / "README.md").read_text()
@@ -276,3 +276,40 @@ def test_preview_declares_images_to_the_dataset_viewer(tmp_path: Path) -> None:
     assert features["key"] == {"dtype": "string", "_type": "Value"}
     assert features["depth_valid_fraction"] == {"dtype": "float32", "_type": "Value"}
     assert pa.types.is_struct(table.schema.field("image").type)
+
+
+def test_symlinked_images_are_packed_and_non_images_not_counted_as_images(tmp_path: Path) -> None:
+    """An image directory built as a symlink farm still packs; stray files are not 'images' on the card."""
+    images, _cache = _dataset(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "linked.jpg").write_bytes(b"linked-bytes")
+    (images / "linked.jpg").symlink_to(elsewhere / "linked.jpg")
+    (images / "notes.txt").write_text("not an image")
+    upload = _load("upload_depth.py")
+    extract = _load("extract_dataset.py")
+    out = tmp_path / "repo"
+    assert upload.main(["--images", str(images), "--without-cache", "--out", str(out)]) == 0
+
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["dataset_files"] == 6  # 4 jpg + linked.jpg + notes.txt
+    card = (out / "README.md").read_text()
+    assert "| Images | 5 files" in card
+
+    restored = tmp_path / "restored"
+    assert extract.main(["--manifest", str(out / "manifest.json"), "--output", str(restored)]) == 0
+    assert (restored / "images" / "linked.jpg").read_bytes() == b"linked-bytes"
+    assert (restored / "images" / "notes.txt").is_file()
+
+
+def test_staging_dir_with_unrelated_contents_is_refused(tmp_path: Path) -> None:
+    """Clearing a pre-existing --out must not delete a directory that is not an earlier pack."""
+    images, _cache = _dataset(tmp_path)
+    out = tmp_path / "repo"
+    out.mkdir()
+    keep = out / "keep.txt"
+    keep.write_text("mine")
+    upload = _load("upload_depth.py")
+    with pytest.raises(SystemExit, match="Refusing to clear"):
+        upload.main(["--images", str(images), "--without-cache", "--out", str(out)])
+    assert keep.read_text() == "mine"

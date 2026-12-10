@@ -71,7 +71,13 @@ def depth_datacard(
         lines.append(f"| `evaluation.json` | held-out benchmarks (eval only) | — | {bench_summary} |")
 
     val_frac = split_recipe.get("val_fraction")
-    lines.extend(["", f"- Split recipe: `val_fraction={val_frac}`, `seed={split_recipe.get('seed')}`"])
+    if resolved.get("val"):
+        split_note = f"explicit validation selection (`--val-selection {resolved['val']}`)"
+    elif val_frac is not None:
+        split_note = f"`val_fraction={val_frac}`"
+    else:
+        split_note = "validation split recorded in the counts above"
+    lines.extend(["", f"- Split recipe: {split_note}, `seed={split_recipe.get('seed')}`"])
     duplicate_count = (report.get("exact_duplicates") or {}).get("count", 0)
     if duplicate_count:
         lines.append(
@@ -135,6 +141,12 @@ def detection_datacard(
     novel_classes = classes.get("novel", [])
     shots_note = f" (`shots={document.get('shots')}`)" if document.get("shots") else ""
 
+    if sources.get("valid", {}).get("selection"):
+        split_note = f"explicit validation selection (`--val-selection {sources['valid']['selection']}`)"
+    elif split_recipe.get("val_fraction") is not None:
+        split_note = f"`val_fraction={split_recipe['val_fraction']}`"
+    else:
+        split_note = "validation split recorded in the counts below"
     lines = [
         f"# Dataset Card: `{name}`",
         "",
@@ -146,7 +158,7 @@ def detection_datacard(
         f"| Protocol | `{protocol}`{shots_note} |",
         f"| Storage | `{document.get('storage', 'symlink')}` |",
         f"| Classes | `{len(base_classes)}` base, `{len(novel_classes)}` novel |",
-        f"| Seed | `{document.get('seed', 42)}` (`val_fraction={split_recipe.get('val_fraction')}`) |",
+        f"| Seed | `{document.get('seed', 42)}` ({split_note}) |",
         f"| Generalized test | `{coverage.get('generalized_test', False)}` |",
         f"| Known novel boxes in base | `{coverage.get('known_novel_boxes_in_base', 0)}` (dropped from train/valid) |",
         "",

@@ -509,8 +509,14 @@ def _add_cache_parser(commands: Any) -> None:
     ):
         sub = subs.add_parser(name, help=help_text)
         sub.add_argument("--cache", type=Path, required=True, help="Teacher cache directory")
-        sub.add_argument("--older-than", type=float, default=None, help="Age in days for --prune")
         if name == "prune":
+            sub.add_argument(
+                "--older-than",
+                type=float,
+                default=None,
+                help="Only delete entries older than this many days "
+                "(at least one of --orphans/--older-than is required)",
+            )
             sub.add_argument("--orphans", action="store_true", help="Delete entries no split references")
             sub.add_argument("--force", action="store_true", help="Required to delete anything")
 
@@ -582,8 +588,12 @@ def _cache_prune(args: argparse.Namespace, cache: Path, index: dict[str, Any]) -
     """
     if not args.force:
         raise ValueError("Refusing to delete cache entries without --force.")
+    if not args.orphans and args.older_than is None:
+        raise ValueError(
+            "Refusing to prune without a criterion: pass --orphans, --older-than <days>, or both. "
+            "Without one, --force would delete every entry in the cache."
+        )
     import time
-
 
     entries_root = cache / "entries"
     if not entries_root.is_dir():
@@ -592,7 +602,7 @@ def _cache_prune(args: argparse.Namespace, cache: Path, index: dict[str, Any]) -
     referenced: set[str] = set()
     if args.orphans:
         spec = _cache_spec(cache, index)
-        referenced = {spec.key_for(row["sample_id"]) for row in _cache_rows(cache, spec)}
+        referenced = {str(row["key"]) for row in _cache_rows(cache, spec)}
     cutoff = time.time() - args.older_than * 86400 if args.older_than is not None else None
     deleted = 0
     for path in entries_root.rglob("*.npz"):
@@ -644,7 +654,9 @@ def _cache_rows(cache: Path, spec: Any) -> list[dict[str, Any]]:
         spec: Cache identity used to derive keys.
 
     Returns:
-        Rows naming each expected entry, its source stat and its split.
+        Rows naming each expected entry, its source stat and its split. An image
+        that no longer exists under the recorded root keeps its row with ``-1``
+        stats, so verification counts its entry as stale rather than healthy.
     """
     rows: list[dict[str, Any]] = []
     for split, name in (("train", "train"), ("val", "valid")):
@@ -656,11 +668,23 @@ def _cache_rows(cache: Path, spec: Any) -> list[dict[str, Any]]:
             if not relpath:
                 continue
             source = spec.root / relpath
+            key = spec.key_for(relpath)
             try:
                 stat = source.stat()
             except OSError:
+                # Keep the row with impossible stats so verification reports the
+                # entry as stale instead of silently dropping the image (and
+                # prune --orphans still treats its key as referenced).
+                rows.append(
+                    {
+                        "path": str(spec.path_for(key)),
+                        "size": -1,
+                        "mtime_ns": -1,
+                        "split": name,
+                        "key": key,
+                    }
+                )
                 continue
-            key = spec.key_for(relpath)
             rows.append(
                 {
                     "path": str(spec.path_for(key)),

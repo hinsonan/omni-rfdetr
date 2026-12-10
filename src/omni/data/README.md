@@ -30,17 +30,23 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 | `openimages.py` | Open Images V7 RGB images and boxable CSVs |
 | `diode.py`, `nyuv2.py`, `kitti.py` | Benchmark inventories and extraction |
 | `teacher.py` | Pinned DA3MONO-LARGE preprocessing, inference, provenance |
+| `teacher_pins.py` | Pinned teacher model/revision/code identity (torch-free, shared by labels and the in-training cache) |
 | `pseudo_labels.py` | Label recipe, manifest, `generate_labels` |
 | `label_config.py` | `LabelConfig` recipe (kept torch-free so dry runs never import models) |
 | `label_session.py` | Resumable label scan, batching, checkpoints |
+| `teacher_cache.py` | Content-addressed in-training teacher cache (`CacheSpec`, entry IO, `index.json`, coverage/verify) behind `omni train depth --images` and `omni data cache` |
+| `image_source.py` | Torch-free image-directory scan: deterministic train/valid partition, split lists and manifest |
 | `prepare.py` | Depth selections; chains `--auto-label` before collection build |
 | `collection.py`, `collection_rows.py` | Joins COCO annotations, labels and held-out manifests |
+| `annotation_export.py` | Streaming filtered COCO annotation documents for published splits |
 | `detection.py` | `DetectionConfig` recipe; normalized native detection boxes |
 | `standard.py` | Supervised COCO-format split datasets |
 | `layout.py` | Atomic publication with integrity receipts |
+| `datacard.py` | `DATACARD.md` generation for depth, detection and standard datasets, from the recorded metadata |
 | `taxonomy.py` | Open Images to COCO synonyms, blocklist, class split |
 | `fsod.py` | Zero-shot (`zsd`) and few-shot (`fsod`) detection datasets |
 | `leakage.py` | Held-out registry and leakage audit |
+| `viewer/` | Read-only Gradio browser for published depth/detection datasets (`omni data view`) |
 | `cli.py` | `omni data` subcommands |
 
 Loading and verifying a depth collection for training: `omni.depth.training.build`
@@ -85,7 +91,11 @@ omni data verify
 - `--label-set NAME` joins an existing matching label set under a new dataset name.
 
 - **3. Train.**
-  - Depth: see [depth/training/README.md](../depth/training/README.md).
+  - Depth has two data sources: a published collection built above (`--collection`), or a
+    plain image directory (`omni train depth --images <dir> --cache <dir>.cache`), where the
+    DA3 teacher runs inside training, caches its predictions, and writes the train/valid
+    split beside the cache on the first scan. See
+    [depth/training/README.md](../depth/training/README.md#two-data-sources).
   - Zero-shot / few-shot detection: see [zero_shot/README.md](../zero_shot/README.md).
 
 ### Detection datasets (zero-shot and few-shot)
@@ -157,11 +167,12 @@ fail the audit. Novel-class boxes dropped from base and validation are counted i
 | `label-depth` | Resumable DA3 pseudo-labels |
 | `prepare standard\|depth\|detection` | Publish a dataset |
 | `audit` | Detection leakage audit |
+| `cache status\|verify\|prune` | Inspect, re-check, or prune a depth teacher cache (`--cache`); `verify` re-checks entries against the cache's split manifest, `prune` requires at least one of `--orphans`/`--older-than` plus `--force` |
 | `status` | Incomplete subsets and collections |
-| `verify` | Rehash every recorded artifact |
+| `verify` | Rehash every recorded artifact of selections, label sets and published datasets (teacher caches are checked with `cache verify` instead) |
 | `view` | Browse a published depth or detection dataset in a local Gradio app |
 
-Download and listing commands never import torch or load weights. Only the labeling paths (`label-depth`, or `prepare depth --auto-label`) load the teacher.
+Download and listing commands never import torch or load weights. Only the labeling paths (`label-depth`, `prepare depth --auto-label`, or `omni train depth --images` on a cold cache) load the teacher.
 
 ### Dataset viewer
 
@@ -181,7 +192,7 @@ $OMNI_DATA_HOME/
 ├── labels/depth/<name>/{manifest.json,recipe.json,labels/*.npz}
 ├── labels/detection/<selection>/             boxes.jsonl + classes.json
 ├── datasets/<task>/<name>/
-│   ├── dataset.json, _omni_assets.json
+│   ├── dataset.json, _omni_assets.json, DATACARD.md
 │   ├── train/   valid/   test/               images + _annotations.coco.json
 │   ├── (depth: <split>/depth.jsonl, <split>/depth/*.npz, taxonomy.json, evaluation.json, report.json)
 │   └── (detection: train.jsonl, valid.jsonl, [test.jsonl, support.jsonl, query.jsonl], classes.json)
@@ -195,7 +206,7 @@ $OMNI_DATA_HOME/
 
 ## Dataset formats for training
 
-`omni train` reads immutable, checksum-verified datasets published under `datasets/<task>/<name>/` (not raw `selections/` or `labels/`):
+`omni train` reads immutable, checksum-verified datasets published under `datasets/<task>/<name>/` (not raw `selections/` or `labels/`). Depth training additionally accepts a raw image directory with `--images` (plus its teacher `--cache`); that path is not a published dataset — the directory scan and holdout are written beside the cache and freshness is checked by entry stat (or `--verify-bytes`), not by dataset receipts:
 
 | Task | Command | `dataset.json` kind (`schema`) | Training inputs & formatting |
 |---|---|---|---|
@@ -375,15 +386,20 @@ bytes in two different selections are leakage rather than source repetition.
 (`exact_duplicates.listed_limit`); `DATACARD.md` records the count only.
 Cross-selection and cross-corpus overlap always fails, with or without the flag.
 
-**Portable copies.** The default `--storage symlink` links back into `raw/` and
-`labels/`; it is not a standalone download. Use `--storage copy` to place the
-images and pseudo-depth arrays inside the published dataset, then pack it with
-`scripts/upload_depth.py`, which packs an image directory and its teacher cache into
-tar shards and uploads them. Tar shards keep the repository
-inside Hugging Face's file limits; uploading the raw copy tree
-(`--layout dataset`) does not. A full COCO copy adds roughly 88 GB on top of the
-symlink data root, and the pack adds about as much again. See the
-[full-run Hugging Face section](../depth/training/FULL_RUN.md#7-publish-a-complete-copy-to-hugging-face).
+**Portable copies and publishing.** The default `--storage symlink` links back into
+`raw/` and `labels/`; it is not a standalone download. Use `--storage copy` to place the
+images and pseudo-depth arrays inside the published dataset itself.
+
+Publishing to Hugging Face is a separate path with its own layout:
+`scripts/upload_depth.py` packs a plain image directory (for example
+`raw/coco/2017/train2017`) plus its teacher cache (`<images>.cache`, from
+`omni train depth --images`) into tar shards and uploads them — it does not pack a
+published collection's `train/`/`valid/` tree. No train/val split is shipped either:
+the pack is images (and optionally the cache, whose own `splits/` lists travel inside
+it), `manifest.json`, a preview parquet and a card generated from the packed data.
+Tar shards keep the repository inside Hugging Face's file limits. See
+[scripts/README.md](../../../scripts/README.md) and the
+[full-run publish section](../depth/training/FULL_RUN.md#4-publish).
 
 **How publication streams.** A dataset is written in one pass: each asset is
 copied (or linked) while its SHA-256 is computed, so the digest cache built while

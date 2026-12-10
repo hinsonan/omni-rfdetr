@@ -74,9 +74,12 @@ Consumer side:
 ```bash
 hf download you/omni-depth-coco --repo-type dataset --local-dir omni-depth
 python omni-depth/extract_dataset.py --output /data
-omni train depth --images /data/images --cache /data/images.cache
+omni train depth --images /data/images --cache /data/cache
 ```
 
-Extract to the same absolute path the producer used, or the first epoch re-labels
-everything. With `--split <extract>/splits`, the shipped partition lists are reused instead
-of drawing a new holdout.
+Extraction restores the packed layout: `images/` plus, when a cache was shipped,
+`cache/` (including its own `splits/` lists). Extract to the same absolute path the
+producer used, or the first epoch re-labels everything. No top-level split is shipped:
+the trainer draws the holdout on its first scan and writes it under the cache
+(`<cache>/splits/`), and `--split <cache>/splits` reuses that local partition instead
+of rescanning.

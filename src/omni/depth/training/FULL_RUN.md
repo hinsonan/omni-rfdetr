@@ -113,9 +113,10 @@ python scripts/upload_depth.py \
 
 It writes `shard-XXXX.tar`, `manifest.json` with each shard's size, SHA-256 and the packing
 command, a copy of `extract_dataset.py` and a dataset card, then uploads the folder. The
-card reports the counts, cache schema, teacher pins and split recipe it reads from the
-cache itself, so it cannot drift from the shards beside it. Repositories are created
-public; pass `--private` to stage a private copy.
+card reports the packed counts, cache schema and teacher pins it reads from the cache's
+`index.json`, so it cannot drift from the shards beside it; its split row states that no
+split is shipped (the trainer partitions the directory at first scan). Repositories are
+created public; pass `--private` to stage a private copy.
 
 **Ship images only unless the cache will actually be warm.** `--without-cache` packs pixels
 only; every consumer labels locally on epoch 1 and makes its own partition, since the packer
