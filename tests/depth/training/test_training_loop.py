@@ -113,6 +113,25 @@ class LoopTest(unittest.TestCase):
             self.assertEqual(len(first["history"]), 2)
             self.assertTrue(first["base_unchanged"])
             self.assertTrue((output / "checkpoints" / "best_model" / "best_model.pt").is_file())
+            self.assertTrue((output / "checkpoints" / "best_model" / "depth_head.pt").is_file())
+            best_payload = torch.load(
+                output / "checkpoints" / "best_model" / "best_model.pt", map_location="cpu", weights_only=True
+            )
+            task_payload = torch.load(
+                output / "checkpoints" / "best_model" / "depth_head.pt", map_location="cpu", weights_only=True
+            )
+            self.assertEqual(best_payload["kind"], task_payload["kind"])
+            self.assertEqual(set(best_payload["depth_head_state_dict"]), set(task_payload["depth_head_state_dict"]))
+            for key, value in best_payload["depth_head_state_dict"].items():
+                self.assertTrue(torch.equal(value, task_payload["depth_head_state_dict"][key]), key)
+            for epoch in (0, 1):
+                epoch_dir = output / "checkpoints" / f"epoch-{epoch:04d}"
+                self.assertTrue((epoch_dir / "depth_head.pt").is_file())
+                epoch_payload = torch.load(epoch_dir / "depth_head.pt", map_location="cpu", weights_only=True)
+                periodic = torch.load(epoch_dir / f"epoch-{epoch:04d}.pt", map_location="cpu", weights_only=True)
+                self.assertEqual(
+                    set(epoch_payload["depth_head_state_dict"]), set(periodic["depth_head_state_dict"])
+                )
             self.assertTrue((output / "checkpoints" / "training_state.pt").is_file())
             self.assertTrue((output / "recipe.json").is_file())
             history = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]

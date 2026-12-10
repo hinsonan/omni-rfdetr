@@ -287,7 +287,7 @@ flowchart TD
 |---|---|
 | `recipe.json` | Resolved recipe |
 | `history.jsonl` | Per-epoch loss, val mAP50, LR, match counts, timing |
-| `checkpoints/best_model/best_model.pt` | Best EMA adapter, base fingerprint, metadata |
+| `checkpoints/best_model/best_model.pt`, `checkpoints/best_model/detection_head.pt` | Best EMA adapter saved twice as separate identical wrapped payloads (base fingerprint + `adapter_state_dict`), both inside the `best_model/` directory; each `epoch-NNNN/` directory holds the same task-named copy for that epoch |
 | `checkpoints/training_state.pt` | Raw adapter, EMA, optimizer, scheduler, scaler, RNG, recipe and epoch |
 | `text_bank.pt` | Base-class bank used in training |
 

@@ -383,6 +383,8 @@ class TrainerArtifactTest(unittest.TestCase):
             )
             self.assertEqual(json.loads((output / "run.json").read_text())["status"], "completed")
             self.assertTrue((output / "checkpoints" / "best_model" / "best_model.pt").is_file())
+            self.assertTrue((output / "checkpoints" / "best_model" / "detection_head.pt").is_file())
+            self.assertEqual(len(list((output / "checkpoints").glob("epoch-*/detection_head.pt"))), 2)
             self.assertEqual(len(list((output / "checkpoints").glob("epoch-*/epoch-*.pt"))), 2)
             self.assertTrue((output / "checkpoints").is_dir())
             self.assertEqual(len(list((output / "jobs").glob("epoch-*.json"))), 2)

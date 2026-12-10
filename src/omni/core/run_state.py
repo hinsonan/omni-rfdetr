@@ -26,6 +26,7 @@ from omni.core.artifacts import (
     CHECKPOINT_DIR,
     TRAINING_STATE,
     best_head_path,
+    best_task_head_path,
     checkpoint_path,
     read_history,
     state_checkpoint_path,
@@ -251,11 +252,15 @@ def _truncate_jobs(output: Path, max_epoch: int) -> None:
             job.unlink()
 
 
-def restore_best_head(output: Path, best_epoch: int) -> None:
-    """Restore ``checkpoints/best_model/best_model.pt`` from its per-epoch snapshot when available.
+def restore_best_head(output: Path, filename: str, best_epoch: int) -> None:
+    """Restore both best-checkpoint copies from its per-epoch snapshot when available.
+
+    Writes ``checkpoints/best_model/best_model.pt`` and the task-named
+    ``checkpoints/best_model/<filename>`` with identical contents.
 
     Args:
         output: Run directory holding the checkpoints.
+        filename: Task head filename (``DEPTH_HEAD`` or ``DETECTION_HEAD``).
         best_epoch: Best epoch recorded by the resumed state.
     """
     snapshot = checkpoint_path(output, best_epoch)
@@ -266,6 +271,7 @@ def restore_best_head(output: Path, best_epoch: int) -> None:
         snapshot = output / f"epoch-{best_epoch:04d}.pt"
     if snapshot.is_file():
         _copy_atomic(snapshot, best_head_path(output))
+        _copy_atomic(snapshot, best_task_head_path(output, filename))
 
 
 def _validate_state(state: dict[str, Any], recipe: RunRecipe) -> None:

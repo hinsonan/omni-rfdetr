@@ -116,8 +116,12 @@ class TrainingArtifactTest(unittest.TestCase):
                 {"best_model", "training_state.pt", "epoch-0000"},
             )
             self.assertEqual(
+                {path.name for path in (output / "checkpoints" / "best_model").iterdir()},
+                {"best_model.pt", "depth_head.pt"},
+            )
+            self.assertEqual(
                 {path.name for path in (output / "checkpoints" / "epoch-0000").iterdir()},
-                {"epoch-0000.pt", "state-0000.pt"},
+                {"epoch-0000.pt", "state-0000.pt", "depth_head.pt"},
             )
             row = json.loads((output / "history.jsonl").read_text().splitlines()[0])
             self.assertTrue(HISTORY_KEYS <= set(row))

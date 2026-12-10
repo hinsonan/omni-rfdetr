@@ -126,7 +126,7 @@ which has no dry run.
 | `--limit-samples`, `--limit-batches` | Deterministic smoke limits |
 | `--dry-run` | Validate metadata and recipe only |
 
-Outputs: `recipe.json`, `history.jsonl`, and under `checkpoints/`: `best_model/best_model.pt` (best EMA), `training_state.pt`, and one `epoch-NNNN/` directory per kept epoch (`epoch-NNNN.pt` + `state-NNNN.pt`).
+Outputs: `recipe.json`, `history.jsonl`, and under `checkpoints/`: `best_model/` (`best_model.pt` + task-named `depth_head.pt`), `training_state.pt`, and one `epoch-NNNN/` directory per kept epoch (`epoch-NNNN.pt`, its `depth_head.pt` copy and `state-NNNN.pt`).
 
 ### `omni eval depth`
 

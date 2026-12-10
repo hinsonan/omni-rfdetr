@@ -33,9 +33,12 @@ from torch.utils.data import Dataset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from omni.core.artifacts import (
+    DETECTION_HEAD,
     best_head_path,
+    best_task_head_path,
     checkpoint_path,
     environment_state,
+    epoch_task_head_path,
     memory_peak,
     reset_memory_peak,
     run_identity,
@@ -134,7 +137,7 @@ def train_zero_shot(
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
     base_fingerprint = freeze_base(model)
     if run.state is not None:
-        restore_best_head(run.output, run.best_epoch)
+        restore_best_head(run.output, DETECTION_HEAD, run.best_epoch)
         _validate_resume_inputs(run.output, base_fingerprint, getattr(model, "variant", None), text)
     identity = run_identity(
         variant=getattr(model, "variant", None), precision=precision, recipe=recipe.to_dict(), provenance=provenance
@@ -465,7 +468,9 @@ def _run_epoch(
     payload = _head_payload(recipe, provenance, model, objects.ema, text, epoch, validation.map50)
     if improved:
         atomic_torch(best_head_path(run.output), payload)
+        atomic_torch(best_task_head_path(run.output, DETECTION_HEAD), payload)
     atomic_torch(checkpoint_path(run.output, epoch), payload)
+    atomic_torch(epoch_task_head_path(run.output, epoch, DETECTION_HEAD), payload)
     row = _epoch_row(run, train_stats, validation, objects.optimizer, epoch, improved, started)
     row.update(memory)
     save_training_state(

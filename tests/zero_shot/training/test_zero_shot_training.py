@@ -237,6 +237,8 @@ class TrainingTest(unittest.TestCase):
                 "recipe.json",
                 "history.jsonl",
                 "checkpoints/best_model/best_model.pt",
+                "checkpoints/best_model/detection_head.pt",
+                "checkpoints/epoch-0000/detection_head.pt",
                 "checkpoints/training_state.pt",
                 "text_bank.pt",
             ):
@@ -263,6 +265,13 @@ class TrainingTest(unittest.TestCase):
                 payload["metadata"]["best_val_map50"],
                 result["best_val_map50"],
             )
+            task_payload = torch.load(
+                output / "checkpoints" / "best_model" / "detection_head.pt", map_location="cpu", weights_only=True
+            )
+            self.assertEqual(task_payload["kind"], payload["kind"])
+            self.assertEqual(set(task_payload["adapter_state_dict"]), set(payload["adapter_state_dict"]))
+            for key, value in payload["adapter_state_dict"].items():
+                self.assertTrue(torch.equal(value, task_payload["adapter_state_dict"][key]), key)
 
             state = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
             self.assertIn("prompt_head.adapter.0.weight", state["head"])

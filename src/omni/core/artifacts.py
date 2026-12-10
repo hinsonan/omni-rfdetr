@@ -28,6 +28,9 @@ TRAINING_STATE = "training_state.pt"
 BEST_MODEL = "best_model.pt"
 #: Directory under ``checkpoints/`` holding the best checkpoint (both trainers).
 BEST_MODEL_DIR = "best_model"
+#: Task-named copy of the best checkpoint, saved beside ``best_model/`` under ``checkpoints/``.
+DEPTH_HEAD = "depth_head.pt"
+DETECTION_HEAD = "detection_head.pt"
 #: Subdirectory holding every model file of a run: per-epoch checkpoints, their
 #: paired resume states, the best head and the latest training state.
 CHECKPOINT_DIR = "checkpoints"
@@ -384,6 +387,37 @@ def best_head_path(output: Path) -> Path:
     return output / CHECKPOINT_DIR / BEST_MODEL_DIR / BEST_MODEL
 
 
+def best_task_head_path(output: Path, filename: str) -> Path:
+    """Path of the task-named copy of the best checkpoint inside ``best_model/``.
+
+    The best payload is saved twice with identical contents: as
+    ``best_model/best_model.pt`` and under its task name
+    (``depth_head.pt`` or ``detection_head.pt``) in the same directory.
+
+    Args:
+        output: Run directory.
+        filename: Task head filename (``DEPTH_HEAD`` or ``DETECTION_HEAD``).
+
+    Returns:
+        ``checkpoints/best_model/<filename>``.
+    """
+    return output / CHECKPOINT_DIR / BEST_MODEL_DIR / filename
+
+
+def epoch_task_head_path(output: Path, epoch: int, filename: str) -> Path:
+    """Path of the task-named copy of one epoch's checkpoint in its own directory.
+
+    Args:
+        output: Run directory.
+        epoch: Zero-based epoch index.
+        filename: Task head filename (``DEPTH_HEAD`` or ``DETECTION_HEAD``).
+
+    Returns:
+        ``checkpoints/epoch-NNNN/<filename>``.
+    """
+    return epoch_checkpoint_dir(output, epoch) / filename
+
+
 def training_state_path(output: Path) -> Path:
     """Path of the latest resumable training state inside ``checkpoints/``.
 
@@ -431,11 +465,11 @@ def top_best_epochs(
 def prune_checkpoints(output: Path, *, keep_last: int, protected: Iterable[int]) -> list[int]:
     """Delete periodic checkpoints beyond the newest ``keep_last``, keeping protected epochs.
 
-    Removes each pruned epoch's whole ``checkpoints/epoch-NNNN/`` directory (model
-    and paired state). Per-epoch files left by earlier layouts — directly under
-    ``checkpoints/`` or at the run top level — are pruned by the same rule, so
-    resuming such a run stays bounded. The ``best_model/`` directory and the latest
-    training state are never touched.
+    Removes each pruned epoch's whole ``checkpoints/epoch-NNNN/`` directory (model,
+    its task-named copy and paired state). Per-epoch files left by earlier layouts —
+    directly under ``checkpoints/`` or at the run top level — are pruned by the same
+    rule, so resuming such a run stays bounded. The ``best_model/`` directory (which
+    holds both best copies) and the latest training state are never touched.
 
     Args:
         output: Run directory.
