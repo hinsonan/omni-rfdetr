@@ -82,6 +82,7 @@ def train_depth(
     report: bool = True,
     allow_mismatch: bool = False,
     depth_pretrained: bool = True,
+    arguments: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Adapt ``model.depth_head`` and return the run summary.
 
@@ -107,6 +108,7 @@ def train_depth(
         allow_mismatch: Resume even when the recorded identity differs; recorded in ``run.json``.
         depth_pretrained: Whether the depth head started from transferred DA-V2 weights;
             ``False`` trains the entire decoder at ``recipe.lr`` from epoch 0.
+        arguments: Resolved CLI flags recorded in ``run.json`` so the launch is auditable.
 
     Returns:
         History, best loss and epoch, output path, resume source, and base identity.
@@ -129,11 +131,12 @@ def train_depth(
     )
     if run.state is None:
         start_manifest(
-        run.output,
-        identity=identity,
-        environment=environment_state(device),
-        provenance=provenance,
-    )
+            run.output,
+            identity=identity,
+            environment=environment_state(device),
+            provenance=provenance,
+            arguments=arguments,
+        )
     else:
         verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
         update_manifest(run.output, status="running")

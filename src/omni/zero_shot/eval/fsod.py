@@ -21,7 +21,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from omni.core.artifacts import write_json
+from omni.core.artifacts import command_state, write_json
 from omni.core.paths import resolve_dataset
 from omni.core.storage import sha256
 from omni.zero_shot.core.index import read_published_classes, read_published_partition, validate_published_splits
@@ -503,7 +503,7 @@ def _run_document(
         seed: Seed used for nested support selection.
 
     Returns:
-        Dataset, partition and class digests plus runtime metadata.
+        Dataset, partition and class digests, the launching command and runtime metadata.
     """
     from omni.core.runtime import runtime_metadata
 
@@ -513,6 +513,7 @@ def _run_document(
     return {
         "schema": 1,
         "kind": "omni-fsod-eval-run",
+        "command": command_state(),
         "dataset": dataset_name(dataset, document),
         "mode": "fsod",
         "dataset_path": str(dataset),

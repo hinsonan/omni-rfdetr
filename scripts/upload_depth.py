@@ -29,12 +29,14 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import sys
 import tarfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 #: Read size for hashing and copying.
 CHUNK = 1024 * 1024
@@ -83,14 +85,16 @@ def main(argv: list[str] | None = None) -> int:
         "name": args.repo_id.split("/")[-1],
         "repo_id": args.repo_id,
         "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "command": shlex.join(sys.argv if argv is None else ["upload_depth.py", *argv]),
         "image_root": str(images),
+        "cache_root": str(cache) if cache is not None else None,
         "dataset_bytes": total,
         "dataset_files": len(files),
         "shards": shards,
     }
     (staging / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     _copy_extractor(staging)
-    (staging / "README.md").write_text(_readme(args.repo_id, images, cache, manifest))
+    (staging / "README.md").write_text(_readme(args.repo_id, cache, manifest, _summarise(files, cache)))
     print(f"Wrote {len(shards)} shard(s), {total / 2**30:.2f} GiB, to {staging}")
 
     if args.repo_id:
@@ -291,36 +295,69 @@ def _copy_extractor(staging: Path) -> None:
         shutil.copyfile(source, staging / "extract_dataset.py")
 
 
-def _readme(repo_id: str, images: Path, cache: Path | None, manifest: dict[str, object]) -> str:
-    """Render the repository card.
+def _readme(
+    repo_id: str,
+    cache: Path | None,
+    manifest: dict[str, Any],
+    summary: dict[str, Any],
+) -> str:
+    """Render the repository card from the packed payload and the cache's own records.
+
+    The card describes what was actually packed: counts come from the payload, and
+    the teacher, cache schema and split recipe come from ``index.json`` and the split
+    manifest, so the card cannot drift from the data beside it.
 
     Args:
         repo_id: Target repository.
-        images: Image directory that was packed.
         cache: Cache directory that was packed, or ``None``.
         manifest: Manifest written beside the shards.
+        summary: Payload counts and the cache/split records read from disk.
 
     Returns:
         Markdown text.
     """
-    parts = [
-        f"# {repo_id}",
+    images_info = summary["images"]
+    title = repo_id or str(manifest.get("name") or "omni-depth")
+    lines = [
+        f"# {title}",
         "",
-        "An Omni depth dataset: an image directory and, when present, the DA3 teacher cache that labels it.",
+        "An Omni depth dataset: an image directory and the DA3 teacher cache that labels it.",
+        "Files are packed into `shard-XXXX.tar`; `manifest.json` records each shard's size",
+        "and SHA-256, and `extract_dataset.py` verifies both before writing anything.",
         "",
         "| Property | Value |",
         "|---|---|",
-        f"| Images | `{images}` |",
-        f"| Cache | `{cache}` |" if cache is not None else "| Cache | none |",
-        f"| Files | {manifest['dataset_files']} |",
-        f"| Bytes | {manifest['dataset_bytes']} |",
-        f"| Shards | {len(manifest['shards'])} |",
+        f"| Images | {images_info['files']} files, {images_info['bytes'] / 2**30:.2f} GiB |",
         f"| Image root at pack time | `{manifest['image_root']}` |",
+        f"| Shards | {len(manifest['shards'])} |",
+        f"| Packed files | {manifest['dataset_files']} ({manifest['dataset_bytes'] / 2**30:.2f} GiB) |",
+    ]
+    index: dict[str, Any] = summary.get("index") or {}
+    if index:
+        teacher = index.get("teacher") or {}
+        lines += [
+            f"| Cache schema | `{index.get('schema')}` (`{index.get('key_version')}`, `{index.get('dtype')}`) |",
+            f"| Cache entries | {summary.get('entries', 0)} |",
+            f"| Teacher | `{teacher.get('model')}` (`{str(teacher.get('revision'))[:12]}`) |",
+            f"| Teacher precision / preprocess | `{teacher.get('precision')}` / `{index.get('preprocess')}` |",
+            f"| Sky threshold | `{teacher.get('sky_threshold')}` |",
+            f"| Teacher code revision | `{str(teacher.get('code_revision'))[:12]}` |",
+        ]
+    split: dict[str, Any] = summary.get("split") or {}
+    if split:
+        counts = split.get("counts") or {}
+        lines += [
+            f"| Split | train `{counts.get('train')}` / valid `{counts.get('valid')}` |",
+            f"| Split recipe | `seed={split.get('seed')}`, `holdout_fraction={split.get('holdout_fraction')}` |",
+        ]
+    else:
+        lines.append("| Split | not yet written (the cache holds no `splits/manifest.json`) |")
+    lines += [
         "",
         "## Use",
         "",
         "```bash",
-        f"hf download {repo_id} --repo-type dataset --local-dir omni-depth",
+        f"hf download {title} --repo-type dataset --local-dir omni-depth",
         "python omni-depth/extract_dataset.py --output /data",
         "```",
         "",
@@ -328,7 +365,52 @@ def _readme(repo_id: str, images: Path, cache: Path | None, manifest: dict[str, 
         "used, or the first epoch will re-label everything.",
         "",
     ]
-    return "\n".join(parts)
+    if index:
+        cache_root = manifest.get("cache_root") or f"{manifest['image_root']}.cache"
+        lines += [
+            "## Train on the warm cache",
+            "",
+            "```bash",
+            f"omni train depth --images {manifest['image_root']} --cache {cache_root} \\",
+            "    --variant seg-nano --epochs 10 --output runs/depth/<name>",
+            "```",
+            "",
+            "The first epoch reads the cache instead of running the teacher; the variant only",
+            "changes the student grid, so one cache serves every variant.",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def _summarise(files: list[tuple[str, str, int, Path]], cache: Path | None) -> dict[str, Any]:
+    """Count the packed payload and read the cache's index and split manifest.
+
+    Args:
+        files: ``(top, relative, size, path)`` payload tuples.
+        cache: Cache directory that was packed, or ``None``.
+
+    Returns:
+        Image counts, cache-entry count, and the parsed ``index.json`` and
+        ``splits/manifest.json`` when they exist.
+    """
+    images_info = {"files": 0, "bytes": 0}
+    entries = 0
+    for top, relative, size, _path in files:
+        if top == "images":
+            images_info["files"] += 1
+            images_info["bytes"] += size
+        elif relative.startswith("entries/") and relative.endswith(".npz"):
+            entries += 1
+    summary: dict[str, Any] = {"images": images_info, "entries": entries}
+    if cache is not None:
+        index = cache / "index.json"
+        if index.is_file():
+            summary["index"] = json.loads(index.read_text())
+        split = cache / "splits" / "manifest.json"
+        if split.is_file():
+            summary["split"] = json.loads(split.read_text())
+    return summary
+
 
 
 def _upload(staging: Path, repo_id: str, private: bool) -> None:

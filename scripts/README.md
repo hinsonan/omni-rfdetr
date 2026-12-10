@@ -45,9 +45,11 @@ HF_TOKEN=hf_... python scripts/upload_depth.py \
     --repo-id you/omni-depth-coco
 ```
 
-It writes `shard-XXXX.tar` plus `manifest.json`, an `extract_dataset.py`, and a repo
-card, then uploads the folder. `--shard-gb` controls shard size, `--dry-run` lists the
-payload without writing.
+It writes `shard-XXXX.tar` plus `manifest.json`, an `extract_dataset.py`, and a dataset
+card, then uploads the folder. The card and the manifest are built from what was packed:
+image and cache-entry counts, the cache schema, teacher pins and the split recipe are read
+from `index.json` and `splits/manifest.json`, and the manifest records the packing command.
+`--shard-gb` controls shard size, `--dry-run` lists the payload without writing.
 
 **The cache is keyed on the absolute image root.** The packer refuses a cache whose
 recorded root does not match `--images`, because every key would miss on the other side.

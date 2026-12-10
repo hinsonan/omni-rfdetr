@@ -50,7 +50,28 @@ def _dataset(tmp_path: Path) -> tuple[Path, Path]:
     (cache / "tmp" / "fill").mkdir(parents=True)
     (cache / "splits" / "train.txt").write_text("0000.jpg\n0001.jpg\n")
     (cache / "splits" / "val.txt").write_text("0002.jpg\n")
-    (cache / "index.json").write_text(json.dumps({"image_root": str(images)}))
+    (cache / "index.json").write_text(
+        json.dumps(
+            {
+                "kind": "omni-teacher-cache",
+                "schema": 3,
+                "key_version": "omni-depth-teacher-v3-root",
+                "dtype": "float16",
+                "preprocess": "da3-upper-bound-308",
+                "image_root": str(images),
+                "teacher": {
+                    "model": "depth-anything/DA3MONO-LARGE",
+                    "revision": "f465978e618db8cc79c83b8bbf24964857db1875",
+                    "code_revision": "3d835ec1a5802d64a8b8b15f817a1ab54809bfe4",
+                    "precision": "fp32",
+                    "sky_threshold": 0.3,
+                },
+            }
+        )
+    )
+    (cache / "splits" / "manifest.json").write_text(
+        json.dumps({"seed": 42, "holdout_fraction": 0.25, "counts": {"train": 3, "valid": 1}})
+    )
     np.savez(cache / "entries" / "aa" / "k.npz", depth=np.ones((4, 4), dtype=np.float16))
     (cache / "tmp" / "fill" / "stale.npz").write_bytes(b"leftover")
     return images, cache
@@ -63,7 +84,7 @@ def test_dry_run_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[st
     out = tmp_path / "repo"
     assert upload.main(["--images", str(images), "--cache", str(cache), "--out", str(out), "--dry-run"]) == 0
     assert not out.exists()
-    assert "8 file(s)" in capsys.readouterr().out
+    assert "9 file(s)" in capsys.readouterr().out
 
 
 def test_cache_built_for_another_root_is_refused(tmp_path: Path) -> None:
@@ -87,7 +108,7 @@ def test_pack_then_extract_round_trips(tmp_path: Path) -> None:
 
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["kind"] == "omni-depth-shards"
-    assert manifest["dataset_files"] == 8  # 4 images + 2 lists + index + 1 entry
+    assert manifest["dataset_files"] == 9  # 4 images + 2 splits + 2 manifests + 1 entry
     assert all(entry["sha256"] for entry in manifest["shards"])
     assert (out / "extract_dataset.py").is_file()
 
@@ -96,6 +117,23 @@ def test_pack_then_extract_round_trips(tmp_path: Path) -> None:
     assert sorted(p.name for p in (restored / "images").iterdir()) == [f"{i:04d}.jpg" for i in range(4)]
     assert (restored / "cache" / "splits" / "train.txt").is_file()
     assert not (restored / "cache" / "tmp").exists()
+
+
+def test_card_describes_the_cache_and_records_the_command(tmp_path: Path) -> None:
+    """The repository card reports what was packed, not what the packer guessed."""
+    images, cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    out = tmp_path / "repo"
+    assert upload.main(["--images", str(images), "--cache", str(cache), "--out", str(out)]) == 0
+
+    card = (out / "README.md").read_text()
+    assert "`3`" in card and "omni-depth-teacher-v3-root" in card
+    assert "depth-anything/DA3MONO-LARGE" in card
+    assert "train `3` / valid `1`" in card
+    assert f"--cache {cache}" in card
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["cache_root"] == str(cache)
+    assert "--images" in manifest["command"]
 
 
 def test_tampered_shard_is_rejected(tmp_path: Path) -> None:

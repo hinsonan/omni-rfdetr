@@ -164,7 +164,7 @@ depth-only view used by the trainer.
 - Checkpoint selection uses EMA validation loss only — a collection's `valid` split, or the
   directory holdout written by `omni train depth --images`. Never a held-out benchmark.
 - Evaluation failures are explicit; primary metrics are `null` unless every selected image succeeds.
-- Evaluation runs record protocol, code and runtime provenance; training runs record identity, code and environment provenance in `run.json`.
+- Evaluation runs record protocol, code and runtime provenance; training runs record identity, code and environment provenance in `run.json`. Both record the launching command and, for training, the resolved CLI arguments, so a run can be replayed and audited without guessing.
 - `omni --help` and every subcommand help are model-free.
 
 ## Known limitations

@@ -351,7 +351,18 @@ def _depth_commands(
     if resolved.get("label_set"):
         cmd.append(f"--label-set {shlex.quote(resolved['label_set'])}")
     else:
+        # Without a label set the teacher re-runs, so the recipe must be reproduced too.
         cmd.append("--auto-label")
+        recipe = metadata.get("depth_recipe", {})
+        for flag, key in (
+            ("--process-res", "process_res"),
+            ("--label-size", "label_size"),
+            ("--storage-dtype", "storage_dtype"),
+            ("--precision", "precision"),
+            ("--sky-threshold", "sky_threshold"),
+        ):
+            if recipe.get(key) is not None:
+                cmd.append(f"{flag} {recipe[key]}")
     if evaluation and evaluation.get("benchmarks"):
         evals = " ".join(f"eval/{k}" for k in evaluation["benchmarks"])
         cmd.append(f"# --eval-selection {evals}  (adjust to your eval selection names)")

@@ -111,9 +111,11 @@ python scripts/upload_depth.py \
   --shard-gb 2
 ```
 
-It writes `shard-XXXX.tar`, `manifest.json` with each shard's size and SHA-256, a copy of
-`extract_dataset.py` and a repository card, then uploads the folder. Repositories are
-created public; pass `--private` to stage a private copy.
+It writes `shard-XXXX.tar`, `manifest.json` with each shard's size, SHA-256 and the packing
+command, a copy of `extract_dataset.py` and a dataset card, then uploads the folder. The
+card reports the counts, cache schema, teacher pins and split recipe it reads from the
+cache itself, so it cannot drift from the shards beside it. Repositories are created
+public; pass `--private` to stage a private copy.
 
 Two things to know before publishing:
 

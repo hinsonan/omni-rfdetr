@@ -21,6 +21,7 @@ from factories import (
 
 from omni.core.artifacts import (
     checkpoint_path,
+    command_state,
     prune_checkpoints,
     run_identity,
     start_manifest,
@@ -127,6 +128,36 @@ class RetentionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 EpochPublisher(Path(directory), keep_checkpoints=0, reporter=None)
+
+
+class CommandRecordTest(unittest.TestCase):
+    def test_command_line_is_replayable_and_keeps_argv(self) -> None:
+        record = command_state(["omni", "train", "depth", "--images", "/data/my frames"], cwd=Path("/tmp"))
+        self.assertEqual(record["argv"][3:], ["--images", "/data/my frames"])
+        self.assertIn("'/data/my frames'", record["line"])
+        self.assertEqual(record["cwd"], "/tmp")
+
+    def test_module_entry_point_is_rewritten_for_replay(self) -> None:
+        record = command_state(["/repo/src/omni/__main__.py", "train", "depth"])
+        self.assertEqual(record["argv"], ["python", "-m", "omni", "train", "depth"])
+
+    def test_manifest_records_command_and_resolved_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            output.mkdir()
+            start_manifest(
+                output,
+                identity={"variant": "seg-nano"},
+                environment={"python": "test"},
+                arguments={"epochs": 2, "output": Path(directory) / "run", "images": None},
+                command=command_state(["omni", "train", "depth", "--images", "/data"]),
+            )
+            manifest = json.loads((output / "run.json").read_text())
+            self.assertEqual(manifest["command"]["argv"][:3], ["omni", "train", "depth"])
+            self.assertEqual(manifest["command"]["line"].split()[0], "omni")
+            self.assertEqual(manifest["arguments"]["epochs"], 2)
+            self.assertIsInstance(manifest["arguments"]["output"], str)
+            self.assertIsNone(manifest["arguments"]["images"])
 
 
 class IdentityTest(unittest.TestCase):
@@ -269,9 +300,14 @@ class TrainerArtifactTest(unittest.TestCase):
                 keep_checkpoints=2,
                 keep_best=1,
                 provenance={"collection": {"counts": {"train": 4}}, "variant": "seg-nano"},
+                arguments={"epochs": 4, "output": output, "images": None},
             )
             manifest = json.loads((output / "run.json").read_text())
             self.assertEqual(manifest["status"], "completed")
+            self.assertIn("line", manifest["command"])
+            self.assertEqual(manifest["arguments"]["epochs"], 4)
+            self.assertEqual(manifest["arguments"]["output"], str(output))
+            self.assertIsNone(manifest["arguments"]["images"])
             self.assertEqual(manifest["final_epoch"], 3)
             self.assertEqual(len(manifest["identity_sha256"]), 64)
             self.assertIn("torch", manifest["environment"])

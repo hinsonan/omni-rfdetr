@@ -87,6 +87,7 @@ def train_zero_shot(
     keep_best: int = 5,
     report: bool = True,
     allow_mismatch: bool = False,
+    arguments: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Adapt ``model.prompt_head`` and return the run summary.
 
@@ -111,6 +112,7 @@ def train_zero_shot(
         keep_best: Best epochs by validation mAP50 to keep for rollback/restart.
         report: Whether to run the background plot worker.
         allow_mismatch: Resume even when the recorded identity differs; recorded in ``run.json``.
+        arguments: Resolved CLI flags recorded in ``run.json`` so the launch is auditable.
 
     Returns:
         History, best validation mAP50, output path, resume source, base
@@ -138,7 +140,12 @@ def train_zero_shot(
         variant=getattr(model, "variant", None), precision=precision, recipe=recipe.to_dict(), provenance=provenance
     )
     if run.state is None:
-        start_manifest(run.output, identity=identity, environment=environment_state(device))
+        start_manifest(
+            run.output,
+            identity=identity,
+            environment=environment_state(device),
+            arguments=arguments,
+        )
     else:
         verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
         update_manifest(run.output, status="running")

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import platform
+import shlex
 import subprocess
 import sys
 from collections.abc import Iterable, Sequence
@@ -78,6 +79,61 @@ def digest(payload: Any) -> str:
         Hex digest that is stable across key order.
     """
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def json_safe(payload: Any) -> Any:
+    """Convert argparse-shaped data into primitives ``json.dumps`` accepts.
+
+    Args:
+        payload: Nested mapping, sequence, path, scalar or arbitrary object.
+
+    Returns:
+        The same shape with paths as strings, tuples as lists and anything else
+        as its ``str`` form.
+    """
+    if isinstance(payload, dict):
+        return {str(key): json_safe(value) for key, value in payload.items()}
+    if isinstance(payload, (list, tuple)):
+        return [json_safe(value) for value in payload]
+    if isinstance(payload, Path):
+        return str(payload)
+    if payload is None or isinstance(payload, (bool, int, float, str)):
+        return payload
+    return str(payload)
+
+
+def command_state(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> dict[str, Any]:
+    """Describe the launching command so a run can be replayed without guessing.
+
+    The tokens are recorded verbatim; ``line`` is the same argv shell-quoted into
+    one copy-pasteable command. ``cwd`` matters because relative paths in the
+    arguments are resolved against it. ``python -m omni`` reports its module file
+    as ``argv[0]``, so the record rewrites that back into the replayable form.
+
+    Args:
+        argv: Tokens to record; ``sys.argv`` when omitted.
+        cwd: Working directory; the process's current directory when omitted.
+
+    Returns:
+        ``{"argv": [...], "line": "...", "cwd": "..."}``.
+    """
+    tokens = _replayable([str(token) for token in (sys.argv if argv is None else argv)])
+    return {"argv": tokens, "line": shlex.join(tokens), "cwd": str((cwd or Path.cwd()).resolve())}
+
+
+def _replayable(tokens: list[str]) -> list[str]:
+    """Rewrite an ``__main__.py`` entry point into the ``python -m`` form that runs it.
+
+    Args:
+        tokens: Raw process argv.
+
+    Returns:
+        The same tokens, except that a module entry point becomes ``python -m <package>``.
+    """
+    if tokens and Path(tokens[0]).name == "__main__.py":
+        return ["python", "-m", Path(tokens[0]).parent.name, *tokens[1:]]
+    return tokens
+
 
 
 def code_fingerprint(paths: Sequence[Path]) -> str:
@@ -190,18 +246,24 @@ def start_manifest(
     identity: dict[str, Any],
     environment: dict[str, Any],
     provenance: dict[str, Any] | None = None,
+    arguments: dict[str, Any] | None = None,
+    command: dict[str, Any] | None = None,
 ) -> None:
     """Write ``run.json`` once, when a fresh run starts.
 
     ``identity`` is what a resume compares; ``provenance`` is the audit record of
     what the run actually read, kept verbatim so the split and cache identity can be
-    recovered later without trusting files that may have changed since.
+    recovered later without trusting files that may have changed since. ``arguments``
+    and ``command`` are the audit record of how the run was launched: the resolved
+    flag values and the replayable command line.
 
     Args:
         output: Fresh run directory.
         identity: Identity fields from ``run_identity``.
         environment: Hardware and software block from ``environment_state``.
         provenance: Collection or image-directory provenance block, or ``None``.
+        arguments: Resolved CLI flags, e.g. ``vars(args)``; non-JSON values are stringified.
+        command: Record from ``command_state``; the current process's argv when omitted.
     """
     write_json(
         output / MANIFEST,
@@ -209,7 +271,8 @@ def start_manifest(
             "schema": 1,
             "status": "running",
             "created_utc": _now(),
-            "command": sys.argv,
+            "command": json_safe(command or command_state()),
+            "arguments": json_safe(arguments or {}),
             "git": git_state(Path.cwd()),
             "identity": identity,
             "identity_sha256": digest(identity),
@@ -258,7 +321,7 @@ def verify_resume(output: Path, identity: dict[str, Any], *, allow_mismatch: boo
         return
     if not allow_mismatch:
         raise ValueError(f"Resume identity differs from the original run: {', '.join(differences)}.")
-    manifest["resume_overrides"].append({"utc": _now(), "command": sys.argv, "differences": differences})
+    manifest["resume_overrides"].append({"utc": _now(), "command": command_state(), "differences": differences})
     write_json(path, manifest)
 
 

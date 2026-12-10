@@ -160,7 +160,7 @@ Notes:
 | `training_state.pt` | Latest raw head, EMA, optimizer, schedule, FP16 scaler, Python/NumPy/CPU/CUDA RNG state |
 | `history.jsonl` | Per-epoch losses, loss parts, stage, counts, learning rates, diagnostics, timing, peak GPU memory |
 | `recipe.json` | Resolved hyperparameters |
-| `run.json` | Provenance written at start: git commit and dirty flag, command, identity hashes, hardware and versions. Updated at the end with status and final/best epoch |
+| `run.json` | Provenance written at start: the launching command (`argv`, shell-quoted `line`, `cwd`), the resolved CLI arguments, git commit and dirty flag, identity hashes, hardware and versions. Updated at the end with status and final/best epoch |
 | `checkpoints/epoch-NNNN.pt` | EMA head after every epoch. Newest `--keep-checkpoints` (default 3) plus the best `--keep-best` epochs (default 5) are kept |
 | `jobs/epoch-NNNN.json` | Commit records written after each epoch's checkpoint and history row are on disk |
 | `jobs/final.json` | Final commit record written when the run finishes |

@@ -44,7 +44,8 @@ def artifact_options(args: argparse.Namespace) -> dict[str, Any]:
         args: Parsed namespace.
 
     Returns:
-        ``keep_checkpoints``, ``keep_best``, ``report`` and ``allow_mismatch``.
+        ``keep_checkpoints``, ``keep_best``, ``report``, ``allow_mismatch`` and
+        ``arguments`` — the resolved flag values recorded in ``run.json``.
 
     Raises:
         ValueError: If ``--keep-checkpoints`` or ``--keep-best`` is below 1.
@@ -58,4 +59,5 @@ def artifact_options(args: argparse.Namespace) -> dict[str, Any]:
         "keep_best": args.keep_best,
         "report": not args.no_report,
         "allow_mismatch": args.allow_mismatch,
+        "arguments": dict(vars(args)),
     }
