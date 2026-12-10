@@ -1,5 +1,6 @@
 """CPU tests for packing an image directory plus cache into shards and restoring it."""
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -177,6 +178,11 @@ def test_without_cache_packs_images_and_splits_only(tmp_path: Path) -> None:
     assert extract.main(["--manifest", str(out / "manifest.json"), "--output", str(restored)]) == 0
     assert (restored / "splits" / "train.txt").is_file()
     assert not (restored / "cache").exists()
+    packed = json.loads((restored / "splits" / "manifest.json").read_text())
+    assert packed["portable"] is True
+    assert packed["counts"] == {"train": 2, "valid": 1}
+    assert packed["train_txt_sha256"] == hashlib.sha256(b"0000.jpg\n0001.jpg\n").hexdigest()
+    assert packed["val_txt_sha256"] == hashlib.sha256(b"0002.jpg\n").hexdigest()
 
 
 def test_preview_renders_depth_from_a_labels_directory(tmp_path: Path) -> None:

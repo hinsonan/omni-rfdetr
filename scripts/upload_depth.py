@@ -70,9 +70,10 @@ def main(argv: list[str] | None = None) -> int:
     if cache is not None:
         _check_cache_root(cache, images)
     splits_dir = _resolve_splits(args)
+    overrides = _portable_splits(splits_dir)
     sources = [("images", images)] + ([("cache", cache)] if cache is not None else [])
     sources += [("splits", splits_dir)] if splits_dir is not None else []
-    files = list(_iter_payload(sources))
+    files = list(_iter_payload(sources, overrides))
     if not files:
         raise SystemExit("Nothing to pack: the selected directories are empty.")
     total = sum(item[2] for item in files)
@@ -91,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     staging = _staging_dir(args)
-    shards = _write_shards(files, staging, args.shard_gb)
+    shards = _write_shards(files, staging, args.shard_gb, overrides)
     preview = (
         _write_preview(args, staging, files, images, cache, splits_dir) if args.preview_rows > 0 else None
     )
@@ -149,7 +150,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--splits",
         type=Path,
-        help="Split directory holding train.txt/val.txt, packed as a top-level splits/ tree.",
+        help="Split directory holding train.txt/val.txt, packed as a top-level splits/ tree "
+        "whose manifest is rewritten portable so any extracted image root can read it.",
     )
     parser.add_argument(
         "--preview-rows",
@@ -214,6 +216,57 @@ def _resolve_splits(args: argparse.Namespace) -> Path | None:
     return splits
 
 
+def _portable_splits(splits_dir: Path | None) -> dict[Path, bytes]:
+    """Return a rewritten splits manifest that any extracted image root can read.
+
+    A scan records the absolute root it walked, and a published dataset cannot
+    require that: consumers extract to their own path. The packed manifest keeps
+    that root as provenance, adds ``portable: true`` so
+    :func:`omni.data.image_source.read_split` accepts any root, and carries
+    digests recomputed from the lists actually being packed.
+
+    Args:
+        splits_dir: Split directory being packed, or ``None``.
+
+    Returns:
+        Overrides keyed by source path, holding the packed ``manifest.json`` bytes.
+    """
+    if splits_dir is None:
+        return {}
+    path = splits_dir / "manifest.json"
+    document: dict[str, Any] = (
+        json.loads(path.read_text(encoding="utf-8"))
+        if path.is_file()
+        else {"kind": "omni-image-split", "version": 1}
+    )
+    document["portable"] = True
+    document["counts"] = {
+        "train": _line_count(splits_dir / "train.txt"),
+        "valid": _line_count(splits_dir / "val.txt"),
+    }
+    document["train_txt_sha256"] = _file_digest(splits_dir / "train.txt")
+    document["val_txt_sha256"] = _file_digest(splits_dir / "val.txt")
+    return {path: (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()}
+
+
+def _file_digest(path: Path) -> str:
+    """Return the SHA-256 hex digest of one file.
+
+    Args:
+        path: File to hash.
+
+    Returns:
+        The hex digest, or ``""`` when the file is absent.
+    """
+    if not path.is_file():
+        return ""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _check_cache_root(cache: Path, images: Path) -> None:
     """Refuse to ship a cache that was keyed to a different absolute image root.
 
@@ -236,15 +289,20 @@ def _check_cache_root(cache: Path, images: Path) -> None:
         )
 
 
-def _iter_payload(sources: list[tuple[str, Path]]) -> Iterator[tuple[str, str, int, Path]]:
+def _iter_payload(
+    sources: list[tuple[str, Path]], overrides: dict[Path, bytes] | None = None
+) -> Iterator[tuple[str, str, int, Path]]:
     """Yield every publishable file, deterministically and without following symlinks.
 
     Args:
         sources: ``(name, directory)`` pairs that become top-level shard directories.
+        overrides: Replacement bytes keyed by source path; their length is the
+            size reported, so an overridden file is packed with its new content.
 
     Yields:
         ``(top, relative, size, path)`` per regular file, sorted per source.
     """
+    replacements = overrides or {}
     for top, root in sources:
         found: list[tuple[str, int, Path]] = []
         for directory, dirnames, filenames in os.walk(root, followlinks=False):
@@ -253,9 +311,10 @@ def _iter_payload(sources: list[tuple[str, Path]]) -> Iterator[tuple[str, str, i
                 if name.endswith(SKIP_SUFFIXES):
                     continue
                 path = Path(directory) / name
-                if path.is_symlink() or not path.is_file():
+                if path not in replacements and (path.is_symlink() or not path.is_file()):
                     continue
-                found.append((path.relative_to(root).as_posix(), path.stat().st_size, path))
+                size = len(replacements[path]) if path in replacements else path.stat().st_size
+                found.append((path.relative_to(root).as_posix(), size, path))
         for relative, size, path in sorted(found):
             yield top, relative, size, path
 
@@ -278,7 +337,10 @@ def _staging_dir(args: argparse.Namespace) -> Path:
 
 
 def _write_shards(
-    files: list[tuple[str, str, int, Path]], staging: Path, shard_gb: float
+    files: list[tuple[str, str, int, Path]],
+    staging: Path,
+    shard_gb: float,
+    overrides: dict[Path, bytes] | None = None,
 ) -> list[dict[str, object]]:
     """Write deterministic tar shards and return their manifest entries.
 
@@ -286,10 +348,12 @@ def _write_shards(
         files: ``(top, relative, size, path)`` payload tuples.
         staging: Directory receiving ``shard-XXXX.tar``.
         shard_gb: Target size of one shard in gigabytes.
+        overrides: Replacement bytes keyed by source path.
 
     Returns:
         Manifest entries with ``path``, ``bytes``, ``sha256`` and ``files``.
     """
+    replacements = overrides or {}
     limit = int(max(0.001, shard_gb) * 2**30)
     shards: list[dict[str, object]] = []
     index = 0
@@ -304,7 +368,7 @@ def _write_shards(
             index += 1
             archive = tarfile.open(staging / f"shard-{index:04d}.tar", "w")
             current, counted = 0, 0
-        _add_regular(archive, path, f"{top}/{relative}", size)
+        _add_regular(archive, path, f"{top}/{relative}", size, replacements.get(path))
         current += size
         counted += 1
     if archive is not None:
@@ -313,7 +377,9 @@ def _write_shards(
     return shards
 
 
-def _add_regular(archive: tarfile.TarFile, path: Path, arcname: str, size: int) -> None:
+def _add_regular(
+    archive: tarfile.TarFile, path: Path, arcname: str, size: int, content: bytes | None = None
+) -> None:
     """Add one file to a shard as a regular entry, dereferencing any symlink.
 
     Args:
@@ -321,11 +387,15 @@ def _add_regular(archive: tarfile.TarFile, path: Path, arcname: str, size: int) 
         path: Source file.
         arcname: Member name inside the shard.
         size: File size in bytes.
+        content: Replacement bytes to pack instead of the file's own content.
     """
     info = tarfile.TarInfo(arcname)
     info.size = size
     info.mode = 0o644
     info.mtime = int(path.stat().st_mtime)
+    if content is not None:
+        archive.addfile(info, io.BytesIO(content))
+        return
     with path.open("rb") as source:
         archive.addfile(info, source)
 
@@ -504,6 +574,12 @@ def _readme(
             "```",
             "",
         ]
+        if manifest.get("includes_splits"):
+            lines += [
+                "`splits/` lists relative paths and is portable: it names the producer's own partition and",
+                "applies to whatever image root you extract to, so no re-scan is needed.",
+                "",
+            ]
     return "\n".join(lines)
 
 

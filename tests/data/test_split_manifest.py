@@ -140,6 +140,19 @@ class SplitManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "image root"):
             read_split(split, other)
 
+    def test_read_split_accepts_a_portable_manifest_from_another_root(self) -> None:
+        self._write(150)
+        split = self.root / "splits"
+        self._scan(split_out=split)
+        manifest = json.loads((split / "manifest.json").read_text())
+        manifest["portable"] = True
+        (split / "manifest.json").write_text(json.dumps(manifest))
+        moved = self.root / "moved"
+        moved.mkdir()
+        for entry in self.images.iterdir():
+            (moved / entry.name).write_bytes(entry.read_bytes())
+        self.assertEqual(len(read_split(split, moved)), 150)
+
     def test_read_split_requires_a_manifest(self) -> None:
         (self.root / "splits").mkdir()
         with self.assertRaisesRegex(ValueError, "without --split"):

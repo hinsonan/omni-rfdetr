@@ -131,16 +131,24 @@ def row_for_image(entry: os.DirEntry[str], root: Path, split: str) -> dict[str, 
 def read_split(split: Path, root: Path) -> list[dict[str, Any]]:
     """Rebuild rows from a previously written split manifest, with no directory walk.
 
+    The manifest's ``image_root`` pins the directory the scan ran against. A
+    manifest that also records ``"portable": true`` may be read from any root,
+    which is how a published dataset keeps its partition after extraction
+    somewhere else; every listed path is still required to exist under ``root``.
+
     Args:
         split: Directory containing ``manifest.json``, ``train.txt`` and
             ``val.txt``.
-        root: Image root the manifest was written against; must match.
+        root: Image root the manifest was written against; must match unless the
+            manifest is portable.
 
     Returns:
         Rows sorted by relative path, rebuilt with one ``os.stat`` per image.
 
     Raises:
-        ValueError: If the manifest is missing or was written for another root.
+        ValueError: If the manifest is missing, the lists no longer match their
+            digests, a listed image is absent, or a non-portable manifest was
+            written for another root.
     """
     split_dir = Path(split).expanduser().resolve()
     image_root = Path(root).expanduser().resolve()
@@ -151,8 +159,12 @@ def read_split(split: Path, root: Path) -> list[dict[str, Any]]:
         )
     manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
     recorded = manifest.get("image_root")
-    if not isinstance(recorded, str) or Path(recorded).expanduser().resolve() != image_root:
-        raise ValueError(f"Split was written for image root {recorded!r}, not {str(image_root)!r}.")
+    matches = isinstance(recorded, str) and Path(recorded).expanduser().resolve() == image_root
+    if not matches and manifest.get("portable") is not True:
+        raise ValueError(
+            f"Split was written for image root {recorded!r}, not {str(image_root)!r}. "
+            "A portable manifest (portable: true) may be read from any root; rerun the scan otherwise."
+        )
     for name, field in (("train.txt", "train_txt_sha256"), ("val.txt", "val_txt_sha256")):
         expected = manifest.get(field)
         listing = split_dir / name
@@ -191,7 +203,9 @@ def write_split(
         train: Relative posix paths assigned to the training partition.
         valid: Relative posix paths assigned to the validation partition.
         meta: Manifest fields such as ``image_root``, ``algorithm``, ``seed``,
-            ``holdout_fraction`` and ``holdout_file``.
+            ``holdout_fraction`` and ``holdout_file``. Record ``portable: True``
+            when the partition should stay usable after the images move, as a
+            published dataset's do.
 
     Raises:
         ValueError: If the caller's metadata has no recordable ``image_root``.
