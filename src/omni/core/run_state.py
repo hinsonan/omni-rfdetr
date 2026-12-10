@@ -22,7 +22,15 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from omni.core.artifacts import CHECKPOINT_DIR, checkpoint_path, read_history, state_checkpoint_path
+from omni.core.artifacts import (
+    CHECKPOINT_DIR,
+    TRAINING_STATE,
+    best_head_path,
+    checkpoint_path,
+    read_history,
+    state_checkpoint_path,
+    training_state_path,
+)
 from omni.core.optim import ModelEMA, WarmupCosine
 from omni.core.storage import atomic_torch
 from omni.core.worker import JOBS
@@ -116,8 +124,8 @@ def _resume_run(output: Path, resume: Path, recipe: RunRecipe) -> RunState:
 
     Args:
         output: Run directory to continue; must be the directory holding the run.
-        resume: Previous run directory, its ``training_state.pt``, or a
-            checkpoint under ``checkpoints/``.
+        resume: Previous run directory, its ``training_state.pt``, or an
+            ``epoch-NNNN.pt`` checkpoint (top level, or legacy ``checkpoints/``).
         recipe: Recipe the saved state must still agree with.
 
     Returns:
@@ -138,7 +146,7 @@ def _resume_run(output: Path, resume: Path, recipe: RunRecipe) -> RunState:
     resumed_epoch = int(state["epoch"])
     history = _truncate_history(output, resumed_epoch)
     _truncate_jobs(output, resumed_epoch)
-    root_state = output / "training_state.pt"
+    root_state = training_state_path(output)
     if state_path != root_state:
         _copy_atomic(state_path, root_state)
     return RunState(
@@ -156,15 +164,21 @@ def _state_path(resume: Path) -> Path:
     """Resolve the training state path for a resume argument.
 
     Args:
-        resume: Run directory, ``training_state.pt``, or a checkpoint under ``checkpoints/``.
+        resume: Run directory, ``training_state.pt``, or an ``epoch-NNNN.pt``
+            checkpoint under ``checkpoints/`` (or at the top level of a run
+            written by the intermediate flat layout).
 
     Returns:
         The state file path, whether or not it exists yet.
     """
     path = resume.expanduser().resolve()
     if path.suffix != ".pt":
-        return path / "training_state.pt"
-    if path.parent.name == CHECKPOINT_DIR and path.name.startswith("epoch-"):
+        canonical = training_state_path(path)
+        if canonical.is_file():
+            return canonical
+        legacy = path / TRAINING_STATE
+        return legacy if legacy.is_file() else canonical
+    if path.name.startswith("epoch-"):
         epoch_tag = path.stem.split("-")[1]
         return path.parent / f"state-{epoch_tag}.pt"
     return path
@@ -174,13 +188,17 @@ def _run_dir_from_state_path(state_path: Path) -> Path:
     """Return the run root directory owning ``state_path``.
 
     Args:
-        state_path: Resolved ``training_state.pt`` or ``checkpoints/state-NNNN.pt``.
+        state_path: Resolved ``checkpoints/training_state.pt``,
+            ``checkpoints/epoch-NNNN/state-NNNN.pt`` or ``checkpoints/best_model/``
+            file (top-level files of a flat-layout run resolve to that run
+            directory too).
 
     Returns:
         The run root directory.
     """
-    if state_path.parent.name == CHECKPOINT_DIR:
-        return state_path.parent.parent
+    for ancestor in state_path.parents:
+        if ancestor.name == CHECKPOINT_DIR:
+            return ancestor.parent
     return state_path.parent
 
 
@@ -191,6 +209,7 @@ def _copy_atomic(source: Path, destination: Path) -> None:
         source: Existing file to copy.
         destination: Target path to replace.
     """
+    destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".tmp")
     shutil.copy2(source, temporary)
     temporary.replace(destination)
@@ -232,17 +251,21 @@ def _truncate_jobs(output: Path, max_epoch: int) -> None:
             job.unlink()
 
 
-def restore_best_head(output: Path, filename: str, best_epoch: int) -> None:
-    """Restore the best-head artifact from its per-epoch snapshot when available.
+def restore_best_head(output: Path, best_epoch: int) -> None:
+    """Restore ``checkpoints/best_model/best_model.pt`` from its per-epoch snapshot when available.
 
     Args:
-        output: Run directory holding ``checkpoints/`` and ``filename``.
-        filename: Best-head filename (``depth_head.pt`` or ``detection_head.pt``).
+        output: Run directory holding the checkpoints.
         best_epoch: Best epoch recorded by the resumed state.
     """
     snapshot = checkpoint_path(output, best_epoch)
+    if not snapshot.is_file():
+        # Earlier layouts: files directly under checkpoints/, then at the run top level.
+        snapshot = output / CHECKPOINT_DIR / f"epoch-{best_epoch:04d}.pt"
+    if not snapshot.is_file():
+        snapshot = output / f"epoch-{best_epoch:04d}.pt"
     if snapshot.is_file():
-        _copy_atomic(snapshot, output / filename)
+        _copy_atomic(snapshot, best_head_path(output))
 
 
 def _validate_state(state: dict[str, Any], recipe: RunRecipe) -> None:
@@ -325,7 +348,7 @@ def save_training_state(
         "torch_rng": torch.get_rng_state(),
         "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
     }
-    atomic_torch(output / "training_state.pt", payload)
+    atomic_torch(training_state_path(output), payload)
     atomic_torch(state_checkpoint_path(output, epoch), payload)
 
 

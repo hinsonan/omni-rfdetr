@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from omni.core.artifacts import best_head_path
 from omni.core.cli import add_artifact_arguments, artifact_options
 from omni.core.paths import resolve_dataset, resolve_run_output
 from omni.core.runtime import NATIVE_RESOLUTION, resolve_device_precision
@@ -193,7 +194,7 @@ def run_train(args: argparse.Namespace) -> int:
             **artifact_options(args),
         )
         print(f"Best base-val mAP50 {result['best_val_map50']:.4f} at epoch {result['best_epoch'] + 1}.")
-        print(f"Checkpoint: {output / 'detection_head.pt'}")
+        print(f"Checkpoint: {best_head_path(output)}")
         return 0
     except (ValueError, OSError, KeyError, RuntimeError, FileNotFoundError, TypeError) as error:
         print(f"Train error: {error}", file=sys.stderr)

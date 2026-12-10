@@ -25,7 +25,7 @@ flowchart TD
         S --> LO["Masked adaptation loss<br/>SSI, gradient, ranking, penalty"]
         LO --> OP["AdamW, warmup/cosine, EMA"]
         OP --> V["Validation loss on val split"]
-        V -->|best val loss| C["checkpoints/ + depth_head.pt"]
+        V -->|best val loss| C["checkpoints/epoch-NNNN/ + best_model/"]
         V --> J["history.jsonl, run.json, jobs/"]
         J --> W["CPU worker: plots/ and reports/"]
     end
@@ -87,7 +87,7 @@ omni train depth --collection "$OMNI_DATA_HOME/datasets/depth/pilot" --output ru
 
 # 4. Evaluate on held-out benchmarks, then compare with a teacher run.
 omni eval depth --collection "$OMNI_DATA_HOME/datasets/depth/pilot" \
-  --checkpoint runs/pilot/depth_head.pt --output evals/pilot
+  --checkpoint runs/pilot/checkpoints/best_model/best_model.pt --output evals/pilot
 omni eval compare --student evals/pilot --teacher evals/da3
 ```
 
@@ -126,7 +126,7 @@ which has no dry run.
 | `--limit-samples`, `--limit-batches` | Deterministic smoke limits |
 | `--dry-run` | Validate metadata and recipe only |
 
-Outputs: `recipe.json`, `history.jsonl`, `depth_head.pt` (best EMA), `training_state.pt`.
+Outputs: `recipe.json`, `history.jsonl`, and under `checkpoints/`: `best_model/best_model.pt` (best EMA), `training_state.pt`, and one `epoch-NNNN/` directory per kept epoch (`epoch-NNNN.pt` + `state-NNNN.pt`).
 
 ### `omni eval depth`
 

@@ -64,7 +64,7 @@ def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False
 
     Args:
         model: Detector whose ``prompt_head`` receives the adapter state.
-        path: ``detection_head.pt`` to read.
+        path: Best-model checkpoint file to read (``checkpoints/best_model/best_model.pt`` from a run).
         allow_untrained: Permit a checkpoint whose ``training_status`` is
             ``"untrained"``; intended only for an explicit baseline.
 

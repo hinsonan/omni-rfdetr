@@ -43,7 +43,7 @@ What the first run does:
   manifest recording the seed, fraction and list digests;
 - fills the cache batch by batch in the main process, one teacher call per snapped
   shape, and trains on each batch as it is filled;
-- selects `depth_head.pt` on the holdout split — never on a benchmark.
+- selects `best_model.pt` on the holdout split — never on a benchmark.
 
 Expect a cold epoch to be teacher-bound. It is not 12 hours: the eval path's 2.4 img/s is
 a per-image fp32 latency, while a batched bf16 fill runs at tens of images per second.
@@ -81,7 +81,7 @@ refused, because both are in the run identity.
 
 ```bash
 omni eval depth --root "$OMNI_DATA_HOME" --output "$OMNI_DATA_HOME/runs/eval/student" \
-  --checkpoint "$OMNI_DATA_HOME/runs/depth/coco/depth_head.pt"
+  --checkpoint "$OMNI_DATA_HOME/runs/depth/coco/checkpoints/best_model/best_model.pt"
 
 omni eval depth --model da3 --root "$OMNI_DATA_HOME" --output "$OMNI_DATA_HOME/runs/eval/teacher"
 

@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterable, Sequence
@@ -22,6 +23,13 @@ from omni.core.storage import sha256
 
 MANIFEST = "run.json"
 HISTORY = "history.jsonl"
+TRAINING_STATE = "training_state.pt"
+#: Filename of a run's best checkpoint inside its own ``best_model/`` directory.
+BEST_MODEL = "best_model.pt"
+#: Directory under ``checkpoints/`` holding the best checkpoint (both trainers).
+BEST_MODEL_DIR = "best_model"
+#: Subdirectory holding every model file of a run: per-epoch checkpoints, their
+#: paired resume states, the best head and the latest training state.
 CHECKPOINT_DIR = "checkpoints"
 
 
@@ -325,30 +333,67 @@ def verify_resume(output: Path, identity: dict[str, Any], *, allow_mismatch: boo
     write_json(path, manifest)
 
 
-def checkpoint_path(output: Path, epoch: int) -> Path:
-    """Path of the immutable per-epoch checkpoint.
+def epoch_checkpoint_dir(output: Path, epoch: int) -> Path:
+    """Path of one epoch's own directory inside ``checkpoints/``.
 
     Args:
         output: Run directory.
         epoch: Zero-based epoch index.
 
     Returns:
-        ``checkpoints/epoch-NNNN.pt``.
+        ``checkpoints/epoch-NNNN``.
     """
-    return output / CHECKPOINT_DIR / f"epoch-{epoch:04d}.pt"
+    return output / CHECKPOINT_DIR / f"epoch-{epoch:04d}"
+
+
+def checkpoint_path(output: Path, epoch: int) -> Path:
+    """Path of the immutable per-epoch checkpoint in its own directory.
+
+    Args:
+        output: Run directory.
+        epoch: Zero-based epoch index.
+
+    Returns:
+        ``checkpoints/epoch-NNNN/epoch-NNNN.pt``.
+    """
+    return epoch_checkpoint_dir(output, epoch) / f"epoch-{epoch:04d}.pt"
 
 
 def state_checkpoint_path(output: Path, epoch: int) -> Path:
-    """Path of the per-epoch resumable training state snapshot.
+    """Path of the per-epoch resumable training state snapshot in its own directory.
 
     Args:
         output: Run directory.
         epoch: Zero-based epoch index.
 
     Returns:
-        ``checkpoints/state-NNNN.pt``.
+        ``checkpoints/epoch-NNNN/state-NNNN.pt``.
     """
-    return output / CHECKPOINT_DIR / f"state-{epoch:04d}.pt"
+    return epoch_checkpoint_dir(output, epoch) / f"state-{epoch:04d}.pt"
+
+
+def best_head_path(output: Path) -> Path:
+    """Path of a run's best checkpoint in its own ``best_model/`` directory.
+
+    Args:
+        output: Run directory.
+
+    Returns:
+        ``checkpoints/best_model/best_model.pt``.
+    """
+    return output / CHECKPOINT_DIR / BEST_MODEL_DIR / BEST_MODEL
+
+
+def training_state_path(output: Path) -> Path:
+    """Path of the latest resumable training state inside ``checkpoints/``.
+
+    Args:
+        output: Run directory.
+
+    Returns:
+        ``checkpoints/training_state.pt``.
+    """
+    return output / CHECKPOINT_DIR / TRAINING_STATE
 
 
 def top_best_epochs(
@@ -386,7 +431,11 @@ def top_best_epochs(
 def prune_checkpoints(output: Path, *, keep_last: int, protected: Iterable[int]) -> list[int]:
     """Delete periodic checkpoints beyond the newest ``keep_last``, keeping protected epochs.
 
-    Removes both ``epoch-NNNN.pt`` and its paired ``state-NNNN.pt``.
+    Removes each pruned epoch's whole ``checkpoints/epoch-NNNN/`` directory (model
+    and paired state). Per-epoch files left by earlier layouts — directly under
+    ``checkpoints/`` or at the run top level — are pruned by the same rule, so
+    resuming such a run stays bounded. The ``best_model/`` directory and the latest
+    training state are never touched.
 
     Args:
         output: Run directory.
@@ -401,19 +450,29 @@ def prune_checkpoints(output: Path, *, keep_last: int, protected: Iterable[int])
     """
     if keep_last < 1:
         raise ValueError("keep_last must be at least 1.")
-    directory = output / CHECKPOINT_DIR
-    if not directory.is_dir():
-        return []
-    epochs = sorted(int(path.stem.split("-")[1]) for path in directory.glob("epoch-*.pt"))
+    flat_directories = [output, output / CHECKPOINT_DIR]
+    epochs = sorted(
+        {
+            int(path.stem.split("-")[1])
+            for directory in flat_directories
+            for path in directory.glob("epoch-*.pt")
+        }
+        | {
+            int(path.parent.name.split("-")[1])
+            for path in (output / CHECKPOINT_DIR).glob("epoch-*/epoch-*.pt")
+        }
+    )
     keep = set(epochs[-keep_last:]) | set(protected)
     removed = [epoch for epoch in epochs if epoch not in keep]
     for epoch in removed:
-        checkpoint_path(output, epoch).unlink()
-        state_checkpoint_path(output, epoch).unlink(missing_ok=True)
-    for state_file in directory.glob("state-*.pt"):
-        state_epoch = int(state_file.stem.split("-")[1])
-        if state_epoch not in keep:
-            state_file.unlink()
+        shutil.rmtree(epoch_checkpoint_dir(output, epoch), ignore_errors=True)
+        for directory in flat_directories:
+            (directory / f"epoch-{epoch:04d}.pt").unlink(missing_ok=True)
+            (directory / f"state-{epoch:04d}.pt").unlink(missing_ok=True)
+    for directory in flat_directories:
+        for state_file in directory.glob("state-*.pt"):
+            if int(state_file.stem.split("-")[1]) not in keep:
+                state_file.unlink()
     return removed
 
 

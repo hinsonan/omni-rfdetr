@@ -120,6 +120,7 @@ def atomic_json(
 def atomic_torch(path: Path, value: Any) -> None:
     import torch
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     torch.save(value, temporary)
     temporary.replace(path)

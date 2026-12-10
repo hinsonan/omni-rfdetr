@@ -198,7 +198,7 @@ class TrainingTest(unittest.TestCase):
                     zero_shot_text_bank(("cat", "dog")),
                     zero_shot_recipe(batch_size=1), output, device=torch.device("cpu"),
                 )
-            state = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            state = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
         self.assertEqual(len(scales), 1)
         torch.testing.assert_close(scales[0], state["ema"]["logit_scale"])
 
@@ -233,7 +233,13 @@ class TrainingTest(unittest.TestCase):
                 output,
                 device=torch.device("cpu"),
             )
-            for name in ("recipe.json", "history.jsonl", "detection_head.pt", "training_state.pt", "text_bank.pt"):
+            for name in (
+                "recipe.json",
+                "history.jsonl",
+                "checkpoints/best_model/best_model.pt",
+                "checkpoints/training_state.pt",
+                "text_bank.pt",
+            ):
                 self.assertTrue((output / name).is_file(), name)
             rows = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
             self.assertEqual(len(rows), 1)
@@ -244,7 +250,9 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(result["base_fingerprint"], before)
             self.assertEqual(fingerprint(model.base), before)
 
-            payload = torch.load(output / "detection_head.pt", map_location="cpu", weights_only=True)
+            payload = torch.load(
+                output / "checkpoints" / "best_model" / "best_model.pt", map_location="cpu", weights_only=True
+            )
             self.assertEqual(payload["schema"], 2)
             self.assertEqual(payload["kind"], "omni-zero-shot-head")
             self.assertEqual(payload["variant"], "seg-nano")
@@ -256,13 +264,13 @@ class TrainingTest(unittest.TestCase):
                 result["best_val_map50"],
             )
 
-            state = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            state = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
             self.assertIn("prompt_head.adapter.0.weight", state["head"])
             self.assertIn("logit_scale", state["head"])
             self.assertIn("logit_bias", state["head"])
             self.assertIn("logit_bias", payload)
 
-            loaded = load_zero_shot_head(model, output / "detection_head.pt")
+            loaded = load_zero_shot_head(model, output / "checkpoints" / "best_model" / "best_model.pt")
             self.assertEqual(loaded["training_status"], "trained")
             self.assertEqual(loaded["text"]["dim"], SIGLIP_DIM)
             self.assertAlmostEqual(loaded["logit_bias"], payload["logit_bias"], places=6)
@@ -298,14 +306,14 @@ class TrainingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "run"
             train_zero_shot(model, data, data, text, recipe, output, device=torch.device("cpu"))
-            state1 = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            state1 = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
             self.assertEqual(state1["ema_updates"], 2)
             self.assertGreater(model.context_calls, 0)
             train_zero_shot(
                 model, data, data, text, replace(recipe, epochs=2), output,
                 device=torch.device("cpu"), resume=output,
             )
-            state2 = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            state2 = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
             self.assertEqual(state2["ema_updates"], 4)
 
 

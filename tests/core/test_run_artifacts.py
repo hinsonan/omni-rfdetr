@@ -85,11 +85,15 @@ class RetentionTest(unittest.TestCase):
             output = Path(directory)
             (output / "checkpoints").mkdir()
             for epoch in range(6):
+                checkpoint_path(output, epoch).parent.mkdir(parents=True, exist_ok=True)
                 checkpoint_path(output, epoch).write_bytes(b"x")
                 state_checkpoint_path(output, epoch).write_bytes(b"s")
             removed = prune_checkpoints(output, keep_last=2, protected={1})
             self.assertEqual(removed, [0, 2, 3])
-            remaining = sorted(path.name for path in (output / "checkpoints").iterdir())
+            remaining = sorted(
+                [path.name for path in (output / "checkpoints").glob("epoch-*/epoch-*.pt")]
+                + [path.name for path in (output / "checkpoints").glob("epoch-*/state-*.pt")]
+            )
             self.assertEqual(
                 remaining,
                 [
@@ -100,6 +104,27 @@ class RetentionTest(unittest.TestCase):
                     "state-0004.pt",
                     "state-0005.pt",
                 ],
+            )
+
+    def test_prune_also_removes_flat_top_level_leftovers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "checkpoints").mkdir()
+            for epoch in range(4):
+                # Intermediate flat layout: per-epoch files at the run top level.
+                (output / f"epoch-{epoch:04d}.pt").write_bytes(b"flat")
+                (output / f"state-{epoch:04d}.pt").write_bytes(b"flat")
+                checkpoint_path(output, epoch).parent.mkdir(parents=True, exist_ok=True)
+                checkpoint_path(output, epoch).write_bytes(b"x")
+                state_checkpoint_path(output, epoch).write_bytes(b"s")
+            removed = prune_checkpoints(output, keep_last=2, protected=set())
+            self.assertEqual(removed, [0, 1])
+            self.assertEqual(
+                sorted(path.name for path in (output / "checkpoints").glob("epoch-*") if path.is_dir()),
+                ["epoch-0002", "epoch-0003"],
+            )
+            self.assertEqual(
+                sorted(path.name for path in output.glob("epoch-*.pt")), ["epoch-0002.pt", "epoch-0003.pt"]
             )
 
     def test_top_best_epochs_selects_best_five_for_min_and_max_metrics(self) -> None:
@@ -312,7 +337,11 @@ class TrainerArtifactTest(unittest.TestCase):
             self.assertEqual(len(manifest["identity_sha256"]), 64)
             self.assertIn("torch", manifest["environment"])
 
-            kept = sorted(path.name for path in (output / "checkpoints").iterdir())
+            kept = sorted(
+                [path.name for path in (output / "checkpoints").glob("epoch-*/epoch-*.pt")]
+                + [path.name for path in (output / "checkpoints").glob("epoch-*/state-*.pt")]
+            )
+            self.assertTrue((output / "checkpoints").is_dir())
             rows = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
             best = max(row["epoch"] for row in rows if row["improved"])
             expected_epochs = sorted({2, 3, best})
@@ -325,6 +354,8 @@ class TrainerArtifactTest(unittest.TestCase):
             )
 
             self.assertEqual(len(list((output / "jobs").glob("epoch-*.json"))), 4)
+            job0 = json.loads((output / "jobs" / "epoch-0000.json").read_text())
+            self.assertEqual(job0["checkpoint"], "checkpoints/epoch-0000/epoch-0000.pt")
             self.assertEqual(json.loads((output / "jobs" / "final.json").read_text())["status"], "completed")
             statuses = {
                 json.loads(path.read_text())["epoch"]: json.loads(path.read_text())["status"]
@@ -334,7 +365,9 @@ class TrainerArtifactTest(unittest.TestCase):
             self.assertEqual(statuses[3], "done")
             self.assertTrue((output / "plots" / "loss.png").is_file())
 
-            state = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            state = torch.load(
+                output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True
+            )
             self.assertIn("numpy_rng", state)
             self.assertIn("cuda_rng", state)
             self.assertIn("scaler", state)
@@ -349,8 +382,9 @@ class TrainerArtifactTest(unittest.TestCase):
                 output, device=CPU, keep_checkpoints=1,
             )
             self.assertEqual(json.loads((output / "run.json").read_text())["status"], "completed")
-            self.assertTrue((output / "detection_head.pt").is_file())
-            self.assertEqual(len(list((output / "checkpoints").glob("epoch-*.pt"))), 2)
+            self.assertTrue((output / "checkpoints" / "best_model" / "best_model.pt").is_file())
+            self.assertEqual(len(list((output / "checkpoints").glob("epoch-*/epoch-*.pt"))), 2)
+            self.assertTrue((output / "checkpoints").is_dir())
             self.assertEqual(len(list((output / "jobs").glob("epoch-*.json"))), 2)
             self.assertTrue((output / "plots" / "metric.png").is_file())
 
@@ -409,16 +443,19 @@ class TrainerArtifactTest(unittest.TestCase):
                 output,
                 device=CPU,
                 keep_checkpoints=1,
+                keep_best=5,
                 report=False,
             )
             rows = result["history"]
             expected_best_5 = top_best_epochs(rows, keep_best=5, metric="monitored_loss")
             self.assertEqual(len(expected_best_5), 5)
             kept_epochs = {
-                int(path.stem.split("-")[1]) for path in (output / "checkpoints").glob("epoch-*.pt")
+                int(path.parent.name.split("-")[1])
+                for path in (output / "checkpoints").glob("epoch-*/epoch-*.pt")
             }
             kept_states = {
-                int(path.stem.split("-")[1]) for path in (output / "checkpoints").glob("state-*.pt")
+                int(path.parent.name.split("-")[1])
+                for path in (output / "checkpoints").glob("epoch-*/state-*.pt")
             }
             self.assertTrue(expected_best_5 <= kept_epochs)
             self.assertEqual(kept_epochs, kept_states)
@@ -460,6 +497,7 @@ class TrainerArtifactTest(unittest.TestCase):
                 output,
                 device=CPU,
                 keep_checkpoints=1,
+                keep_best=5,
                 report=False,
             )
             rollback_state = state_checkpoint_path(output, 1)

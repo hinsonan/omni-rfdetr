@@ -15,14 +15,15 @@ def add_artifact_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--keep-checkpoints",
         type=int,
-        default=3,
-        help="Newest periodic epoch checkpoints to keep; the best epochs are always kept (default 3)",
+        default=5,
+        help="Newest periodic epoch checkpoints to keep at the run top level; "
+        "the best epoch is always kept (default 5)",
     )
     parser.add_argument(
         "--keep-best",
         type=int,
-        default=5,
-        help="Best epochs by validation metric to keep for rollback/restart (default 5)",
+        default=1,
+        help="Best epochs by validation metric to keep for rollback/restart (default 1: the best checkpoint)",
     )
     parser.add_argument(
         "--no-report", action="store_true", help="Skip the background plot worker (plots can be rebuilt later)"

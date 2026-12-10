@@ -2,7 +2,7 @@
 
 The pretrained detector is never optimized. Every epoch trains the transferred
 DPT under the adopted recipe, evaluates the EMA shadow on the collection
-validation split, and selects ``depth_head.pt`` by validation loss only. Held-out
+validation split, and selects ``checkpoints/best_model/best_model.pt`` by validation loss only. Held-out
 NYUv2/KITTI/DA-2K/DIODE images never enter this loop.
 
 A run is resumable: ``training_state.pt`` stores the raw head, EMA shadow,
@@ -29,7 +29,7 @@ from torch.utils.data import Dataset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from omni.core.artifacts import (
-    CHECKPOINT_DIR,
+    best_head_path,
     checkpoint_path,
     environment_state,
     memory_peak,
@@ -77,8 +77,8 @@ def train_depth(
     precision: str = "fp32",
     resume: Path | None = None,
     provenance: dict[str, Any] | None = None,
-    keep_checkpoints: int = 3,
-    keep_best: int = 5,
+    keep_checkpoints: int = 5,
+    keep_best: int = 1,
     report: bool = True,
     allow_mismatch: bool = False,
     depth_pretrained: bool = True,
@@ -87,7 +87,7 @@ def train_depth(
     """Adapt ``model.depth_head`` and return the run summary.
 
     ``output`` must be a fresh directory unless ``resume`` points at a previous
-    run (directory, ``training_state.pt``, or ``checkpoints/state-NNNN.pt``), in
+    run (directory, ``training_state.pt``, or ``state-NNNN.pt``), in
     which case ``output`` must be that run's directory. Existing checkpoints are
     never overwritten silently.
 
@@ -99,8 +99,8 @@ def train_depth(
         output: Fresh run directory, or the directory being resumed.
         device: Device training runs on.
         precision: Requested arithmetic mode.
-        resume: Previous run directory, ``training_state.pt``, or a checkpoint
-            under ``checkpoints/``.
+        resume: Previous run directory, ``training_state.pt``, or an
+            ``epoch-NNNN.pt`` checkpoint (top level, or legacy ``checkpoints/``).
         provenance: Collection provenance recorded in ``run.json`` and checkpoints.
         keep_checkpoints: Newest periodic checkpoints to keep; the best epochs are always kept.
         keep_best: Best epochs by validation loss to keep for rollback/restart.
@@ -124,7 +124,7 @@ def train_depth(
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
     base_fingerprint = freeze_base(model)
     if run.state is not None:
-        restore_best_head(run.output, "depth_head.pt", run.best_epoch)
+        restore_best_head(run.output, run.best_epoch)
         _validate_resume_base(run.output, base_fingerprint, getattr(model, "variant", None))
     identity = run_identity(
         variant=getattr(model, "variant", None), precision=precision, recipe=recipe.to_dict(), provenance=provenance
@@ -140,7 +140,6 @@ def train_depth(
     else:
         verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
         update_manifest(run.output, status="running")
-    (run.output / CHECKPOINT_DIR).mkdir(exist_ok=True)
     model.to(device)
     seed_all(recipe.seed)
     plan = plan_epoch(train_data, recipe, recipe.epochs)
@@ -153,7 +152,7 @@ def train_depth(
     try:
         _log_start(run, recipe, plan, val_data, device, precision, provenance)
         _run_epochs(model, head, train_data, val_data, recipe, run, objects, provenance, device, precision)
-        if not (run.output / "depth_head.pt").is_file():
+        if not best_head_path(run.output).is_file():
             raise ValueError("Training produced no supervised images and no checkpoint.")
         assert_base_unchanged(model, base_fingerprint)
         status = "completed"
@@ -189,7 +188,12 @@ def _validate_resume_base(output: Path, expected: str | None, variant: str | Non
     Raises:
         ValueError: If the checkpoint or base identity is missing or incompatible.
     """
-    path = output / "depth_head.pt"
+    path = best_head_path(output)
+    # Runs written before best_model/: grouped checkpoints/best_model.pt, then
+    # checkpoints/depth_head.pt, then the flat top-level depth_head.pt.
+    for legacy in ("checkpoints/best_model.pt", "checkpoints/depth_head.pt", "depth_head.pt"):
+        if not path.is_file():
+            path = output / legacy
     if not path.is_file() or expected is None:
         raise ValueError("Cannot verify the original base for this depth resume.")
     with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
@@ -410,7 +414,7 @@ def _run_epoch(
         recipe, provenance, model, head, objects.ema, epoch, run.best, stage, diagnostics
     )
     if improved:
-        atomic_torch(run.output / "depth_head.pt", payload)
+        atomic_torch(best_head_path(run.output), payload)
     atomic_torch(checkpoint_path(run.output, epoch), payload)
     row = _epoch_row(
         recipe, run, train_stats, validation, diagnostics, objects.optimizer, stage, epoch, improved, started

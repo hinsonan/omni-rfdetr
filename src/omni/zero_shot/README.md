@@ -25,7 +25,7 @@ flowchart TD
         M --> L["Sigmoid focal alignment loss<br/>against the text bank + GT-box RoIs"]
         L --> OP["prompt_head adapter, scale and bias<br/>AdamW, warmup/cosine, EMA"]
         OP --> V["Validation on base valid<br/>calibrated mAP50 and mAP50-95"]
-        V -->|best mAP50| C["detection_head.pt + text_bank.pt"]
+        V -->|best mAP50| C["best_model.pt + text_bank.pt"]
         V --> J["history.jsonl, run.json, jobs/"]
         J --> W["CPU worker: plots/ and reports/"]
     end
@@ -135,17 +135,17 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 ```bash
 # Zero-shot: novel text bank only.
 omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
-  --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/detection_head.pt" \
+  --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/checkpoints/best_model/best_model.pt" \
   --mode zsd --output "$OMNI_DATA_HOME/runs/eval/zsd"
 
 # Base sanity check on the validation split.
 omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
-  --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/detection_head.pt" \
+  --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/checkpoints/best_model/best_model.pt" \
   --mode standard --output "$OMNI_DATA_HOME/runs/eval/standard"
 
 # Few-shot curve from one 10-shot build.
 omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
-  --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/detection_head.pt" \
+  --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/checkpoints/best_model/best_model.pt" \
   --mode fsod --shots 1 2 5 10 --alpha 0.5 \
   --output "$OMNI_DATA_HOME/runs/eval/fsod"
 ```
@@ -168,7 +168,7 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 
 The `PromptHead` adapter, a scalar log-temperature and a scalar logit bias train. The
 RF-DETR base never gets gradients, so the checkpoint is a small sibling head like
-`depth_head.pt`.
+`best_model.pt`.
 
 ```mermaid
 flowchart TD
@@ -183,7 +183,7 @@ flowchart TD
     I --> J["EMA adapter, scale, bias"]
     J --> K["Validate on valid split<br/>calibrated mAP50"]
     K --> L{"best mAP50?"}
-    L -- yes --> M["write detection_head.pt"]
+    L -- yes --> M["write best_model.pt"]
     L -- no --> N{"patience reached?"}
     M --> N
     N -- no --> A
@@ -237,7 +237,7 @@ loss = sum(pos * a * (1-p)^g * -log(p) + neg * (1-a) * p^g * -log(1-p)) / normal
 
 ```mermaid
 flowchart TD
-    A["detection_head.pt"] --> B{"--mode"}
+    A["best_model.pt"] --> B{"--mode"}
     B -- zsd --> C["novel text bank"]
     B -- standard --> D["base text bank"]
     B -- fsod --> E["support prototypes<br/>+ optional text blend"]
@@ -266,7 +266,7 @@ flowchart TD
 
 ## Outputs
 
-`detection_head.pt` (schema 2, kind `omni-zero-shot-head`):
+`best_model.pt` (schema 2, kind `omni-zero-shot-head`):
 
 ```json
 {
@@ -287,8 +287,8 @@ flowchart TD
 |---|---|
 | `recipe.json` | Resolved recipe |
 | `history.jsonl` | Per-epoch loss, val mAP50, LR, match counts, timing |
-| `detection_head.pt` | Best EMA adapter, base fingerprint, metadata |
-| `training_state.pt` | Raw adapter, EMA, optimizer, scheduler, scaler, RNG, recipe and epoch |
+| `checkpoints/best_model/best_model.pt` | Best EMA adapter, base fingerprint, metadata |
+| `checkpoints/training_state.pt` | Raw adapter, EMA, optimizer, scheduler, scaler, RNG, recipe and epoch |
 | `text_bank.pt` | Base-class bank used in training |
 
 Evaluation writes `summary.json`, `protocol.json`, `run.json`, `per_image.jsonl`,

@@ -87,7 +87,7 @@ class LoopTest(unittest.TestCase):
                 ProbeModel(), [sample(0)], [sample(0)], probe_recipe(epochs=1), output, device=torch.device("cpu")
             )
             self.assertEqual(calls, 1)  # Only the resumable-state serialization.
-            state = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            state = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
             self.assertTrue(all(value.device.type == "cpu" for value in state["ema"].values()))
 
     def test_all_invalid_batch_is_counted_as_skipped(self) -> None:
@@ -112,8 +112,8 @@ class LoopTest(unittest.TestCase):
             first = train_depth(model, rows, val, recipe, output, device=torch.device("cpu"))
             self.assertEqual(len(first["history"]), 2)
             self.assertTrue(first["base_unchanged"])
-            self.assertTrue((output / "depth_head.pt").is_file())
-            self.assertTrue((output / "training_state.pt").is_file())
+            self.assertTrue((output / "checkpoints" / "best_model" / "best_model.pt").is_file())
+            self.assertTrue((output / "checkpoints" / "training_state.pt").is_file())
             self.assertTrue((output / "recipe.json").is_file())
             history = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
             self.assertEqual([row["epoch"] for row in history], [0, 1])
@@ -121,7 +121,7 @@ class LoopTest(unittest.TestCase):
             self.assertTrue(all("val_parts" in row and "lr_preserve" in row for row in history))
             from omni.depth.core.checkpoint import load_depth_head
 
-            loaded = load_depth_head(model, output / "depth_head.pt")
+            loaded = load_depth_head(model, output / "checkpoints" / "best_model" / "best_model.pt")
             self.assertEqual(loaded["training_status"], "trained")
             self.assertIn("EMA training-split validation", str(loaded["metadata"]["selection"]))
             self.assertIn("diagnostics", loaded["metadata"])
@@ -132,7 +132,9 @@ class LoopTest(unittest.TestCase):
             self.assertEqual(len(resumed["history"]), 3)
             self.assertEqual(resumed["history"][-1]["epoch"], 2)
             self.assertIsNotNone(resumed["resumed_from"])
-            state_after = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            state_after = torch.load(
+                output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True
+            )
             self.assertEqual(state_after["ema_updates"], 9)
 
             with self.assertRaises(ValueError):

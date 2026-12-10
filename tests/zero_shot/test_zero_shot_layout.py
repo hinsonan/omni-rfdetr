@@ -132,8 +132,8 @@ def test_published_layout_one_epoch_and_few_shot_evaluation(
                              zero_shot_recipe(batch_size=1), tmp_path / "run",
                              device=torch.device("cpu"))
     assert result["base_unchanged"]
-    assert (tmp_path / "run/detection_head.pt").is_file()
-    checkpoint = tmp_path / "run/detection_head.pt"
+    assert (tmp_path / "run/checkpoints/best_model/best_model.pt").is_file()
+    checkpoint = tmp_path / "run/checkpoints/best_model/best_model.pt"
     config = ZeroShotEvalConfig(root=tmp_path, dataset=dataset, checkpoint=checkpoint,
                                 output=tmp_path / "eval", mode="fsod", shots=(1,), previews=0,
                                 device="cpu", precision="fp32")
