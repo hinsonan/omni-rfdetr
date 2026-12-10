@@ -20,8 +20,9 @@ Usage:
         --images /data/frames --without-cache --splits /data/frames.cache/splits \\
         --preview-rows 1000 --repo-id you/omni-depth-coco
 
-    # Rehearse without uploading:
+    # Rehearse without uploading, or stage a verified pack to upload later:
     python scripts/upload_depth.py --images /data/frames --dry-run
+    python scripts/upload_depth.py --images /data/frames --repo-id you/omni-depth-coco --no-upload
 
 Consumer side:
     hf download you/omni-depth-coco --repo-type dataset --local-dir omni-depth-coco
@@ -118,8 +119,10 @@ def main(argv: list[str] | None = None) -> int:
     (staging / "README.md").write_text(_readme(args.repo_id, cache, manifest, summary, preview))
     print(f"Wrote {len(shards)} shard(s), {total / 2**30:.2f} GiB, to {staging}")
 
-    if args.repo_id:
+    if args.repo_id and not args.no_upload:
         _upload(staging, args.repo_id, args.private)
+    elif args.repo_id:
+        print(f"Staged for {args.repo_id}; upload skipped (--no-upload).")
     else:
         print("No --repo-id given; the shards are local only.")
     print("\nConsumer side:")
@@ -170,6 +173,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--shard-gb", type=float, default=2.0, help="Target size of one tar shard (default: 2).")
     parser.add_argument("--no-extract-copy", action="store_true", help="Do not bundle extract_dataset.py.")
     parser.add_argument("--dry-run", action="store_true", help="List what would be packed; write and upload nothing.")
+    parser.add_argument(
+        "--no-upload",
+        action="store_true",
+        help="Stage the pack, recording --repo-id, but upload nothing. Verify the shards first, then upload.",
+    )
     return parser.parse_args(argv)
 
 

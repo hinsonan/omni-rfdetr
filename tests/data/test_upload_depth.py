@@ -185,6 +185,24 @@ def test_without_cache_packs_images_and_splits_only(tmp_path: Path) -> None:
     assert packed["val_txt_sha256"] == hashlib.sha256(b"0002.jpg\n").hexdigest()
 
 
+def test_no_upload_stages_the_repo_id_and_skips_the_network(tmp_path: Path) -> None:
+    """``--no-upload`` records the target repository but stops before uploading."""
+    images, _cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    out = tmp_path / "repo"
+    argv = [
+        "--images", str(images), "--without-cache",
+        "--repo-id", "someone/omni-depth-images", "--no-upload", "--out", str(out),
+    ]
+    assert upload.main(argv) == 0
+
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["repo_id"] == "someone/omni-depth-images"
+    card = (out / "README.md").read_text()
+    assert "# someone/omni-depth-images" in card
+    assert "hinsonan" not in card
+
+
 def test_preview_renders_depth_from_a_labels_directory(tmp_path: Path) -> None:
     """The preview parquet carries RGB plus a rendered depth for the train samples."""
     pa = pytest.importorskip("pyarrow")
