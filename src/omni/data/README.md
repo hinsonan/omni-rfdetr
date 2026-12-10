@@ -138,6 +138,12 @@ violations:
 - a novel-class box in train or valid;
 - a base-class box in a non-generalized test split.
 
+It is a deliberate recheck, not part of the build: `prepare detection` already rejects
+duplicate image keys, duplicate image bytes and held-out hits while it assembles the
+sources, and it drops novel boxes from the base rows. The audit re-derives those from the
+published files and adds the checks the build does not make, at the cost of decoding
+every image.
+
 Near-duplicates (difference hash within 5 bits, across splits) are listed but never
 fail the audit. Novel-class boxes dropped from base and validation are counted in
 `dataset.json` (`known_novel_boxes_in_base`).
