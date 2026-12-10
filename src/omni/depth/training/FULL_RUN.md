@@ -117,9 +117,9 @@ card reports the counts, cache schema, teacher pins and split recipe it reads fr
 cache itself, so it cannot drift from the shards beside it. Repositories are created
 public; pass `--private` to stage a private copy.
 
-**Ship images only unless the cache will actually be warm.** `--without-cache` (with
-`--splits <cache>/splits` to keep the same partition) packs pixels and lists only; every
-consumer labels locally on epoch 1. `--preview-rows 1000` adds a browsable
+**Ship images only unless the cache will actually be warm.** `--without-cache` packs pixels
+only; every consumer labels locally on epoch 1 and makes its own partition, since the packer
+ships no train/val split. `--preview-rows 1000` adds a browsable
 `preview/dataset-preview.parquet` (RGB + rendered depth) and the viewer config on the card;
 add `--preview-labels <old collection train/depth dir>` if there is no cache to render from.
 

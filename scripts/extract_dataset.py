@@ -195,10 +195,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Extracted {extracted} file(s) into {output}")
     images = output / "images"
     cache = output / "cache"
-    split_flag = f" --split {output / 'splits'}" if (output / "splits").is_dir() else ""
     print("Next steps:")
-    print(f"  omni train depth --images {images} --cache {cache}{split_flag} --dry-run")
-    print(f"  omni train depth --images {images} --cache {cache}{split_flag} --output runs/{manifest['name']}")
+    print(f"  omni train depth --images {images} --cache {cache} --dry-run")
+    print(f"  omni train depth --images {images} --cache {cache} --output runs/{manifest['name']}")
     if cache.is_dir():
         print("The cache was keyed to the producer's image root; extract to that same path to reuse it.")
     else:

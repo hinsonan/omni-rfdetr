@@ -47,19 +47,22 @@ HF_TOKEN=hf_... python scripts/upload_depth.py \
 
 It writes `shard-XXXX.tar` plus `manifest.json`, an `extract_dataset.py`, and a dataset
 card, then uploads the folder. The card and the manifest are built from what was packed:
-image and cache-entry counts, the cache schema, teacher pins and the split recipe are read
-from `index.json` and `splits/manifest.json`, and the manifest records the packing command.
+image and cache-entry counts, the cache schema and teacher pins are read from `index.json`,
+and the manifest records the packing command.
 `--shard-gb` controls shard size, `--dry-run` lists the payload without writing.
 
-**The cache is optional.** `--without-cache` packs images only (plus `--splits <dir>` for a
-top-level `splits/` tree); the consumer's first epoch then labels locally. Prefer this for a
-public release: a shipped cache is only warm when the consumer extracts to the producer's
-absolute image root.
+**No train/val split is packed.** The artifact is an image directory; the trainer makes the
+partition itself when it first scans the images, so there is nothing to keep in step with the
+data. `--holdout-fraction` and `--holdout` control it at training time.
+
+**The cache is optional.** `--without-cache` packs images only; the consumer's first epoch
+then labels locally. Prefer this for a public release: a shipped cache is only warm when the
+consumer extracts to the producer's absolute image root.
 
 **Preview.** `--preview-rows 1000` also writes `preview/dataset-preview.parquet` (evenly
-spaced train samples, RGB plus an 8-bit depth render) and adds the viewer config to the
-card, so the dataset page is browsable without downloading the shards. Depth comes from the
-packed cache, or from `--preview-labels <dir>` of `<image-stem>.npz` files when no cache is
+spaced samples, RGB plus an 8-bit depth render) and adds the viewer config to the card, so
+the dataset page is browsable without downloading the shards. Depth comes from the packed
+cache, or from `--preview-labels <dir>` of `<image-stem>.npz` files when no cache is
 shipped; with neither it is RGB only. Requires `pyarrow` (plus `numpy`/`Pillow`). The preview
 is a display artifact, never a training target.
 

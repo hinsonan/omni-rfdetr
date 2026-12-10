@@ -15,9 +15,9 @@ Usage:
         --images /data/frames --cache /data/frames.cache \\
         --repo-id you/omni-depth-coco
 
-    # Images only (no cache), with the split lists and a browsable preview:
+    # Images only (no cache), with a browsable preview:
     HF_TOKEN=hf_... python scripts/upload_depth.py \\
-        --images /data/frames --without-cache --splits /data/frames.cache/splits \\
+        --images /data/frames --without-cache \\
         --preview-rows 1000 --repo-id you/omni-depth-coco
 
     # Rehearse without uploading, or stage a verified pack to upload later:
@@ -70,14 +70,10 @@ def main(argv: list[str] | None = None) -> int:
     cache = _resolve_cache(args, images)
     if cache is not None:
         _check_cache_root(cache, images)
-    splits_dir = _resolve_splits(args)
-    overrides = _portable_splits(splits_dir)
     sources = [("images", images)] + ([("cache", cache)] if cache is not None else [])
-    sources += [("splits", splits_dir)] if splits_dir is not None else []
-    files = list(_iter_payload(sources, overrides))
+    files = list(_iter_payload(sources))
     if not files:
         raise SystemExit("Nothing to pack: the selected directories are empty.")
-    _check_split_coverage(splits_dir, files, images)
     total = sum(item[2] for item in files)
     print(f"Packing {len(files)} file(s), {total / 2**30:.2f} GiB from {images}")
     if cache is not None:
@@ -94,9 +90,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     staging = _staging_dir(args)
-    shards = _write_shards(files, staging, args.shard_gb, overrides)
+    shards = _write_shards(files, staging, args.shard_gb)
     preview = (
-        _write_preview(args, staging, files, images, cache, splits_dir) if args.preview_rows > 0 else None
+        _write_preview(args, staging, files, images, cache) if args.preview_rows > 0 else None
     )
     manifest = {
         "schema": 1,
@@ -108,7 +104,6 @@ def main(argv: list[str] | None = None) -> int:
         "image_root": str(images),
         "cache_root": str(cache) if cache is not None else None,
         "includes_cache": cache is not None,
-        "includes_splits": splits_dir is not None,
         "preview": preview,
         "dataset_bytes": total,
         "dataset_files": len(files),
@@ -116,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     (staging / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     _copy_extractor(staging)
-    summary = _summarise(files, cache, splits_dir)
+    summary = _summarise(files, cache)
     (staging / "README.md").write_text(_readme(args.repo_id, cache, manifest, summary, preview))
     print(f"Wrote {len(shards)} shard(s), {total / 2**30:.2f} GiB, to {staging}")
 
@@ -152,16 +147,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Pack images only, even when a sibling cache exists. The consumer's first epoch labels locally.",
     )
     parser.add_argument(
-        "--splits",
-        type=Path,
-        help="Split directory holding train.txt/val.txt, packed as a top-level splits/ tree "
-        "whose manifest is rewritten portable so any extracted image root can read it.",
-    )
-    parser.add_argument(
         "--preview-rows",
         type=int,
         default=0,
-        help="Write preview/dataset-preview.parquet with this many evenly spaced train samples (0 disables).",
+        help="Write preview/dataset-preview.parquet with this many evenly spaced samples (0 disables).",
     )
     parser.add_argument(
         "--preview-labels",
@@ -205,103 +194,6 @@ def _resolve_cache(args: argparse.Namespace, images: Path) -> Path | None:
     return sibling if sibling.is_dir() else None
 
 
-def _resolve_splits(args: argparse.Namespace) -> Path | None:
-    """Pick the split directory to pack as a top-level ``splits/`` tree.
-
-    Args:
-        args: Parsed arguments.
-
-    Returns:
-        The splits directory, or ``None`` when none was requested.
-
-    Raises:
-        SystemExit: If the directory or its ``train.txt`` does not exist.
-    """
-    if args.splits is None:
-        return None
-    splits = args.splits.expanduser().resolve()
-    if not (splits / "train.txt").is_file():
-        raise SystemExit(f"--splits {splits} has no train.txt; expected a split directory.")
-    return splits
-
-
-def _portable_splits(splits_dir: Path | None) -> dict[Path, bytes]:
-    """Return a rewritten splits manifest that any extracted image root can read.
-
-    A scan records the absolute root it walked, and a published dataset cannot
-    require that: consumers extract to their own path. The packed manifest keeps
-    that root as provenance, adds ``portable: true`` so
-    :func:`omni.data.image_source.read_split` accepts any root, and carries
-    digests recomputed from the lists actually being packed.
-
-    Args:
-        splits_dir: Split directory being packed, or ``None``.
-
-    Returns:
-        Overrides keyed by source path, holding the packed ``manifest.json`` bytes.
-    """
-    if splits_dir is None:
-        return {}
-    path = splits_dir / "manifest.json"
-    document: dict[str, Any] = (
-        json.loads(path.read_text(encoding="utf-8"))
-        if path.is_file()
-        else {"kind": "omni-image-split", "version": 1}
-    )
-    document["portable"] = True
-    document["counts"] = {
-        "train": _line_count(splits_dir / "train.txt"),
-        "valid": _line_count(splits_dir / "val.txt"),
-    }
-    document["train_txt_sha256"] = _file_digest(splits_dir / "train.txt")
-    document["val_txt_sha256"] = _file_digest(splits_dir / "val.txt")
-    return {path: (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()}
-
-
-def _check_split_coverage(
-    splits_dir: Path | None, files: list[tuple[str, str, int, Path]], images: Path
-) -> None:
-    """Refuse a split directory whose lists name images this pack does not carry.
-
-    A published split is a promise about the packed payload. Checking it here costs
-    one pass over two text lists and turns a consumer-side failure, after a long
-    download, into a refusal before the first shard is written.
-
-    Args:
-        splits_dir: Split directory being packed, or ``None``.
-        files: Packed payload entries of ``(top, relative, size, path)``.
-        images: Image root the payload was walked from.
-
-    Raises:
-        SystemExit: If a list names an unpacked path, or a path is in both lists.
-    """
-    if splits_dir is None:
-        return
-    packed = {relative for top, relative, _size, _path in files if top == "images"}
-    lists: dict[str, list[str]] = {}
-    for name in ("train.txt", "val.txt"):
-        text = (splits_dir / name).read_text(encoding="utf-8")
-        lists[name] = [line.strip() for line in text.splitlines() if line.strip()]
-    missing = [path for paths in lists.values() for path in paths if path not in packed]
-    if missing:
-        raise SystemExit(
-            f"--splits {splits_dir} names {len(missing)} image(s) that {images} does not contain, "
-            f"e.g. {missing[:3]}. Pack the images or rescan the split."
-        )
-    overlap = set(lists["train.txt"]) & set(lists["val.txt"])
-    if overlap:
-        raise SystemExit(
-            f"--splits {splits_dir} lists {len(overlap)} image(s) in both train.txt and val.txt, "
-            f"e.g. {sorted(overlap)[:3]}."
-        )
-    unassigned = packed - set(lists["train.txt"]) - set(lists["val.txt"])
-    if unassigned:
-        print(
-            f"Warning: {len(unassigned)} packed image(s) are in neither split, "
-            f"e.g. {sorted(unassigned)[:3]}."
-        )
-
-
 def _file_digest(path: Path) -> str:
     """Return the SHA-256 hex digest of one file.
 
@@ -342,20 +234,15 @@ def _check_cache_root(cache: Path, images: Path) -> None:
         )
 
 
-def _iter_payload(
-    sources: list[tuple[str, Path]], overrides: dict[Path, bytes] | None = None
-) -> Iterator[tuple[str, str, int, Path]]:
+def _iter_payload(sources: list[tuple[str, Path]]) -> Iterator[tuple[str, str, int, Path]]:
     """Yield every publishable file, deterministically and without following symlinks.
 
     Args:
         sources: ``(name, directory)`` pairs that become top-level shard directories.
-        overrides: Replacement bytes keyed by source path; their length is the
-            size reported, so an overridden file is packed with its new content.
 
     Yields:
         ``(top, relative, size, path)`` per regular file, sorted per source.
     """
-    replacements = overrides or {}
     for top, root in sources:
         found: list[tuple[str, int, Path]] = []
         for directory, dirnames, filenames in os.walk(root, followlinks=False):
@@ -364,10 +251,9 @@ def _iter_payload(
                 if name.endswith(SKIP_SUFFIXES):
                     continue
                 path = Path(directory) / name
-                if path not in replacements and (path.is_symlink() or not path.is_file()):
+                if path.is_symlink() or not path.is_file():
                     continue
-                size = len(replacements[path]) if path in replacements else path.stat().st_size
-                found.append((path.relative_to(root).as_posix(), size, path))
+                found.append((path.relative_to(root).as_posix(), path.stat().st_size, path))
         for relative, size, path in sorted(found):
             yield top, relative, size, path
 
@@ -393,7 +279,6 @@ def _write_shards(
     files: list[tuple[str, str, int, Path]],
     staging: Path,
     shard_gb: float,
-    overrides: dict[Path, bytes] | None = None,
 ) -> list[dict[str, object]]:
     """Write deterministic tar shards and return their manifest entries.
 
@@ -401,12 +286,10 @@ def _write_shards(
         files: ``(top, relative, size, path)`` payload tuples.
         staging: Directory receiving ``shard-XXXX.tar``.
         shard_gb: Target size of one shard in gigabytes.
-        overrides: Replacement bytes keyed by source path.
 
     Returns:
         Manifest entries with ``path``, ``bytes``, ``sha256`` and ``files``.
     """
-    replacements = overrides or {}
     limit = int(max(0.001, shard_gb) * 2**30)
     shards: list[dict[str, object]] = []
     index = 0
@@ -421,7 +304,7 @@ def _write_shards(
             index += 1
             archive = tarfile.open(staging / f"shard-{index:04d}.tar", "w")
             current, counted = 0, 0
-        _add_regular(archive, path, f"{top}/{relative}", size, replacements.get(path))
+        _add_regular(archive, path, f"{top}/{relative}", size)
         current += size
         counted += 1
     if archive is not None:
@@ -430,9 +313,7 @@ def _write_shards(
     return shards
 
 
-def _add_regular(
-    archive: tarfile.TarFile, path: Path, arcname: str, size: int, content: bytes | None = None
-) -> None:
+def _add_regular(archive: tarfile.TarFile, path: Path, arcname: str, size: int) -> None:
     """Add one file to a shard as a regular entry, dereferencing any symlink.
 
     Args:
@@ -440,15 +321,11 @@ def _add_regular(
         path: Source file.
         arcname: Member name inside the shard.
         size: File size in bytes.
-        content: Replacement bytes to pack instead of the file's own content.
     """
     info = tarfile.TarInfo(arcname)
     info.size = size
     info.mode = 0o644
     info.mtime = int(path.stat().st_mtime)
-    if content is not None:
-        archive.addfile(info, io.BytesIO(content))
-        return
     with path.open("rb") as source:
         archive.addfile(info, source)
 
@@ -554,18 +431,7 @@ def _readme(
         ]
     if not index:
         lines.append("| Cache | none shipped (images only) |")
-    split: dict[str, Any] = summary.get("split") or {}
-    if split:
-        counts = split.get("counts") or {}
-        lines.append(f"| Split | train `{counts.get('train')}` / valid `{counts.get('valid')}` |")
-        if split.get("seed") is not None:
-            lines.append(
-                f"| Split recipe | `seed={split.get('seed')}`, `holdout_fraction={split.get('holdout_fraction')}` |"
-            )
-    elif has_cache:
-        lines.append("| Split | not yet written (the cache holds no `splits/manifest.json`) |")
-    else:
-        lines.append("| Split | none shipped; a deterministic holdout is written on first training |")
+    lines.append("| Split | none shipped; the image directory is the whole dataset |")
     if preview:
         depth_note = (
             "plus an 8-bit render of its depth label (display only, never a training target)"
@@ -576,7 +442,7 @@ def _readme(
             "",
             "## Preview",
             "",
-            f"`preview/dataset-preview.parquet` holds {preview['rows']} evenly spaced train samples, "
+            f"`preview/dataset-preview.parquet` holds {preview['rows']} evenly spaced samples, "
             f"{depth_note}, so the dataset viewer on this page can render pairs without downloading the shards.",
             "",
         ]
@@ -617,39 +483,32 @@ def _readme(
             "",
         ]
     elif not has_cache:
-        split_flag = " --split <extract>/splits" if manifest.get("includes_splits") else ""
         lines += [
             "## Train (cold cache)",
             "",
             "```bash",
-            f"omni train depth --images <extract>/images --cache <extract>/images.cache{split_flag} \\",
+            "omni train depth --images <extract>/images --cache <extract>/images.cache \\",
             "    --variant seg-nano --epochs 10 --output runs/depth/<name>",
             "```",
             "",
+            "The first run scans the image directory, writes a deterministic holdout beside the cache",
+            "(`--holdout-fraction`, default `0.05`, or `--holdout <list>` for your own), and labels",
+            "with the DA3 teacher; later runs reuse both, so later epochs are pure disk reads.",
+            "",
         ]
-        if manifest.get("includes_splits"):
-            lines += [
-                "`splits/` lists relative paths and is portable: it names the producer's own partition and",
-                "applies to whatever image root you extract to, so no re-scan is needed.",
-                "",
-            ]
     return "\n".join(lines)
 
 
-def _summarise(
-    files: list[tuple[str, str, int, Path]], cache: Path | None, splits_dir: Path | None = None
-) -> dict[str, Any]:
-    """Count the packed payload and read the cache index and split records.
+def _summarise(files: list[tuple[str, str, int, Path]], cache: Path | None) -> dict[str, Any]:
+    """Count the packed payload and read the cache's own records.
 
     Args:
         files: ``(top, relative, size, path)`` payload tuples.
         cache: Cache directory that was packed, or ``None``.
-        splits_dir: Top-level splits directory that was packed, or ``None``.
 
     Returns:
-        Image counts, cache-entry count, and the parsed ``index.json`` and split
-        manifest when they exist. A packed top-level ``splits/`` supplies the
-        split counts even when no cache is shipped.
+        Image counts, cache-entry count, and the parsed ``index.json`` when a
+        cache is shipped.
     """
     images_info = {"files": 0, "bytes": 0}
     entries = 0
@@ -664,36 +523,7 @@ def _summarise(
         index = cache / "index.json"
         if index.is_file():
             summary["index"] = json.loads(index.read_text())
-        split = cache / "splits" / "manifest.json"
-        if split.is_file():
-            summary["split"] = json.loads(split.read_text())
-    if splits_dir is not None:
-        manifest_file = splits_dir / "manifest.json"
-        if manifest_file.is_file():
-            summary["split"] = json.loads(manifest_file.read_text())
-        else:
-            summary["split"] = {
-                "counts": {
-                    "train": _line_count(splits_dir / "train.txt"),
-                    "valid": _line_count(splits_dir / "val.txt"),
-                }
-            }
     return summary
-
-
-def _line_count(path: Path) -> int:
-    """Count non-empty lines of a split list.
-
-    Args:
-        path: Split list file.
-
-    Returns:
-        The number of non-empty lines, or 0 when the file is absent.
-    """
-    if not path.is_file():
-        return 0
-    return sum(1 for line in path.read_text().splitlines() if line.strip())
-
 
 
 def _write_preview(
@@ -702,13 +532,12 @@ def _write_preview(
     files: list[tuple[str, str, int, Path]],
     images: Path,
     cache: Path | None,
-    splits_dir: Path | None,
 ) -> dict[str, Any]:
     """Write ``preview/dataset-preview.parquet`` and return its manifest record.
 
-    Samples are evenly spaced over the train list (or over every packed image when
-    no split list is available). Depth comes from the packed cache when there is
-    one, else from ``--preview-labels``; with neither, the preview is RGB only.
+    Samples are evenly spaced over the packed images. Depth comes from the packed
+    cache when there is one, else from ``--preview-labels``; with neither, the
+    preview is RGB only.
 
     Args:
         args: Parsed arguments.
@@ -716,7 +545,6 @@ def _write_preview(
         files: ``(top, relative, size, path)`` payload tuples.
         images: Resolved image directory.
         cache: Cache directory that was packed, or ``None``.
-        splits_dir: Top-level splits directory that was packed, or ``None``.
 
     Returns:
         Manifest record with path, row count, byte size and depth availability.
@@ -724,7 +552,7 @@ def _write_preview(
     Raises:
         SystemExit: If a depth source was configured but no sample carried a label.
     """
-    candidates = _preview_candidates(files, cache, splits_dir, args.preview_rows)
+    candidates = _preview_candidates(files, args.preview_rows)
     depth_for, kind = _depth_lookup(images, cache, args.preview_labels)
     rows: list[dict[str, Any]] = []
     for relative, path in candidates:
@@ -762,14 +590,12 @@ def _write_preview(
 
 
 def _preview_candidates(
-    files: list[tuple[str, str, int, Path]], cache: Path | None, splits_dir: Path | None, rows: int
+    files: list[tuple[str, str, int, Path]], rows: int
 ) -> list[tuple[str, Path]]:
-    """Pick evenly spaced preview samples from the train list or the whole image tree.
+    """Pick evenly spaced preview samples from every packed image.
 
     Args:
         files: ``(top, relative, size, path)`` payload tuples.
-        cache: Cache directory that was packed, or ``None``.
-        splits_dir: Top-level splits directory that was packed, or ``None``.
         rows: Maximum number of samples to keep.
 
     Returns:
@@ -777,16 +603,7 @@ def _preview_candidates(
         dataset order, so a caller can stop once it has enough complete samples.
     """
     images = {relative: path for top, relative, _size, path in files if top == "images"}
-    train_file = None
-    for base in (splits_dir, (cache / "splits") if cache is not None else None):
-        if base is not None and (base / "train.txt").is_file():
-            train_file = base / "train.txt"
-            break
-    if train_file is not None:
-        listed = [line.strip() for line in train_file.read_text().splitlines() if line.strip()]
-        pool = [relative for relative in listed if relative in images]
-    else:
-        pool = sorted(images)
+    pool = sorted(images)
     if not pool:
         return []
     step = max(1, len(pool) // max(1, rows))

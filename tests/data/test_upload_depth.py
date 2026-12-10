@@ -1,8 +1,8 @@
 """CPU tests for packing an image directory plus cache into shards and restoring it."""
 
-import hashlib
 import importlib.util
 import json
+import tarfile
 from pathlib import Path
 from types import ModuleType
 
@@ -130,7 +130,7 @@ def test_card_describes_the_cache_and_records_the_command(tmp_path: Path) -> Non
     card = (out / "README.md").read_text()
     assert "`3`" in card and "omni-depth-teacher-v3-root" in card
     assert "depth-anything/DA3MONO-LARGE" in card
-    assert "train `3` / valid `1`" in card
+    assert "the image directory is the whole dataset" in card
     assert f"--cache {cache}" in card
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["cache_root"] == str(cache)
@@ -150,16 +150,13 @@ def test_tampered_shard_is_rejected(tmp_path: Path) -> None:
         extract.main(["--manifest", str(out / "manifest.json"), "--output", str(tmp_path / "restored")])
 
 
-def test_without_cache_packs_images_and_splits_only(tmp_path: Path) -> None:
-    """An images-only pack ships the split lists but no cache entries."""
+def test_without_cache_packs_images_only(tmp_path: Path) -> None:
+    """An images-only pack ships the images and no cache and no split lists."""
     images, cache = _dataset(tmp_path)
     upload = _load("upload_depth.py")
     extract = _load("extract_dataset.py")
     out = tmp_path / "repo"
-    argv = [
-        "--images", str(images), "--cache", str(cache), "--without-cache",
-        "--splits", str(cache / "splits"), "--out", str(out),
-    ]
+    argv = ["--images", str(images), "--cache", str(cache), "--without-cache", "--out", str(out)]
     with pytest.raises(SystemExit, match="cannot be used together"):
         upload.main(argv)
     argv.remove("--cache")
@@ -168,62 +165,35 @@ def test_without_cache_packs_images_and_splits_only(tmp_path: Path) -> None:
 
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["includes_cache"] is False
-    assert manifest["includes_splits"] is True
+    assert "includes_splits" not in manifest
     card = (out / "README.md").read_text()
     assert "none shipped (images only)" in card
+    assert "the image directory is the whole dataset" in card
     assert "Train (cold cache)" in card
-    assert "--split <extract>/splits" in card
+    assert "The first run scans the image directory" in card
+    assert "--split" not in card
 
     restored = tmp_path / "restored"
     assert extract.main(["--manifest", str(out / "manifest.json"), "--output", str(restored)]) == 0
-    assert (restored / "splits" / "train.txt").is_file()
+    assert (restored / "images" / "0000.jpg").is_file()
+    assert not (restored / "splits").exists()
     assert not (restored / "cache").exists()
-    packed = json.loads((restored / "splits" / "manifest.json").read_text())
-    assert packed["portable"] is True
-    assert packed["counts"] == {"train": 2, "valid": 1}
-    assert packed["train_txt_sha256"] == hashlib.sha256(b"0000.jpg\n0001.jpg\n").hexdigest()
-    assert packed["val_txt_sha256"] == hashlib.sha256(b"0002.jpg\n").hexdigest()
 
 
-def test_splits_naming_unpacked_images_are_refused(tmp_path: Path) -> None:
-    """A split list that names an image outside the pack fails before any shard is written."""
-    images, cache = _dataset(tmp_path)
-    upload = _load("upload_depth.py")
-    (cache / "splits" / "train.txt").write_text("0000.jpg\n0001.jpg\n9999.jpg\n")
-    out = tmp_path / "repo"
-    with pytest.raises(SystemExit, match="does not contain"):
-        upload.main([
-            "--images", str(images), "--splits", str(cache / "splits"), "--out", str(out),
-        ])
-    assert not out.exists()
-
-
-def test_splits_listing_one_image_twice_are_refused(tmp_path: Path) -> None:
-    """A path in both lists is a contradiction the pack refuses to ship."""
-    images, cache = _dataset(tmp_path)
-    upload = _load("upload_depth.py")
-    (cache / "splits" / "val.txt").write_text("0001.jpg\n0002.jpg\n")
-    out = tmp_path / "repo"
-    with pytest.raises(SystemExit, match="in both train.txt and val.txt"):
-        upload.main([
-            "--images", str(images), "--splits", str(cache / "splits"), "--out", str(out),
-        ])
-    assert not out.exists()
-
-
-def test_packed_images_outside_the_splits_are_reported(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """An image in neither list is a warning, not a refusal: a held-out file is legitimate."""
+def test_no_split_lists_are_packed_even_when_the_cache_has_them(tmp_path: Path) -> None:
+    """The cache's own split lists stay inside the cache; none is packed top-level."""
     images, cache = _dataset(tmp_path)
     upload = _load("upload_depth.py")
     out = tmp_path / "repo"
-    assert upload.main([
-        "--images", str(images), "--splits", str(cache / "splits"), "--out", str(out),
-    ]) == 0
-    output = capsys.readouterr().out
-    assert "1 packed image(s) are in neither split" in output
-    assert "0003.jpg" in output
+    assert upload.main(["--images", str(images), "--cache", str(cache), "--out", str(out)]) == 0
+
+    members = []
+    with tarfile.open(out / "shard-0001.tar") as archive:
+        members = archive.getnames()
+    assert any(name.startswith("images/") for name in members)
+    assert not any(name.startswith("splits/") for name in members)
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert "includes_splits" not in manifest
 
 
 def test_no_upload_stages_the_repo_id_and_skips_the_network(tmp_path: Path) -> None:
@@ -257,7 +227,7 @@ def test_preview_renders_depth_from_a_labels_directory(tmp_path: Path) -> None:
         np.savez(labels / f"{name}.npz", depth=depth)
     out = tmp_path / "repo"
     assert upload.main([
-        "--images", str(images), "--without-cache", "--splits", str(cache / "splits"),
+        "--images", str(images), "--without-cache",
         "--preview-rows", "2", "--preview-labels", str(labels), "--out", str(out),
     ]) == 0
 
@@ -293,7 +263,7 @@ def test_preview_declares_images_to_the_dataset_viewer(tmp_path: Path) -> None:
         np.savez(labels / f"{name}.npz", depth=depth)
     out = tmp_path / "repo"
     assert upload.main([
-        "--images", str(images), "--without-cache", "--splits", str(cache / "splits"),
+        "--images", str(images), "--without-cache",
         "--preview-rows", "2", "--preview-labels", str(labels), "--out", str(out),
     ]) == 0
 
