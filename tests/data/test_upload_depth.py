@@ -237,3 +237,31 @@ def test_preview_renders_depth_from_a_labels_directory(tmp_path: Path) -> None:
     card = (out / "README.md").read_text()
     assert card.startswith("---\nconfigs:")
     assert "path: preview/*.parquet" in card
+
+
+def test_preview_declares_images_to_the_dataset_viewer(tmp_path: Path) -> None:
+    """The preview Parquet marks its byte columns as images so the page renders them."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    images, cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    labels = tmp_path / "labels"
+    labels.mkdir()
+    depth = np.array([[0.0, 1.0], [2.0, 3.0]], dtype=np.float16)
+    for name in ("0000", "0001"):
+        np.savez(labels / f"{name}.npz", depth=depth)
+    out = tmp_path / "repo"
+    assert upload.main([
+        "--images", str(images), "--without-cache", "--splits", str(cache / "splits"),
+        "--preview-rows", "2", "--preview-labels", str(labels), "--out", str(out),
+    ]) == 0
+
+    table = pq.read_table(out / "preview" / "dataset-preview.parquet")
+    metadata = table.schema.metadata or {}
+    assert b"huggingface" in metadata
+    features = json.loads(metadata[b"huggingface"])["info"]["features"]
+    assert features["image"] == {"_type": "Image"}
+    assert features["depth"] == {"_type": "Image"}
+    assert features["key"] == {"dtype": "string", "_type": "Value"}
+    assert features["depth_valid_fraction"] == {"dtype": "float32", "_type": "Value"}
+    assert pa.types.is_struct(table.schema.field("image").type)

@@ -851,6 +851,10 @@ def _colormap(values: Any) -> Any:
 def _write_parquet(rows: list[dict[str, Any]], path: Path, with_depth: bool) -> None:
     """Write preview rows as Parquet with Hugging Face image struct columns.
 
+    The schema also carries the ``huggingface`` metadata document, which is what
+    tells the dataset viewer that a ``struct<bytes, path>`` column is an image
+    rather than anonymous binary. Without it the page lists byte arrays.
+
     Args:
         rows: Preview rows holding raw image bytes and optional depth renders.
         path: Destination Parquet file.
@@ -879,8 +883,37 @@ def _write_parquet(rows: list[dict[str, Any]], path: Path, with_depth: bool) -> 
             [row["depth_valid_fraction"] for row in rows], pa.float32()
         )
     path.parent.mkdir(parents=True, exist_ok=True)
-    table = pa.table(data, schema=pa.schema(fields))
+    schema = pa.schema(fields, metadata=_viewer_metadata(fields))
+    table = pa.table(data, schema=schema)
     pq.write_table(table, path, row_group_size=min(100, len(rows) or 1), write_page_index=True)
+
+
+def _viewer_metadata(fields: list[Any]) -> dict[bytes, bytes]:
+    """Describe the preview columns to Hugging Face so the viewer renders images.
+
+    Args:
+        fields: Arrow fields of the preview table, in column order.
+
+    Returns:
+        Parquet schema metadata holding the ``huggingface`` feature document.
+
+    Raises:
+        SystemExit: If a column type has no viewer feature mapping.
+    """
+    import pyarrow as pa
+
+    features: dict[str, dict[str, str]] = {}
+    for field in fields:
+        if pa.types.is_struct(field.type):
+            features[field.name] = {"_type": "Image"}
+        elif pa.types.is_string(field.type):
+            features[field.name] = {"dtype": "string", "_type": "Value"}
+        elif pa.types.is_float32(field.type):
+            features[field.name] = {"dtype": "float32", "_type": "Value"}
+        else:
+            raise SystemExit(f"Preview column {field.name!r} has no viewer mapping: {field.type}")
+    return {b"huggingface": json.dumps({"info": {"features": features}}).encode("utf-8")}
+
 
 
 def _upload(staging: Path, repo_id: str, private: bool) -> None:
