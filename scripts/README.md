@@ -51,6 +51,18 @@ image and cache-entry counts, the cache schema, teacher pins and the split recip
 from `index.json` and `splits/manifest.json`, and the manifest records the packing command.
 `--shard-gb` controls shard size, `--dry-run` lists the payload without writing.
 
+**The cache is optional.** `--without-cache` packs images only (plus `--splits <dir>` for a
+top-level `splits/` tree); the consumer's first epoch then labels locally. Prefer this for a
+public release: a shipped cache is only warm when the consumer extracts to the producer's
+absolute image root.
+
+**Preview.** `--preview-rows 1000` also writes `preview/dataset-preview.parquet` (evenly
+spaced train samples, RGB plus an 8-bit depth render) and adds the viewer config to the
+card, so the dataset page is browsable without downloading the shards. Depth comes from the
+packed cache, or from `--preview-labels <dir>` of `<image-stem>.npz` files when no cache is
+shipped; with neither it is RGB only. Requires `pyarrow` (plus `numpy`/`Pillow`). The preview
+is a display artifact, never a training target.
+
 **The cache is keyed on the absolute image root.** The packer refuses a cache whose
 recorded root does not match `--images`, because every key would miss on the other side.
 
@@ -63,4 +75,5 @@ omni train depth --images /data/images --cache /data/images.cache
 ```
 
 Extract to the same absolute path the producer used, or the first epoch re-labels
-everything.
+everything. With `--split <extract>/splits`, the shipped partition lists are reused instead
+of drawing a new holdout.

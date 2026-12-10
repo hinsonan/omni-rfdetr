@@ -147,3 +147,69 @@ def test_tampered_shard_is_rejected(tmp_path: Path) -> None:
     shard.write_bytes(shard.read_bytes() + b"tamper")
     with pytest.raises(SystemExit, match="size mismatch|checksum mismatch"):
         extract.main(["--manifest", str(out / "manifest.json"), "--output", str(tmp_path / "restored")])
+
+
+def test_without_cache_packs_images_and_splits_only(tmp_path: Path) -> None:
+    """An images-only pack ships the split lists but no cache entries."""
+    images, cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    extract = _load("extract_dataset.py")
+    out = tmp_path / "repo"
+    argv = [
+        "--images", str(images), "--cache", str(cache), "--without-cache",
+        "--splits", str(cache / "splits"), "--out", str(out),
+    ]
+    with pytest.raises(SystemExit, match="cannot be used together"):
+        upload.main(argv)
+    argv.remove("--cache")
+    argv.remove(str(cache))
+    assert upload.main(argv) == 0
+
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["includes_cache"] is False
+    assert manifest["includes_splits"] is True
+    card = (out / "README.md").read_text()
+    assert "none shipped (images only)" in card
+    assert "Train (cold cache)" in card
+    assert "--split <extract>/splits" in card
+
+    restored = tmp_path / "restored"
+    assert extract.main(["--manifest", str(out / "manifest.json"), "--output", str(restored)]) == 0
+    assert (restored / "splits" / "train.txt").is_file()
+    assert not (restored / "cache").exists()
+
+
+def test_preview_renders_depth_from_a_labels_directory(tmp_path: Path) -> None:
+    """The preview parquet carries RGB plus a rendered depth for the train samples."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    images, cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    labels = tmp_path / "labels"
+    labels.mkdir()
+    depth = np.array([[0.0, 1.0], [2.0, 3.0]], dtype=np.float16)
+    for name in ("0000", "0001"):
+        np.savez(labels / f"{name}.npz", depth=depth)
+    out = tmp_path / "repo"
+    assert upload.main([
+        "--images", str(images), "--without-cache", "--splits", str(cache / "splits"),
+        "--preview-rows", "2", "--preview-labels", str(labels), "--out", str(out),
+    ]) == 0
+
+    table = pq.read_table(out / "preview" / "dataset-preview.parquet")
+    assert pa.types.is_struct(table.schema.field("image").type)
+    assert table.num_rows == 2
+    assert table.column("depth_valid_fraction").to_pylist() == [0.75, 0.75]
+    assert table.column("depth").to_pylist()[0]["bytes"]
+
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["preview"] == {
+        "path": "preview/dataset-preview.parquet",
+        "rows": 2,
+        "bytes": (out / "preview" / "dataset-preview.parquet").stat().st_size,
+        "split": "train",
+        "with_depth": True,
+    }
+    card = (out / "README.md").read_text()
+    assert card.startswith("---\nconfigs:")
+    assert "path: preview/*.parquet" in card

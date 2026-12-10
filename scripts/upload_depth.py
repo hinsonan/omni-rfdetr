@@ -15,6 +15,11 @@ Usage:
         --images /data/frames --cache /data/frames.cache \\
         --repo-id you/omni-depth-coco
 
+    # Images only (no cache), with the split lists and a browsable preview:
+    HF_TOKEN=hf_... python scripts/upload_depth.py \\
+        --images /data/frames --without-cache --splits /data/frames.cache/splits \\
+        --preview-rows 1000 --repo-id you/omni-depth-coco
+
     # Rehearse without uploading:
     python scripts/upload_depth.py --images /data/frames --dry-run
 
@@ -27,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -55,13 +61,17 @@ def main(argv: list[str] | None = None) -> int:
         Process exit status.
     """
     args = _parse_args(argv)
+    if args.preview_rows < 0:
+        raise SystemExit("--preview-rows must not be negative.")
     images = args.images.expanduser().resolve()
     if not images.is_dir():
         raise SystemExit(f"--images is not a directory: {images}")
     cache = _resolve_cache(args, images)
     if cache is not None:
         _check_cache_root(cache, images)
+    splits_dir = _resolve_splits(args)
     sources = [("images", images)] + ([("cache", cache)] if cache is not None else [])
+    sources += [("splits", splits_dir)] if splits_dir is not None else []
     files = list(_iter_payload(sources))
     if not files:
         raise SystemExit("Nothing to pack: the selected directories are empty.")
@@ -74,11 +84,17 @@ def main(argv: list[str] | None = None) -> int:
         for top, relative, size, _path in files[:10]:
             print(f"  {top}/{relative} ({size / 1024:.0f} KiB)")
         print(f"  ... {max(0, len(files) - 10)} more")
+        if args.preview_rows:
+            source = "cache" if cache is not None else ("labels" if args.preview_labels else "RGB only")
+            print(f"Would write a preview of {args.preview_rows} row(s) (depth source: {source}).")
         print(f"Would write shards to {args.out} and upload to {args.repo_id}.")
         return 0
 
     staging = _staging_dir(args)
     shards = _write_shards(files, staging, args.shard_gb)
+    preview = (
+        _write_preview(args, staging, files, images, cache, splits_dir) if args.preview_rows > 0 else None
+    )
     manifest = {
         "schema": 1,
         "kind": "omni-depth-shards",
@@ -88,13 +104,17 @@ def main(argv: list[str] | None = None) -> int:
         "command": shlex.join(sys.argv if argv is None else ["upload_depth.py", *argv]),
         "image_root": str(images),
         "cache_root": str(cache) if cache is not None else None,
+        "includes_cache": cache is not None,
+        "includes_splits": splits_dir is not None,
+        "preview": preview,
         "dataset_bytes": total,
         "dataset_files": len(files),
         "shards": shards,
     }
     (staging / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     _copy_extractor(staging)
-    (staging / "README.md").write_text(_readme(args.repo_id, cache, manifest, _summarise(files, cache)))
+    summary = _summarise(files, cache, splits_dir)
+    (staging / "README.md").write_text(_readme(args.repo_id, cache, manifest, summary, preview))
     print(f"Wrote {len(shards)} shard(s), {total / 2**30:.2f} GiB, to {staging}")
 
     if args.repo_id:
@@ -121,6 +141,27 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--cache", type=Path, help="Teacher cache; defaults to the sibling <images>.cache when present."
     )
+    parser.add_argument(
+        "--without-cache",
+        action="store_true",
+        help="Pack images only, even when a sibling cache exists. The consumer's first epoch labels locally.",
+    )
+    parser.add_argument(
+        "--splits",
+        type=Path,
+        help="Split directory holding train.txt/val.txt, packed as a top-level splits/ tree.",
+    )
+    parser.add_argument(
+        "--preview-rows",
+        type=int,
+        default=0,
+        help="Write preview/dataset-preview.parquet with this many evenly spaced train samples (0 disables).",
+    )
+    parser.add_argument(
+        "--preview-labels",
+        type=Path,
+        help="Directory of <image-stem>.npz labels used to render preview depth when no cache is packed.",
+    )
     parser.add_argument("--repo-id", default="", help="Hugging Face dataset repo, e.g. user/omni-depth-coco.")
     parser.add_argument("--private", action="store_true", help="Create the repository private.")
     parser.add_argument("--out", type=Path, help="Staging directory; defaults to <images>.export.")
@@ -140,6 +181,10 @@ def _resolve_cache(args: argparse.Namespace, images: Path) -> Path | None:
     Returns:
         The cache directory, or ``None`` when there is none to ship.
     """
+    if args.without_cache:
+        if args.cache is not None:
+            raise SystemExit("--cache and --without-cache cannot be used together.")
+        return None
     if args.cache is not None:
         cache = args.cache.expanduser().resolve()
         if not cache.is_dir():
@@ -147,6 +192,26 @@ def _resolve_cache(args: argparse.Namespace, images: Path) -> Path | None:
         return cache
     sibling = Path(f"{images}.cache")
     return sibling if sibling.is_dir() else None
+
+
+def _resolve_splits(args: argparse.Namespace) -> Path | None:
+    """Pick the split directory to pack as a top-level ``splits/`` tree.
+
+    Args:
+        args: Parsed arguments.
+
+    Returns:
+        The splits directory, or ``None`` when none was requested.
+
+    Raises:
+        SystemExit: If the directory or its ``train.txt`` does not exist.
+    """
+    if args.splits is None:
+        return None
+    splits = args.splits.expanduser().resolve()
+    if not (splits / "train.txt").is_file():
+        raise SystemExit(f"--splits {splits} has no train.txt; expected a split directory.")
+    return splits
 
 
 def _check_cache_root(cache: Path, images: Path) -> None:
@@ -300,6 +365,7 @@ def _readme(
     cache: Path | None,
     manifest: dict[str, Any],
     summary: dict[str, Any],
+    preview: dict[str, Any] | None = None,
 ) -> str:
     """Render the repository card from the packed payload and the cache's own records.
 
@@ -312,16 +378,36 @@ def _readme(
         cache: Cache directory that was packed, or ``None``.
         manifest: Manifest written beside the shards.
         summary: Payload counts and the cache/split records read from disk.
+        preview: Preview record from ``_write_preview``, or ``None``.
 
     Returns:
         Markdown text.
     """
     images_info = summary["images"]
     title = repo_id or str(manifest.get("name") or "omni-depth")
-    lines = [
+    has_cache = cache is not None
+    lines: list[str] = []
+    if preview:
+        lines += [
+            "---",
+            "configs:",
+            "  - config_name: preview",
+            "    data_files:",
+            "      - split: train",
+            "        path: preview/*.parquet",
+            "---",
+            "",
+        ]
+    intro = (
+        "An Omni depth dataset: an image directory and the DA3 teacher cache that labels it."
+        if has_cache
+        else "An Omni depth dataset: an image directory. No teacher cache is shipped, so the "
+        "first training epoch labels locally and fills a cache beside the images."
+    )
+    lines += [
         f"# {title}",
         "",
-        "An Omni depth dataset: an image directory and the DA3 teacher cache that labels it.",
+        intro,
         "Files are packed into `shard-XXXX.tar`; `manifest.json` records each shard's size",
         "and SHA-256, and `extract_dataset.py` verifies both before writing anything.",
         "",
@@ -343,15 +429,34 @@ def _readme(
             f"| Sky threshold | `{teacher.get('sky_threshold')}` |",
             f"| Teacher code revision | `{str(teacher.get('code_revision'))[:12]}` |",
         ]
+    if not index:
+        lines.append("| Cache | none shipped (images only) |")
     split: dict[str, Any] = summary.get("split") or {}
     if split:
         counts = split.get("counts") or {}
-        lines += [
-            f"| Split | train `{counts.get('train')}` / valid `{counts.get('valid')}` |",
-            f"| Split recipe | `seed={split.get('seed')}`, `holdout_fraction={split.get('holdout_fraction')}` |",
-        ]
-    else:
+        lines.append(f"| Split | train `{counts.get('train')}` / valid `{counts.get('valid')}` |")
+        if split.get("seed") is not None:
+            lines.append(
+                f"| Split recipe | `seed={split.get('seed')}`, `holdout_fraction={split.get('holdout_fraction')}` |"
+            )
+    elif has_cache:
         lines.append("| Split | not yet written (the cache holds no `splits/manifest.json`) |")
+    else:
+        lines.append("| Split | none shipped; a deterministic holdout is written on first training |")
+    if preview:
+        depth_note = (
+            "plus an 8-bit render of its depth label (display only, never a training target)"
+            if preview.get("with_depth")
+            else "RGB only; no labels were available to render"
+        )
+        lines += [
+            "",
+            "## Preview",
+            "",
+            f"`preview/dataset-preview.parquet` holds {preview['rows']} evenly spaced train samples, "
+            f"{depth_note}, so the dataset viewer on this page can render pairs without downloading the shards.",
+            "",
+        ]
     lines += [
         "",
         "## Use",
@@ -361,10 +466,19 @@ def _readme(
         "python omni-depth/extract_dataset.py --output /data",
         "```",
         "",
-        "Cache keys include the absolute image root, so extract to the same path the producer",
-        "used, or the first epoch will re-label everything.",
-        "",
     ]
+    if has_cache:
+        lines += [
+            "Cache keys include the absolute image root, so extract to the same path the producer",
+            "used, or the first epoch will re-label everything.",
+            "",
+        ]
+    else:
+        lines += [
+            "No cache is shipped: the first epoch runs the DA3 teacher and fills a cache beside",
+            "the images; later epochs are pure disk reads.",
+            "",
+        ]
     if index:
         cache_root = manifest.get("cache_root") or f"{manifest['image_root']}.cache"
         lines += [
@@ -379,19 +493,34 @@ def _readme(
             "changes the student grid, so one cache serves every variant.",
             "",
         ]
+    elif not has_cache:
+        split_flag = " --split <extract>/splits" if manifest.get("includes_splits") else ""
+        lines += [
+            "## Train (cold cache)",
+            "",
+            "```bash",
+            f"omni train depth --images <extract>/images --cache <extract>/images.cache{split_flag} \\",
+            "    --variant seg-nano --epochs 10 --output runs/depth/<name>",
+            "```",
+            "",
+        ]
     return "\n".join(lines)
 
 
-def _summarise(files: list[tuple[str, str, int, Path]], cache: Path | None) -> dict[str, Any]:
-    """Count the packed payload and read the cache's index and split manifest.
+def _summarise(
+    files: list[tuple[str, str, int, Path]], cache: Path | None, splits_dir: Path | None = None
+) -> dict[str, Any]:
+    """Count the packed payload and read the cache index and split records.
 
     Args:
         files: ``(top, relative, size, path)`` payload tuples.
         cache: Cache directory that was packed, or ``None``.
+        splits_dir: Top-level splits directory that was packed, or ``None``.
 
     Returns:
-        Image counts, cache-entry count, and the parsed ``index.json`` and
-        ``splits/manifest.json`` when they exist.
+        Image counts, cache-entry count, and the parsed ``index.json`` and split
+        manifest when they exist. A packed top-level ``splits/`` supplies the
+        split counts even when no cache is shipped.
     """
     images_info = {"files": 0, "bytes": 0}
     entries = 0
@@ -409,8 +538,265 @@ def _summarise(files: list[tuple[str, str, int, Path]], cache: Path | None) -> d
         split = cache / "splits" / "manifest.json"
         if split.is_file():
             summary["split"] = json.loads(split.read_text())
+    if splits_dir is not None:
+        manifest_file = splits_dir / "manifest.json"
+        if manifest_file.is_file():
+            summary["split"] = json.loads(manifest_file.read_text())
+        else:
+            summary["split"] = {
+                "counts": {
+                    "train": _line_count(splits_dir / "train.txt"),
+                    "valid": _line_count(splits_dir / "val.txt"),
+                }
+            }
     return summary
 
+
+def _line_count(path: Path) -> int:
+    """Count non-empty lines of a split list.
+
+    Args:
+        path: Split list file.
+
+    Returns:
+        The number of non-empty lines, or 0 when the file is absent.
+    """
+    if not path.is_file():
+        return 0
+    return sum(1 for line in path.read_text().splitlines() if line.strip())
+
+
+
+def _write_preview(
+    args: argparse.Namespace,
+    staging: Path,
+    files: list[tuple[str, str, int, Path]],
+    images: Path,
+    cache: Path | None,
+    splits_dir: Path | None,
+) -> dict[str, Any]:
+    """Write ``preview/dataset-preview.parquet`` and return its manifest record.
+
+    Samples are evenly spaced over the train list (or over every packed image when
+    no split list is available). Depth comes from the packed cache when there is
+    one, else from ``--preview-labels``; with neither, the preview is RGB only.
+
+    Args:
+        args: Parsed arguments.
+        staging: Directory receiving ``preview/``.
+        files: ``(top, relative, size, path)`` payload tuples.
+        images: Resolved image directory.
+        cache: Cache directory that was packed, or ``None``.
+        splits_dir: Top-level splits directory that was packed, or ``None``.
+
+    Returns:
+        Manifest record with path, row count, byte size and depth availability.
+
+    Raises:
+        SystemExit: If a depth source was configured but no sample carried a label.
+    """
+    candidates = _preview_candidates(files, cache, splits_dir, args.preview_rows)
+    depth_for, kind = _depth_lookup(images, cache, args.preview_labels)
+    rows: list[dict[str, Any]] = []
+    for relative, path in candidates:
+        if len(rows) >= args.preview_rows:
+            break
+        row: dict[str, Any] = {
+            "key": relative,
+            "split": "train",
+            "image": path.read_bytes(),
+            "depth": None,
+            "depth_valid_fraction": None,
+        }
+        if depth_for is not None:
+            label = depth_for(relative)
+            if label is None or not label.is_file():
+                continue
+            row["depth"], row["depth_valid_fraction"] = _render_depth(label)
+        rows.append(row)
+    with_depth = kind != "none"
+    if with_depth and not rows:
+            raise SystemExit(
+                "No preview sample had a depth label from the configured source "
+                f"({kind}); check --cache/--preview-labels, or drop --preview-rows."
+            )
+    path = staging / "preview" / "dataset-preview.parquet"
+    _write_parquet(rows, path, with_depth)
+    print(f"Preview: {len(rows):,} row(s), {path.stat().st_size / 1e6:.1f} MB (depth source: {kind})")
+    return {
+        "path": path.relative_to(staging).as_posix(),
+        "rows": len(rows),
+        "bytes": path.stat().st_size,
+        "split": "train",
+        "with_depth": with_depth,
+    }
+
+
+def _preview_candidates(
+    files: list[tuple[str, str, int, Path]], cache: Path | None, splits_dir: Path | None, rows: int
+) -> list[tuple[str, Path]]:
+    """Pick evenly spaced preview samples from the train list or the whole image tree.
+
+    Args:
+        files: ``(top, relative, size, path)`` payload tuples.
+        cache: Cache directory that was packed, or ``None``.
+        splits_dir: Top-level splits directory that was packed, or ``None``.
+        rows: Maximum number of samples to keep.
+
+    Returns:
+        ``(relative path, image path)`` pairs stride-first, then the remainder in
+        dataset order, so a caller can stop once it has enough complete samples.
+    """
+    images = {relative: path for top, relative, _size, path in files if top == "images"}
+    train_file = None
+    for base in (splits_dir, (cache / "splits") if cache is not None else None):
+        if base is not None and (base / "train.txt").is_file():
+            train_file = base / "train.txt"
+            break
+    if train_file is not None:
+        listed = [line.strip() for line in train_file.read_text().splitlines() if line.strip()]
+        pool = [relative for relative in listed if relative in images]
+    else:
+        pool = sorted(images)
+    if not pool:
+        return []
+    step = max(1, len(pool) // max(1, rows))
+    head = pool[::step]
+    seen = set(head)
+    ordered = head + [relative for relative in pool if relative not in seen]
+    return [(relative, images[relative]) for relative in ordered]
+
+
+def _depth_lookup(
+    images: Path, cache: Path | None, labels_dir: Path | None
+) -> tuple[Any, str]:
+    """Resolve a preview depth source into a relpath-to-label-path lookup.
+
+    Args:
+        images: Resolved image directory (the cache keys are rooted here).
+        cache: Cache directory that was packed, or ``None``.
+        labels_dir: ``--preview-labels`` directory, or ``None``.
+
+    Returns:
+        ``(lookup, kind)`` where kind is ``cache``, ``labels`` or ``none`` and
+        lookup is ``None`` for the last.
+    """
+    if cache is not None:
+        try:
+            from omni.data.teacher_cache import CacheSpec
+        except ImportError as error:
+            raise SystemExit(
+                "Preview depth from the cache needs the omni package; run from a repo "
+                "checkout with omni installed, or pass --preview-labels instead."
+            ) from error
+        index = json.loads((cache / "index.json").read_text())
+        teacher = index.get("teacher") or {}
+        spec = CacheSpec(
+            root=images,
+            cache=cache,
+            teacher_revision=str(teacher.get("revision", "")),
+            code_revision=str(teacher.get("code_revision", "")),
+            teacher_precision=str(teacher.get("precision", "bf16")),
+            sky_threshold=float(teacher.get("sky_threshold", 0.3)),
+            preprocess=str(index.get("preprocess", "da3-upper-bound-308")),
+            storage_dtype=str(index.get("dtype", "float16")),
+        )
+        return (lambda relative: spec.path_for(spec.key_for(relative))), "cache"
+    if labels_dir is not None:
+        root = labels_dir.expanduser().resolve()
+        by_stem = {path.stem: path for path in sorted(root.rglob("*.npz"))}
+        return (lambda relative: by_stem.get(Path(relative).stem)), "labels"
+    return None, "none"
+
+
+def _render_depth(path: Path) -> tuple[bytes, float]:
+    """Render one label ``.npz`` as an 8-bit PNG (inferno when available, else grayscale).
+
+    Both label shapes are accepted: the cache's ``depth`` array and the published
+    collection's ``inverse_depth`` with an optional ``valid_mask``. Invalid pixels
+    render black; valid values scale by their 99th percentile.
+
+    Args:
+        path: Label file.
+
+    Returns:
+        The encoded PNG and the fraction of pixels carrying a valid label.
+    """
+    import numpy as np
+    from PIL import Image
+
+    with np.load(path, allow_pickle=False) as label:
+        if "depth" in label:
+            depth = np.asarray(label["depth"], dtype=np.float32)
+            valid = np.asarray(label["valid_mask"], dtype=bool) if "valid_mask" in label else depth > 0
+        else:
+            depth = np.asarray(label["inverse_depth"], dtype=np.float32)
+            valid = np.asarray(label["valid_mask"], dtype=bool) if "valid_mask" in label else depth > 0
+    valid = valid & np.isfinite(depth) & (depth > 0)
+    fraction = float(valid.mean()) if valid.size else 0.0
+    ramp = np.zeros(depth.shape, dtype=np.float32)
+    if valid.any():
+        ceiling = float(np.percentile(depth[valid], 99.0))
+        ceiling = ceiling if ceiling > 0 else float(depth[valid].max())
+        ramp = np.clip(depth / ceiling, 0.0, 1.0)
+    rgb = np.rint(_colormap(ramp) * 255.0).astype(np.uint8)
+    rgb[~valid] = 0
+    buffer = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue(), fraction
+
+
+def _colormap(values: Any) -> Any:
+    """Map ``[0, 1]`` floats to RGB through inferno when matplotlib is available.
+
+    Args:
+        values: Array of floats in ``[0, 1]``.
+
+    Returns:
+        An ``(..., 3)`` float array in ``[0, 1]``.
+    """
+    import numpy as np
+
+    try:
+        from matplotlib import colormaps
+    except ImportError:
+        return np.repeat(values[..., None], 3, axis=-1)
+    return np.asarray(colormaps["inferno"](values))[..., :3]
+
+
+def _write_parquet(rows: list[dict[str, Any]], path: Path, with_depth: bool) -> None:
+    """Write preview rows as Parquet with Hugging Face image struct columns.
+
+    Args:
+        rows: Preview rows holding raw image bytes and optional depth renders.
+        path: Destination Parquet file.
+        with_depth: Whether to include the depth and valid-fraction columns.
+
+    Raises:
+        SystemExit: If pyarrow is not installed.
+    """
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError as error:
+        raise SystemExit("Install the preview dependency: pip install pyarrow") from error
+
+    image_type = pa.struct([pa.field("bytes", pa.binary()), pa.field("path", pa.string())])
+    fields = [pa.field("key", pa.string()), pa.field("split", pa.string()), pa.field("image", image_type)]
+    data: dict[str, Any] = {
+        "key": pa.array([row["key"] for row in rows], pa.string()),
+        "split": pa.array([row["split"] for row in rows], pa.string()),
+        "image": pa.array([{"bytes": row["image"], "path": None} for row in rows], image_type),
+    }
+    if with_depth:
+        fields += [pa.field("depth", image_type), pa.field("depth_valid_fraction", pa.float32())]
+        data["depth"] = pa.array([{"bytes": row["depth"], "path": None} for row in rows], image_type)
+        data["depth_valid_fraction"] = pa.array(
+            [row["depth_valid_fraction"] for row in rows], pa.float32()
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.table(data, schema=pa.schema(fields))
+    pq.write_table(table, path, row_group_size=min(100, len(rows) or 1), write_page_index=True)
 
 
 def _upload(staging: Path, repo_id: str, private: bool) -> None:
