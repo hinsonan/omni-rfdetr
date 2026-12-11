@@ -77,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"--images is not a directory: {images}")
     if args.add_to is not None:
         return _add_to_pack(args, images)
+    if args.provenance is not None or args.upload_only:
+        raise SystemExit("--provenance and --upload-only require --add-to.")
     cache = _resolve_cache(args, images)
     if cache is not None:
         _check_cache_root(cache, images)
@@ -175,6 +177,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=Path,
         help="Append --images to an existing images-only pack as new shards, repacking nothing.",
     )
+    parser.add_argument(
+        "--provenance",
+        type=Path,
+        help="Optional provenance.jsonl (from stage_batch.py) recorded beside the pack on --add-to.",
+    )
+    parser.add_argument(
+        "--batch",
+        default="",
+        help="Batch name for --add-to provenance ledger (defaults to the ledger's batch or directory name).",
+    )
+    parser.add_argument(
+        "--upload-only",
+        action="store_true",
+        help="With --add-to, upload the latest staged addition without writing new shards.",
+    )
     parser.add_argument("--shard-gb", type=float, default=2.0, help="Target size of one tar shard (default: 2).")
     parser.add_argument("--no-extract-copy", action="store_true", help="Do not bundle extract_dataset.py.")
     parser.add_argument("--dry-run", action="store_true", help="List what would be packed; write and upload nothing.")
@@ -208,6 +225,16 @@ def _add_to_pack(args: argparse.Namespace, images: Path) -> int:
     pack, manifest = _addition_target(args, images)
     shards = list(manifest["shards"])
     repo_id = args.repo_id or str(manifest.get("repo_id") or "")
+    if args.upload_only:
+        if not repo_id:
+            raise SystemExit("--upload-only requires --repo-id or a repo_id recorded in manifest.json.")
+        additions = manifest.get("additions") or []
+        if not additions:
+            raise SystemExit("No recorded additions in manifest.json to upload.")
+        latest = additions[-1]
+        extra = [str(latest["provenance"]), "provenance/index.json"] if latest.get("provenance") else []
+        _upload_additions(pack, repo_id, [str(name) for name in latest.get("shards") or []], extra_files=extra)
+        return 0
 
     print(f"Reading {len(shards)} existing shard(s) in {pack}")
     existing, packed_images, packed_image_bytes = _existing_pack_members(pack, shards)
@@ -221,6 +248,7 @@ def _add_to_pack(args: argparse.Namespace, images: Path) -> int:
         raise SystemExit("Nothing to add: every file is already in the pack.")
     total = sum(item[2] for item in fresh)
     added = [item for item in fresh if Path(item[1]).suffix.lower() in IMAGE_SUFFIXES]
+    provenance_map = _load_provenance(args.provenance, added) if args.provenance is not None else None
     print(f"Adding {len(fresh)} file(s), {total / 2**30:.2f} GiB from {images}")
 
     if args.dry_run:
@@ -236,29 +264,46 @@ def _add_to_pack(args: argparse.Namespace, images: Path) -> int:
     manifest["dataset_bytes"] = int(manifest.get("dataset_bytes", 0)) + total
     manifest["dataset_files"] = int(manifest.get("dataset_files", 0)) + len(fresh)
     manifest["updated_utc"] = now
-    manifest.setdefault("additions", []).append(
-        {
-            "image_root": str(images),
-            "files": len(fresh),
-            "bytes": total,
-            "shards": [str(entry["path"]) for entry in new_shards],
-            "added_utc": now,
-        }
-    )
+    addition_entry: dict[str, Any] = {
+        "image_root": str(images),
+        "files": len(fresh),
+        "bytes": total,
+        "shards": [str(entry["path"]) for entry in new_shards],
+        "added_utc": now,
+    }
+    extra_upload: list[str] = []
+    prov_index: dict[str, Any] | None = None
+    if provenance_map is not None:
+        batch_name, ledger_rel, source_summary, prov_index = _record_provenance(
+            pack=pack,
+            new_shards=new_shards,
+            provenance_map=provenance_map,
+            explicit_batch=args.batch,
+            fallback_batch=images.parent.name or images.name,
+            added_utc=now,
+        )
+        addition_entry["batch"] = batch_name
+        addition_entry["provenance"] = ledger_rel
+        addition_entry["sources"] = source_summary
+        extra_upload = [ledger_rel, "provenance/index.json"]
+    elif (pack / "provenance" / "index.json").is_file():
+        prov_index = json.loads((pack / "provenance" / "index.json").read_text(encoding="utf-8"))
+    manifest.setdefault("additions", []).append(addition_entry)
     (pack / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     _copy_extractor(pack)
     summary = {
         "images": {
             "files": packed_images + len(added),
             "bytes": packed_image_bytes + sum(item[2] for item in added),
-        }
+        },
+        "provenance": prov_index,
     }
     preview = manifest.get("preview") or None
     (pack / "README.md").write_text(_readme(repo_id, None, manifest, summary, preview))
     print(f"Wrote {len(new_shards)} shard(s), {total / 2**30:.2f} GiB, to {pack}")
 
     if repo_id and not args.no_upload:
-        _upload_additions(pack, repo_id, [str(entry["path"]) for entry in new_shards])
+        _upload_additions(pack, repo_id, [str(entry["path"]) for entry in new_shards], extra_files=extra_upload)
     elif repo_id:
         print(f"Staged for {repo_id}; upload skipped (--no-upload).")
     else:
@@ -668,6 +713,27 @@ def _readme(
             f"{depth_note}, so the dataset viewer on this page can render pairs without downloading the shards.",
             "",
         ]
+    prov_index = summary.get("provenance") or {}
+    prov_sources = prov_index.get("sources") if isinstance(prov_index, dict) else None
+    if prov_sources:
+        lines += [
+            "",
+            "## Provenance",
+            "",
+            "| Source | Version | Files | Size | License | Ledgers |",
+            "|---|---|---:|---:|---|---|",
+        ]
+        for source_name in sorted(prov_sources):
+            info = prov_sources[source_name]
+            versions = ", ".join(sorted(info.get("versions") or ()))
+            licenses = ", ".join(sorted(info.get("licenses") or ()))
+            ledgers = ", ".join(f"`{p}`" for p in sorted(info.get("ledgers") or ()))
+            size_gib = int(info.get("bytes", 0)) / 2**30
+            lines.append(
+                f"| `{source_name}` | `{versions}` | {info.get('files', 0)} | "
+                f"{size_gib:.2f} GiB | {licenses} | {ledgers} |"
+            )
+        lines.append("")
     lines += [
         "",
         "## Use",
@@ -1030,8 +1096,138 @@ def _upload(staging: Path, repo_id: str, private: bool) -> None:
     print(f"Uploaded {staging} to https://huggingface.co/datasets/{repo_id}")
 
 
-def _upload_additions(pack: Path, repo_id: str, shards: list[str]) -> None:
-    """Upload only the shards an addition wrote, then the manifest, card and extractor.
+def _load_provenance(
+    path: Path,
+    added_images: list[tuple[str, str, int, Path]],
+) -> dict[str, dict[str, Any]]:
+    """Read a batch provenance JSONL and verify every new image member is covered.
+
+    Args:
+        path: Path to ``provenance.jsonl`` written by ``stage_batch.py``.
+        added_images: Fresh image payload tuples about to be packed.
+
+    Returns:
+        Mapping from tar member name (``images/...``) to its provenance record.
+
+    Raises:
+        SystemExit: If the ledger is missing or omits any image being added.
+    """
+    resolved = path.expanduser().resolve()
+    if not resolved.is_file():
+        raise SystemExit(f"Provenance ledger not found: {resolved}")
+    by_member: dict[str, dict[str, Any]] = {}
+    for line in resolved.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        member = str(row.get("member") or "")
+        if member:
+            by_member[member] = row
+    missing = [f"{top}/{rel}" for top, rel, _, _ in added_images if f"{top}/{rel}" not in by_member]
+    if missing:
+        raise SystemExit(
+            f"Provenance ledger {resolved} is missing {len(missing)} image(s), e.g. {missing[0]!r}."
+        )
+    return by_member
+
+
+def _record_provenance(
+    *,
+    pack: Path,
+    new_shards: list[dict[str, object]],
+    provenance_map: dict[str, dict[str, Any]],
+    explicit_batch: str,
+    fallback_batch: str,
+    added_utc: str,
+) -> tuple[str, str, dict[str, dict[str, Any]], dict[str, Any]]:
+    """Fill shard assignments into the batch ledger and update ``provenance/index.json``.
+
+    Args:
+        pack: Pack directory receiving ``provenance/<batch>.jsonl`` and ``index.json``.
+        new_shards: Newly written shard manifest records.
+        provenance_map: Member-to-row provenance mapping.
+        explicit_batch: Explicit ``--batch`` flag, if given.
+        fallback_batch: Default batch name if neither flag nor ledger specifies one.
+        added_utc: ISO timestamp recorded on every row.
+
+    Returns:
+        ``(batch_name, ledger_relative_path, per_source_summary, updated_index)``.
+    """
+    member_to_shard: dict[str, str] = {}
+    for entry in new_shards:
+        shard_name = str(entry["path"])
+        with tarfile.open(pack / shard_name, "r") as archive:
+            for member in archive:
+                if member.isfile():
+                    member_to_shard[member.name] = shard_name
+    rows: list[dict[str, Any]] = []
+    batch_name = explicit_batch
+    for member in sorted(member_to_shard):
+        if member not in provenance_map:
+            continue
+        row = dict(provenance_map[member])
+        if not batch_name:
+            batch_name = str(row.get("batch") or "")
+        row["shard"] = member_to_shard[member]
+        row["added_utc"] = added_utc
+        rows.append(row)
+    batch_name = batch_name or fallback_batch
+    prov_dir = pack / "provenance"
+    prov_dir.mkdir(parents=True, exist_ok=True)
+    ledger_rel = f"provenance/{batch_name}.jsonl"
+    with (pack / ledger_rel).open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+
+    source_summary: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        src = str(row.get("source") or "unknown")
+        bucket = source_summary.setdefault(src, {"files": 0, "bytes": 0, "versions": set(), "licenses": set()})
+        bucket["files"] += 1
+        bucket["bytes"] += int(row.get("bytes", 0))
+        if row.get("source_version"):
+            bucket["versions"].add(str(row["source_version"]))
+        if row.get("license"):
+            bucket["licenses"].add(str(row["license"]))
+    clean_summary = {
+        src: {
+            "files": info["files"],
+            "bytes": info["bytes"],
+            "versions": sorted(info["versions"]),
+            "licenses": sorted(info["licenses"]),
+        }
+        for src, info in sorted(source_summary.items())
+    }
+
+    index_path = prov_dir / "index.json"
+    index: dict[str, Any] = (
+        json.loads(index_path.read_text(encoding="utf-8"))
+        if index_path.is_file()
+        else {"schema": 1, "sources": {}}
+    )
+    index_sources: dict[str, Any] = index.setdefault("sources", {})
+    for src, info in clean_summary.items():
+        existing_src = index_sources.setdefault(
+            src, {"files": 0, "bytes": 0, "versions": [], "licenses": [], "ledgers": []}
+        )
+        existing_src["files"] = int(existing_src["files"]) + info["files"]
+        existing_src["bytes"] = int(existing_src["bytes"]) + info["bytes"]
+        existing_src["versions"] = sorted(set(existing_src["versions"]) | set(info["versions"]))
+        existing_src["licenses"] = sorted(set(existing_src["licenses"]) | set(info["licenses"]))
+        existing_src["ledgers"] = sorted(set(existing_src["ledgers"]) | {ledger_rel})
+    index["updated_utc"] = added_utc
+    index_path.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return batch_name, ledger_rel, clean_summary, index
+
+
+def _upload_additions(
+    pack: Path,
+    repo_id: str,
+    shards: list[str],
+    *,
+    extra_files: list[str] | None = None,
+) -> None:
+    """Upload only the shards an addition wrote, then provenance, manifest, card and extractor.
 
     Uploading the whole folder would hash every existing shard again; an addition
     changes a handful of files, so each one is sent on its own.
@@ -1040,6 +1236,7 @@ def _upload_additions(pack: Path, repo_id: str, shards: list[str]) -> None:
         pack: Pack directory holding the newly written files.
         repo_id: Target repository.
         shards: Names of the shards this addition wrote.
+        extra_files: Optional extra repo-relative files (such as provenance ledgers).
     """
     if not os.environ.get("HF_TOKEN"):
         raise SystemExit("Set HF_TOKEN to a write-scoped token before uploading.")
@@ -1056,6 +1253,16 @@ def _upload_additions(pack: Path, repo_id: str, shards: list[str]) -> None:
             repo_type="dataset",
             commit_message=f"Add {name}",
         )
+    for rel in extra_files or []:
+        path = pack / rel
+        if path.is_file():
+            api.upload_file(
+                path_or_fileobj=str(path),
+                path_in_repo=rel,
+                repo_id=repo_id,
+                repo_type="dataset",
+                commit_message=f"Record provenance {rel}",
+            )
     for name, message in (
         ("manifest.json", "Record the added shards"),
         ("README.md", "Update the card for the added images"),

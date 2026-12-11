@@ -1,15 +1,21 @@
-"""Resumable HTTP transfer: archives, byte ranges and validator-aware resume."""
+"""Resumable HTTP transfer: pooled connections, host throttling, byte ranges and resume."""
 
 from __future__ import annotations
 
 import io
 import json
+import random
 import re
+import threading
 import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, nullcontext
+from email.utils import parsedate_to_datetime
 from http.client import IncompleteRead
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from omni.core.storage import (
@@ -23,11 +29,24 @@ from omni.core.storage import (
 )
 from omni.data.sources import Source
 
+#: HTTP status codes that honor ``Retry-After`` and warrant a retry.
+_RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+#: Maximum backoff sleep in seconds so a hostile ``Retry-After`` cannot hang a worker forever.
+_MAX_RETRY_DELAY = 120.0
+
 
 def download(
-    source: Source, relative: str, budget: Budget, *, attempts: int = 3, verbose: bool = True
+    source: Source,
+    relative: str,
+    budget: Budget,
+    *,
+    attempts: int = 3,
+    verbose: bool = True,
+    client: HttpClient | None = None,
+    host_limiter: HostLimiter | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Download with bounded retries, validator-aware resume and atomic completion.
+    """Download with bounded retries, connection pooling, host throttling and resume.
 
     Args:
         source: URL and published integrity values to fetch.
@@ -35,6 +54,9 @@ def download(
         budget: Shared transfer and storage budget.
         attempts: Total attempts before a transport failure is re-raised.
         verbose: Whether to print the per-file progress line; workers disable it.
+        client: Optional pooled HTTP client shared across worker threads.
+        host_limiter: Optional per-host concurrency limiter.
+        headers: Optional extra request headers (for example API bearer tokens).
 
     Returns:
         The stored-file receipt.
@@ -57,9 +79,10 @@ def download(
     for attempt in range(attempts):
         state = json.loads(resume.read_text()) if resume.exists() else {}
         offset, validator = _resume_state(partial, state, source)
-        headers = _request_headers(offset, validator)
+        req_headers = _request_headers(offset, validator, headers)
         try:
-            with urlopen(Request(source.url, headers=headers), timeout=60) as response:
+            gate = host_limiter.acquire(source.url) if host_limiter is not None else nullcontext()
+            with gate, _open_stream(source.url, req_headers, client) as response:
                 _consume_response(response, partial, resume, source, offset, validator, budget)
             _verify_partial(partial, source, relative)
             partial.replace(target)
@@ -68,11 +91,178 @@ def download(
                 budget.spend(stored=-resume.stat().st_size)
                 resume.unlink()
             return record
-        except (HTTPError, URLError, OSError, IncompleteRead) as error:
+        except HTTPError as error:
+            if error.code not in _RETRYABLE_STATUSES or attempt == attempts - 1:
+                raise OSError(f"Download failed after {attempt + 1} attempts: {source.url}: {error}") from error
+            time.sleep(_retry_delay(attempt, error.headers.get("Retry-After") if error.headers else None))
+        except (URLError, OSError, IncompleteRead) as error:
             if attempt == attempts - 1:
                 raise OSError(f"Download failed after {attempts} attempts: {source.url}: {error}") from error
-            time.sleep(2**attempt)
+            time.sleep(_retry_delay(attempt, None))
     raise AssertionError("Unreachable download retry state")
+
+
+class HostLimiter:
+    """Bounded per-host concurrency semaphore shared across all download workers."""
+
+    def __init__(self, max_per_host: int = 32, *, overrides: Mapping[str, int] | None = None) -> None:
+        if max_per_host <= 0:
+            raise ValueError("max_per_host must be positive.")
+        self.max_per_host = max_per_host
+        self._overrides = dict(overrides or {})
+        self._lock = threading.Lock()
+        self._semaphores: dict[str, threading.BoundedSemaphore] = {}
+
+    @contextmanager
+    def acquire(self, url: str) -> Iterator[None]:
+        """Acquire one concurrency slot for ``url``'s host."""
+        host = urlparse(url).netloc.lower()
+        semaphore = self._semaphore_for(host)
+        semaphore.acquire()
+        try:
+            yield
+        finally:
+            semaphore.release()
+
+    def _semaphore_for(self, host: str) -> threading.BoundedSemaphore:
+        """Return or create the semaphore for one normalized host name.
+
+        Args:
+            host: Lowercase ``netloc`` extracted from a URL.
+
+        Returns:
+            The bounded semaphore limiting concurrent requests to ``host``.
+        """
+        with self._lock:
+            semaphore = self._semaphores.get(host)
+            if semaphore is None:
+                limit = self._overrides.get(host, self.max_per_host)
+                semaphore = threading.BoundedSemaphore(max(1, limit))
+                self._semaphores[host] = semaphore
+            return semaphore
+
+
+class HttpClient:
+    """Thread-safe connection-pooled HTTP client for high-throughput parallel fetches."""
+
+    def __init__(self, *, max_pool_size: int = 32, num_pools: int = 32, timeout: float = 60.0) -> None:
+        if max_pool_size <= 0 or num_pools <= 0 or timeout <= 0:
+            raise ValueError("Pool sizes and timeout must be positive.")
+        self.timeout = timeout
+        self._pool: Any = None
+        try:
+            import urllib3
+
+            retry = urllib3.Retry(total=False, redirect=5, connect=0, read=0, status=0, raise_on_status=False)
+            self._pool = urllib3.PoolManager(
+                num_pools=num_pools,
+                maxsize=max_pool_size,
+                retries=retry,
+                timeout=timeout,
+            )
+        except ImportError:
+            self._pool = None
+
+    @contextmanager
+    def open(self, url: str, headers: Mapping[str, str]) -> Iterator[Any]:
+        """Open a streaming GET response, raising ``HTTPError`` for 4xx/5xx statuses."""
+        if self._pool is None:
+            with urlopen(Request(url, headers=dict(headers)), timeout=self.timeout) as response:
+                yield response
+            return
+        response = self._pool.request(
+            "GET",
+            url,
+            headers=dict(headers),
+            preload_content=False,
+            decode_content=False,
+        )
+        try:
+            if response.status >= 400:
+                raise HTTPError(url, response.status, response.reason or "HTTP error", response.headers, None)
+            yield response
+        finally:
+            response.release_conn()
+
+    def fetch_json(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        host_limiter: HostLimiter | None = None,
+        attempts: int = 3,
+    ) -> Any:
+        """Fetch and decode a JSON API response with retries and host throttling."""
+        req_headers = {"User-Agent": "omni-rfdetr-data/1", "Accept": "application/json", **dict(headers or {})}
+        for attempt in range(attempts):
+            try:
+                gate = host_limiter.acquire(url) if host_limiter is not None else nullcontext()
+                with gate, self.open(url, req_headers) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except HTTPError as error:
+                if error.code not in _RETRYABLE_STATUSES or attempt == attempts - 1:
+                    raise OSError(f"JSON fetch failed: {url}: {error}") from error
+                time.sleep(_retry_delay(attempt, error.headers.get("Retry-After") if error.headers else None))
+            except (URLError, OSError, IncompleteRead) as error:
+                if attempt == attempts - 1:
+                    raise OSError(f"JSON fetch failed: {url}: {error}") from error
+                time.sleep(_retry_delay(attempt, None))
+        raise AssertionError("Unreachable JSON retry state")
+
+    def close(self) -> None:
+        """Close all pooled HTTP connections."""
+        if self._pool is not None:
+            self._pool.clear()
+
+    def __enter__(self) -> HttpClient:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+@contextmanager
+def _open_stream(url: str, headers: Mapping[str, str], client: HttpClient | None) -> Iterator[Any]:
+    """Open one HTTP stream using ``client`` when provided, else ``urlopen``.
+
+    Args:
+        url: Resource URL to fetch.
+        headers: Request headers.
+        client: Optional pooled client.
+
+    Yields:
+        An open streaming response object.
+    """
+    if client is not None:
+        with client.open(url, headers) as response:
+            yield response
+        return
+    with urlopen(Request(url, headers=dict(headers)), timeout=60) as response:
+        yield response
+
+
+def _retry_delay(attempt: int, retry_after: str | None) -> float:
+    """Compute a jittered backoff delay, honoring ``Retry-After`` when present.
+
+    Args:
+        attempt: Zero-based attempt counter.
+        retry_after: Optional ``Retry-After`` header value (seconds or HTTP-date).
+
+    Returns:
+        Seconds to sleep before the next attempt, capped at ``_MAX_RETRY_DELAY``.
+    """
+    if retry_after:
+        raw = retry_after.strip()
+        try:
+            return min(_MAX_RETRY_DELAY, max(0.0, float(raw)))
+        except ValueError:
+            try:
+                target = parsedate_to_datetime(raw).timestamp()
+                return min(_MAX_RETRY_DELAY, max(0.0, target - time.time()))
+            except (TypeError, ValueError):
+                pass
+    base = float(2**attempt)
+    return min(_MAX_RETRY_DELAY, base + random.uniform(0.0, 0.5 * base))
 
 
 def _resume_state(partial: Path, state: dict[str, Any], source: Source) -> tuple[int, str | None]:
@@ -97,17 +287,24 @@ def _resume_state(partial: Path, state: dict[str, Any], source: Source) -> tuple
     return offset, state.get("etag") or state.get("last_modified")
 
 
-def _request_headers(offset: int, validator: str | None) -> dict[str, str]:
+def _request_headers(
+    offset: int,
+    validator: str | None,
+    extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Build request headers, adding a pinned byte range when resuming.
 
     Args:
         offset: Bytes already present in the partial file.
         validator: ETag or Last-Modified value the range must still match.
+        extra: Optional caller-provided headers merged before range headers.
 
     Returns:
         Headers for the download request; identity encoding keeps ranges byte-exact.
     """
     headers = {"User-Agent": "omni-rfdetr-data/1", "Accept-Encoding": "identity"}
+    if extra:
+        headers.update(extra)
     if offset and validator:
         headers.update({"Range": f"bytes={offset}-", "If-Range": validator})
     return headers
@@ -145,31 +342,44 @@ def _consume_response(
         budget.spend(stored=-offset)
         if partial.exists():
             partial.write_bytes(b"")
-    if remaining is not None:
-        budget.check(remaining, network=True)
-    atomic_json(
-        resume,
-        {
-            "url": source.url,
-            "etag": response.headers.get("ETag"),
-            "last_modified": response.headers.get("Last-Modified"),
-        },
-        budget=budget,
-    )
+    reserved = remaining or 0
+    if reserved:
+        budget.reserve_bytes(reserved, network=True)
     received = 0
-    with partial.open("ab" if append else "wb") as stream:
-        while remaining is None or received < remaining:
-            allowance = budget.transfer_allowance()
-            if allowance <= 0:
-                raise ValueError("Transfer budget reached before response completion.")
-            read_size = min(CHUNK, allowance, remaining - received if remaining is not None else CHUNK)
-            chunk = response.read(read_size)
-            if not chunk:
-                break
-            budget.check(len(chunk))
-            budget.spend(transferred=len(chunk), stored=len(chunk))
-            stream.write(chunk)
-            received += len(chunk)
+    try:
+        atomic_json(
+            resume,
+            {
+                "url": source.url,
+                "etag": response.headers.get("ETag"),
+                "last_modified": response.headers.get("Last-Modified"),
+            },
+            budget=budget,
+        )
+        with partial.open("ab" if append else "wb") as stream:
+            while remaining is None or received < remaining:
+                if remaining is None:
+                    allowance = budget.transfer_allowance()
+                    if allowance <= 0:
+                        raise ValueError("Transfer budget reached before response completion.")
+                    read_size = min(CHUNK, allowance)
+                else:
+                    read_size = min(CHUNK, remaining - received)
+                chunk = response.read(read_size)
+                if not chunk:
+                    break
+                if remaining is None:
+                    budget.check(len(chunk), network=True)
+                if reserved:
+                    step = min(reserved, len(chunk))
+                    budget.release_bytes(step, network=True)
+                    reserved -= step
+                budget.spend(transferred=len(chunk), stored=len(chunk))
+                stream.write(chunk)
+                received += len(chunk)
+    finally:
+        if reserved:
+            budget.release_bytes(reserved, network=True)
     if remaining is not None and received != remaining:
         raise OSError("Incomplete HTTP response; the partial download can be resumed.")
     if total is not None and partial.stat().st_size != total:

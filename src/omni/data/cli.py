@@ -707,6 +707,7 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
     fetch = commands.add_parser("fetch", help="Fetch selected data; see dry-run for archive/range costs")
     fetch.add_argument("dataset", nargs="?", choices=sorted(sources.DATASETS))
     fetch.add_argument("--profile", choices=sorted(sources.PROFILES))
+    fetch.add_argument("--plan", type=Path, help="YAML or JSON multi-dataset download plan")
     fetch.add_argument("--root", type=Path, default=Path(default_root))
     fetch.add_argument("--split", choices=["train", "val", "test", "eigen_benchmark"])
     selection = fetch.add_mutually_exclusive_group()
@@ -717,6 +718,18 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
     fetch.add_argument("--seed", type=int, default=42)
     fetch.add_argument("--role", choices=["smoke", "train", "dev", "eval"], default="smoke")
     fetch.add_argument("--name", help="Explicit selection name instead of the generated tag")
+    fetch.add_argument(
+        "--max-per-group",
+        type=int,
+        default=None,
+        help="Optional per-scene or per-sequence sample cap",
+    )
+    fetch.add_argument(
+        "--option",
+        action="append",
+        default=[],
+        help="Dataset-specific key=value option (for example index=/path/to/index.jsonl); repeatable",
+    )
     fetch.add_argument(
         "--exclude-selection",
         action="append",
@@ -731,9 +744,25 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
     )
     fetch.add_argument("--accept-terms", action="store_true", help="Acknowledge source terms; not a rights guarantee")
     fetch.add_argument("--dry-run", action="store_true", help="Offline estimate only; no network or writes")
-    fetch.add_argument("--download-workers", type=int, default=8, help="Concurrent image download threads")
+    fetch.add_argument("--dataset-workers", type=int, default=None, help="Concurrent datasets to download in parallel")
+    fetch.add_argument("--download-workers", type=int, default=8, help="Concurrent image download threads per dataset")
+    fetch.add_argument(
+        "--max-host-connections",
+        type=int,
+        default=None,
+        help="Maximum concurrent HTTP connections to any single host (default: 32)",
+    )
     fetch.add_argument(
         "--checkpoint-every", type=int, default=500, help="Completed images between manifest checkpoints"
+    )
+    fetch.add_argument("--keep-going", action="store_true", help="Continue other datasets when one fails")
+    fetch.add_argument("--detach", action="store_true", help="Run a multi-dataset fetch in the background")
+    fetch.add_argument("--status", action="store_true", help="Print the saved status ledger for --plan and exit")
+    fetch.add_argument("--no-lock", action="store_true", help="Skip the root lock (for external schedulers)")
+    fetch.add_argument(
+        "--use-ledger",
+        action="store_true",
+        help="Share budget accounting across concurrent processes via raw/.omni-budget.json",
     )
     fetch.add_argument("--max-transfer-gb", type=float, default=10)
     fetch.add_argument("--max-storage-gb", type=float, default=30)
@@ -827,6 +856,10 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
     Raises:
         ValueError: If terms are not accepted, NYUv2 readers are missing, or the selection is invalid.
     """
+    if args.plan is not None:
+        return _run_fetch_plan(args, root)
+    if args.status:
+        raise ValueError("--status requires --plan.")
     if args.profile and args.name:
         raise ValueError("--name applies to a single dataset, not --profile.")
     jobs = _fetch_jobs(args)
@@ -844,6 +877,15 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
     if required_classes and any(name != "openimages" for name, _, _ in jobs):
         raise ValueError("--require-classes applies to Open Images selections only.")
     excluded = _excluded_keys(root, args)
+    options = _parse_options(args.option)
+    dataset_workers = args.dataset_workers if args.dataset_workers is not None else (len(jobs) if args.profile else 1)
+    max_host = args.max_host_connections if args.max_host_connections is not None else 32
+    plan_name = args.profile or args.name or (jobs[0][0] if len(jobs) == 1 else "fetch")
+    if args.detach:
+        from omni.data.downloads import detach_fetch
+
+        detach_fetch(sys.argv[1:], root, plan_name)
+        return 0
     from omni.data.fetch import FetchConfig, fetch
     from omni.data.subset import FetchJob
 
@@ -859,6 +901,8 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
             checkpoint_every=args.checkpoint_every,
             name=args.name,
             required_classes=required_classes,
+            max_per_group=args.max_per_group,
+            options=options,
         )
         for name, split, count in jobs
     )
@@ -870,8 +914,108 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
             storage_limit=int(args.max_storage_gb * sources.GB),
             reserve=int(args.reserve_gb * sources.GB),
             accept_terms=args.accept_terms,
+            dataset_workers=max(1, dataset_workers),
+            max_host_connections=max_host,
+            keep_going=args.keep_going,
+            take_lock=not args.no_lock,
+            plan_name=plan_name if len(fetch_jobs) > 1 else None,
+            use_ledger=args.use_ledger,
         )
     )
+
+
+def _run_fetch_plan(args: argparse.Namespace, root: Path) -> int:
+    """Execute, preview, detach or inspect a YAML/JSON multi-dataset download plan.
+
+    Args:
+        args: Parsed fetch CLI flags carrying ``--plan``.
+        root: CLI data root (overridden by the plan's ``root`` when specified).
+
+    Returns:
+        Process exit status.
+
+    Raises:
+        ValueError: If conflicting flags are combined or terms are not accepted.
+    """
+    if args.dataset or args.profile:
+        raise ValueError("Do not combine --plan with a positional dataset or --profile.")
+    from omni.data.downloads import detach_fetch, format_plan_status, load_plan, read_plan_status
+
+    excluded = frozenset(_excluded_keys(root, args))
+    plan = load_plan(
+        args.plan,
+        default_seed=args.seed,
+        default_workers=args.download_workers,
+        default_checkpoint=args.checkpoint_every,
+        excluded=excluded,
+    )
+    effective_root = plan.root or root
+    if args.status:
+        print(format_plan_status(read_plan_status(effective_root, plan.name)))
+        return 0
+    if args.dry_run:
+        return _print_fetch_plan(effective_root, [(job.dataset, job.split, job.count) for job in plan.jobs])
+    if not args.accept_terms:
+        raise ValueError(
+            "Review `omni data list` source terms, then pass --accept-terms. This does not clear image rights."
+        )
+    if args.detach:
+        detach_fetch(sys.argv[1:], effective_root, plan.name)
+        return 0
+    from omni.data.fetch import FetchConfig, fetch
+
+    transfer_gb = plan.max_transfer_gb if plan.max_transfer_gb is not None else args.max_transfer_gb
+    storage_gb = plan.max_storage_gb if plan.max_storage_gb is not None else args.max_storage_gb
+    reserve_gb = plan.reserve_gb if plan.reserve_gb is not None else args.reserve_gb
+    dataset_workers = (
+        args.dataset_workers
+        if args.dataset_workers is not None
+        else (plan.dataset_workers if plan.dataset_workers is not None else min(6, len(plan.jobs)))
+    )
+    max_host = (
+        args.max_host_connections
+        if args.max_host_connections is not None
+        else (plan.max_host_connections if plan.max_host_connections is not None else 32)
+    )
+    return fetch(
+        FetchConfig(
+            root=effective_root,
+            jobs=plan.jobs,
+            transfer_limit=int(transfer_gb * sources.GB),
+            storage_limit=int(storage_gb * sources.GB),
+            reserve=int(reserve_gb * sources.GB),
+            accept_terms=args.accept_terms,
+            dataset_workers=max(1, dataset_workers),
+            max_host_connections=max_host,
+            keep_going=args.keep_going,
+            take_lock=not args.no_lock,
+            plan_name=plan.name,
+            use_ledger=args.use_ledger,
+        )
+    )
+
+
+def _parse_options(items: list[str]) -> tuple[tuple[str, str], ...]:
+    """Parse repeatable ``key=value`` CLI options into a sorted tuple.
+
+    Args:
+        items: Raw ``--option`` strings.
+
+    Returns:
+        Sorted ``(key, value)`` pairs.
+
+    Raises:
+        ValueError: If an option does not contain ``=`` or has an empty key.
+    """
+    parsed: list[tuple[str, str]] = []
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"--option must be key=value, got: {item!r}")
+        key, value = item.split("=", 1)
+        if not key.strip():
+            raise ValueError(f"--option key must be non-empty: {item!r}")
+        parsed.append((key.strip(), value.strip()))
+    return tuple(sorted(parsed))
 
 
 def _required_classes(path: Path) -> frozenset[str]:

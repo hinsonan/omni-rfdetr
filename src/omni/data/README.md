@@ -305,6 +305,55 @@ omni data fetch coco --split train --max-images 2000 --role train \
 - Selecting a dataset does not remove exposure already present in pretrained base or teacher checkpoints.
 - `--accept-terms` records acknowledgment of source terms. It does **not** certify commercial clearance, filter individual licences or relicense data. This CLI does not yet build a licence-filtered set.
 
+### Parallel multi-dataset downloads
+
+A single `omni data fetch` handles one dataset; `--plan` runs many at once, each with its
+own file-level parallelism, under one shared budget. Parallelism has two levels: concurrent
+datasets (`dataset_workers`) times concurrent files inside a dataset (`download_workers`),
+bounded further by `max_host_connections` per host.
+
+```yaml
+schema: 1
+name: depth-100k-01
+root: /data/omni
+budget: {max_transfer_gb: 150, max_storage_gb: 130, reserve_gb: 10}
+defaults: {dataset_workers: 5, download_workers: 8, max_host_connections: 16, seed: 42}
+jobs:
+  - {dataset: openimages, split: train, role: train, max_images: 45000, name: oi-100k-01}
+  - {dataset: hypersim,   split: train, role: train, max_images: 12000, max_per_group: 20,
+     name: hs-100k-01}
+```
+
+```bash
+omni data fetch --plan downloads/100k-plan.yaml --dry-run
+omni data fetch --plan downloads/100k-plan.yaml --accept-terms --keep-going --detach
+omni data fetch --plan downloads/100k-plan.yaml --status
+```
+
+- Plan fields: `schema`, `name`, `root`, `budget`, `defaults` and `jobs`. Each job takes
+  `dataset`, `split`, `role`, `max_images` or `full`, `seed`, `name`, `download_workers`,
+  `checkpoint_every`, `max_per_group`, `required_classes` and free-form `options`
+  (`index=<path>`, `token=…`, `base_url=…`, `hf_repo=…`, `environments=…`). YAML and JSON
+  both load.
+- `max_per_group` caps frames per scene or sequence, so a 12 000-image selection is not
+  three scenes repeated. Use it for Hypersim, Mapillary, BlendedMVS and TartanAir.
+- The run is tracked in `raw/.omni-downloads/<plan>/state.json` with a `run.log`; `--status`
+  prints it and `--detach` launches it in the background. `--keep-going` records a failed
+  dataset and finishes the rest; the exit status is still non-zero.
+- Concurrency is protected by a shared root lock (concurrent fetches may run, a writer
+  cannot) and per-selection locks, so two processes cannot build the same selection twice.
+  `--no-lock` is for an external scheduler that owns the lock.
+- `--use-ledger` shares budget accounting across processes through `raw/.omni-budget.json`;
+  without it each process keeps its own counter. Reservations are made before a byte is
+  requested, so the budget holds under parallel writers.
+- Zero-shot expansion sources registered for depth: `hypersim`, `mapillary`, `trans10k`,
+  `blendedmvs`, `openaerialmap`, `suim`, `tartanair`. Mapillary needs
+  `MAPILLARY_ACCESS_TOKEN` or an `index` option; BlendedMVS needs a mirror `base_url` or an
+  `index`; OpenAerialMap keeps only CC BY 4.0 and CC BY-SA 4.0 scenes.
+- `depth-100k` is the matching profile preset for the eight-dataset mix. `--plan` cannot be
+  combined with `--profile` or a positional dataset, and `--plan` without `--dataset-workers`
+  defaults to `min(6, jobs)`. The plan's own `budget` wins over the CLI budget flags.
+
 ## DA3 pseudo-labels
 
 `omni data label-depth` uses the Apache-2.0 `depth-anything/DA3MONO-LARGE` checkpoint, pinned by revision and checksum. Outputs are **relative inverse depth**, not metres. Image rights are unchanged.

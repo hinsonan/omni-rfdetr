@@ -1,14 +1,16 @@
 # Scripts
 
-Two jobs only: **download** a dataset, and **upload** one to Hugging Face. Labelling is
-no longer a script — the DA3 teacher runs inside `omni train depth --images` and writes
-its cache beside the images.
+Two jobs only: **download** a dataset, and **upload** one to Hugging Face. Staging and QA
+scripts prepare an addition but ship nothing themselves. Labelling is no longer a script —
+the DA3 teacher runs inside `omni train depth --images` and writes its cache beside the images.
 
 | Script | What it does |
 |---|---|
 | `download_depth_full.sh` | Fetch the four held-out benchmarks and the full COCO train split into `$OMNI_DATA_HOME/raw` |
 | `download_zero_shot_full.sh` | Fetch the zero-shot detection corpus (COCO base + bounded Open Images novel set) and publish it |
 | `upload_depth.py` | Pack an image directory and its teacher cache into tar shards and push them to the Hub |
+| `stage_batch.py` | Turn completed selection manifests into `images/<source>/...` plus `provenance.jsonl` for an addition |
+| `qa_batch.py` | Drop duplicates, benchmark leaks and unusable images from a staged batch before it is packed |
 | `extract_dataset.py` | Consumer side: verify the shard digests and unpack a repository |
 | `common.sh` | Shared data root, budgets and the `omni_run` wrapper |
 
@@ -89,6 +91,50 @@ An addition is images-only: `--cache` and `--preview-rows` are refused, because 
 be built from the new files alone — pack the whole image directory for a cache, and re-cut
 the preview the same way. `--add-to` also requires a pack without a shipped cache; `--repo-id`
 defaults to the one recorded in the manifest, and a different value is refused.
+
+**`--add-to` reads the whole pack.** Every shard the manifest lists must already be in the
+pack directory, because member-name deduplication and the image totals come from walking
+them. Download the published pack first (`hf download <repo> --repo-type dataset --local-dir
+<pack>`); a missing or resized shard is an error, not a skipped file. Deduplication is by
+tar member name only, so content duplicates are the staging gate's job, below.
+
+**Provenance.** `--provenance <batch>/provenance.jsonl --batch <name>` records where each new
+file came from. The ledger is copied to `provenance/<name>.jsonl` with the shard each member
+landed in, `provenance/index.json` accumulates per-source file counts, bytes and licences,
+`manifest.json` gains an `additions` entry with the source summary, and the card gains a
+`## Provenance` table. Uploaded with the shards. `--upload-only` retries the last addition's
+push without repacking.
+
+### Stage, QA and append
+
+Three steps, because `omni data fetch` writes selection manifests rather than pack members:
+
+```bash
+python scripts/stage_batch.py \
+    --selection /data/omni/selections/hypersim/hs-100k-01/manifest.json \
+    --batch 20261211-hypersim-01 \
+    --out /data/stage/20261211-hypersim-01
+
+python scripts/qa_batch.py --stage /data/stage/20261211-hypersim-01 \
+    --pack /data/packs/omni-depth-images \
+    --benchmark /data/omni/selections/nyuv2/eval-full/manifest.json
+
+python scripts/upload_depth.py --images /data/stage/20261211-hypersim-01/images \
+    --add-to /data/packs/omni-depth-images --without-cache \
+    --provenance /data/stage/20261211-hypersim-01/provenance.jsonl
+```
+
+`stage_batch.py` symlinks images by default (`--copy` to duplicate), so a batch costs
+directory entries, not bytes, until it is packed. It refuses samples whose `status` is not
+`complete` unless `--allow-incomplete` is passed. Members are named
+`images/<source>/<group>/<safe_id><ext>`, so the origin survives extraction even without the
+ledger.
+
+`qa_batch.py` is the content gate: exact SHA-256 duplicates (inside the batch, against the
+existing pack, against held-out benchmarks), dHash near-duplicates including horizontal
+flips (default threshold 5), unreadable images, a 64 px minimum side and a 6.0 aspect limit.
+Rejected files are deleted from the batch and their rows dropped from `provenance.jsonl`;
+`qa.json` records every reason. Run it with `--dry-run` first when the drop counts matter.
 
 Consumer side:
 

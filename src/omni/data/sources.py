@@ -7,6 +7,7 @@ holds without trusting directory listings or receipts alone.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,9 @@ from typing import Any
 
 from omni.core.paths import raw_dir
 from omni.core.storage import atomic_json, utc_now
+
+#: Serializes concurrent updates to per-dataset ``raw/.../catalog.json`` files.
+_CATALOG_LOCK = threading.Lock()
 
 #: Partition names every published dataset uses.
 TRAIN = "train"
@@ -94,6 +98,30 @@ OPENIMAGES_CLASSES = Source(
     "https://storage.googleapis.com/openimages/v7/oidv7-class-descriptions-boxable.csv",
     "oidv7-class-descriptions-boxable.csv",
 )
+HYPERSIM_SPLIT = Source(
+    "https://raw.githubusercontent.com/apple/ml-hypersim/main/evermotion_dataset/analysis/"
+    "metadata_images_split_scene_v1.csv",
+    "metadata_images_split_scene_v1.csv",
+)
+HYPERSIM_HOST = "https://docs-assets.developer.apple.com/ml-research/datasets/hypersim/v1/scenes"
+MAPILLARY_API = "https://graph.mapillary.com"
+MAPILLARY_SOURCE = Source(MAPILLARY_API, "mapillary-v4-query.json")
+TRANS10K_SOURCE = Source(
+    "https://huggingface.co/datasets/rdyzakya/Trans10K-v2/resolve/main/README.md",
+    "trans10k-v2-index.json",
+)
+BLENDEDMVS_INDEX = Source(
+    "https://raw.githubusercontent.com/YoYo000/BlendedMVS/master/training_list.txt",
+    "blendedmvs-training-list.txt",
+)
+OPENAERIALMAP_API = "https://api.openaerialmap.org/meta"
+OPENAERIALMAP_SOURCE = Source(OPENAERIALMAP_API, "openaerialmap-meta.json")
+SUIM_SOURCE = Source(
+    "https://huggingface.co/datasets/SatwikKambham/suim/resolve/main/README.md",
+    "suim-index.json",
+)
+TARTANAIR_HOST = "https://tartanair.blob.core.windows.net/tartanair-release1"
+TARTANAIR_SOURCE = Source(TARTANAIR_HOST, "tartanair-index.json")
 
 
 @dataclass(frozen=True)
@@ -180,12 +208,84 @@ DATASETS: dict[str, DatasetSpec] = {
         download_note="The image list, box and class-name CSVs are whole-file downloads; RGB images are "
         "per-image requests. Boxes are subset to the selected images, never stored whole.",
     ),
+    "hypersim": DatasetSpec(
+        version="v1",
+        terms="https://github.com/apple/ml-hypersim",
+        license_note="CC BY-SA 3.0 (Apple Inc. and Hypersim authors).",
+        sources={"train": HYPERSIM_SPLIT},
+        raw_version="v1",
+        download_note="Scene-capped selection from metadata_images_split_scene_v1.csv; downloads only "
+        "selected scene ZIPs or pre-indexed frame URLs in parallel.",
+    ),
+    "mapillary": DatasetSpec(
+        version="v4",
+        terms="https://www.mapillary.com/terms",
+        license_note="CC BY-SA 4.0 (Mapillary contributors).",
+        sources={"train": MAPILLARY_SOURCE},
+        raw_version="v4",
+        download_note="Sequence-capped street-level imagery via Mapillary Graph API v4 "
+        "(requires MAPILLARY_ACCESS_TOKEN or a local index manifest).",
+    ),
+    "trans10k": DatasetSpec(
+        version="v2",
+        terms="https://github.com/xieenze/Segment_Transparent_Objects",
+        license_note="Apache-2.0 for academic use; contact authors for commercial use.",
+        sources={"train": TRANS10K_SOURCE},
+        raw_version="v2",
+        download_note="Transparent and reflective real-world object imagery; downloads via Hugging Face "
+        "Hub shards or a local index manifest.",
+    ),
+    "blendedmvs": DatasetSpec(
+        version="v1",
+        terms="https://github.com/YoYo000/BlendedMVS",
+        license_note="CC BY 4.0 (BlendedMVS / BlendedMVG authors).",
+        sources={"train": BLENDEDMVS_INDEX},
+        raw_version="v1",
+        download_note="Scene-capped architecture and object views; downloads selected scene archives or "
+        "indexed RGB URLs in parallel.",
+    ),
+    "openaerialmap": DatasetSpec(
+        version="v1",
+        terms="https://openaerialmap.org/legal/",
+        license_note="Filtered to CC BY 4.0 and CC BY-SA 4.0 scenes (Open Imagery Network contributors).",
+        sources={"train": OPENAERIALMAP_SOURCE},
+        raw_version="v1",
+        download_note="Queries the OpenAerialMap catalog API, keeps permissive CC BY/CC BY-SA scenes, "
+        "and downloads RGB thumbnails/imagery in parallel.",
+    ),
+    "suim": DatasetSpec(
+        version="v1",
+        terms="https://irvlab.cs.umn.edu/resources/suim-dataset",
+        license_note="Code MIT; verify upstream underwater image terms before commercial redistribution.",
+        sources={"train": SUIM_SOURCE},
+        raw_version="v1",
+        download_note="Underwater RGB imagery; downloads via Hugging Face Hub or a local index manifest.",
+    ),
+    "tartanair": DatasetSpec(
+        version="v2",
+        terms="https://tartanair.org/",
+        license_note="CC BY 4.0 (Carnegie Mellon University AirLab).",
+        sources={"train": TARTANAIR_SOURCE},
+        raw_version="v2",
+        download_note="Trajectory-capped synthetic RGB imagery; downloads selected trajectory archives "
+        "or indexed frame URLs in parallel.",
+    ),
 }
 #: Named image-count presets, in images per dataset.
 PROFILES: dict[str, dict[str, int]] = {
     "smoke": {"coco": 100, "lvis": 200, "da2k": 50, "diode": 40},
     "depth-smoke": {"da2k": 50, "diode": 40, "nyuv2": 20, "kitti": 5},
     "depth-real": {"openimages": 25000},
+    "depth-100k": {
+        "openimages": 45000,
+        "mapillary": 20000,
+        "hypersim": 12000,
+        "trans10k": 10000,
+        "blendedmvs": 5000,
+        "openaerialmap": 5000,
+        "suim": 2000,
+        "tartanair": 1000,
+    },
 }
 
 
@@ -221,15 +321,16 @@ def record_source(root: Path, dataset: str, version: str, record: dict[str, Any]
         ValueError: If the record names neither a filename nor a path.
     """
     filename = _source_filename(record)
-    catalog = read_catalog(root, dataset, version)
-    previous = catalog["sources"].get(filename, {})
-    created = previous.get("created_utc") or record.get("created_utc") or utc_now()
-    catalog["sources"][filename] = {
-        **record,
-        "status": record.get("status", "complete"),
-        "created_utc": created,
-    }
-    atomic_json(_catalog_path(root, dataset, version), catalog)
+    with _CATALOG_LOCK:
+        catalog = read_catalog(root, dataset, version)
+        previous = catalog["sources"].get(filename, {})
+        created = previous.get("created_utc") or record.get("created_utc") or utc_now()
+        catalog["sources"][filename] = {
+            **record,
+            "status": record.get("status", "complete"),
+            "created_utc": created,
+        }
+        atomic_json(_catalog_path(root, dataset, version), catalog)
 
 
 def read_catalog(root: Path, dataset: str, version: str) -> dict[str, Any]:

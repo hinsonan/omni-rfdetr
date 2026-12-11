@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tarfile
+import zipfile
 from collections import deque
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,12 +18,23 @@ from omni.core.storage import (
     atomic_json,
     atomic_write_bytes,
     cached_file,
+    extract_stream,
     json_bytes,
     safe_path,
     write_receipt,
 )
 from omni.data.sources import Source
-from omni.data.transfer import download
+from omni.data.transfer import HostLimiter, HttpClient, download
+
+
+@dataclass(frozen=True)
+class DownloadContext:
+    """Shared transport objects and callbacks passed to parallel dataset fetchers."""
+
+    client: HttpClient | None = None
+    host_limiter: HostLimiter | None = None
+    attempts: int = 5
+    on_progress: Callable[[int, int], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +49,15 @@ class FetchJob:
     checkpoint_every: int = 500
     name: str | None = None
     required_classes: frozenset[str] = frozenset()
+    max_per_group: int | None = None
+    options: tuple[tuple[str, str], ...] = ()
+
+    def option(self, key: str, default: str | None = None) -> str | None:
+        """Return one optional string setting from ``options``."""
+        for name, value in self.options:
+            if name == key:
+                return value
+        return default
 
 
 def selection_tag(job: FetchJob) -> str:
@@ -66,6 +89,7 @@ class SubsetWriter:
     base: str
     manifest: dict[str, Any]
     budget: Budget
+    context: DownloadContext | None = None
 
     @property
     def path(self) -> Path:
@@ -83,7 +107,13 @@ class SubsetWriter:
         self.write()
 
 
-def fetch_images(writer: SubsetWriter, *, workers: int = 8, checkpoint_every: int = 500) -> None:
+def fetch_images(
+    writer: SubsetWriter,
+    *,
+    workers: int = 8,
+    checkpoint_every: int = 500,
+    attempts: int | None = None,
+) -> None:
     """Download every sample's RGB asset with a bounded worker pool.
 
     Downloads are I/O-bound: a worker spends almost all of its time waiting on the
@@ -99,6 +129,7 @@ def fetch_images(writer: SubsetWriter, *, workers: int = 8, checkpoint_every: in
         writer: Manifest writer whose samples receive ``assets`` and ``status``.
         workers: Number of concurrent download threads.
         checkpoint_every: Completed samples between manifest checkpoints.
+        attempts: Optional retry count override; defaults to context attempts or 5.
 
     Raises:
         ValueError: If a setting is not positive, or a download is rejected.
@@ -106,6 +137,8 @@ def fetch_images(writer: SubsetWriter, *, workers: int = 8, checkpoint_every: in
     """
     if workers <= 0 or checkpoint_every <= 0:
         raise ValueError("workers and checkpoint_every must be positive.")
+    ctx = writer.context
+    retries = attempts if attempts is not None else (ctx.attempts if ctx is not None else 5)
     samples = writer.manifest["samples"]
     remaining = iter(samples)
     pending: deque[tuple[dict[str, Any], Future[dict[str, Any]]]] = deque()
@@ -116,14 +149,7 @@ def fetch_images(writer: SubsetWriter, *, workers: int = 8, checkpoint_every: in
                 sample = next(remaining, None)
                 if sample is None:
                     break
-                future = pool.submit(
-                    download,
-                    Source(sample["url"], ""),
-                    sample["path"],
-                    writer.budget,
-                    attempts=5,
-                    verbose=False,
-                )
+                future = pool.submit(_download_sample, sample, writer.budget, retries, ctx)
                 pending.append((sample, future))
             if not pending:
                 break
@@ -141,7 +167,173 @@ def fetch_images(writer: SubsetWriter, *, workers: int = 8, checkpoint_every: in
             completed += 1
             if completed % checkpoint_every == 0:
                 writer.write()
+                if ctx is not None and ctx.on_progress is not None:
+                    ctx.on_progress(completed, len(samples))
                 print(f"Downloaded {completed}/{len(samples)} images", flush=True)
+    if ctx is not None and ctx.on_progress is not None:
+        ctx.on_progress(completed, len(samples))
+
+
+def _download_sample(
+    sample: Mapping[str, Any],
+    budget: Budget,
+    attempts: int,
+    ctx: DownloadContext | None,
+) -> dict[str, Any]:
+    """Download one sample's RGB file using the shared client and host limiter when present.
+
+    Args:
+        sample: Sample dict providing ``url``, ``path`` and optional ``headers``.
+        budget: Shared transfer and storage budget.
+        attempts: Maximum transport attempts.
+        ctx: Optional shared transport context.
+
+    Returns:
+        The stored-file receipt.
+    """
+    kwargs: dict[str, Any] = {"attempts": attempts, "verbose": False}
+    if ctx is not None:
+        if ctx.client is not None:
+            kwargs["client"] = ctx.client
+        if ctx.host_limiter is not None:
+            kwargs["host_limiter"] = ctx.host_limiter
+    if sample.get("headers"):
+        kwargs["headers"] = sample["headers"]
+    return download(Source(sample["url"], ""), sample["path"], budget, **kwargs)
+
+
+def fetch_archives(
+    writer: SubsetWriter,
+    archives: list[tuple[Source, str, list[tuple[dict[str, Any], str]]]],
+    *,
+    workers: int = 4,
+    checkpoint_every: int = 100,
+) -> list[dict[str, Any]]:
+    """Download multiple archives in parallel and extract only selected members.
+
+    Each entry in ``archives`` names ``(source, archive_relative_path, members)``,
+    where ``members`` maps each selected sample row to its member path inside the
+    archive (ZIP or TAR). Downloads and extractions run concurrently across
+    archives; manifest updates are applied on the calling thread in submission
+    order so the resulting manifest is deterministic.
+
+    Args:
+        writer: Manifest writer receiving per-sample receipts and checkpoints.
+        archives: Archive download and member-extraction specifications.
+        workers: Number of concurrent archive worker threads.
+        checkpoint_every: Completed samples between manifest checkpoints.
+
+    Returns:
+        Source receipts for every downloaded archive.
+
+    Raises:
+        ValueError: If ``workers`` or ``checkpoint_every`` is not positive, or an
+            expected member is absent from an archive.
+        OSError: If a transfer or extraction fails.
+    """
+    if workers <= 0 or checkpoint_every <= 0:
+        raise ValueError("workers and checkpoint_every must be positive.")
+    ctx = writer.context
+    retries = ctx.attempts if ctx is not None else 3
+    total_samples = sum(len(members) for _, _, members in archives)
+    completed = 0
+    archive_records: list[dict[str, Any]] = []
+    pending: deque[
+        tuple[list[tuple[dict[str, Any], str]], Future[tuple[dict[str, Any], list[dict[str, Any]]]]]
+    ] = deque()
+    remaining = iter(archives)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            while len(pending) < workers * 2:
+                item = next(remaining, None)
+                if item is None:
+                    break
+                source, archive_rel, members = item
+                future = pool.submit(_fetch_one_archive, source, archive_rel, members, writer.budget, retries, ctx)
+                pending.append((members, future))
+            if not pending:
+                break
+            members, future = pending.popleft()
+            try:
+                source_record, sample_records = future.result()
+            except BaseException as error:
+                for sample, _ in members:
+                    sample["status"] = "missing"
+                    sample["error"] = str(error)
+                for _, in_flight in pending:
+                    in_flight.cancel()
+                raise
+            archive_records.append(source_record)
+            for (sample, _), receipt in zip(members, sample_records, strict=True):
+                sample["assets"] = [receipt]
+                sample["status"] = "complete"
+                completed += 1
+                if completed % checkpoint_every == 0:
+                    writer.write()
+                    if ctx is not None and ctx.on_progress is not None:
+                        ctx.on_progress(completed, total_samples)
+    if ctx is not None and ctx.on_progress is not None:
+        ctx.on_progress(completed, total_samples)
+    return archive_records
+
+
+def _fetch_one_archive(
+    source: Source,
+    archive_rel: str,
+    members: list[tuple[dict[str, Any], str]],
+    budget: Budget,
+    attempts: int,
+    ctx: DownloadContext | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Download one ZIP or TAR archive and extract its selected members.
+
+    Args:
+        source: Archive source URL and optional digests.
+        archive_rel: Relative path for storing the downloaded archive.
+        members: ``(sample, member_name)`` pairs to extract.
+        budget: Shared transfer and storage budget.
+        attempts: Maximum transport attempts.
+        ctx: Optional shared transport context.
+
+    Returns:
+        ``(archive_receipt, member_receipts)``.
+
+    Raises:
+        ValueError: If an archive format is unsupported or a member is missing.
+    """
+    kwargs: dict[str, Any] = {"attempts": attempts, "verbose": False}
+    if ctx is not None:
+        if ctx.client is not None:
+            kwargs["client"] = ctx.client
+        if ctx.host_limiter is not None:
+            kwargs["host_limiter"] = ctx.host_limiter
+    record = download(source, archive_rel, budget, **kwargs)
+    archive_path = safe_path(budget.root, record["path"])
+    receipts: list[dict[str, Any]] = []
+    if zipfile.is_zipfile(archive_path):
+        with zipfile.ZipFile(archive_path) as bundle:
+            for sample, member_name in members:
+                info = bundle.getinfo(member_name)
+                with bundle.open(info) as stream:
+                    receipts.append(
+                        extract_stream(stream, info.file_size, sample["path"], f"{source.url}#{member_name}", budget)
+                    )
+        return record, receipts
+    with tarfile.open(archive_path) as bundle:
+        index = {item.name.lstrip("./"): item for item in bundle.getmembers() if item.isfile()}
+        for sample, member_name in members:
+            key = member_name.lstrip("./")
+            if key not in index:
+                raise ValueError(f"Archive {archive_rel} is missing expected member: {member_name}")
+            info_tar = index[key]
+            extracted = bundle.extractfile(info_tar)
+            if extracted is None:
+                raise ValueError(f"Cannot read archive member {member_name} from {archive_rel}")
+            with extracted:
+                receipts.append(
+                    extract_stream(extracted, info_tar.size, sample["path"], f"{source.url}#{member_name}", budget)
+                )
+    return record, receipts
 
 
 def generated_json(relative: str, value: Any, budget: Budget) -> dict[str, Any]:
@@ -216,6 +408,55 @@ def sample_rows(
     eligible.sort(key=lambda row: hashlib.sha256(f"{seed}:{row['image_key']}".encode()).digest())
     if count is not None and count > len(eligible):
         raise ValueError(f"Requested {count} images but only {len(eligible)} are eligible; no silent substitution.")
+    return eligible if count is None else eligible[:count]
+
+
+def sample_grouped_rows(
+    rows: list[dict[str, Any]],
+    count: int | None,
+    seed: int,
+    excluded: frozenset[str],
+    *,
+    group_key: str = "group_id",
+    max_per_group: int | None = None,
+) -> list[dict[str, Any]]:
+    """Hash-order stable IDs with an optional cap per scene or sequence group.
+
+    Args:
+        rows: Candidate sample rows containing ``image_key`` and optionally ``group_key``.
+        count: Desired sample count, or ``None`` for all eligible rows after capping.
+        seed: Deterministic hash seed.
+        excluded: Image keys to drop before sampling.
+        group_key: Row key identifying the scene or sequence group.
+        max_per_group: Maximum samples retained per group, or ``None`` for uncapped.
+
+    Returns:
+        Selected rows in deterministic hash order.
+
+    Raises:
+        ValueError: If ``max_per_group`` is non-positive or fewer than ``count`` rows remain.
+    """
+    if max_per_group is not None and max_per_group <= 0:
+        raise ValueError("max_per_group must be positive.")
+    eligible = [row for row in rows if row["image_key"] not in excluded]
+    eligible.sort(key=lambda row: hashlib.sha256(f"{seed}:{row['image_key']}".encode()).digest())
+    if max_per_group is not None:
+        counts: dict[str, int] = {}
+        capped: list[dict[str, Any]] = []
+        for row in eligible:
+            group = str(row.get(group_key) or "")
+            if group:
+                seen = counts.get(group, 0)
+                if seen >= max_per_group:
+                    continue
+                counts[group] = seen + 1
+            capped.append(row)
+        eligible = capped
+    if count is not None and count > len(eligible):
+        raise ValueError(
+            f"Requested {count} images but only {len(eligible)} are eligible after group capping; "
+            "no silent substitution."
+        )
     return eligible if count is None else eligible[:count]
 
 
