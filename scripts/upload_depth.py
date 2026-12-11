@@ -25,6 +25,10 @@ Usage:
     python scripts/upload_depth.py --images /data/frames --dry-run
     python scripts/upload_depth.py --images /data/frames --repo-id you/omni-depth-coco --no-upload
 
+    # Grow a published pack: new images become new shards, nothing is repacked.
+    HF_TOKEN=hf_... python scripts/upload_depth.py \\
+        --images /data/more-frames --add-to /data/frames.export --without-cache
+
 Consumer side:
     hf download you/omni-depth-coco --repo-type dataset --local-dir omni-depth-coco
     python omni-depth-coco/extract_dataset.py --output /data
@@ -71,6 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     images = args.images.expanduser().resolve()
     if not images.is_dir():
         raise SystemExit(f"--images is not a directory: {images}")
+    if args.add_to is not None:
+        return _add_to_pack(args, images)
     cache = _resolve_cache(args, images)
     if cache is not None:
         _check_cache_root(cache, images)
@@ -164,6 +170,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--repo-id", default="", help="Hugging Face dataset repo, e.g. user/omni-depth-coco.")
     parser.add_argument("--private", action="store_true", help="Create the repository private.")
     parser.add_argument("--out", type=Path, help="Staging directory; defaults to <images>.export.")
+    parser.add_argument(
+        "--add-to",
+        type=Path,
+        help="Append --images to an existing images-only pack as new shards, repacking nothing.",
+    )
     parser.add_argument("--shard-gb", type=float, default=2.0, help="Target size of one tar shard (default: 2).")
     parser.add_argument("--no-extract-copy", action="store_true", help="Do not bundle extract_dataset.py.")
     parser.add_argument("--dry-run", action="store_true", help="List what would be packed; write and upload nothing.")
@@ -173,6 +184,194 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Stage the pack, recording --repo-id, but upload nothing. Verify the shards first, then upload.",
     )
     return parser.parse_args(argv)
+
+
+def _add_to_pack(args: argparse.Namespace, images: Path) -> int:
+    """Append one image directory to an existing pack as new shards.
+
+    Existing shards are never rewritten: the new files are packed under fresh
+    ``shard-XXXX`` names, the manifest's counts and shard list are extended, and the
+    card is regenerated from the merged numbers. Files whose member name is already
+    in the pack are skipped, so re-running an addition is idempotent. Only the new
+    shards, the manifest, the card and the extractor are uploaded.
+
+    Args:
+        args: Parsed arguments.
+        images: Resolved directory holding only the files to add.
+
+    Returns:
+        Process exit status.
+
+    Raises:
+        SystemExit: If the pack cannot be extended, or nothing new remains to pack.
+    """
+    pack, manifest = _addition_target(args, images)
+    shards = list(manifest["shards"])
+    repo_id = args.repo_id or str(manifest.get("repo_id") or "")
+
+    print(f"Reading {len(shards)} existing shard(s) in {pack}")
+    existing, packed_images, packed_image_bytes = _existing_pack_members(pack, shards)
+    files = list(_iter_payload([("images", images)]))
+    if not files:
+        raise SystemExit("Nothing to add: the selected directory is empty.")
+    fresh = [item for item in files if f"{item[0]}/{item[1]}" not in existing]
+    if fresh != files:
+        print(f"Skipping {len(files) - len(fresh)} file(s) already in the pack")
+    if not fresh:
+        raise SystemExit("Nothing to add: every file is already in the pack.")
+    total = sum(item[2] for item in fresh)
+    added = [item for item in fresh if Path(item[1]).suffix.lower() in IMAGE_SUFFIXES]
+    print(f"Adding {len(fresh)} file(s), {total / 2**30:.2f} GiB from {images}")
+
+    if args.dry_run:
+        for top, relative, size, _path in fresh[:10]:
+            print(f"  {top}/{relative} ({size / 1024:.0f} KiB)")
+        print(f"  ... {max(0, len(fresh) - 10)} more")
+        print(f"Would add shards from shard-{_next_shard_index(shards):04d}.tar to {pack}.")
+        return 0
+
+    new_shards = _write_shards(fresh, pack, args.shard_gb, start_index=_next_shard_index(shards))
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    manifest["shards"] = shards + new_shards
+    manifest["dataset_bytes"] = int(manifest.get("dataset_bytes", 0)) + total
+    manifest["dataset_files"] = int(manifest.get("dataset_files", 0)) + len(fresh)
+    manifest["updated_utc"] = now
+    manifest.setdefault("additions", []).append(
+        {
+            "image_root": str(images),
+            "files": len(fresh),
+            "bytes": total,
+            "shards": [str(entry["path"]) for entry in new_shards],
+            "added_utc": now,
+        }
+    )
+    (pack / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    _copy_extractor(pack)
+    summary = {
+        "images": {
+            "files": packed_images + len(added),
+            "bytes": packed_image_bytes + sum(item[2] for item in added),
+        }
+    }
+    preview = manifest.get("preview") or None
+    (pack / "README.md").write_text(_readme(repo_id, None, manifest, summary, preview))
+    print(f"Wrote {len(new_shards)} shard(s), {total / 2**30:.2f} GiB, to {pack}")
+
+    if repo_id and not args.no_upload:
+        _upload_additions(pack, repo_id, [str(entry["path"]) for entry in new_shards])
+    elif repo_id:
+        print(f"Staged for {repo_id}; upload skipped (--no-upload).")
+    else:
+        print("No --repo-id recorded; the shards are local only.")
+    print("\nConsumer side:")
+    print(f"  hf download {repo_id or '<repo>'} --repo-type dataset --local-dir omni-depth")
+    print("  python omni-depth/extract_dataset.py --output <parent of image root>")
+    return 0
+
+
+def _addition_target(args: argparse.Namespace, images: Path) -> tuple[Path, dict[str, Any]]:
+    """Validate an addition and return the pack it extends with its manifest.
+
+    Args:
+        args: Parsed arguments.
+        images: Resolved directory holding only the files to add.
+
+    Returns:
+        ``(pack, manifest)`` for the existing images-only pack.
+
+    Raises:
+        SystemExit: If the flags, the pack or its manifest cannot support an addition.
+    """
+    pack = args.add_to.expanduser().resolve()
+    if args.out is not None and args.out.expanduser().resolve() != pack:
+        raise SystemExit("--add-to is the pack directory; --out cannot point somewhere else.")
+    if args.cache is not None:
+        raise SystemExit(
+            "--add-to packs images only; ship a cache by packing the whole image directory."
+        )
+    if args.preview_rows:
+        raise SystemExit(
+            "A preview samples the whole pack, which --add-to never reads; re-cut it with a full pack."
+        )
+    sibling = Path(f"{images}.cache")
+    if sibling.is_dir() and not args.without_cache:
+        raise SystemExit(
+            f"{sibling} exists but --add-to packs images only; pass --without-cache to confirm."
+        )
+    manifest_path = pack / "manifest.json"
+    if not manifest_path.is_file():
+        raise SystemExit(f"{pack} holds no manifest.json; --add-to needs an existing pack.")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("kind") != "omni-depth-shards" or manifest.get("schema") != 1:
+        raise SystemExit(f"{manifest_path} is not an omni-depth-shards manifest (schema 1).")
+    if manifest.get("includes_cache"):
+        raise SystemExit(
+            "This pack ships a teacher cache; --add-to extends images-only packs. Repack the "
+            "whole image directory instead."
+        )
+    if not manifest.get("shards"):
+        raise SystemExit(f"{manifest_path} lists no shards.")
+    if args.repo_id and manifest.get("repo_id") and args.repo_id != manifest["repo_id"]:
+        raise SystemExit(
+            f"The pack was created for {manifest['repo_id']!r}, not {args.repo_id!r}."
+        )
+    return pack, manifest
+
+
+
+def _existing_pack_members(
+    pack: Path, shards: list[dict[str, object]]
+) -> tuple[set[str], int, int]:
+    """Collect the member names and image totals already inside a pack.
+
+    Args:
+        pack: Pack directory holding the shards.
+        shards: Shard records from the pack's manifest.
+
+    Returns:
+        ``(member names, image files, image bytes)`` across every existing shard.
+
+    Raises:
+        SystemExit: If a shard is missing or its size differs from the manifest.
+    """
+    names: set[str] = set()
+    images = 0
+    image_bytes = 0
+    for entry in shards:
+        path = pack / str(entry["path"])
+        if not path.is_file():
+            raise SystemExit(f"{path} is listed in the manifest but missing.")
+        size = path.stat().st_size
+        if size != entry["bytes"]:
+            raise SystemExit(f"{path} is {size} bytes, but the manifest records {entry['bytes']}.")
+        with tarfile.open(path) as archive:
+            for member in archive:
+                names.add(member.name)
+                if member.isfile() and Path(member.name).suffix.lower() in IMAGE_SUFFIXES:
+                    images += 1
+                    image_bytes += member.size
+    return names, images, image_bytes
+
+
+def _next_shard_index(shards: list[dict[str, object]]) -> int:
+    """Return the index for the shard after the highest one a manifest lists.
+
+    Args:
+        shards: Shard records from the pack's manifest.
+
+    Returns:
+        The next free 1-based shard number.
+
+    Raises:
+        SystemExit: If a shard name does not carry a numeric index.
+    """
+    highest = 0
+    for entry in shards:
+        try:
+            highest = max(highest, int(Path(str(entry["path"])).stem.rsplit("-", 1)[1]))
+        except (IndexError, ValueError) as error:
+            raise SystemExit(f"Unrecognised shard name in the manifest: {entry['path']}") from error
+    return highest + 1
 
 
 def _resolve_cache(args: argparse.Namespace, images: Path) -> Path | None:
@@ -293,6 +492,7 @@ def _write_shards(
     files: list[tuple[str, str, int, Path]],
     staging: Path,
     shard_gb: float,
+    start_index: int = 1,
 ) -> list[dict[str, object]]:
     """Write deterministic tar shards and return their manifest entries.
 
@@ -300,13 +500,15 @@ def _write_shards(
         files: ``(top, relative, size, path)`` payload tuples.
         staging: Directory receiving ``shard-XXXX.tar``.
         shard_gb: Target size of one shard in gigabytes.
+        start_index: Number of the first shard written; ``--add-to`` continues after
+            the shards an existing pack already holds.
 
     Returns:
         Manifest entries with ``path``, ``bytes``, ``sha256`` and ``files``.
     """
     limit = int(max(0.001, shard_gb) * 2**30)
     shards: list[dict[str, object]] = []
-    index = 0
+    index = start_index - 1
     archive: tarfile.TarFile | None = None
     current = 0
     counted = 0
@@ -433,6 +635,11 @@ def _readme(
         f"| Shards | {len(manifest['shards'])} |",
         f"| Packed files | {manifest['dataset_files']} ({manifest['dataset_bytes'] / 2**30:.2f} GiB) |",
     ]
+    additions = manifest.get("additions") or []
+    if additions:
+        files = sum(int(item.get("files", 0)) for item in additions)
+        roots = ", ".join(f"`{item.get('image_root')}`" for item in additions)
+        lines.append(f"| Additions | {files} file(s) from {roots}, packed as later shards |")
     index: dict[str, Any] = summary.get("index") or {}
     if index:
         teacher = index.get("teacher") or {}
@@ -821,6 +1028,49 @@ def _upload(staging: Path, repo_id: str, private: bool) -> None:
         commit_message=message,
     )
     print(f"Uploaded {staging} to https://huggingface.co/datasets/{repo_id}")
+
+
+def _upload_additions(pack: Path, repo_id: str, shards: list[str]) -> None:
+    """Upload only the shards an addition wrote, then the manifest, card and extractor.
+
+    Uploading the whole folder would hash every existing shard again; an addition
+    changes a handful of files, so each one is sent on its own.
+
+    Args:
+        pack: Pack directory holding the newly written files.
+        repo_id: Target repository.
+        shards: Names of the shards this addition wrote.
+    """
+    if not os.environ.get("HF_TOKEN"):
+        raise SystemExit("Set HF_TOKEN to a write-scoped token before uploading.")
+    from huggingface_hub import HfApi
+
+    api = HfApi()
+    api.create_repo(repo_id, repo_type="dataset", exist_ok=True)
+    for position, name in enumerate(shards, start=1):
+        print(f"Uploading {name} ({position}/{len(shards)})")
+        api.upload_file(
+            path_or_fileobj=str(pack / name),
+            path_in_repo=name,
+            repo_id=repo_id,
+            repo_type="dataset",
+            commit_message=f"Add {name}",
+        )
+    for name, message in (
+        ("manifest.json", "Record the added shards"),
+        ("README.md", "Update the card for the added images"),
+        ("extract_dataset.py", "Refresh the extractor"),
+    ):
+        path = pack / name
+        if path.is_file():
+            api.upload_file(
+                path_or_fileobj=str(path),
+                path_in_repo=name,
+                repo_id=repo_id,
+                repo_type="dataset",
+                commit_message=message,
+            )
+    print(f"Uploaded {len(shards)} new shard(s) to https://huggingface.co/datasets/{repo_id}")
 
 
 if __name__ == "__main__":

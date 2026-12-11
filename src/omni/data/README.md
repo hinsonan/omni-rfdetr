@@ -397,7 +397,9 @@ Publishing to Hugging Face is a separate path with its own layout:
 published collection's `train/`/`valid/` tree. No train/val split is shipped either:
 the pack is images (and optionally the cache, whose own `splits/` lists travel inside
 it), `manifest.json`, a preview parquet and a card generated from the packed data.
-Tar shards keep the repository inside Hugging Face's file limits. See
+Tar shards keep the repository inside Hugging Face's file limits. An images-only pack can
+grow later without a repack: `--add-to <pack>` writes the new images as later shards and
+appends them to the manifest, uploading only what changed. See
 [scripts/README.md](../../../scripts/README.md) and the
 [full-run publish section](../depth/training/FULL_RUN.md#4-publish).
 

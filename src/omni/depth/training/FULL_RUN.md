@@ -128,6 +128,11 @@ Re-publishing over an existing repository does not delete its old files: remove 
 layout first (e.g. the old `shards/dataset-*.tar` of the collection-format pack) or publish
 to a fresh repo id, then verify the tree and a round-trip extract before announcing it.
 
+**Growing a pack later.** Adding images to an already published images-only pack does not
+need a repack: `--add-to <pack>` writes the new files as later shards and appends them to
+`manifest.json`, so only the new shards are uploaded. See
+[scripts/README.md](../../../scripts/README.md#upload) for the flags it refuses and why.
+
 Two things to know before publishing:
 
 - **The cache is keyed on the absolute image root.** The packer refuses a cache whose

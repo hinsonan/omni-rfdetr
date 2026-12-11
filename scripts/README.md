@@ -69,6 +69,27 @@ is a display artifact, never a training target.
 **The cache is keyed on the absolute image root.** The packer refuses a cache whose
 recorded root does not match `--images`, because every key would miss on the other side.
 
+**Adding to a published pack.** `--add-to <pack>` appends a directory of new images to an
+existing images-only pack instead of repacking it:
+
+```bash
+HF_TOKEN=hf_... python scripts/upload_depth.py \
+    --images /data/more-frames --add-to /data/frames.export --without-cache
+```
+
+The new files are written as later `shard-XXXX.tar` names after the highest shard the
+manifest already lists; no existing shard is read for packing or rewritten, and only the new
+shards, `manifest.json`, the card and `extract_dataset.py` are uploaded. The manifest's
+`dataset_files`/`dataset_bytes` are extended and each addition is recorded under `additions`
+with its source root and shard names. Files whose `images/<relative>` member name is already
+present are skipped, so re-running the same addition is a no-op rather than a duplicate.
+`--dry-run` reports the next shard number without writing.
+
+An addition is images-only: `--cache` and `--preview-rows` are refused, because neither can
+be built from the new files alone — pack the whole image directory for a cache, and re-cut
+the preview the same way. `--add-to` also requires a pack without a shipped cache; `--repo-id`
+defaults to the one recorded in the manifest, and a different value is refused.
+
 Consumer side:
 
 ```bash

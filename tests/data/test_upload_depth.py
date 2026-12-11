@@ -313,3 +313,132 @@ def test_staging_dir_with_unrelated_contents_is_refused(tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match="Refusing to clear"):
         upload.main(["--images", str(images), "--without-cache", "--out", str(out)])
     assert keep.read_text() == "mine"
+
+
+def _more_images(tmp_path: Path, count: int = 2) -> Path:
+    """Build a second image directory that is not an earlier pack's source.
+
+    Args:
+        tmp_path: Test root.
+        count: Number of images to write.
+
+    Returns:
+        The new image directory.
+    """
+    more = tmp_path / "more"
+    more.mkdir()
+    for index in range(count):
+        (more / f"extra{index}.jpg").write_bytes(b"y" * (20 + index))
+    return more
+
+
+def test_add_to_appends_shards_and_keeps_the_existing_ones(tmp_path: Path) -> None:
+    """An addition writes later shards, leaves the earlier ones alone, and merges the counts."""
+    images, _cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    extract = _load("extract_dataset.py")
+    out = tmp_path / "repo"
+    assert upload.main(["--images", str(images), "--without-cache", "--out", str(out)]) == 0
+    before = json.loads((out / "manifest.json").read_text())
+    first_shard = (out / "shard-0001.tar").read_bytes()
+
+    more = _more_images(tmp_path)
+    assert upload.main(["--images", str(more), "--add-to", str(out)]) == 0
+
+    after = json.loads((out / "manifest.json").read_text())
+    assert after["dataset_files"] == before["dataset_files"] + 2
+    assert after["dataset_bytes"] == before["dataset_bytes"] + sum(
+        (more / name).stat().st_size for name in ("extra0.jpg", "extra1.jpg")
+    )
+    assert len(after["shards"]) == len(before["shards"]) + 1
+    assert after["shards"][: len(before["shards"])] == before["shards"]
+    assert after["shards"][-1]["path"] == "shard-0002.tar"
+    assert after["includes_cache"] is False
+    assert after["repo_id"] == before["repo_id"]
+    assert after["additions"] == [
+        {
+            "image_root": str(more.resolve()),
+            "files": 2,
+            "bytes": after["dataset_bytes"] - before["dataset_bytes"],
+            "shards": ["shard-0002.tar"],
+            "added_utc": after["updated_utc"],
+        }
+    ]
+
+    assert (out / "shard-0001.tar").read_bytes() == first_shard
+    assert (out / "extract_dataset.py").is_file()
+    card = (out / "README.md").read_text()
+    assert "| Images | 6 files" in card
+    assert "| Additions | 2 file(s) from" in card
+    assert "the image directory is the whole dataset" in card
+
+    restored = tmp_path / "restored"
+    assert extract.main(["--manifest", str(out / "manifest.json"), "--output", str(restored)]) == 0
+    assert sorted(p.name for p in (restored / "images").iterdir()) == [
+        "0000.jpg", "0001.jpg", "0002.jpg", "0003.jpg", "extra0.jpg", "extra1.jpg",
+    ]
+
+
+def test_add_to_is_idempotent(tmp_path: Path) -> None:
+    """Re-running an addition packs nothing twice."""
+    images, _cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    out = tmp_path / "repo"
+    assert upload.main(["--images", str(images), "--without-cache", "--out", str(out)]) == 0
+    more = _more_images(tmp_path)
+    assert upload.main(["--images", str(more), "--add-to", str(out)]) == 0
+    packed = json.loads((out / "manifest.json").read_text())
+
+    with pytest.raises(SystemExit, match="already in the pack"):
+        upload.main(["--images", str(more), "--add-to", str(out)])
+    assert json.loads((out / "manifest.json").read_text()) == packed
+
+
+def test_add_to_dry_run_writes_nothing(tmp_path: Path) -> None:
+    """A rehearsal reports the next shard name and leaves the pack untouched."""
+    images, _cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    out = tmp_path / "repo"
+    assert upload.main(["--images", str(images), "--without-cache", "--out", str(out)]) == 0
+    before = json.loads((out / "manifest.json").read_text())
+
+    more = _more_images(tmp_path)
+    assert upload.main(["--images", str(more), "--add-to", str(out), "--dry-run"]) == 0
+    assert json.loads((out / "manifest.json").read_text()) == before
+    assert not (out / "shard-0002.tar").exists()
+
+
+def test_add_to_refuses_a_pack_that_ships_a_cache(tmp_path: Path) -> None:
+    """A cache pack cannot be extended in place; only images-only packs can."""
+    images, cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    out = tmp_path / "repo"
+    assert upload.main(["--images", str(images), "--cache", str(cache), "--out", str(out)]) == 0
+    more = _more_images(tmp_path)
+    with pytest.raises(SystemExit, match="ships a teacher cache"):
+        upload.main(["--images", str(more), "--add-to", str(out)])
+
+
+def test_add_to_refuses_cache_and_preview_flags(tmp_path: Path) -> None:
+    """An addition ships neither a cache nor a preview, because it reads only the new files."""
+    images, _cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    out = tmp_path / "repo"
+    assert upload.main(["--images", str(images), "--without-cache", "--out", str(out)]) == 0
+    more = _more_images(tmp_path)
+
+    with pytest.raises(SystemExit, match="packs images only"):
+        upload.main(["--images", str(more), "--add-to", str(out), "--cache", str(more)])
+    with pytest.raises(SystemExit, match="samples the whole pack"):
+        upload.main(["--images", str(more), "--add-to", str(out), "--preview-rows", "1"])
+
+
+def test_add_to_refuses_a_directory_that_is_not_a_pack(tmp_path: Path) -> None:
+    """Pointing --add-to at a plain directory is an error, not a new pack."""
+    images, _cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(SystemExit, match="holds no manifest.json"):
+        upload.main(["--images", str(images), "--add-to", str(empty), "--without-cache"])
+
