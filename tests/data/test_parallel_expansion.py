@@ -18,7 +18,7 @@ from omni.core.storage import Budget, selection_lock, shared_lock, write_lock
 from omni.data.cli import add_parser, run
 from omni.data.downloads import PlanState, format_plan_status, load_plan, read_plan_status
 from omni.data.fetch import FETCHERS, FetchConfig, fetch
-from omni.data.sources import DATASETS, PROFILES
+from omni.data.sources import DATASETS, PROFILES, Source
 from omni.data.subset import FetchJob, sample_grouped_rows
 from omni.data.transfer import HostLimiter
 
@@ -333,3 +333,55 @@ def test_cli_plan_dry_run_and_status(tmp_path: Path, capsys: pytest.CaptureFixtu
     status_args = parser.parse_args(["data", "fetch", "--plan", str(plan_path), "--status"])
     assert run(status_args) == 0
     assert "cli-plan" in capsys.readouterr().out
+
+
+def test_download_retries_pool_protocol_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pooled-connection ProtocolError is retried and surfaces as OSError, not a bare transport error."""
+    from urllib3.exceptions import ProtocolError
+
+    import omni.data.transfer as transfer_module
+
+    calls: list[str] = []
+
+    def _raise(url: str, headers: Any, client: Any) -> Any:
+        del headers, client
+        calls.append(url)
+        raise ProtocolError("Remote end closed connection without response")
+
+    monkeypatch.setattr(transfer_module, "_open_stream", _raise)
+    monkeypatch.setattr(transfer_module, "time", type("T", (), {"sleep": staticmethod(lambda _s: None)})())
+
+    budget = Budget(tmp_path, 1_000_000, 1_000_000, 0)
+    source = Source("https://images.example.test/a.jpg", "a.jpg")
+    with pytest.raises(OSError, match="Download failed after 3 attempts"):
+        transfer_module.download(source, "raw/a.jpg", budget, attempts=3, verbose=False)
+    assert len(calls) == 3
+
+
+def test_unexpected_error_still_marks_the_job_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A non-OSError fetcher failure reaches the plan ledger instead of leaving the job 'running'."""
+
+    def _boom(job: Any, writer: Any) -> None:
+        del job, writer
+        raise TypeError("unexpected shape")
+
+    monkeypatch.setitem(FETCHERS, "suim", _boom)
+    job = FetchJob("suim", "train", 1, 42, "train", frozenset(), name="boom")
+    rc = fetch(
+        FetchConfig(
+            root=tmp_path / "root",
+            jobs=(job,),
+            transfer_limit=10_000_000,
+            storage_limit=10_000_000,
+            reserve=0,
+            accept_terms=True,
+            dataset_workers=1,
+            keep_going=True,
+            plan_name="boom-plan",
+        )
+    )
+    assert rc == 1
+    state = read_plan_status(tmp_path / "root", "boom-plan")
+    assert state["status"] == "completed_with_failures"
+    assert state["jobs"]["suim/boom"]["status"] == "failed"
+    assert "unexpected shape" in state["jobs"]["suim/boom"]["error"]

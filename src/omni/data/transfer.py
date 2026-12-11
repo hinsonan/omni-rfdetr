@@ -18,6 +18,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from urllib3.exceptions import HTTPError as PoolHTTPError
+
 from omni.core.storage import (
     CHUNK,
     Budget,
@@ -95,7 +97,7 @@ def download(
             if error.code not in _RETRYABLE_STATUSES or attempt == attempts - 1:
                 raise OSError(f"Download failed after {attempt + 1} attempts: {source.url}: {error}") from error
             time.sleep(_retry_delay(attempt, error.headers.get("Retry-After") if error.headers else None))
-        except (URLError, OSError, IncompleteRead) as error:
+        except (URLError, OSError, IncompleteRead, PoolHTTPError) as error:
             if attempt == attempts - 1:
                 raise OSError(f"Download failed after {attempts} attempts: {source.url}: {error}") from error
             time.sleep(_retry_delay(attempt, None))
@@ -203,7 +205,7 @@ class HttpClient:
                 if error.code not in _RETRYABLE_STATUSES or attempt == attempts - 1:
                     raise OSError(f"JSON fetch failed: {url}: {error}") from error
                 time.sleep(_retry_delay(attempt, error.headers.get("Retry-After") if error.headers else None))
-            except (URLError, OSError, IncompleteRead) as error:
+            except (URLError, OSError, IncompleteRead, PoolHTTPError) as error:
                 if attempt == attempts - 1:
                     raise OSError(f"JSON fetch failed: {url}: {error}") from error
                 time.sleep(_retry_delay(attempt, None))

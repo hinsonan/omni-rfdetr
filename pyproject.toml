@@ -53,6 +53,7 @@ dependencies = [
     "huggingface-hub>=0.30",
     "safetensors>=0.4.3",
     "tqdm>=4.66",
+    "urllib3>=2.0",
 ]
 
 [project.optional-dependencies]

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-import tarfile
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -137,7 +136,7 @@ def fetch_one(
         try:
             FETCHERS[job.dataset](job, writer)
             writer.complete()
-        except (ValueError, OSError, KeyError, zipfile.BadZipFile, tarfile.TarError) as error:
+        except Exception as error:
             writer.fail(error)
             if state is not None:
                 state.mark_failed(job, error)
