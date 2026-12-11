@@ -35,6 +35,9 @@ from omni.data.sources import Source
 _RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 #: Maximum backoff sleep in seconds so a hostile ``Retry-After`` cannot hang a worker forever.
 _MAX_RETRY_DELAY = 120.0
+#: Redirect hops followed per request. urllib3 2.x skips redirects when ``Retry(total=False)``,
+#: so redirects need a positive total even though transport retries are handled here.
+_MAX_REDIRECTS = 5
 
 
 def download(
@@ -155,7 +158,14 @@ class HttpClient:
         try:
             import urllib3
 
-            retry = urllib3.Retry(total=False, redirect=5, connect=0, read=0, status=0, raise_on_status=False)
+            retry = urllib3.Retry(
+                total=_MAX_REDIRECTS,
+                redirect=_MAX_REDIRECTS,
+                connect=0,
+                read=0,
+                status=0,
+                raise_on_status=False,
+            )
             self._pool = urllib3.PoolManager(
                 num_pools=num_pools,
                 maxsize=max_pool_size,
