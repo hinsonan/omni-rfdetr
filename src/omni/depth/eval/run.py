@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from omni.core.artifacts import code_fingerprint, write_json
+from omni.core.artifacts import code_fingerprint, command_state, write_json
 from omni.core.paths import resolve_dataset
 from omni.core.storage import file_record, safe_path, sha256, verify_record
 from omni.depth.core.metrics import DEPTH_RANGES_M, aligned_metrics, native_mask, pairwise_metrics, protocol
@@ -268,7 +268,8 @@ def _run_metadata(
     """Build the provenance document written to ``run.json``.
 
     Source fingerprints let a later comparison prove the protocol did not
-    change; ``status`` starts as ``running`` and is rewritten as the run ends.
+    change; ``command`` records the exact invocation; ``status`` starts as
+    ``running`` and is rewritten as the run ends.
 
     Args:
         config: Resolved evaluation config; ``manifest`` is left out of the record.
@@ -281,6 +282,7 @@ def _run_metadata(
         The metadata mapping, later mutated in place as the run progresses.
     """
     metadata: dict[str, Any] = {
+        "command": command_state(),
         "model": model_metadata,
         "protocol_sha256": sha256(output / "protocol.json"),
         "evaluator_sha256": code_fingerprint(

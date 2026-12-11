@@ -87,7 +87,7 @@ class LoopTest(unittest.TestCase):
                 ProbeModel(), [sample(0)], [sample(0)], probe_recipe(epochs=1), output, device=torch.device("cpu")
             )
             self.assertEqual(calls, 1)  # Only the resumable-state serialization.
-            state = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            state = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
             self.assertTrue(all(value.device.type == "cpu" for value in state["ema"].values()))
 
     def test_all_invalid_batch_is_counted_as_skipped(self) -> None:
@@ -112,8 +112,27 @@ class LoopTest(unittest.TestCase):
             first = train_depth(model, rows, val, recipe, output, device=torch.device("cpu"))
             self.assertEqual(len(first["history"]), 2)
             self.assertTrue(first["base_unchanged"])
-            self.assertTrue((output / "depth_head.pt").is_file())
-            self.assertTrue((output / "training_state.pt").is_file())
+            self.assertTrue((output / "checkpoints" / "best_model" / "best_model.pt").is_file())
+            self.assertTrue((output / "checkpoints" / "best_model" / "depth_head.pt").is_file())
+            best_payload = torch.load(
+                output / "checkpoints" / "best_model" / "best_model.pt", map_location="cpu", weights_only=True
+            )
+            task_payload = torch.load(
+                output / "checkpoints" / "best_model" / "depth_head.pt", map_location="cpu", weights_only=True
+            )
+            self.assertEqual(best_payload["kind"], task_payload["kind"])
+            self.assertEqual(set(best_payload["depth_head_state_dict"]), set(task_payload["depth_head_state_dict"]))
+            for key, value in best_payload["depth_head_state_dict"].items():
+                self.assertTrue(torch.equal(value, task_payload["depth_head_state_dict"][key]), key)
+            for epoch in (0, 1):
+                epoch_dir = output / "checkpoints" / f"epoch-{epoch:04d}"
+                self.assertTrue((epoch_dir / "depth_head.pt").is_file())
+                epoch_payload = torch.load(epoch_dir / "depth_head.pt", map_location="cpu", weights_only=True)
+                periodic = torch.load(epoch_dir / f"epoch-{epoch:04d}.pt", map_location="cpu", weights_only=True)
+                self.assertEqual(
+                    set(epoch_payload["depth_head_state_dict"]), set(periodic["depth_head_state_dict"])
+                )
+            self.assertTrue((output / "checkpoints" / "training_state.pt").is_file())
             self.assertTrue((output / "recipe.json").is_file())
             history = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
             self.assertEqual([row["epoch"] for row in history], [0, 1])
@@ -121,9 +140,9 @@ class LoopTest(unittest.TestCase):
             self.assertTrue(all("val_parts" in row and "lr_preserve" in row for row in history))
             from omni.depth.core.checkpoint import load_depth_head
 
-            loaded = load_depth_head(model, output / "depth_head.pt")
+            loaded = load_depth_head(model, output / "checkpoints" / "best_model" / "best_model.pt")
             self.assertEqual(loaded["training_status"], "trained")
-            self.assertIn("EMA collection validation", str(loaded["metadata"]["selection"]))
+            self.assertIn("EMA training-split validation", str(loaded["metadata"]["selection"]))
             self.assertIn("diagnostics", loaded["metadata"])
 
             resumed = train_depth(
@@ -132,7 +151,9 @@ class LoopTest(unittest.TestCase):
             self.assertEqual(len(resumed["history"]), 3)
             self.assertEqual(resumed["history"][-1]["epoch"], 2)
             self.assertIsNotNone(resumed["resumed_from"])
-            state_after = torch.load(output / "training_state.pt", map_location="cpu", weights_only=True)
+            state_after = torch.load(
+                output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True
+            )
             self.assertEqual(state_after["ema_updates"], 9)
 
             with self.assertRaises(ValueError):
@@ -293,3 +314,60 @@ for argv in (["--help"], ["data", "prepare", "depth", "--help"], ["train", "dept
             check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_images_dry_run_writes_nothing_and_validates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "images"
+            root.mkdir()
+            for index in range(60):
+                (root / f"{index:04d}.jpg").write_bytes(b"x" * (10 + index))
+            cache = Path(directory) / "cache"
+            self.assertEqual(
+                main([
+                    "train", "depth", "--dry-run", "--images", str(root),
+                    "--holdout-fraction", "0.25", "--cache", str(cache),
+                ]),
+                0,
+            )
+            self.assertFalse(cache.exists(), "a dry run must not create the cache")
+
+    def test_images_rejects_conflicting_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "images"
+            root.mkdir()
+            (root / "0000.jpg").write_bytes(b"x")
+            base = ["train", "depth", "--dry-run", "--images", str(root),
+                    "--holdout-fraction", "0.5"]
+            self.assertEqual(main(base + ["--collection", str(root)]), 1)
+            self.assertEqual(main(base + ["--split", str(root)]), 1)
+            self.assertEqual(main(base + ["--teacher-resolution", "0"]), 1)
+
+    def test_images_dry_run_is_model_free(self) -> None:
+        script = """
+import sys
+blocked = ("torch", "rfdetr", "torchvision", "transformers")
+class Blocker:
+    def find_spec(self, name, path, target=None):
+        if name in blocked or name.split(".")[0] in blocked:
+            raise ImportError(name)
+        return None
+sys.meta_path.insert(0, Blocker())
+from omni import main
+raise SystemExit(main(["train", "depth", "--dry-run", "--images", sys.argv[1],
+                       "--holdout-fraction", "0.25"]))
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "images"
+            root.mkdir()
+            for index in range(40):
+                (root / f"{index:04d}.jpg").write_bytes(b"x" * (10 + index))
+            completed = subprocess.run(
+                [sys.executable, "-c", script, str(root)],
+                cwd=REPO_ROOT,
+                env={"PYTHONPATH": "src", "PYTHONDONTWRITEBYTECODE": "1"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertFalse((Path(f"{root}.cache")).exists())

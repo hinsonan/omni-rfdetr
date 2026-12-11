@@ -22,7 +22,7 @@ omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
   --variant seg-nano --epochs 20 --batch-size 4 --accumulation 4 --precision auto
 
 omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 --benchmarks nyuv2 \
-  --checkpoint "$OMNI_DATA_HOME/runs/depth/pilot-v3/depth_head.pt" \
+  --checkpoint "$OMNI_DATA_HOME/runs/depth/pilot-v3/checkpoints/best_model/best_model.pt" \
   --variant seg-nano --output "$OMNI_DATA_HOME/runs/eval/pilot-v3"
 ```
 
@@ -47,6 +47,37 @@ omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 --benchmarks nyuv
 The RF-DETR encoder is frozen. Only the transferred DPT decoder trains, and the
 checkpoint stores only that head.
 
+### Two data sources
+
+`--collection` reads a published dataset as above. `--images DIR` trains straight from a
+directory of images: the pinned DA3 teacher runs inside the training process and writes
+each prediction to a cache, so only the first pass pays teacher cost.
+
+```bash
+omni train depth --images /data/frames --cache /data/frames.cache \
+    --variant seg-nano --epochs 10 --output runs/depth/imgdir-01
+```
+
+| Flag | Meaning |
+|---|---|
+| `--cache` | Teacher cache; defaults to the sibling `<images>.cache` |
+| `--split` | Reuse `<cache>/splits/{train,val}.txt` and skip the directory walk |
+| `--holdout`, `--holdout-fraction` | Explicit validation paths, or the deterministic fraction (default 0.05) |
+| `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement and label grid |
+| `--verify-bytes` | Upgrade entries with per-image digests, enabling a byte-level freshness check |
+| `--strict-split` | Refuse train/valid images that share an exact byte size |
+
+The scan writes `<cache>/splits/{train.txt,val.txt,manifest.json}` from a single pass, so
+the partition is auditable and reproducible. `run.json` records the two list digests.
+
+The cache is keyed on the resolved image root, the relative path, the teacher revision and
+code revision, the teacher precision, the sky threshold, the preprocessing identity and
+the storage dtype. A change to any of them is a different entry, never a stale hit. It
+stores only float16 inverse depth (`0` where invalid); the mask is `depth > 0`.
+
+Checkpoints are still selected on the validation split of the *training* data, now a
+directory holdout. Never select on NYUv2, KITTI, DA-2K or DIODE.
+
 ```mermaid
 flowchart TD
     A["dataset.json<br/>train + valid"] --> B["OmniDataset<br/>RGB [0,1] + inverse depth"]
@@ -57,7 +88,7 @@ flowchart TD
     F --> G["EMA"]
     G --> H["Validate on valid split<br/>never benchmarks"]
     H --> I{"val loss improved?"}
-    I -- yes --> J["write depth_head.pt"]
+    I -- yes --> J["write best_model.pt"]
     I -- no --> K{"patience reached?"}
     J --> K
     K -- no --> B
@@ -66,7 +97,7 @@ flowchart TD
 
 Per epoch:
 - By default (`adapt_only_epochs: 0`) the full decoder trains from epoch 0. Raise it to train only the adapter projections for the first N epochs.
-- Validation uses EMA weights. `depth_head.pt` keeps the best EMA state.
+- Validation uses EMA weights. `best_model.pt` keeps the best EMA state.
 - The base fingerprint is checked before and after the run.
 
 ### Data contract
@@ -125,12 +156,12 @@ Notes:
 
 | File | Contents |
 |---|---|
-| `depth_head.pt` | Schema-1 checkpoint: best EMA weights, metadata, provenance |
-| `training_state.pt` | Latest raw head, EMA, optimizer, schedule, FP16 scaler, Python/NumPy/CPU/CUDA RNG state |
+| `checkpoints/best_model/best_model.pt`, `checkpoints/best_model/depth_head.pt` | The best checkpoint saved twice as separate identical wrapped payloads (schema/kind/fingerprint + `depth_head_state_dict`), both inside the `best_model/` directory |
+| `checkpoints/training_state.pt` | Latest raw head, EMA, optimizer, schedule, FP16 scaler, Python/NumPy/CPU/CUDA RNG state |
 | `history.jsonl` | Per-epoch losses, loss parts, stage, counts, learning rates, diagnostics, timing, peak GPU memory |
 | `recipe.json` | Resolved hyperparameters |
-| `run.json` | Provenance written at start: git commit and dirty flag, command, identity hashes, hardware and versions. Updated at the end with status and final/best epoch |
-| `checkpoints/epoch-NNNN.pt` | EMA head after every epoch. Newest `--keep-checkpoints` (default 3) plus the best `--keep-best` epochs (default 5) are kept |
+| `run.json` | Provenance written at start: the launching command (`argv`, shell-quoted `line`, `cwd`), the resolved CLI arguments, git commit and dirty flag, identity hashes, hardware and versions. Updated at the end with status and final/best epoch |
+| `checkpoints/epoch-NNNN/` | One directory per epoch, holding the EMA head (`epoch-NNNN.pt`), its task-named copy (`depth_head.pt`) and the resumable snapshot (`state-NNNN.pt`). Newest `--keep-checkpoints` (default 5) epoch directories are kept, plus the best epoch (`--keep-best`, default 1), which is also saved to `checkpoints/best_model/best_model.pt` and `checkpoints/best_model/depth_head.pt`. All model files live under `checkpoints/`; earlier flat/grouped layouts are still recognized on resume and pruned by the same rule |
 | `jobs/epoch-NNNN.json` | Commit records written after each epoch's checkpoint and history row are on disk |
 | `jobs/final.json` | Final commit record written when the run finishes |
 | `plots/*.png` | Loss, loss parts, learning rate, supervision, timing, memory, diagnostics; regenerated by the background worker |
@@ -155,7 +186,7 @@ omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
   --config src/omni/depth/training/configs/da-adapt.yaml
 ```
 
-- Checks the collection identity, variant, precision and recipe (epoch horizon excluded) against `depth_head.pt`. `--allow-mismatch` can relax collection and precision differences and is recorded in `run.json`; a changed variant or recipe is always refused.
+- Checks the collection identity, variant, precision and recipe (epoch horizon excluded) against `best_model.pt`. `--allow-mismatch` can relax collection and precision differences and is recorded in `run.json`; a changed variant or recipe is always refused.
 - Restores optimizer, scheduler, EMA, RNG and FP16 scaler state.
 - Recipe changes are refused, except increasing `--epochs`. That recomputes the cosine schedule and can change the learning rate abruptly.
 - `--resume` and `--output` must name the same directory.
@@ -164,7 +195,7 @@ omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
 
 ```bash
 omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
-  --checkpoint "$OMNI_DATA_HOME/runs/depth/pilot-v3/depth_head.pt" \
+  --checkpoint "$OMNI_DATA_HOME/runs/depth/pilot-v3/checkpoints/best_model/best_model.pt" \
   --variant seg-nano --precision fp32 --device cuda \
   --output "$OMNI_DATA_HOME/runs/eval/pilot-v3"
 
@@ -213,3 +244,7 @@ resume. They run on synthetic CPU fixtures and do not measure NYUv2 or DA-2K.
 - `--dry-run` checks collection metadata only. Use `omni data prepare depth --dry-run` or `omni data verify` for data preflight.
 - No real optimization, T4 memory test, or trained benchmark quality is established by the synthetic tests. Memory on a 16 GB T4 at `seg-nano`, 312, batch 4 × accumulation 4 is an intended starting point, not a measured guarantee. Reduce the batch size if needed.
 - Source image rights remain unresolved.
+- The image-directory path keys the cache on path and stat, not on image bytes. A rename is a miss; a same-size in-place edit that preserves the modification time is served stale. Add `--verify-bytes` for a corpus that is restored or copied rather than written once.
+- A second GPU (`--teacher-device cuda:1`) removes VRAM contention but not serialisation: the fill runs synchronously inside the batch sampler on the main thread, so the training step still waits for each fill.
+- `mtime_ns` granularity is a filesystem property. On a 1-second-tick network volume, two writes with equal size in the same tick are indistinguishable. Measure before relying on sub-second freshness.
+- A teacher cache is not append-only across settings: changing `--teacher-precision`, `--teacher-resolution` or the sky threshold writes a disjoint key set into the same tree. `omni data cache prune` reports those entries as orphans.

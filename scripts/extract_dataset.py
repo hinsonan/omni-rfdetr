@@ -7,9 +7,9 @@ file is written, and members are restricted to regular files with safe relative
 paths.
 
 Usage:
-    hf download you/omni-depth-coco --repo-type dataset --local-dir omni-depth-coco
-    python omni-depth-coco/extract_dataset.py --output coco-depth-full
-    omni train depth --collection coco-depth-full --dry-run
+    hf download you/omni-depth-coco --repo-type dataset --local-dir omni-depth
+    python omni-depth/extract_dataset.py --output /data
+    omni train depth --images /data/images --cache /data/images.cache --dry-run
 """
 
 from __future__ import annotations
@@ -193,9 +193,15 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"Extracted {extracted} files, manifest says {expected}.")
 
     print(f"Extracted {extracted} file(s) into {output}")
+    images = output / "images"
+    cache = output / "cache"
     print("Next steps:")
-    print(f"  omni train depth --collection {output.name} --dry-run")
-    print(f"  omni train depth --collection {output.name} --output runs/{output.name}")
+    print(f"  omni train depth --images {images} --cache {cache} --dry-run")
+    print(f"  omni train depth --images {images} --cache {cache} --output runs/{manifest['name']}")
+    if cache.is_dir():
+        print("The cache was keyed to the producer's image root; extract to that same path to reuse it.")
+    else:
+        print("No cache was shipped; the first epoch labels locally and fills the cache beside the images.")
     return 0
 
 

@@ -2,7 +2,7 @@
 
 Only ``model.prompt_head.adapter`` and a scalar log-temperature are optimized.
 Every epoch trains on the base detection split, evaluates the EMA adapter on the
-held-out base split, and selects ``detection_head.pt`` by validation mAP50.
+held-out base split, and selects ``checkpoints/best_model/best_model.pt`` by validation mAP50.
 Novel classes and held-out benchmark images never enter this loop.
 
 Selection uses the shared run state, whose ``best_loss`` field is a minimizing
@@ -33,9 +33,12 @@ from torch.utils.data import Dataset
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from omni.core.artifacts import (
-    CHECKPOINT_DIR,
+    DETECTION_HEAD,
+    best_head_path,
+    best_task_head_path,
     checkpoint_path,
     environment_state,
+    epoch_task_head_path,
     memory_peak,
     reset_memory_peak,
     run_identity,
@@ -83,15 +86,16 @@ def train_zero_shot(
     precision: str = "fp32",
     resume: Path | None = None,
     provenance: dict[str, Any] | None = None,
-    keep_checkpoints: int = 3,
-    keep_best: int = 5,
+    keep_checkpoints: int = 5,
+    keep_best: int = 1,
     report: bool = True,
     allow_mismatch: bool = False,
+    arguments: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Adapt ``model.prompt_head`` and return the run summary.
 
     ``output`` must be a fresh directory unless ``resume`` points at a previous
-    run (directory, ``training_state.pt``, or ``checkpoints/state-NNNN.pt``), in
+    run (directory, ``training_state.pt``, or ``state-NNNN.pt``), in
     which case ``output`` must be that run's directory. The base text bank is
     written before the first epoch.
 
@@ -104,13 +108,14 @@ def train_zero_shot(
         output: Fresh run directory, or the directory being resumed.
         device: Device training runs on.
         precision: ``fp32``, ``fp16`` or ``bf16``; non-fp32 requires CUDA.
-        resume: Previous run directory, ``training_state.pt``, or a checkpoint
-            under ``checkpoints/``.
+        resume: Previous run directory, ``training_state.pt``, or an
+            ``epoch-NNNN.pt`` checkpoint (top level, or legacy ``checkpoints/``).
         provenance: Optional JSON-safe run metadata.
         keep_checkpoints: Newest periodic checkpoints to keep; the best epochs are always kept.
         keep_best: Best epochs by validation mAP50 to keep for rollback/restart.
         report: Whether to run the background plot worker.
         allow_mismatch: Resume even when the recorded identity differs; recorded in ``run.json``.
+        arguments: Resolved CLI flags recorded in ``run.json`` so the launch is auditable.
 
     Returns:
         History, best validation mAP50, output path, resume source, base
@@ -132,17 +137,21 @@ def train_zero_shot(
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
     base_fingerprint = freeze_base(model)
     if run.state is not None:
-        restore_best_head(run.output, "detection_head.pt", run.best_epoch)
+        restore_best_head(run.output, DETECTION_HEAD, run.best_epoch)
         _validate_resume_inputs(run.output, base_fingerprint, getattr(model, "variant", None), text)
     identity = run_identity(
         variant=getattr(model, "variant", None), precision=precision, recipe=recipe.to_dict(), provenance=provenance
     )
     if run.state is None:
-        start_manifest(run.output, identity=identity, environment=environment_state(device))
+        start_manifest(
+            run.output,
+            identity=identity,
+            environment=environment_state(device),
+            arguments=arguments,
+        )
     else:
         verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
         update_manifest(run.output, status="running")
-    (run.output / CHECKPOINT_DIR).mkdir(exist_ok=True)
     model.to(device)
     head.to(device)
     seed_all(recipe.seed)
@@ -159,7 +168,7 @@ def train_zero_shot(
         _run_epochs(
             model, head, train_data, val_data, text, recipe, run, objects, provenance, device, precision
         )
-        if not (run.output / "detection_head.pt").is_file():
+        if not best_head_path(run.output).is_file():
             raise ValueError("Training produced no supervised images and no checkpoint.")
         assert_base_unchanged(model, base_fingerprint)
         status = "completed"
@@ -212,7 +221,12 @@ def _validate_resume_inputs(output: Path, expected: str | None, variant: str | N
     Raises:
         ValueError: If the base, variant or text bank cannot be verified or differs.
     """
-    checkpoint_path = output / "detection_head.pt"
+    checkpoint_path = best_head_path(output)
+    # Runs written before best_model/: grouped checkpoints/best_model.pt, then
+    # checkpoints/detection_head.pt, then the flat top-level detection_head.pt.
+    for legacy in ("checkpoints/best_model.pt", "checkpoints/detection_head.pt", "detection_head.pt"):
+        if not checkpoint_path.is_file():
+            checkpoint_path = output / legacy
     bank_path = output / "text_bank.pt"
     if expected is None or not checkpoint_path.is_file() or not bank_path.is_file():
         raise ValueError("Cannot verify the original base and text bank for this detection resume.")
@@ -453,8 +467,10 @@ def _run_epoch(
         run.best, run.best_epoch = candidate, epoch
     payload = _head_payload(recipe, provenance, model, objects.ema, text, epoch, validation.map50)
     if improved:
-        atomic_torch(run.output / "detection_head.pt", payload)
+        atomic_torch(best_head_path(run.output), payload)
+        atomic_torch(best_task_head_path(run.output, DETECTION_HEAD), payload)
     atomic_torch(checkpoint_path(run.output, epoch), payload)
+    atomic_torch(epoch_task_head_path(run.output, epoch, DETECTION_HEAD), payload)
     row = _epoch_row(run, train_stats, validation, objects.optimizer, epoch, improved, started)
     row.update(memory)
     save_training_state(

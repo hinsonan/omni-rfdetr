@@ -225,3 +225,11 @@ rf-detr/
 # Optional local dataset root; the downloader defaults outside the repository.
 /data/
 omni-depth-pilot/
+# Local training/evaluation scratch: staged benchmarks, eval outputs and the
+# teacher cache that `omni train depth --images` writes beside the images.
+benchmark-staging/
+coco-depth-inverse-baseline/
+evals/
+*.cache/
+*.export/
+runs/

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
-from omni.core.artifacts import write_json
+from omni.core.artifacts import command_state, write_json
 from omni.core.paths import resolve_dataset
 from omni.core.storage import sha256
 from omni.zero_shot.core.checkpoint import load_zero_shot_head
@@ -933,8 +933,8 @@ def _run_document(
         precision: Resolved precision name.
 
     Returns:
-        Dataset and class digests, the checkpoint record, configuration and
-        runtime metadata.
+        Dataset and class digests, the checkpoint record, the launching command,
+        configuration and runtime metadata.
     """
     from omni.core.runtime import runtime_metadata
 
@@ -942,6 +942,7 @@ def _run_document(
     return {
         "schema": 1,
         "kind": "omni-zero-shot-eval-run",
+        "command": command_state(),
         "dataset": dataset_name(config.dataset, document),
         "mode": config.mode,
         "dataset_path": str(config.dataset),

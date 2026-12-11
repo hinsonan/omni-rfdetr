@@ -41,6 +41,7 @@ def add_parser(subparsers: Any) -> None:
     audit.add_argument("--root", type=Path, default=Path(default_root))
     audit.add_argument("--name", required=True, help="Published detection dataset name")
     audit.add_argument("--held-out", type=Path, help="Held-out registry JSON, as passed to prepare")
+    _add_cache_parser(commands)
     _add_fetch_parser(commands, default_root)
     _add_label_parser(commands, default_root)
     _add_prepare_parser(commands, default_root)
@@ -70,6 +71,8 @@ def run(args: argparse.Namespace) -> int:
             )
         if args.data_command in {"status", "verify"}:
             return _status(args.root.expanduser().resolve(), args.data_command == "verify")
+        if args.data_command == "cache":
+            return _cache_command(args)
         if args.data_command == "fetch":
             return _run_fetch(args, args.root.expanduser().resolve())
         if args.data_command == "view":
@@ -491,6 +494,209 @@ def _list_datasets() -> int:
     return 0
 
 
+def _add_cache_parser(commands: Any) -> None:
+    """Register the ``omni data cache`` operations on a teacher cache.
+
+    Args:
+        commands: Subparser group that owns ``omni data`` commands.
+    """
+    cache = commands.add_parser("cache", help="Inspect or prune a depth teacher cache")
+    subs = cache.add_subparsers(dest="cache_command", required=True)
+    for name, help_text in (
+        ("status", "Report the recorded index and on-disk size"),
+        ("verify", "Re-check every entry against the split manifest"),
+        ("prune", "Delete orphaned or old entries"),
+    ):
+        sub = subs.add_parser(name, help=help_text)
+        sub.add_argument("--cache", type=Path, required=True, help="Teacher cache directory")
+        if name == "prune":
+            sub.add_argument(
+                "--older-than",
+                type=float,
+                default=None,
+                help="Only delete entries older than this many days "
+                "(at least one of --orphans/--older-than is required)",
+            )
+            sub.add_argument("--orphans", action="store_true", help="Delete entries no split references")
+            sub.add_argument("--force", action="store_true", help="Required to delete anything")
+
+
+def _cache_command(args: argparse.Namespace) -> int:
+    """Run one ``omni data cache`` subcommand.
+
+    Args:
+        args: Parsed flags carrying ``cache_command`` and ``--cache``.
+
+    Returns:
+        Process exit status.
+    """
+    from omni.data import teacher_cache
+
+    cache = args.cache.expanduser().resolve()
+    index = teacher_cache.load_index(cache)
+    if args.cache_command == "status":
+        entries = list((cache / "entries").rglob("*.npz")) if (cache / "entries").is_dir() else []
+        total = sum(path.stat().st_size for path in entries)
+        print(f"cache={cache}")
+        print(f"kind={index.get('kind')} schema={index.get('schema')} root={index.get('image_root')}")
+        teacher = index.get("teacher") or {}
+        print(
+            f"teacher={teacher.get('model')} revision={teacher.get('revision')} "
+            f"precision={teacher.get('precision')} preprocess={index.get('preprocess')}"
+        )
+        print(f"entries={len(entries)} bytes={total} ({total / 2**30:.2f} GiB)")
+        return 0
+    if args.cache_command == "verify":
+        return _cache_verify(cache, index)
+    return _cache_prune(args, cache, index)
+
+
+def _cache_verify(cache: Path, index: dict[str, Any]) -> int:
+    """Re-check cached entries against the split manifest.
+
+    Args:
+        cache: Cache directory.
+        index: Parsed cache index.
+
+    Returns:
+        ``0`` when every referenced entry is present and fresh, else ``1``.
+    """
+    from omni.data import teacher_cache
+
+    spec = _cache_spec(cache, index)
+    rows = _cache_rows(cache, spec)
+    if not rows:
+        raise ValueError(
+            f"No split manifest under {cache / 'splits'}; run training once, or pass a cache that has one."
+        )
+    report = teacher_cache.verify_cache(cache, rows)
+    print(json.dumps(report, indent=2))
+    healthy = report["missing"] == 0 and report["stale"] == 0 and report["corrupt"] == 0
+    return 0 if healthy else 1
+
+
+def _cache_prune(args: argparse.Namespace, cache: Path, index: dict[str, Any]) -> int:
+    """Delete orphaned or old cache entries.
+
+    Args:
+        args: Parsed flags carrying ``--orphans``, ``--older-than`` and ``--force``.
+        cache: Cache directory.
+        index: Parsed cache index.
+
+    Returns:
+        ``0`` after the requested deletions.
+    """
+    if not args.force:
+        raise ValueError("Refusing to delete cache entries without --force.")
+    if not args.orphans and args.older_than is None:
+        raise ValueError(
+            "Refusing to prune without a criterion: pass --orphans, --older-than <days>, or both. "
+            "Without one, --force would delete every entry in the cache."
+        )
+    import time
+
+    entries_root = cache / "entries"
+    if not entries_root.is_dir():
+        print("No entries directory; nothing to prune.")
+        return 0
+    referenced: set[str] = set()
+    if args.orphans:
+        spec = _cache_spec(cache, index)
+        referenced = {str(row["key"]) for row in _cache_rows(cache, spec)}
+    cutoff = time.time() - args.older_than * 86400 if args.older_than is not None else None
+    deleted = 0
+    for path in entries_root.rglob("*.npz"):
+        if args.orphans and path.stem in referenced:
+            continue
+        if cutoff is not None and path.stat().st_mtime > cutoff:
+            continue
+        path.unlink()
+        deleted += 1
+    print(f"deleted={deleted} cache={cache}")
+    return 0
+
+
+def _cache_spec(cache: Path, index: dict[str, Any]) -> Any:
+    """Rebuild a cache identity from an index file.
+
+    Args:
+        cache: Cache directory.
+        index: Parsed cache index.
+
+    Returns:
+        A ``CacheSpec`` matching the recorded teacher.
+
+    Raises:
+        ValueError: If the directory is not an Omni teacher cache.
+    """
+    from omni.data.teacher_cache import CacheSpec
+
+    teacher = index.get("teacher") or {}
+    if index.get("kind") != "omni-teacher-cache" or not teacher.get("revision"):
+        raise ValueError(f"Not an Omni teacher cache: {cache}")
+    return CacheSpec(
+        root=Path(index["image_root"]),
+        cache=cache,
+        teacher_revision=str(teacher["revision"]),
+        code_revision=str(teacher["code_revision"]) if teacher.get("code_revision") is not None else "",
+        teacher_precision=str(teacher["precision"]) if teacher.get("precision") is not None else "bf16",
+        sky_threshold=float(teacher["sky_threshold"]) if teacher.get("sky_threshold") is not None else 0.3,
+        preprocess=str(index.get("preprocess") or "da3-upper-bound-504"),
+        storage_dtype=str(index["dtype"]) if index.get("dtype") is not None else "float16",
+    )
+
+
+def _cache_rows(cache: Path, spec: Any) -> list[dict[str, Any]]:
+    """Rebuild verification rows from the split manifest and a stat per image.
+
+    Args:
+        cache: Cache directory.
+        spec: Cache identity used to derive keys.
+
+    Returns:
+        Rows naming each expected entry, its source stat and its split. An image
+        that no longer exists under the recorded root keeps its row with ``-1``
+        stats, so verification counts its entry as stale rather than healthy.
+    """
+    rows: list[dict[str, Any]] = []
+    for split, name in (("train", "train"), ("val", "valid")):
+        listing = cache / "splits" / f"{split}.txt"
+        if not listing.is_file():
+            continue
+        for line in listing.read_text(encoding="utf-8").splitlines():
+            relpath = line.strip()
+            if not relpath:
+                continue
+            source = spec.root / relpath
+            key = spec.key_for(relpath)
+            try:
+                stat = source.stat()
+            except OSError:
+                # Keep the row with impossible stats so verification reports the
+                # entry as stale instead of silently dropping the image (and
+                # prune --orphans still treats its key as referenced).
+                rows.append(
+                    {
+                        "path": str(spec.path_for(key)),
+                        "size": -1,
+                        "mtime_ns": -1,
+                        "split": name,
+                        "key": key,
+                    }
+                )
+                continue
+            rows.append(
+                {
+                    "path": str(spec.path_for(key)),
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "split": name,
+                    "key": key,
+                }
+            )
+    return rows
+
+
 def _add_fetch_parser(commands: Any, default_root: str) -> None:
     """Register the ``fetch`` subcommand with its selection and budget flags.
 
@@ -501,6 +707,7 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
     fetch = commands.add_parser("fetch", help="Fetch selected data; see dry-run for archive/range costs")
     fetch.add_argument("dataset", nargs="?", choices=sorted(sources.DATASETS))
     fetch.add_argument("--profile", choices=sorted(sources.PROFILES))
+    fetch.add_argument("--plan", type=Path, help="YAML or JSON multi-dataset download plan")
     fetch.add_argument("--root", type=Path, default=Path(default_root))
     fetch.add_argument("--split", choices=["train", "val", "test", "eigen_benchmark"])
     selection = fetch.add_mutually_exclusive_group()
@@ -511,6 +718,18 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
     fetch.add_argument("--seed", type=int, default=42)
     fetch.add_argument("--role", choices=["smoke", "train", "dev", "eval"], default="smoke")
     fetch.add_argument("--name", help="Explicit selection name instead of the generated tag")
+    fetch.add_argument(
+        "--max-per-group",
+        type=int,
+        default=None,
+        help="Optional per-scene or per-sequence sample cap",
+    )
+    fetch.add_argument(
+        "--option",
+        action="append",
+        default=[],
+        help="Dataset-specific key=value option (for example index=/path/to/index.jsonl); repeatable",
+    )
     fetch.add_argument(
         "--exclude-selection",
         action="append",
@@ -525,9 +744,25 @@ def _add_fetch_parser(commands: Any, default_root: str) -> None:
     )
     fetch.add_argument("--accept-terms", action="store_true", help="Acknowledge source terms; not a rights guarantee")
     fetch.add_argument("--dry-run", action="store_true", help="Offline estimate only; no network or writes")
-    fetch.add_argument("--download-workers", type=int, default=8, help="Concurrent image download threads")
+    fetch.add_argument("--dataset-workers", type=int, default=None, help="Concurrent datasets to download in parallel")
+    fetch.add_argument("--download-workers", type=int, default=8, help="Concurrent image download threads per dataset")
+    fetch.add_argument(
+        "--max-host-connections",
+        type=int,
+        default=None,
+        help="Maximum concurrent HTTP connections to any single host (default: 32)",
+    )
     fetch.add_argument(
         "--checkpoint-every", type=int, default=500, help="Completed images between manifest checkpoints"
+    )
+    fetch.add_argument("--keep-going", action="store_true", help="Continue other datasets when one fails")
+    fetch.add_argument("--detach", action="store_true", help="Run a multi-dataset fetch in the background")
+    fetch.add_argument("--status", action="store_true", help="Print the saved status ledger for --plan and exit")
+    fetch.add_argument("--no-lock", action="store_true", help="Skip the root lock (for external schedulers)")
+    fetch.add_argument(
+        "--use-ledger",
+        action="store_true",
+        help="Share budget accounting across concurrent processes via raw/.omni-budget.json",
     )
     fetch.add_argument("--max-transfer-gb", type=float, default=10)
     fetch.add_argument("--max-storage-gb", type=float, default=30)
@@ -621,6 +856,10 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
     Raises:
         ValueError: If terms are not accepted, NYUv2 readers are missing, or the selection is invalid.
     """
+    if args.plan is not None:
+        return _run_fetch_plan(args, root)
+    if args.status:
+        raise ValueError("--status requires --plan.")
     if args.profile and args.name:
         raise ValueError("--name applies to a single dataset, not --profile.")
     jobs = _fetch_jobs(args)
@@ -638,6 +877,15 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
     if required_classes and any(name != "openimages" for name, _, _ in jobs):
         raise ValueError("--require-classes applies to Open Images selections only.")
     excluded = _excluded_keys(root, args)
+    options = _parse_options(args.option)
+    dataset_workers = args.dataset_workers if args.dataset_workers is not None else (len(jobs) if args.profile else 1)
+    max_host = args.max_host_connections if args.max_host_connections is not None else 32
+    plan_name = args.profile or args.name or (jobs[0][0] if len(jobs) == 1 else "fetch")
+    if args.detach:
+        from omni.data.downloads import detach_fetch
+
+        detach_fetch(sys.argv[1:], root, plan_name)
+        return 0
     from omni.data.fetch import FetchConfig, fetch
     from omni.data.subset import FetchJob
 
@@ -653,6 +901,8 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
             checkpoint_every=args.checkpoint_every,
             name=args.name,
             required_classes=required_classes,
+            max_per_group=args.max_per_group,
+            options=options,
         )
         for name, split, count in jobs
     )
@@ -664,8 +914,108 @@ def _run_fetch(args: argparse.Namespace, root: Path) -> int:
             storage_limit=int(args.max_storage_gb * sources.GB),
             reserve=int(args.reserve_gb * sources.GB),
             accept_terms=args.accept_terms,
+            dataset_workers=max(1, dataset_workers),
+            max_host_connections=max_host,
+            keep_going=args.keep_going,
+            take_lock=not args.no_lock,
+            plan_name=plan_name if len(fetch_jobs) > 1 else None,
+            use_ledger=args.use_ledger,
         )
     )
+
+
+def _run_fetch_plan(args: argparse.Namespace, root: Path) -> int:
+    """Execute, preview, detach or inspect a YAML/JSON multi-dataset download plan.
+
+    Args:
+        args: Parsed fetch CLI flags carrying ``--plan``.
+        root: CLI data root (overridden by the plan's ``root`` when specified).
+
+    Returns:
+        Process exit status.
+
+    Raises:
+        ValueError: If conflicting flags are combined or terms are not accepted.
+    """
+    if args.dataset or args.profile:
+        raise ValueError("Do not combine --plan with a positional dataset or --profile.")
+    from omni.data.downloads import detach_fetch, format_plan_status, load_plan, read_plan_status
+
+    excluded = frozenset(_excluded_keys(root, args))
+    plan = load_plan(
+        args.plan,
+        default_seed=args.seed,
+        default_workers=args.download_workers,
+        default_checkpoint=args.checkpoint_every,
+        excluded=excluded,
+    )
+    effective_root = plan.root or root
+    if args.status:
+        print(format_plan_status(read_plan_status(effective_root, plan.name)))
+        return 0
+    if args.dry_run:
+        return _print_fetch_plan(effective_root, [(job.dataset, job.split, job.count) for job in plan.jobs])
+    if not args.accept_terms:
+        raise ValueError(
+            "Review `omni data list` source terms, then pass --accept-terms. This does not clear image rights."
+        )
+    if args.detach:
+        detach_fetch(sys.argv[1:], effective_root, plan.name)
+        return 0
+    from omni.data.fetch import FetchConfig, fetch
+
+    transfer_gb = plan.max_transfer_gb if plan.max_transfer_gb is not None else args.max_transfer_gb
+    storage_gb = plan.max_storage_gb if plan.max_storage_gb is not None else args.max_storage_gb
+    reserve_gb = plan.reserve_gb if plan.reserve_gb is not None else args.reserve_gb
+    dataset_workers = (
+        args.dataset_workers
+        if args.dataset_workers is not None
+        else (plan.dataset_workers if plan.dataset_workers is not None else min(6, len(plan.jobs)))
+    )
+    max_host = (
+        args.max_host_connections
+        if args.max_host_connections is not None
+        else (plan.max_host_connections if plan.max_host_connections is not None else 32)
+    )
+    return fetch(
+        FetchConfig(
+            root=effective_root,
+            jobs=plan.jobs,
+            transfer_limit=int(transfer_gb * sources.GB),
+            storage_limit=int(storage_gb * sources.GB),
+            reserve=int(reserve_gb * sources.GB),
+            accept_terms=args.accept_terms,
+            dataset_workers=max(1, dataset_workers),
+            max_host_connections=max_host,
+            keep_going=args.keep_going,
+            take_lock=not args.no_lock,
+            plan_name=plan.name,
+            use_ledger=args.use_ledger,
+        )
+    )
+
+
+def _parse_options(items: list[str]) -> tuple[tuple[str, str], ...]:
+    """Parse repeatable ``key=value`` CLI options into a sorted tuple.
+
+    Args:
+        items: Raw ``--option`` strings.
+
+    Returns:
+        Sorted ``(key, value)`` pairs.
+
+    Raises:
+        ValueError: If an option does not contain ``=`` or has an empty key.
+    """
+    parsed: list[tuple[str, str]] = []
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"--option must be key=value, got: {item!r}")
+        key, value = item.split("=", 1)
+        if not key.strip():
+            raise ValueError(f"--option key must be non-empty: {item!r}")
+        parsed.append((key.strip(), value.strip()))
+    return tuple(sorted(parsed))
 
 
 def _required_classes(path: Path) -> frozenset[str]:

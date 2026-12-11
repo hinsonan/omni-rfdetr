@@ -63,7 +63,7 @@ class EpochPublisher:
                 "epoch": epoch,
                 "history_rows": history_rows,
                 "best_epoch": best_epoch,
-                "checkpoint": f"{CHECKPOINT_DIR}/epoch-{epoch:04d}.pt",
+                "checkpoint": f"{CHECKPOINT_DIR}/epoch-{epoch:04d}/epoch-{epoch:04d}.pt",
             },
         )
         if self._reporter is not None:

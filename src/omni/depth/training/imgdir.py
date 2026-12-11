@@ -1,0 +1,371 @@
+"""Depth training directly on a directory of images with a cached DA3 teacher.
+
+The dataset is CPU-only and never touches the teacher: a DataLoader worker must not
+own a CUDA context and must not mutate the cache. Filling is the batch sampler's job
+(see :mod:`omni.depth.training.fill`), which runs in the main process.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from typing import Any
+
+import torch
+from torch.utils.data import Dataset
+
+from omni.data import teacher_cache
+from omni.data.teacher import PreparedImage, Teacher, prepare_image
+from omni.data.teacher_cache import CacheSpec
+from omni.depth.training.geometry import (
+    Crop,
+    apply_geometry,
+    crop_decision,
+    flip_decision,
+    masked_resize,
+    pixel_crop,
+    read_rgb,
+)
+
+
+class EntryMissingError(RuntimeError):
+    """A cached teacher map is absent, stale or corrupt when a worker asks for it.
+
+    The sampler fills and repairs the cache before a batch is yielded, so this means
+    either a skipped fill or a file that changed between filling and reading. It is
+    deliberately loud: calling the teacher from a worker would be worse.
+    """
+
+
+def build_imgdir_datasets(
+    rows: Sequence[dict[str, Any]],
+    spec: CacheSpec,
+    *,
+    image_size: int,
+    recipe: Any,
+) -> tuple[ImageDirDataset, ImageDirDataset]:
+    """Construct paired train/validation views over one scanned image directory.
+
+    Args:
+        rows: Index rows from :func:`omni.data.image_source.scan_image_directory`.
+        spec: Cache identity and location.
+        image_size: Square student input side for the chosen variant.
+        recipe: Depth recipe supplying augmentation and seed settings.
+
+    Returns:
+        ``(train, valid)`` datasets; validation is never augmented.
+    """
+    train = ImageDirDataset(
+        [row for row in rows if row["partition"] == "train"],
+        spec,
+        "train",
+        image_size=image_size,
+        horizontal_flip=recipe.horizontal_flip,
+        crop_prob=recipe.crop_prob,
+        crop_scale=tuple(recipe.crop_scale),
+        crop_ratio=tuple(recipe.crop_ratio),
+        seed=recipe.seed,
+    )
+    valid = ImageDirDataset(
+        [row for row in rows if row["partition"] == "valid"],
+        spec,
+        "valid",
+        image_size=image_size,
+        seed=recipe.seed,
+    )
+    return train, valid
+
+
+class ImageDirDataset(Dataset[dict[str, Any]]):
+    """Read RGB and cached teacher inverse depth from a directory of images.
+
+    The loader returns unnormalized float RGB ``[3,S,S]`` in ``[0,1]`` and a depth
+    target at the same geometry, with the cache read on the way in. It never calls the
+    teacher: :meth:`fill` is invoked by the batch sampler in the main process.
+    """
+
+    needs_fill = True
+
+    def __init__(
+        self,
+        rows: Sequence[dict[str, Any]],
+        spec: CacheSpec,
+        split: str,
+        *,
+        image_size: int,
+        horizontal_flip: float = 0.0,
+        crop_prob: float = 0.0,
+        crop_scale: tuple[float, float] = (0.5, 1.0),
+        crop_ratio: tuple[float, float] = (0.75, 1.33),
+        seed: int = 42,
+    ) -> None:
+        if split in {"valid", "test"} and (horizontal_flip or crop_prob):
+            raise ValueError("Validation augmentation is disabled; use zero flip and crop.")
+        self.rows = list(rows)
+        self.spec = spec
+        self.split = split
+        self.image_size = int(image_size)
+        self.horizontal_flip = float(horizontal_flip)
+        self.crop_prob = float(crop_prob)
+        self.crop_scale = (float(crop_scale[0]), float(crop_scale[1]))
+        self.crop_ratio = (float(crop_ratio[0]), float(crop_ratio[1]))
+        self.seed, self.epoch = int(seed), 0
+        self.failures: list[dict[str, str]] = []
+        self.fill_stats: dict[str, int] = {"filled": 0, "skipped": 0, "missed": 0}
+        self._verified: set[int] = set()
+        self._keys = [spec.key_for(row["sample_id"]) for row in self.rows]
+        self._sizes = [int(row["image"]["size"]) for row in self.rows]
+        self._mtimes = [int(row["image"]["mtime_ns"]) for row in self.rows]
+
+    def __len__(self) -> int:
+        """Number of samples in this split."""
+        return len(self.rows)
+
+    def set_epoch(self, epoch: int) -> None:
+        """Advance the augmentation stream so a resume replays the same transforms.
+
+        Args:
+            epoch: Zero-based epoch index.
+        """
+        self.epoch = int(epoch)
+        self._verified.clear()
+
+    @staticmethod
+    def collate_fn(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep samples as a list; the epoch loop stacks them itself."""
+        return batch
+
+    def missing(self, indices: Sequence[int]) -> list[int]:
+        """Return the indices whose cached entry is absent, stale, corrupt or unverified.
+
+        Opens every entry, not just its stats, because a zero-length or truncated file
+        is invisible to ``stat`` and a DataLoader worker must never repair the cache.
+
+        Args:
+            indices: Flat dataset indices to check.
+
+        Returns:
+            The subset that needs a teacher call, in input order.
+        """
+        out: list[int] = []
+        for index in indices:
+            if index in self._verified:
+                continue
+            entry = teacher_cache.read_entry(
+                self.spec.path_for(self._keys[index]),
+                size=self._sizes[index],
+                mtime_ns=self._mtimes[index],
+            )
+            if entry is None:
+                out.append(index)
+                continue
+            if self.spec.verify_bytes:
+                digest = entry.get("source_sha256")
+                if digest is None or digest != teacher_cache.hash_file(self.spec.root / self._relpath(index)):
+                    out.append(index)
+                    continue
+            self._verified.add(index)
+        return out
+
+    def fill(self, indices: Sequence[int], teacher: Teacher | None) -> dict[str, int]:
+        """Compute and cache the teacher map for every missing index.
+
+        Args:
+            indices: Flat dataset indices whose entries are missing.
+            teacher: CUDA teacher, or ``None`` when the caller found nothing to fill.
+
+        Returns:
+            Counts of ``filled`` and ``failed`` images, plus the failures themselves.
+
+        Raises:
+            ValueError: If a miss is reported but no teacher was supplied.
+        """
+        if not indices:
+            return {"filled": 0, "failed": 0}
+        if teacher is None:
+            raise ValueError("Cache misses require a teacher; the warm path must not reach here.")
+        prepared: list[tuple[int, PreparedImage]] = []
+        failed = 0
+        for index in indices:
+            relpath = self._relpath(index)
+            try:
+                prepared.append(
+                    (
+                        index,
+                        prepare_image(
+                            {"path": relpath},
+                            self.spec.root,
+                            self.spec.resolution(),
+                            verify_hash=False,
+                        ),
+                    )
+                )
+            except (OSError, ValueError) as error:
+                failed += 1
+                self._record_failure(relpath, error)
+        filled = 0
+        groups: dict[tuple[int, int], list[tuple[int, PreparedImage]]] = defaultdict(list)
+        for item in prepared:
+            shape = (int(item[1].tensor.shape[-2]), int(item[1].tensor.shape[-1]))
+            groups[shape].append(item)
+        for group in groups.values():
+            filled += self._fill_group(group, teacher)
+        return {"filled": filled, "failed": failed}
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        """Load one sample: RGB plus cached teacher depth, in shared geometry.
+
+        Args:
+            index: Flat dataset index.
+
+        Returns:
+            Sample with ``image`` ``[3,S,S]`` and a depth target at the same size.
+
+        Raises:
+            EntryMissingError: If the cache entry is unusable.
+        """
+        row, relpath = self.rows[index], self._relpath(index)
+        entry = teacher_cache.read_entry(
+            self.spec.path_for(self._keys[index]),
+            size=self._sizes[index],
+            mtime_ns=self._mtimes[index],
+        )
+        if entry is None:
+            raise EntryMissingError(
+                f"Missing teacher cache entry for {relpath}; the sampler must fill it before yielding."
+            )
+        rgb, (width, height) = read_rgb(self.spec.root / relpath)
+        flip = flip_decision(self.seed, self.epoch, row["sample_id"], self.horizontal_flip)
+        crop = crop_decision(
+            self.seed,
+            self.epoch,
+            row["sample_id"],
+            self.crop_prob,
+            self.crop_scale,
+            self.crop_ratio,
+            width,
+            height,
+        )
+        image = apply_geometry(
+            rgb, crop=crop, hw=(self.image_size, self.image_size), flip=flip, source_wh=(width, height)
+        )
+        depth, valid = self._depth_target(entry, crop, flip)
+        return {
+            "sample_id": row["sample_id"],
+            "partition": row["partition"],
+            "image": image,
+            "targets": {
+                "depth": {
+                    "inverse_depth": depth,
+                    "valid_mask": valid,
+                    "kind": "teacher",
+                    "supervision": "pseudo",
+                    "source_valid_fraction": float(valid.float().mean()),
+                }
+            },
+            "geometry": {
+                "original_wh": (width, height),
+                "output_hw": (self.image_size, self.image_size),
+                "horizontal_flip": flip,
+                "crop": crop,
+            },
+        }
+
+    def _relpath(self, index: int) -> str:
+        """Return the stored relative path for one index.
+
+        Args:
+            index: Flat dataset index.
+
+        Returns:
+            Posix relative path.
+        """
+        return str(self.rows[index]["sample_id"])
+
+    def _record_failure(self, relpath: str, error: BaseException) -> None:
+        """Remember one image that could not be labelled.
+
+        Args:
+            relpath: Image path that failed.
+            error: The exception that stopped it.
+        """
+        self.failures.append({"path": relpath, "error": f"{type(error).__name__}: {error}"})
+
+    def _fill_group(self, group: list[tuple[int, PreparedImage]], teacher: Teacher) -> int:
+        """Label one snapped-shape group, halving on CUDA OOM, and write the entries.
+
+        Args:
+            group: Indices paired with prepared images that share one snapped grid.
+            teacher: CUDA teacher.
+
+        Returns:
+            Number of entries written.
+        """
+        if not group:
+            return 0
+        images = [item[1] for item in group]
+        try:
+            inverse, valid, _sky = teacher.predict(images, None, self.spec.sky_threshold)
+        except torch.cuda.OutOfMemoryError:
+            if len(images) == 1:
+                raise ValueError(
+                    "One teacher image does not fit GPU memory; free memory or lower --teacher-resolution."
+                ) from None
+            torch.cuda.empty_cache()
+            middle = len(group) // 2
+            return self._fill_group(group[:middle], teacher) + self._fill_group(group[middle:], teacher)
+        written = 0
+        for (index, prepared), depth, mask in zip(group, inverse, valid, strict=True):
+            relpath = self._relpath(index)
+            try:
+                stored = torch.where(mask, depth, torch.zeros_like(depth)).to(torch.float16).numpy()
+                height, width = prepared.original_wh[1], prepared.original_wh[0]
+                # Re-stat: the file may have changed between the scan and this fill,
+                # and a stale stat would make the entry look fresh forever.
+                current = (self.spec.root / relpath).stat()
+                meta = {
+                    "key": self._keys[index],
+                    "source_size": current.st_size,
+                    "source_mtime_ns": current.st_mtime_ns,
+                    "original_wh": (width, height),
+                }
+                self._sizes[index] = current.st_size
+                self._mtimes[index] = current.st_mtime_ns
+                if self.spec.verify_bytes:
+                    meta["source_sha256"] = teacher_cache.hash_file(self.spec.root / relpath)
+                teacher_cache.write_entry(
+                    self.spec.path_for(self._keys[index]),
+                    stored,
+                    meta,
+                    self.spec.tmp_dir,
+                    dtype=self.spec.storage_dtype,
+                )
+                self._verified.add(index)
+                written += 1
+            except (OSError, ValueError) as error:
+                self._record_failure(relpath, error)
+        return written
+
+    def _depth_target(
+        self, entry: dict[str, Any], crop: Crop | None, flip: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map a cached teacher map onto the student grid with the shared geometry.
+
+        Args:
+            entry: Parsed cache entry holding ``depth`` and ``valid``.
+            crop: Fractional crop box expressed against the source image.
+            flip: Whether to mirror horizontally.
+
+        Returns:
+            Inverse depth and validity at ``image_size``.
+        """
+        depth = torch.from_numpy(entry["depth"])
+        valid = torch.from_numpy(entry["valid"])
+        if crop is not None:
+            top, left, crop_h, crop_w = pixel_crop(crop, depth.shape[0], depth.shape[1])
+            depth = depth[top : top + crop_h, left : left + crop_w]
+            valid = valid[top : top + crop_h, left : left + crop_w]
+        depth, valid = masked_resize(depth, valid, (self.image_size, self.image_size))
+        if flip:
+            depth, valid = depth.flip(-1), valid.flip(-1)
+        return depth.contiguous(), valid.contiguous()

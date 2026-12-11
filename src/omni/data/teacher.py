@@ -15,11 +15,18 @@ from torch import Tensor
 from torch.nn import functional as F  # noqa: N812
 
 from omni.core.storage import safe_path, sha256
+from omni.data.teacher_pins import CODE_REVISION, INSTALL_SOURCE, MODEL_REVISION, TEACHER
 
-TEACHER = "depth-anything/DA3MONO-LARGE"
-MODEL_REVISION = "f465978e618db8cc79c83b8bbf24964857db1875"
-CODE_REVISION = "3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
-INSTALL_SOURCE = f"git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@{CODE_REVISION}"
+__all__ = [
+    "CODE_REVISION",
+    "INSTALL_SOURCE",
+    "MODEL_REVISION",
+    "TEACHER",
+    "PreparedImage",
+    "Teacher",
+    "download_teacher_files",
+    "prepare_image",
+]
 
 
 @dataclass
@@ -31,12 +38,30 @@ class PreparedImage:
     original_wh: tuple[int, int]
 
 
-def prepare_image(asset: dict[str, Any], root: Path, resolution: int) -> PreparedImage:
-    """Match DA3 upper-bound resize/patch rounding, without batch-dependent crops."""
+def prepare_image(
+    asset: dict[str, Any], root: Path, resolution: int, *, verify_hash: bool = True
+) -> PreparedImage:
+    """Match DA3 upper-bound resize/patch rounding, without batch-dependent crops.
+
+    Args:
+        asset: Mapping with ``path`` and, when ``verify_hash`` is set, ``sha256``.
+        root: Directory the asset path is resolved against.
+        resolution: Maximum side of the teacher input grid.
+        verify_hash: Whether to compare the file digest against ``asset["sha256"]``.
+            The image-directory loader keys on path and stat instead, and its rows
+            carry no digest, so it passes ``False``.
+
+    Returns:
+        The prepared image with its normalized tensor and original size.
+
+    Raises:
+        ValueError: If the file changed when ``verify_hash`` is set, or the image is
+            too thin for a full-field-of-view teacher grid.
+    """
     import cv2
 
     path = safe_path(root, asset["path"])
-    if sha256(path) != asset["sha256"]:
+    if verify_hash and sha256(path) != asset["sha256"]:
         raise ValueError(f"Source image changed: {path}")
     with Image.open(path) as original:
         # Keep the raw pixel orientation: published RGB assets and annotation
@@ -62,11 +87,6 @@ class Teacher:
     """Load only the pinned Apache-2.0 DA3 inference core, not app/export stacks."""
 
     def __init__(self, device: torch.device, precision: str) -> None:
-        # Explicit fp32 is the accuracy/reference path. Keep TF32 convolution
-        # acceleration for mixed-precision throughput, but never silently use it
-        # when the caller requested full precision.
-        torch.backends.cudnn.allow_tf32 = device.type == "cuda" and precision != "fp32"
-        torch.backends.cuda.matmul.allow_tf32 = False
         create_object, omegaconf = _import_da3()
         files = download_teacher_files()
         self.model = _load_teacher_model(files, create_object, omegaconf, device)
@@ -75,12 +95,53 @@ class Teacher:
 
     @torch.inference_mode()
     def predict(
-        self, batch: list[PreparedImage], label_size: int, sky_threshold: float
+        self, batch: list[PreparedImage], label_size: int | None, sky_threshold: float
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Independent images in B, one view each; raw DPT with sky invalidated.
 
         Do not call the high-level multi-view API: it crops mixed aspect ratios and
         fills sky using a batch-global quantile, both undesirable for cached labels.
+
+        Args:
+            batch: Prepared images that already share one snapped grid.
+            label_size: Square output side, or ``None`` to keep the native teacher
+                grid ``[B, H_t, W_t]`` (non-square, multiples of 14).
+            sky_threshold: Pixels at or above this sky probability are invalidated.
+
+        Returns:
+            Inverse depth, validity and sky masks, all on the CPU.
+
+        Raises:
+            ValueError: If ``batch`` mixes snapped grids.
+        """
+        shapes = {tuple(item.tensor.shape[-2:]) for item in batch}
+        if len(shapes) > 1:
+            raise ValueError(f"Teacher batches must share one snapped grid; got {sorted(shapes)}.")
+        previous = (torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32)
+        # Explicit fp32 is the accuracy/reference path. Keep TF32 convolution
+        # acceleration for mixed-precision throughput, but never silently use it
+        # when the caller requested full precision. Restored in ``finally`` so a
+        # teacher run inside a training process cannot change the student's numerics.
+        torch.backends.cudnn.allow_tf32 = self.device.type == "cuda" and self.precision != "fp32"
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            inverse, valid, sky = self._forward(batch, label_size, sky_threshold)
+        finally:
+            torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32 = previous
+        return inverse, valid, sky
+
+    def _forward(
+        self, batch: list[PreparedImage], label_size: int | None, sky_threshold: float
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Run the pinned backbone and DPT head once for one snapped grid.
+
+        Args:
+            batch: Prepared images sharing one snapped grid.
+            label_size: Square output side, or ``None`` for the native grid.
+            sky_threshold: Sky-probability threshold for invalidation.
+
+        Returns:
+            Inverse depth, validity and sky masks on the CPU.
         """
         images = torch.stack([item.tensor for item in batch])
         if self.device.type == "cuda":
@@ -103,6 +164,13 @@ class Teacher:
         is_sky = torch.isfinite(sky) & (sky >= sky_threshold)
         valid = torch.isfinite(depth) & (depth > 1e-6) & torch.isfinite(sky) & (sky < sky_threshold)
         inverse = torch.where(valid, depth.reciprocal(), 0)
+        if label_size is None:
+            # Native teacher geometry: non-square, multiples of 14, no resampling.
+            return (
+                torch.where(valid, inverse, 0).cpu(),
+                valid.cpu(),
+                is_sky.cpu(),
+            )
         downsampling = label_size < depth.shape[-2] or label_size < depth.shape[-1]
         weights = F.interpolate(
             valid[:, None].float(),

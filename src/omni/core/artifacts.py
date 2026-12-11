@@ -10,6 +10,8 @@ import hashlib
 import json
 import os
 import platform
+import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterable, Sequence
@@ -21,6 +23,16 @@ from omni.core.storage import sha256
 
 MANIFEST = "run.json"
 HISTORY = "history.jsonl"
+TRAINING_STATE = "training_state.pt"
+#: Filename of a run's best checkpoint inside its own ``best_model/`` directory.
+BEST_MODEL = "best_model.pt"
+#: Directory under ``checkpoints/`` holding the best checkpoint (both trainers).
+BEST_MODEL_DIR = "best_model"
+#: Task-named copy of the best checkpoint, saved beside ``best_model/`` under ``checkpoints/``.
+DEPTH_HEAD = "depth_head.pt"
+DETECTION_HEAD = "detection_head.pt"
+#: Subdirectory holding every model file of a run: per-epoch checkpoints, their
+#: paired resume states, the best head and the latest training state.
 CHECKPOINT_DIR = "checkpoints"
 
 
@@ -80,6 +92,61 @@ def digest(payload: Any) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def json_safe(payload: Any) -> Any:
+    """Convert argparse-shaped data into primitives ``json.dumps`` accepts.
+
+    Args:
+        payload: Nested mapping, sequence, path, scalar or arbitrary object.
+
+    Returns:
+        The same shape with paths as strings, tuples as lists and anything else
+        as its ``str`` form.
+    """
+    if isinstance(payload, dict):
+        return {str(key): json_safe(value) for key, value in payload.items()}
+    if isinstance(payload, (list, tuple)):
+        return [json_safe(value) for value in payload]
+    if isinstance(payload, Path):
+        return str(payload)
+    if payload is None or isinstance(payload, (bool, int, float, str)):
+        return payload
+    return str(payload)
+
+
+def command_state(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> dict[str, Any]:
+    """Describe the launching command so a run can be replayed without guessing.
+
+    The tokens are recorded verbatim; ``line`` is the same argv shell-quoted into
+    one copy-pasteable command. ``cwd`` matters because relative paths in the
+    arguments are resolved against it. ``python -m omni`` reports its module file
+    as ``argv[0]``, so the record rewrites that back into the replayable form.
+
+    Args:
+        argv: Tokens to record; ``sys.argv`` when omitted.
+        cwd: Working directory; the process's current directory when omitted.
+
+    Returns:
+        ``{"argv": [...], "line": "...", "cwd": "..."}``.
+    """
+    tokens = _replayable([str(token) for token in (sys.argv if argv is None else argv)])
+    return {"argv": tokens, "line": shlex.join(tokens), "cwd": str((cwd or Path.cwd()).resolve())}
+
+
+def _replayable(tokens: list[str]) -> list[str]:
+    """Rewrite an ``__main__.py`` entry point into the ``python -m`` form that runs it.
+
+    Args:
+        tokens: Raw process argv.
+
+    Returns:
+        The same tokens, except that a module entry point becomes ``python -m <package>``.
+    """
+    if tokens and Path(tokens[0]).name == "__main__.py":
+        return ["python", "-m", Path(tokens[0]).parent.name, *tokens[1:]]
+    return tokens
+
+
+
 def code_fingerprint(paths: Sequence[Path]) -> str:
     """Hash the contents of ``paths`` in a path-independent, deterministic order.
 
@@ -102,25 +169,30 @@ def run_identity(
     """Describe what a run was trained on, for resume checks.
 
     The collection path is excluded: the same data mounted elsewhere, for example
-    on a different RunPod volume, is still the same collection.
+    on a different RunPod volume, is still the same collection. The image-directory
+    root **is** included, because a different directory is a different dataset.
 
     Args:
         variant: Native-resolution variant being trained.
         precision: Requested arithmetic mode.
         recipe: JSON-safe recipe payload.
-        provenance: Collection provenance block recorded by the CLI, or ``None``.
+        provenance: Collection or image-directory provenance block, or ``None``.
 
     Returns:
         Identity fields compared on resume.
     """
     collection = dict((provenance or {}).get("collection") or {})
     collection.pop("path", None)
+    images = dict((provenance or {}).get("images") or {})
+    images.pop("cache", None)
     plan = {key: value for key, value in recipe.items() if key != "epochs"}
     return {
         "variant": variant,
         "precision": precision,
         "recipe_sha256": digest(plan),
-        "collection_sha256": digest({"collection": collection, "data": (provenance or {}).get("data")}),
+        "collection_sha256": digest(
+            {"collection": collection, "data": (provenance or {}).get("data"), "images": images}
+        ),
     }
 
 
@@ -179,13 +251,30 @@ def git_state(directory: Path) -> dict[str, Any]:
     }
 
 
-def start_manifest(output: Path, *, identity: dict[str, Any], environment: dict[str, Any]) -> None:
+def start_manifest(
+    output: Path,
+    *,
+    identity: dict[str, Any],
+    environment: dict[str, Any],
+    provenance: dict[str, Any] | None = None,
+    arguments: dict[str, Any] | None = None,
+    command: dict[str, Any] | None = None,
+) -> None:
     """Write ``run.json`` once, when a fresh run starts.
+
+    ``identity`` is what a resume compares; ``provenance`` is the audit record of
+    what the run actually read, kept verbatim so the split and cache identity can be
+    recovered later without trusting files that may have changed since. ``arguments``
+    and ``command`` are the audit record of how the run was launched: the resolved
+    flag values and the replayable command line.
 
     Args:
         output: Fresh run directory.
         identity: Identity fields from ``run_identity``.
         environment: Hardware and software block from ``environment_state``.
+        provenance: Collection or image-directory provenance block, or ``None``.
+        arguments: Resolved CLI flags, e.g. ``vars(args)``; non-JSON values are stringified.
+        command: Record from ``command_state``; the current process's argv when omitted.
     """
     write_json(
         output / MANIFEST,
@@ -193,11 +282,13 @@ def start_manifest(output: Path, *, identity: dict[str, Any], environment: dict[
             "schema": 1,
             "status": "running",
             "created_utc": _now(),
-            "command": sys.argv,
+            "command": json_safe(command or command_state()),
+            "arguments": json_safe(arguments or {}),
             "git": git_state(Path.cwd()),
             "identity": identity,
             "identity_sha256": digest(identity),
             "environment": environment,
+            "provenance": provenance or {},
             "resume_overrides": [],
         },
     )
@@ -241,34 +332,102 @@ def verify_resume(output: Path, identity: dict[str, Any], *, allow_mismatch: boo
         return
     if not allow_mismatch:
         raise ValueError(f"Resume identity differs from the original run: {', '.join(differences)}.")
-    manifest["resume_overrides"].append({"utc": _now(), "command": sys.argv, "differences": differences})
+    manifest["resume_overrides"].append({"utc": _now(), "command": command_state(), "differences": differences})
     write_json(path, manifest)
 
 
-def checkpoint_path(output: Path, epoch: int) -> Path:
-    """Path of the immutable per-epoch checkpoint.
+def epoch_checkpoint_dir(output: Path, epoch: int) -> Path:
+    """Path of one epoch's own directory inside ``checkpoints/``.
 
     Args:
         output: Run directory.
         epoch: Zero-based epoch index.
 
     Returns:
-        ``checkpoints/epoch-NNNN.pt``.
+        ``checkpoints/epoch-NNNN``.
     """
-    return output / CHECKPOINT_DIR / f"epoch-{epoch:04d}.pt"
+    return output / CHECKPOINT_DIR / f"epoch-{epoch:04d}"
+
+
+def checkpoint_path(output: Path, epoch: int) -> Path:
+    """Path of the immutable per-epoch checkpoint in its own directory.
+
+    Args:
+        output: Run directory.
+        epoch: Zero-based epoch index.
+
+    Returns:
+        ``checkpoints/epoch-NNNN/epoch-NNNN.pt``.
+    """
+    return epoch_checkpoint_dir(output, epoch) / f"epoch-{epoch:04d}.pt"
 
 
 def state_checkpoint_path(output: Path, epoch: int) -> Path:
-    """Path of the per-epoch resumable training state snapshot.
+    """Path of the per-epoch resumable training state snapshot in its own directory.
 
     Args:
         output: Run directory.
         epoch: Zero-based epoch index.
 
     Returns:
-        ``checkpoints/state-NNNN.pt``.
+        ``checkpoints/epoch-NNNN/state-NNNN.pt``.
     """
-    return output / CHECKPOINT_DIR / f"state-{epoch:04d}.pt"
+    return epoch_checkpoint_dir(output, epoch) / f"state-{epoch:04d}.pt"
+
+
+def best_head_path(output: Path) -> Path:
+    """Path of a run's best checkpoint in its own ``best_model/`` directory.
+
+    Args:
+        output: Run directory.
+
+    Returns:
+        ``checkpoints/best_model/best_model.pt``.
+    """
+    return output / CHECKPOINT_DIR / BEST_MODEL_DIR / BEST_MODEL
+
+
+def best_task_head_path(output: Path, filename: str) -> Path:
+    """Path of the task-named copy of the best checkpoint inside ``best_model/``.
+
+    The best payload is saved twice with identical contents: as
+    ``best_model/best_model.pt`` and under its task name
+    (``depth_head.pt`` or ``detection_head.pt``) in the same directory.
+
+    Args:
+        output: Run directory.
+        filename: Task head filename (``DEPTH_HEAD`` or ``DETECTION_HEAD``).
+
+    Returns:
+        ``checkpoints/best_model/<filename>``.
+    """
+    return output / CHECKPOINT_DIR / BEST_MODEL_DIR / filename
+
+
+def epoch_task_head_path(output: Path, epoch: int, filename: str) -> Path:
+    """Path of the task-named copy of one epoch's checkpoint in its own directory.
+
+    Args:
+        output: Run directory.
+        epoch: Zero-based epoch index.
+        filename: Task head filename (``DEPTH_HEAD`` or ``DETECTION_HEAD``).
+
+    Returns:
+        ``checkpoints/epoch-NNNN/<filename>``.
+    """
+    return epoch_checkpoint_dir(output, epoch) / filename
+
+
+def training_state_path(output: Path) -> Path:
+    """Path of the latest resumable training state inside ``checkpoints/``.
+
+    Args:
+        output: Run directory.
+
+    Returns:
+        ``checkpoints/training_state.pt``.
+    """
+    return output / CHECKPOINT_DIR / TRAINING_STATE
 
 
 def top_best_epochs(
@@ -306,7 +465,11 @@ def top_best_epochs(
 def prune_checkpoints(output: Path, *, keep_last: int, protected: Iterable[int]) -> list[int]:
     """Delete periodic checkpoints beyond the newest ``keep_last``, keeping protected epochs.
 
-    Removes both ``epoch-NNNN.pt`` and its paired ``state-NNNN.pt``.
+    Removes each pruned epoch's whole ``checkpoints/epoch-NNNN/`` directory (model,
+    its task-named copy and paired state). Per-epoch files left by earlier layouts —
+    directly under ``checkpoints/`` or at the run top level — are pruned by the same
+    rule, so resuming such a run stays bounded. The ``best_model/`` directory (which
+    holds both best copies) and the latest training state are never touched.
 
     Args:
         output: Run directory.
@@ -321,19 +484,29 @@ def prune_checkpoints(output: Path, *, keep_last: int, protected: Iterable[int])
     """
     if keep_last < 1:
         raise ValueError("keep_last must be at least 1.")
-    directory = output / CHECKPOINT_DIR
-    if not directory.is_dir():
-        return []
-    epochs = sorted(int(path.stem.split("-")[1]) for path in directory.glob("epoch-*.pt"))
+    flat_directories = [output, output / CHECKPOINT_DIR]
+    epochs = sorted(
+        {
+            int(path.stem.split("-")[1])
+            for directory in flat_directories
+            for path in directory.glob("epoch-*.pt")
+        }
+        | {
+            int(path.parent.name.split("-")[1])
+            for path in (output / CHECKPOINT_DIR).glob("epoch-*/epoch-*.pt")
+        }
+    )
     keep = set(epochs[-keep_last:]) | set(protected)
     removed = [epoch for epoch in epochs if epoch not in keep]
     for epoch in removed:
-        checkpoint_path(output, epoch).unlink()
-        state_checkpoint_path(output, epoch).unlink(missing_ok=True)
-    for state_file in directory.glob("state-*.pt"):
-        state_epoch = int(state_file.stem.split("-")[1])
-        if state_epoch not in keep:
-            state_file.unlink()
+        shutil.rmtree(epoch_checkpoint_dir(output, epoch), ignore_errors=True)
+        for directory in flat_directories:
+            (directory / f"epoch-{epoch:04d}.pt").unlink(missing_ok=True)
+            (directory / f"state-{epoch:04d}.pt").unlink(missing_ok=True)
+    for directory in flat_directories:
+        for state_file in directory.glob("state-*.pt"):
+            if int(state_file.stem.split("-")[1]) not in keep:
+                state_file.unlink()
     return removed
 
 

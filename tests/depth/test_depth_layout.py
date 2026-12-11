@@ -247,4 +247,4 @@ def test_one_epoch_trains_from_layout(tmp_path: Path) -> None:
         ProbeModel(), train, valid, probe_recipe(epochs=1), tmp_path / "run", device=torch.device("cpu")
     )
     assert result["base_unchanged"]
-    assert (tmp_path / "run/depth_head.pt").is_file()
+    assert (tmp_path / "run/checkpoints/best_model/best_model.pt").is_file()

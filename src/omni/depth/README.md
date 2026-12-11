@@ -25,7 +25,7 @@ flowchart TD
         S --> LO["Masked adaptation loss<br/>SSI, gradient, ranking, penalty"]
         LO --> OP["AdamW, warmup/cosine, EMA"]
         OP --> V["Validation loss on val split"]
-        V -->|best val loss| C["checkpoints/ + depth_head.pt"]
+        V -->|best val loss| C["checkpoints/epoch-NNNN/ + best_model/"]
         V --> J["history.jsonl, run.json, jobs/"]
         J --> W["CPU worker: plots/ and reports/"]
     end
@@ -34,6 +34,12 @@ flowchart TD
 
 Data is prepared once. Training reads only the collection's train and val splits.
 Test and eval manifests are pinned for `omni eval depth` and are never read by the trainer.
+
+Training also accepts a plain image directory (`omni train depth --images <dir>
+--cache <dir>.cache`): the pinned DA3 teacher then runs inside the training process,
+caches each prediction on disk, and the first scan writes the train/valid partition
+beside the cache. No published collection is involved in that path; see
+[training/README.md](training/README.md#two-data-sources).
 
 ## Layout
 
@@ -81,7 +87,7 @@ omni train depth --collection "$OMNI_DATA_HOME/datasets/depth/pilot" --output ru
 
 # 4. Evaluate on held-out benchmarks, then compare with a teacher run.
 omni eval depth --collection "$OMNI_DATA_HOME/datasets/depth/pilot" \
-  --checkpoint runs/pilot/depth_head.pt --output evals/pilot
+  --checkpoint runs/pilot/checkpoints/best_model/best_model.pt --output evals/pilot
 omni eval compare --student evals/pilot --teacher evals/da3
 ```
 
@@ -100,13 +106,18 @@ which has no dry run.
 | `label-depth` | Generate resumable DA3 pseudo-labels |
 | `prepare standard\|depth\|detection` | Publish split-folder datasets |
 | `audit` | Recheck a detection dataset for leakage |
+| `cache status\|verify\|prune` | Inspect, re-check or prune a depth teacher cache |
 | `status` / `verify` | Show state / rehash every recorded artifact |
+| `view` | Browse a published depth or detection dataset locally |
 
 ### `omni train depth`
 
 | Flag | Meaning |
 |---|---|
 | `--collection`, `--dataset` | Prepared dataset directory, `dataset.json`, or bare name with `--root` |
+| `--images`, `--cache` | Image directory to train on directly, with the teacher cache (defaults to the sibling `<images>.cache`) |
+| `--split`, `--holdout`, `--holdout-fraction`, `--rescan` | Reuse the cache's written split, force validation paths, draw the holdout fraction (default 0.05), or rescan |
+| `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement, precision and label grid for `--images` runs |
 | `--output` | New run directory (or the resumed one) |
 | `--resume` | Continue from `training_state.pt` |
 | `--config` | Recipe YAML; the built-in defaults mirror `training/configs/da-adapt.yaml` |
@@ -115,7 +126,7 @@ which has no dry run.
 | `--limit-samples`, `--limit-batches` | Deterministic smoke limits |
 | `--dry-run` | Validate metadata and recipe only |
 
-Outputs: `recipe.json`, `history.jsonl`, `depth_head.pt` (best EMA), `training_state.pt`.
+Outputs: `recipe.json`, `history.jsonl`, and under `checkpoints/`: `best_model/` (`best_model.pt` + task-named `depth_head.pt`), `training_state.pt`, and one `epoch-NNNN/` directory per kept epoch (`epoch-NNNN.pt`, its `depth_head.pt` copy and `state-NNNN.pt`).
 
 ### `omni eval depth`
 
@@ -161,12 +172,14 @@ depth-only view used by the trainer.
 
 - Held-out NYUv2, KITTI, DA-2K and DIODE images never train or select a checkpoint.
 - Datasets and manifests are immutable; existing outputs are never overwritten.
-- Checkpoint selection uses EMA collection-validation loss only.
+- Checkpoint selection uses EMA validation loss only — a collection's `valid` split, or the
+  directory holdout written by `omni train depth --images`. Never a held-out benchmark.
 - Evaluation failures are explicit; primary metrics are `null` unless every selected image succeeds.
-- Evaluation runs record protocol, code and runtime provenance; training runs record identity, code and environment provenance in `run.json`.
+- Evaluation runs record protocol, code and runtime provenance; training runs record identity, code and environment provenance in `run.json`. Both record the launching command and, for training, the resolved CLI arguments, so a run can be replayed and audited without guessing.
 - `omni --help` and every subcommand help are model-free.
 
 ## Known limitations
 
 - Trainer, resume and teacher-gap comparison are experimental. See [training/README.md](training/README.md#limitations).
-- `omni train depth --dry-run` checks metadata only. Use `omni data prepare depth --dry-run` or `omni data verify` for data preflight.
+- `omni train depth --dry-run` checks metadata and, with `--images`, scans the directory (writing
+  nothing). Use `omni data prepare depth --dry-run` or `omni data verify` for full data preflight.

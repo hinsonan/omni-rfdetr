@@ -6,11 +6,14 @@ path-safety, integrity and atomicity rules have exactly one implementation.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import threading
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -80,10 +83,15 @@ def json_bytes(
 
 
 def atomic_write_bytes(path: Path, payload: bytes) -> None:
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("xb") as stream:
-        stream.write(payload)
-    temporary.replace(path)
+    """Write bytes to a unique temporary file beside ``path`` and replace atomically."""
+    temporary = _unique_temp(path)
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(payload)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def atomic_json(
@@ -107,19 +115,35 @@ def atomic_json(
         return
     budget.check(len(payload))  # Old and temporary files coexist until replace.
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = safe_path(budget.root, str(path.relative_to(budget.root)) + ".tmp")
-    if temporary.exists():
-        raise ValueError(f"Temporary file already exists; inspect it before retrying: {temporary}")
+    temporary = _unique_temp(safe_path(budget.root, path.relative_to(budget.root).as_posix()))
     previous_size = path.stat().st_size if path.exists() else 0
-    with temporary.open("xb") as stream:
-        stream.write(payload)
-    temporary.replace(path)
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(payload)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     budget.spend(stored=len(payload) - previous_size)
+
+
+def _unique_temp(path: Path) -> Path:
+    """Return a collision-free temporary sibling path for atomic replacement.
+
+    Args:
+        path: Target file path whose parent holds the temporary file.
+
+    Returns:
+        A sibling path tagged with process id, thread id and random hex.
+    """
+    suffix = f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    return path.with_name(path.name + suffix)
 
 
 def atomic_torch(path: Path, value: Any) -> None:
     import torch
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     torch.save(value, temporary)
     temporary.replace(path)
@@ -134,33 +158,132 @@ class Budget:
     storage_limit: int
     reserve: int
     transferred: int = 0
+    ledger_path: Path | None = None
     stored: int = field(init=False)
+    reserved_stored: int = field(default=0, init=False)
+    reserved_transfer: int = field(default=0, init=False)
     _lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self.stored = used_bytes(self.root)
+        if self.ledger_path is not None:
+            self._init_ledger()
+        else:
+            self.stored = used_bytes(self.root)
 
     def check(self, size: int, *, network: bool = False) -> None:
-        """Check both actual bytes and known remaining lengths before writing."""
+        """Check actual bytes, reservations and free disk space atomically."""
         with self._lock:
-            stored, transferred = self.stored, self.transferred
-        if stored + size > self.storage_limit:
-            raise ValueError("Storage budget exceeded; increase --max-storage-gb or choose a smaller subset.")
-        if network and transferred + size > self.transfer_limit:
-            raise ValueError("Transfer budget exceeded; increase --max-transfer-gb (archives may be required in full).")
-        if shutil.disk_usage(self.root).free < size + self.reserve:
-            raise ValueError("Insufficient free disk space including --reserve-gb.")
+            self._sync_from_ledger()
+            self._check_locked(size, network=network)
+
+    def reserve_bytes(self, size: int, *, network: bool = False) -> None:
+        """Atomically check and reserve capacity before starting a transfer or write."""
+        if size <= 0:
+            return
+        with self._lock:
+            self._sync_from_ledger()
+            self._check_locked(size, network=network)
+            self.reserved_stored += size
+            if network:
+                self.reserved_transfer += size
+
+    def release_bytes(self, size: int, *, network: bool = False) -> None:
+        """Release a prior capacity reservation."""
+        if size <= 0:
+            return
+        with self._lock:
+            self.reserved_stored = max(0, self.reserved_stored - size)
+            if network:
+                self.reserved_transfer = max(0, self.reserved_transfer - size)
+
+    @contextmanager
+    def reservation(self, size: int, *, network: bool = False) -> Iterator[None]:
+        """Context manager that reserves capacity for a transfer/write and always releases it."""
+        self.reserve_bytes(size, network=network)
+        try:
+            yield
+        finally:
+            self.release_bytes(size, network=network)
 
     def spend(self, *, transferred: int = 0, stored: int = 0) -> None:
-        """Record consumed bytes, keeping concurrent readers consistent."""
+        """Record consumed bytes, keeping concurrent threads and processes consistent."""
         with self._lock:
             self.transferred += transferred
             self.stored += stored
+            if self.ledger_path is not None:
+                self._update_ledger(transferred=transferred, stored=stored)
 
     def transfer_allowance(self) -> int:
         """Bytes still available under the transfer cap."""
         with self._lock:
-            return self.transfer_limit - self.transferred
+            self._sync_from_ledger()
+            return self.transfer_limit - self.transferred - self.reserved_transfer
+
+    def _check_locked(self, size: int, *, network: bool = False) -> None:
+        """Validate storage, transfer and free-disk limits while holding ``_lock``.
+
+        Args:
+            size: Additional bytes about to be transferred or written.
+            network: Whether to enforce the transfer cap in addition to storage.
+
+        Raises:
+            ValueError: If any budget or free-space limit would be exceeded.
+        """
+        if self.stored + self.reserved_stored + size > self.storage_limit:
+            raise ValueError("Storage budget exceeded; increase --max-storage-gb or choose a smaller subset.")
+        if network and self.transferred + self.reserved_transfer + size > self.transfer_limit:
+            raise ValueError("Transfer budget exceeded; increase --max-transfer-gb (archives may be required in full).")
+        if shutil.disk_usage(self.root).free < size + self.reserved_stored + self.reserve:
+            raise ValueError("Insufficient free disk space including --reserve-gb.")
+
+    def _init_ledger(self) -> None:
+        """Initialize or attach to the cross-process budget ledger file."""
+        assert self.ledger_path is not None
+        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with _flock_file(self.ledger_path.with_suffix(".lock"), exclusive=True):
+            if self.ledger_path.is_file():
+                state = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+                self.stored = int(state.get("stored", used_bytes(self.root)))
+                self.transferred = int(state.get("transferred", 0))
+            else:
+                self.stored = used_bytes(self.root)
+                self.transferred = 0
+                atomic_write_bytes(
+                    self.ledger_path,
+                    json_bytes({"stored": self.stored, "transferred": self.transferred}),
+                )
+
+    def _sync_from_ledger(self) -> None:
+        """Refresh local counters from the cross-process ledger when enabled."""
+        if self.ledger_path is None or not self.ledger_path.is_file():
+            return
+        with _flock_file(self.ledger_path.with_suffix(".lock"), exclusive=False):
+            state = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+            self.stored = int(state.get("stored", self.stored))
+            self.transferred = int(state.get("transferred", self.transferred))
+
+    def _update_ledger(self, *, transferred: int, stored: int) -> None:
+        """Apply a byte delta to the cross-process ledger under an exclusive file lock.
+
+        Args:
+            transferred: Newly transferred bytes.
+            stored: Newly stored bytes (may be negative when files shrink/unlink).
+        """
+        assert self.ledger_path is not None
+        with _flock_file(self.ledger_path.with_suffix(".lock"), exclusive=True):
+            if self.ledger_path.is_file():
+                state = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+                total_stored = max(0, int(state.get("stored", 0)) + stored)
+                total_transferred = max(0, int(state.get("transferred", 0)) + transferred)
+            else:
+                total_stored = max(0, self.stored)
+                total_transferred = max(0, self.transferred)
+            atomic_write_bytes(
+                self.ledger_path,
+                json_bytes({"stored": total_stored, "transferred": total_transferred}),
+            )
+            self.stored = total_stored
+            self.transferred = total_transferred
 
 
 def receipt_path(path: Path, root: Path) -> Path:
@@ -237,18 +360,89 @@ def save_npy_array(array: Any, relative: str, source: str, budget: Budget) -> di
 
 @contextmanager
 def write_lock(root: Path) -> Iterator[None]:
-    """One writer per root; never delete another process's lock automatically."""
+    """One exclusive writer per root; refuses while any shared fetch or other writer holds the root."""
+    root.mkdir(parents=True, exist_ok=True)
     lock = safe_path(root, ".omni-data.lock")
+    flock_path = safe_path(root, ".omni-data.flock")
+    with _flock_file(flock_path, exclusive=True, blocking=False, label=f"Exclusive root lock busy: {root}"):
+        try:
+            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as error:
+            raise ValueError(
+                f"Downloader lock exists: {lock}. Check for another writer or a stale lock."
+            ) from error
+        try:
+            with os.fdopen(descriptor, "w") as stream:
+                stream.write(str(os.getpid()))
+            yield
+        finally:
+            lock.unlink(missing_ok=True)
+
+
+@contextmanager
+def shared_lock(root: Path) -> Iterator[None]:
+    """Shared root lock for concurrent dataset fetches; mutually exclusive with ``write_lock``."""
+    root.mkdir(parents=True, exist_ok=True)
+    exclusive = safe_path(root, ".omni-data.lock")
+    if exclusive.exists():
+        raise ValueError(f"Exclusive root lock exists: {exclusive}. Wait for the active writer to finish.")
+    flock_path = safe_path(root, ".omni-data.flock")
+    with _flock_file(flock_path, exclusive=False, blocking=False, label=f"Root held exclusively: {root}"):
+        yield
+
+
+@contextmanager
+def selection_lock(root: Path, dataset: str, tag: str) -> Iterator[None]:
+    """Per-selection exclusive lock so different datasets/selections download in parallel safely."""
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{dataset}__{tag}")
+    lock = safe_path(root, f"locks/selection/{safe_name}.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
     try:
         descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError as error:
-        raise ValueError(f"Downloader lock exists: {lock}. Check for another writer or a stale lock.") from error
+        raise ValueError(
+            f"Selection lock exists: {lock}. Another fetch is already writing {dataset}/{tag}."
+        ) from error
     try:
         with os.fdopen(descriptor, "w") as stream:
-            stream.write(str(os.getpid()))
+            stream.write(f"{os.getpid()}:{threading.get_ident()}")
         yield
     finally:
         lock.unlink(missing_ok=True)
+
+
+@contextmanager
+def _flock_file(
+    path: Path,
+    *,
+    exclusive: bool,
+    blocking: bool = True,
+    label: str | None = None,
+) -> Iterator[None]:
+    """Acquire an advisory ``fcntl.flock`` lock on ``path`` and release it on exit.
+
+    Args:
+        path: Lock file path (created if absent).
+        exclusive: Acquire ``LOCK_EX`` when true, otherwise ``LOCK_SH``.
+        blocking: Block until available when true, or raise ``ValueError`` immediately.
+        label: Optional error message prefix when a non-blocking lock fails.
+
+    Raises:
+        ValueError: If ``blocking`` is false and the lock is already held.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    if not blocking:
+        mode |= fcntl.LOCK_NB
+    with path.open("a+") as handle:
+        try:
+            fcntl.flock(handle.fileno(), mode)
+        except BlockingIOError as error:
+            raise ValueError(label or f"Lock is currently held: {path}") from error
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def utc_now() -> str:

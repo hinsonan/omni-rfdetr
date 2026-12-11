@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# Full zero-shot detection dataset: full COCO train as base classes, a bounded Open Images
-# novel test set, and a leakage audit. No GPU or DA3 labels are needed.
+# Full zero-shot detection dataset: full COCO train as base classes and a bounded Open
+# Images novel test set. No GPU or DA3 labels are needed.
+#
+# `prepare detection` already rejects duplicate image keys, duplicate image bytes and
+# held-out hits across the source selections while it builds, so this script does not
+# re-audit the published dataset. Run `omni data audit` yourself if you want that
+# independent recheck; it decodes every image, so it is deliberately not part of the build.
+#
 # NOVEL_IMAGES caps the Open Images download; a full Open Images pull is far larger.
 # HELD_OUT optionally points at a registry JSON that base and validation must not contain.
 # Set DRY_RUN=1 to rehearse offline.
@@ -33,10 +39,5 @@ ZSD_ARGS=(
 )
 omni data prepare detection "${ZSD_ARGS[@]}" --dry-run
 omni_run data prepare detection "${ZSD_ARGS[@]}"
-
-# 4. Recheck the published dataset for image and box leakage.
-if [[ "$DRY_RUN" != 1 ]]; then
-    omni data audit --root "$OMNI_DATA_HOME" --name "$DATASET" ${HELD[@]+"${HELD[@]}"}
-fi
 
 echo "Done: $OMNI_DATA_HOME/datasets/detection/$DATASET"
