@@ -16,7 +16,6 @@ from typing import Any
 import numpy as np
 import torch
 from PIL import Image, ImageOps
-from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import Dataset
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
@@ -27,6 +26,7 @@ from omni.depth.training.geometry import (
     apply_geometry,
     crop_decision,
     flip_decision,
+    masked_resize,
     pixel_crop,
 )
 
@@ -68,9 +68,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
         )
         self.seed, self.epoch = seed, 0
         checked: dict[str, str] = {}
-        self.rows = [
-            row for name in self.splits for row in _load_index(self.root, self.collection, name, checked)
-        ]
+        self.rows = [row for name in self.splits for row in _load_index(self.root, self.collection, name, checked)]
         self.taxonomy, self.category_map = _load_taxonomy(self.root, self.collection, checked)
         self.annotations: dict[str, dict[int, list[Any]]] = {}
         for name in self.splits:
@@ -269,9 +267,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
             if original.size != (width, height):
                 raise ValueError("RGB dimensions changed since collection preparation.")
             tensor = tvf.to_tensor(original.convert("RGB"))
-        return apply_geometry(
-            tensor, crop=crop, hw=hw, flip=flip, source_wh=(width, height)
-        )
+        return apply_geometry(tensor, crop=crop, hw=hw, flip=flip, source_wh=(width, height))
 
     def _instance_target(
         self, row: dict[str, Any], width: int, height: int, hw: tuple[int, int], flip: bool
@@ -343,7 +339,10 @@ class OmniDataset(Dataset[dict[str, Any]]):
         flip: bool,
         crop: tuple[float, float, float, float] | None = None,
     ) -> dict[str, Any]:
-        """Load stored inverse depth, crop/resize with nearest neighbor and mirror with RGB.
+        """Load stored inverse depth, crop, resize with masked bilinear resampling and mirror with RGB.
+
+        The resize goes through ``masked_resize`` so both loaders share one geometry and
+        supervision rule with ``ImageDirDataset``: invalid pixels never bleed into valid ones.
 
         Args:
             row: Index row naming the depth asset.
@@ -383,9 +382,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
             top, left, crop_h, crop_w = pixel_crop(crop, int(inverse.shape[0]), int(inverse.shape[1]))
             inverse = inverse[top : top + crop_h, left : left + crop_w]
             valid = valid[top : top + crop_h, left : left + crop_w]
-        if tuple(inverse.shape) != hw:
-            inverse = F.interpolate(inverse[None, None], hw, mode="nearest")[0, 0]
-            valid = F.interpolate(valid[None, None].float(), hw, mode="nearest")[0, 0] > 0.5
+        inverse, valid = masked_resize(inverse, valid, hw)
         valid = valid & torch.isfinite(inverse) & (inverse > 0)
         inverse = torch.where(valid, inverse, 0)
         if flip:
@@ -432,9 +429,7 @@ def _validate_options(
         raise ValueError("Validation augmentation is disabled; use horizontal_flip=0.")
     if isinstance(image_size, int):
         image_size = (image_size, image_size)
-    if image_size is not None and (
-        len(image_size) != 2 or any(not isinstance(n, int) or n <= 0 for n in image_size)
-    ):
+    if image_size is not None and (len(image_size) != 2 or any(not isinstance(n, int) or n <= 0 for n in image_size)):
         raise ValueError("image_size must be a positive integer or (height,width).")
     return selected, image_size, horizontal_flip
 
@@ -473,11 +468,7 @@ def _validate_crop(
         or not 0 < crop_scale[0] <= crop_scale[1] <= 1
     ):
         raise ValueError("crop_scale must be (min, max) with 0 < min <= max <= 1.")
-    if (
-        len(crop_ratio) != 2
-        or not all(math.isfinite(v) for v in crop_ratio)
-        or not 0 < crop_ratio[0] <= crop_ratio[1]
-    ):
+    if len(crop_ratio) != 2 or not all(math.isfinite(v) for v in crop_ratio) or not 0 < crop_ratio[0] <= crop_ratio[1]:
         raise ValueError("crop_ratio must be (min, max) with 0 < min <= max.")
     return float(crop_prob), (float(crop_scale[0]), float(crop_scale[1])), (float(crop_ratio[0]), float(crop_ratio[1]))
 

@@ -1,13 +1,15 @@
 # Full run: download, train, publish
 
-The depth pipeline is three steps. Labelling is not one of them: the DA3 teacher runs
-inside training and writes a cache beside the images.
+The depth pipeline is three steps. Labelling has its own command (`omni data cache fill`)
+because a whole-corpus teacher pass is better run once, outside the training loop, than
+interleaved with it batch by batch. The trainer can still fill misses in-loop.
 
 1. **Download** the sources (benchmarks + COCO train).
-2. **Train** from the image directory; epoch 1 labels, epochs 2+ read the cache.
+2. **Label, then train** from the image directory: prefill the teacher cache, then run
+   epochs that read it.
 3. **Publish** the images and the warm cache to Hugging Face as tar shards.
 
-Use a **400 GB+** volume for the full COCO corpus: ~103 GB of images, ~36 GB of cache
+Use a **400 GB+** volume for the full COCO corpus: ~103 GB of images, ~40–45 GB of cache
 at 504, and staging room for the shard pack.
 
 ## 1. Download
@@ -25,7 +27,20 @@ The four held-out benchmarks land under `selections/*/heldout-full` and their pi
 under `raw/*`. They are excluded from the COCO train fetch, so a zero-shot number
 cannot be trained on by accident.
 
-## 2. Train
+## 2. Label and train
+
+Label the directory once, outside training. This is the same teacher and cache the trainer
+reads, without a student competing for the GPU, and it can be sharded across machines:
+
+```bash
+omni data cache fill \
+  --images "$OMNI_DATA_HOME/raw/coco/2017/train2017" \
+  --cache "$OMNI_DATA_HOME/coco-train.cache" \
+  --teacher-resolution 504 --batch-size 16 \
+  --workers 8 --write-workers 4
+```
+
+Then train against the warm cache:
 
 ```bash
 omni train depth \
@@ -37,17 +52,20 @@ omni train depth \
   --output "$OMNI_DATA_HOME/runs/depth/coco"
 ```
 
-What the first run does:
+What the run does:
 
 - scans the directory once and writes `coco-train.cache/splits/{train,val}.txt` plus a
   manifest recording the seed, fraction and list digests;
-- fills the cache batch by batch in the main process, one teacher call per snapped
-  shape, and trains on each batch as it is filled;
-- selects `best_model.pt` on the holdout split — never on a benchmark.
+- finds every cache entry fresh, so the epoch loop is student work plus disk reads (the
+  in-loop fill remains as a fallback for genuine misses);
+- selects `best_model.pt` by `--selection-metric` (`val_loss` by default, or the
+  evaluator-aligned `val_abs_rel` / `val_delta1` on the same holdout) — never on a
+  benchmark.
 
-Expect a cold epoch to be teacher-bound. It is not 12 hours: the eval path's 2.4 img/s is
-a per-image fp32 latency, while a batched bf16 fill runs at tens of images per second.
-Measure once with a 100-image timing run before planning storage time.
+`omni train depth --images ... --dry-run` reports `estimated_cache_gb` against
+`free_disk_gb` and refuses a cold fill that would run out of space; `--allow-low-disk`
+skips that check. Skipping the prefill still works, but epoch 1 is then teacher-bound: the
+fill runs synchronously in the batch sampler on the training device.
 
 `cache-stats.json` records hits, misses, skips and failures. `run.json` records the image
 root, the split digests and a digest of every image's `(path, size, mtime)`.
@@ -63,9 +81,14 @@ root, the split digests and a digest of every image's `(path, size, mtime)`.
 | `seg-2xlarge` | 768 | upsampled |
 
 A warm cache serves every size, so a variant sweep costs no new labels. Larger variants
-need more VRAM; `--teacher-device cuda:1` keeps the teacher off the student's card.
+need more VRAM; `--teacher-device cuda:1` keeps an in-loop teacher off the student's card.
 `--teacher-resolution 630` or `770` is the opt-in if the student is finer than the
-teacher.
+teacher. Teacher resolution is part of the cache key, so a different resolution is a
+different cache.
+
+The cache stores uncompressed float16 maps, roughly `long_side × 0.75 × long_side × 2`
+bytes plus container overhead per image: ~380 KB per entry at 504 and ~150 KB at 322.
+Size the volume for the whole corpus before labelling, or lower `--teacher-resolution`.
 
 ### Resume
 
@@ -96,8 +119,8 @@ overwrites an existing output.
 
 These are **relative-depth** results after per-image ground-truth-assisted inverse-depth
 alignment, not metric depth. If any selected sample fails, complete-set metrics are
-`null`; successful-only metrics are diagnostic. Do not select or tune checkpoints on
-these numbers.
+`null`; successful-only metrics are diagnostic, and `--min-coverage` (default 1.0) sets the
+success fraction that still exits 0. Do not select or tune checkpoints on these numbers.
 
 ## 4. Publish
 

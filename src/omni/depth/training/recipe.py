@@ -18,6 +18,7 @@ from omni.core.runtime import NATIVE_RESOLUTION
 __all__ = ["NATIVE_RESOLUTION", "DepthRecipe"]
 
 SCHEMA = 1
+SELECTION_METRICS = frozenset({"val_loss", "val_abs_rel", "val_delta1"})
 
 
 @dataclass(frozen=True)
@@ -67,11 +68,15 @@ class DepthRecipe:
     ranking_local_fraction: float = 0.5
     stride_weight: float = 0.25
     order_penalty: float = 0.1
+    negative_weight: float = 1.0
+    mask_erode_px: int = 0
     # Staging and bookkeeping. `adapt_only_epochs` trains adapter projections only.
+    # `selection_metric` picks the best epoch; non-loss metrics need diagnostics.
     adapt_only_epochs: int = 0
     patience: int = 5
     min_valid_pixels: int = 16
-    val_diagnostics: int = 64
+    val_diagnostics: int = 512
+    selection_metric: Literal["val_loss", "val_abs_rel", "val_delta1"] = "val_loss"
     limit_samples: int | None = None
     limit_batches: int | None = None
 
@@ -146,6 +151,10 @@ class DepthRecipe:
             raise ValueError("weight_decay must be nonnegative and grad_clip positive.")
         if self.adapt_only_epochs < 0 or self.patience < 1:
             raise ValueError("adapt_only_epochs must be >= 0 and patience >= 1.")
+        if self.selection_metric not in SELECTION_METRICS:
+            raise ValueError(f"selection_metric must be one of {sorted(SELECTION_METRICS)}.")
+        if self.selection_metric != "val_loss" and self.val_diagnostics < 1:
+            raise ValueError(f"selection_metric {self.selection_metric!r} requires val_diagnostics > 0.")
 
     def _validate_loss(self) -> None:
         """Check the alignment space and every loss weight, trim fraction and pair count.
@@ -161,6 +170,10 @@ class DepthRecipe:
             raise ValueError("Loss weights must be nonnegative.")
         if self.order_penalty < 0:
             raise ValueError("order_penalty must be nonnegative.")
+        if not math.isfinite(self.negative_weight) or self.negative_weight < 0:
+            raise ValueError("negative_weight must be finite and nonnegative.")
+        if isinstance(self.mask_erode_px, bool) or not isinstance(self.mask_erode_px, int) or self.mask_erode_px < 0:
+            raise ValueError("mask_erode_px must be an integer >= 0.")
         if self.gradient_scales < 1 or self.ranking_pairs < 1 or not self.ranking_temperature > 0:
             raise ValueError("gradient_scales and ranking_pairs must be positive; ranking_temperature > 0.")
         if not 0 <= self.ranking_local_fraction <= 1:

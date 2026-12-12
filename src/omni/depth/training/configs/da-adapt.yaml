@@ -33,7 +33,10 @@ ranking_temperature: 1.0
 ranking_local_fraction: 0.5
 stride_weight: 0.25
 order_penalty: 0.1
+negative_weight: 1.0
+mask_erode_px: 0
 adapt_only_epochs: 0
 patience: 5
 min_valid_pixels: 16
-val_diagnostics: 64
+val_diagnostics: 512
+selection_metric: val_loss

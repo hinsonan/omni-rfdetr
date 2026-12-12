@@ -28,13 +28,17 @@ Data = Dataset[dict[str, Any]] | Sequence[dict[str, Any]]
 
 @dataclass
 class EpochSummary:
-    """Per-image mean loss plus supervision counts for one epoch."""
+    """Per-image mean loss plus supervision counts for one epoch.
+
+    ``source_losses`` maps each source tag to its mean loss and supervised image count.
+    """
 
     loss: float
     images: int
     skipped: int
     loss_parts: dict[str, float]
     samples: list[DiagnosticSample] = field(default_factory=list)
+    source_losses: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 def plan_epoch(data: Any, recipe: DepthRecipe, epochs: int = 1, *, apply_limit: bool = True) -> BatchPlan:
@@ -66,11 +70,8 @@ class BatchOutput:
     target: Tensor
     valid: Tensor
     upsampled: Tensor
+    native: Tensor
     result: LossResult
-
-
-
-
 def train_epoch(
     model: nn.Module,
     head: nn.Module,
@@ -192,6 +193,8 @@ def validate_epoch(
     seen_index = 0
     part_totals: dict[str, float] = {}
     samples: list[DiagnosticSample] = []
+    source_totals: dict[str, float] = {}
+    source_counts: dict[str, int] = {}
     progress = _progress(loader, data, val_recipe, epoch, train=False)
     for batch_index, batch in enumerate(progress):
         if val_recipe.limit_batches is not None and batch_index >= val_recipe.limit_batches:
@@ -213,10 +216,76 @@ def validate_epoch(
             total_images += output.result.supervised
             for key, value in output.result.parts.items():
                 part_totals[key] = part_totals.get(key, 0.0) + value * output.result.supervised
+            for source, (loss_sum, count) in _batch_source_losses(batch, output, val_recipe, device).items():
+                source_totals[source] = source_totals.get(source, 0.0) + loss_sum
+                source_counts[source] = source_counts.get(source, 0) + count
             _collect_diagnostics(samples, selected, seen_index, output)
         seen_index += len(batch)
         _set_postfix(progress, total_loss, total_images, skipped)
-    return _summarize(total_loss, total_images, skipped, part_totals, samples)
+    summary = _summarize(total_loss, total_images, skipped, part_totals, samples)
+    summary.source_losses = {
+        source: {"loss": source_totals[source] / count, "images": float(count)}
+        for source, count in source_counts.items()
+    }
+    return summary
+
+
+def _source_of(sample: dict[str, Any]) -> str:
+    """Tag one sample with its source: explicit ``source``, else its top-level directory.
+
+    Args:
+        sample: Trainer sample, optionally carrying ``source`` or a ``sample_id``.
+
+    Returns:
+        The source name; ``root`` for flat or unidentified samples.
+    """
+    explicit = sample.get("source")
+    if explicit:
+        return str(explicit)
+    sample_id = str(sample.get("sample_id", ""))
+    return sample_id.split("/", 1)[0] if "/" in sample_id else "root"
+
+
+def _batch_source_losses(
+    batch: list[dict[str, Any]], output: BatchOutput, recipe: DepthRecipe, device: torch.device
+) -> dict[str, tuple[float, int]]:
+    """Split one validation batch's loss into per-source sums and supervised counts.
+
+    A single-source batch reuses the batch loss. A mixed batch recomputes the loss on
+    each source's slice with its own generator, so the batch-level validation loss is
+    left untouched.
+
+    Args:
+        batch: Samples in the same order as the output tensors.
+        output: Forward output for the batch.
+        recipe: Validation recipe (``ssi_trim`` already zero).
+        device: Device the output tensors live on.
+
+    Returns:
+        Map of source to ``(summed loss, supervised images)``, sources with no supervision omitted.
+    """
+    groups: dict[str, list[int]] = {}
+    for index, sample in enumerate(batch):
+        groups.setdefault(_source_of(sample), []).append(index)
+    if len(groups) == 1:
+        (source,) = groups
+        return {source: (float(output.result.total.detach()) * output.result.supervised, output.result.supervised)}
+    generator = torch.Generator(device=device).manual_seed(recipe.seed + 20_000)
+    losses: dict[str, tuple[float, int]] = {}
+    for source, indices in groups.items():
+        picked = torch.tensor(indices, device=output.target.device)
+        result = adaptation_loss(
+            output.upsampled[picked],
+            output.target[picked],
+            output.valid[picked],
+            recipe,
+            native=output.native[picked],
+            generator=generator,
+        )
+        if result.supervised:
+            require_finite(result.total, "validation loss")
+            losses[source] = (float(result.total.detach()) * result.supervised, result.supervised)
+    return losses
 
 
 def _diagnostic_indices(total_samples: int, count: int) -> set[int]:
@@ -307,7 +376,7 @@ def _forward_batch(
         else native
     )
     result = adaptation_loss(upsampled, target, valid, recipe, native=native, generator=ranking_generator)
-    return BatchOutput(target=target, valid=valid, upsampled=upsampled, result=result)
+    return BatchOutput(target=target, valid=valid, upsampled=upsampled, native=native, result=result)
 
 
 def _opt_step(

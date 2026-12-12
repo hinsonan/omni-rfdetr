@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
@@ -75,9 +76,9 @@ class LossTest(unittest.TestCase):
         torch.manual_seed(5)
         rank_base = adaptation_loss(prediction.detach(), self.target, self.valid, rank_recipe).parts["ranking"]
         torch.manual_seed(5)
-        rank_scaled = adaptation_loss(
-            100.0 * prediction.detach(), self.target, self.valid, rank_recipe
-        ).parts["ranking"]
+        rank_scaled = adaptation_loss(100.0 * prediction.detach(), self.target, self.valid, rank_recipe).parts[
+            "ranking"
+        ]
         self.assertAlmostEqual(rank_base, rank_scaled, places=4)
 
     def test_ssi_trim_applies_only_to_ssi_and_gradient_uses_strided_pyramid(self) -> None:
@@ -261,3 +262,125 @@ class LossTest(unittest.TestCase):
         self.assertLess(float(weights[0, 0, 0, 500]), 1.0)
         _, mask = _downsample(target, valid, (2, 2000))
         self.assertFalse(bool(mask[0, 500]))
+
+
+class MaskedPoolingTest(unittest.TestCase):
+    def test_pool_level_averages_checkerboard_instead_of_aliasing(self) -> None:
+        from omni.depth.training.losses import _pool_level
+
+        checker = torch.tensor([[0.0, 1.0] * 4 if row % 2 == 0 else [1.0, 0.0] * 4 for row in range(8)])
+        valid = torch.ones(8, 8, dtype=torch.bool)
+        pooled, _, pooled_valid = _pool_level(checker, checker, valid)
+        self.assertEqual(tuple(pooled.shape), (4, 4))
+        torch.testing.assert_close(pooled, torch.full((4, 4), 0.5))
+        self.assertTrue(bool(pooled_valid.all()))
+
+    def test_single_invalid_pixel_invalidates_its_pooled_cell(self) -> None:
+        from omni.depth.training.losses import _pool_level
+
+        values = torch.rand(8, 8)
+        valid = torch.ones(8, 8, dtype=torch.bool)
+        valid[3, 2] = False
+        _, _, pooled_valid = _pool_level(values, values, valid)
+        self.assertFalse(bool(pooled_valid[1, 1]))
+        self.assertEqual(int(pooled_valid.sum()), 15)
+
+    def test_multiscale_gradient_is_finite_on_odd_sizes(self) -> None:
+        from omni.depth.training.losses import _multiscale_gradient
+
+        prediction = torch.rand(9, 11)
+        reference = torch.rand(9, 11)
+        valid = torch.ones(9, 11, dtype=torch.bool)
+        value = _multiscale_gradient(prediction, reference, valid, 4)
+        self.assertTrue(bool(torch.isfinite(value)))
+
+
+class NegativeWeightTest(unittest.TestCase):
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+        self.target = pattern()
+        self.valid = torch.ones_like(self.target, dtype=torch.bool)
+        self.prediction = 2.0 * self.target - 1.0
+        self.base = DepthRecipe(ranking_weight=0.0, order_penalty=0.0)
+
+    def test_negative_weight_scales_total_but_not_raw_term(self) -> None:
+        full = adaptation_loss(self.prediction, self.target, self.valid, self.base.replace(negative_weight=1.0))
+        half = adaptation_loss(self.prediction, self.target, self.valid, self.base.replace(negative_weight=0.5))
+        self.assertGreater(full.parts["negative"], 0.0)
+        self.assertAlmostEqual(full.parts["negative"], half.parts["negative"], places=6)
+        expected_gap = 0.5 * full.parts["negative"]
+        self.assertAlmostEqual(float(full.total) - float(half.total), expected_gap, places=5)
+
+    def test_zero_negative_weight_removes_negative_from_total(self) -> None:
+        zero = adaptation_loss(self.prediction, self.target, self.valid, self.base.replace(negative_weight=0.0))
+        expected = zero.parts["ssi"] + self.base.gradient_weight * zero.parts["gradient"]
+        self.assertAlmostEqual(float(zero.total), expected, places=5)
+
+
+class MaskErosionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+        self.target = pattern(16, 16)
+        self.valid = torch.zeros(16, 16, dtype=torch.bool)
+        self.valid[5:10, 5:10] = True
+        self.recipe = DepthRecipe(ranking_weight=0.0, order_penalty=0.0)
+
+    def test_erode_mask_shrinks_around_invalid_boundary(self) -> None:
+        from omni.depth.training.losses import _erode_mask
+
+        eroded = _erode_mask(self.valid, 1)
+        self.assertEqual(int(self.valid.sum()), 25)
+        self.assertEqual(int(eroded.sum()), 9)
+        self.assertTrue(bool(eroded[6, 6]))
+        self.assertFalse(bool(eroded[5, 5]))
+        self.assertTrue(torch.equal(_erode_mask(self.valid, 0), self.valid))
+
+    def test_erosion_below_min_valid_pixels_skips_image(self) -> None:
+        prediction = 2.0 * self.target + 0.1
+        kept = adaptation_loss(prediction, self.target, self.valid, self.recipe.replace(mask_erode_px=0))
+        self.assertEqual(kept.supervised, 1)
+        skipped = adaptation_loss(prediction, self.target, self.valid, self.recipe.replace(mask_erode_px=1))
+        self.assertEqual(skipped.supervised, 0)
+        self.assertEqual(skipped.skipped, 1)
+
+
+class DepthTargetResizeTest(unittest.TestCase):
+    def test_depth_target_uses_masked_resize_not_nearest(self) -> None:
+        import tempfile
+
+        import numpy as np
+
+        from omni.depth.training import dataset as dataset_module
+        from omni.depth.training.geometry import masked_resize
+
+        inverse = torch.linspace(0.5, 2.0, 64).reshape(8, 8)
+        valid = torch.ones(8, 8, dtype=torch.bool)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "depth.npz"
+            np.savez(
+                path,
+                inverse_depth=inverse.numpy().astype(np.float32),
+                valid_mask=valid.numpy(),
+                original_wh=np.array([8, 8]),
+            )
+            row = {
+                "targets": {
+                    "depth": {
+                        "asset": {"path": "depth.npz"},
+                        "label_hw": [8, 8],
+                        "kind": "pseudo",
+                        "supervision": "dense",
+                        "valid_fraction": 1.0,
+                    }
+                }
+            }
+            dataset = object.__new__(dataset_module.OmniDataset)
+            dataset.root = Path(tmp)
+            dataset.collection = "col"
+            with patch.object(dataset_module, "dataset_asset_path", return_value=path):
+                out = dataset._depth_target(row, 8, 8, (4, 4), False, None)
+        expected, expected_valid = masked_resize(inverse, valid, (4, 4))
+        torch.testing.assert_close(out["inverse_depth"], expected)
+        self.assertTrue(torch.equal(out["valid_mask"], expected_valid))
+        nearest = inverse[::2, ::2]
+        self.assertFalse(torch.allclose(out["inverse_depth"], nearest))

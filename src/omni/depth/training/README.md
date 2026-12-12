@@ -54,18 +54,31 @@ directory of images: the pinned DA3 teacher runs inside the training process and
 each prediction to a cache, so only the first pass pays teacher cost.
 
 ```bash
+# Optional but recommended for large corpora: warm the cache outside training.
+omni data cache fill --images /data/frames --cache /data/frames.cache --batch-size 16
+
 omni train depth --images /data/frames --cache /data/frames.cache \
     --variant seg-nano --epochs 10 --output runs/depth/imgdir-01
 ```
+
+`omni data cache fill` writes the same `CacheSpec` entries the trainer reads, so a warm
+cache makes the trainer find nothing to fill. It prepares images on a thread pool, groups
+them by snapped grid to batch the teacher, and writes through a second pool. It is the
+recommended path for a corpus of more than a few thousand images: in-loop filling calls the
+teacher once per micro-batch on the training device, in series with the student step, and
+cannot be parallelised across machines. Both paths can be mixed — a partly warm cache is
+filled in-loop only for the missing entries.
 
 | Flag | Meaning |
 |---|---|
 | `--cache` | Teacher cache; defaults to the sibling `<images>.cache` |
 | `--split` | Reuse `<cache>/splits/{train,val}.txt` and skip the directory walk |
 | `--holdout`, `--holdout-fraction` | Explicit validation paths, or the deterministic fraction (default 0.05) |
+| `--stratify-by-dir` | Draw the holdout within each top-level image directory instead of over the whole tree |
 | `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement and label grid |
 | `--verify-bytes` | Upgrade entries with per-image digests, enabling a byte-level freshness check |
 | `--strict-split` | Refuse train/valid images that share an exact byte size |
+| `--allow-low-disk` | Skip the cache disk preflight that refuses a cold fill which may not fit |
 
 The scan writes `<cache>/splits/{train.txt,val.txt,manifest.json}` from a single pass, so
 the partition is auditable and reproducible. `run.json` records the two list digests.
@@ -87,7 +100,7 @@ flowchart TD
     E --> F["AdamW<br/>adapter lr, preserve lr"]
     F --> G["EMA"]
     G --> H["Validate on valid split<br/>never benchmarks"]
-    H --> I{"val loss improved?"}
+    H --> I{"selection objective improved?"}
     I -- yes --> J["write best_model.pt"]
     I -- no --> K{"patience reached?"}
     J --> K
@@ -98,6 +111,7 @@ flowchart TD
 Per epoch:
 - By default (`adapt_only_epochs: 0`) the full decoder trains from epoch 0. Raise it to train only the adapter projections for the first N epochs.
 - Validation uses EMA weights. `best_model.pt` keeps the best EMA state.
+- Selection is on `selection_metric`: `val_loss` by default, or the evaluator-aligned `val_abs_rel` / `val_delta1` computed on the same validation split. Every mode is stored minimized (`val_delta1` as `1 - delta1`) so patience and best-epoch bookkeeping share one direction. Held-out benchmarks never select.
 - The base fingerprint is checked before and after the run.
 
 ### Data contract
@@ -114,13 +128,14 @@ Per epoch:
 
 - Native square sizes: `seg-nano` 312, `seg-small` 384, `seg-medium` 432, `seg-large` 504, `seg-xlarge` 624, `seg-2xlarge` 768.
 - Extra depth-only images are in `train`. Validation and checkpoint selection use only `valid`.
+- Validation loss is also grouped by source: a sample's explicit `source`, else its top-level directory, else `root`. Those per-source means are written to `history.jsonl` as `val_sources`.
 
 ### Loss
 
 Defaults are in [configs/da-adapt.yaml](configs/da-adapt.yaml).
 
 - **Trimmed SSI L1** on inverse depth: prediction and target are each normalized to zero median and unit mean absolute deviation on valid pixels (differentiable), so the loss is affine-invariant without a detached fit. The largest 20% residuals are dropped; validation keeps every pixel.
-- **Multi-scale gradient matching** on a strided 2× pyramid over the normalized maps, 4 levels, weight 2.0.
+- **Multi-scale gradient matching** on a masked 2×2-average pyramid over the normalized maps, 4 levels, weight 2.0. Pooled cells are kept only where all four source pixels are valid, so a high-frequency edge is averaged rather than aliased by strided subsampling.
 - **Sampled ordinal ranking**: half local neighbors, half uniform pairs on the normalized maps, weight 0.1. Uses teacher labels, not DA-2K pairs.
 - **Positive-scale guard**: hinge when the prediction/target correlation drops below 0.1, plus a variance floor for constant maps.
 - **Native-grid term**, weight 0.25, when the head output and target resolutions differ. The DPT head now predicts at the dataset resolution, so this term is inactive by default.
@@ -145,12 +160,12 @@ The recipe is a starting point, not a tuned optimum. Variant, device and precisi
 | Run | `epochs` 20, `batch_size` 4, `accumulation` 4, `workers` 2, `grad_clip` 1.0, `seed` 42 |
 | Optimizer | `lr` 2e-4, `lr_preserve` 4e-5, `weight_decay` 0.01, `warmup_fraction` 0.05, `min_lr` 1e-6, `ema_decay` 0.995 |
 | Augmentation (train only) | `horizontal_flip` 0.5, `crop_prob` 0.5 with `crop_scale` 0.5–1.0 and `crop_ratio` 0.75–1.33 (depth and masks cropped with the RGB), `photometric: true`, brightness/contrast/saturation 0.2, hue 0.02 |
-| Loss | `space` inverse, `ssi_trim` 0.2, `gradient_weight` 2.0, `gradient_scales` 4, `ranking_weight` 0.1, `ranking_pairs` 2048, `ranking_temperature` 1.0, `ranking_local_fraction` 0.5, `stride_weight` 0.25, `order_penalty` 0.1 |
-| Schedule and validation | `adapt_only_epochs` 0, `patience` 5, `min_valid_pixels` 16, `val_diagnostics` 64 (0 disables) |
+| Loss | `space` inverse, `ssi_trim` 0.2, `gradient_weight` 2.0, `gradient_scales` 4, `ranking_weight` 0.1, `ranking_pairs` 2048, `ranking_temperature` 1.0, `ranking_local_fraction` 0.5, `stride_weight` 0.25, `order_penalty` 0.1, `negative_weight` 1.0, `mask_erode_px` 0 |
+| Schedule and validation | `adapt_only_epochs` 0, `patience` 5, `min_valid_pixels` 16, `val_diagnostics` 512 (0 disables), `selection_metric` `val_loss` |
 
 Notes:
 - The CLI seeds Python, NumPy and Torch before the model is built, so `--seed` also fixes the initial weights of a `--random-head` run.
-- `val_diagnostics` reports teacher agreement only. It does not select checkpoints.
+- `val_diagnostics` samples the validation split by even stride and reports evaluator-aligned teacher agreement (`abs_rel`, `delta1`, …) plus a failure rate. It drives selection when `selection_metric` is `val_abs_rel` or `val_delta1`; it never reads a held-out benchmark.
 
 ## Outputs
 
@@ -158,7 +173,7 @@ Notes:
 |---|---|
 | `checkpoints/best_model/best_model.pt`, `checkpoints/best_model/depth_head.pt` | The best checkpoint saved twice as separate identical wrapped payloads (schema/kind/fingerprint + `depth_head_state_dict`), both inside the `best_model/` directory |
 | `checkpoints/training_state.pt` | Latest raw head, EMA, optimizer, schedule, FP16 scaler, Python/NumPy/CPU/CUDA RNG state |
-| `history.jsonl` | Per-epoch losses, loss parts, stage, counts, learning rates, diagnostics, timing, peak GPU memory |
+| `history.jsonl` | Per-epoch losses, per-source validation losses, selection metric and objective, diagnostic failure rate, loss parts, stage, counts, learning rates, timing, peak GPU memory |
 | `recipe.json` | Resolved hyperparameters |
 | `run.json` | Provenance written at start: the launching command (`argv`, shell-quoted `line`, `cwd`), the resolved CLI arguments, git commit and dirty flag, identity hashes, hardware and versions. Updated at the end with status and final/best epoch |
 | `checkpoints/epoch-NNNN/` | One directory per epoch, holding the EMA head (`epoch-NNNN.pt`), its task-named copy (`depth_head.pt`) and the resumable snapshot (`state-NNNN.pt`). Newest `--keep-checkpoints` (default 5) epoch directories are kept, plus the best epoch (`--keep-best`, default 1), which is also saved to `checkpoints/best_model/best_model.pt` and `checkpoints/best_model/depth_head.pt`. All model files live under `checkpoints/`; earlier flat/grouped layouts are still recognized on resume and pruned by the same rule |
@@ -166,6 +181,7 @@ Notes:
 | `jobs/final.json` | Final commit record written when the run finishes |
 | `plots/*.png` | Loss, loss parts, learning rate, supervision, timing, memory, diagnostics; regenerated by the background worker |
 | `reports/epoch-NNNN/status.json` | Plot status per epoch: `done`, `skipped` (superseded by a newer epoch) or `failed` with the reason |
+| `cache-stats.json` | `--images` runs only: cache path, fill counters, failure count, best epoch and loss |
 
 - Plots and reports are produced by a CPU-only worker process that reads only `history.jsonl` and `jobs/`. It never imports torch or uses the GPU. Training continues if it fails; `--no-report` disables it.
 - Metrics use torchmetrics inside the synchronous validation pass, on CPU-side values. Zero-shot validation mAP50 selects checkpoints; mAP50-95 is logged but not used for selection. Depth diagnostics come from `omni.metrics.depth.DepthDiagnostics`, which matches `pseudo_label_diagnostics` exactly.
@@ -174,7 +190,7 @@ Notes:
 - Checkpoints record collection hashes, variant, Python and torch versions, and that benchmarks were not used.
 - `history.jsonl` epoch fields are zero-based. Console epochs are one-based.
 - Loss parts are raw per-image means. They do not add to the total without the recipe weights.
-- Total: `ssi + gradient_weight·gradient + ranking_weight·ranking + order_penalty·penalty + negative`, plus `stride_weight·native` when present.
+- Total: `ssi + gradient_weight·gradient + ranking_weight·ranking + order_penalty·penalty + negative_weight·negative`, plus `stride_weight·native` when present.
 
 ## Resume (experimental)
 
@@ -189,6 +205,7 @@ omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
 - Checks the collection identity, variant, precision and recipe (epoch horizon excluded) against `best_model.pt`. `--allow-mismatch` can relax collection and precision differences and is recorded in `run.json`; a changed variant or recipe is always refused.
 - Restores optimizer, scheduler, EMA, RNG and FP16 scaler state.
 - Recipe changes are refused, except increasing `--epochs`. That recomputes the cosine schedule and can change the learning rate abruptly.
+- The recipe gained `selection_metric`, `negative_weight` and `mask_erode_px`, and `val_diagnostics` defaulted to 64 before this revision. A run started under the old recipe will fail the identity check on resume; `--allow-mismatch` records the difference and proceeds.
 - `--resume` and `--output` must name the same directory.
 
 ## Held-out evaluation
@@ -245,6 +262,8 @@ resume. They run on synthetic CPU fixtures and do not measure NYUv2 or DA-2K.
 - No real optimization, T4 memory test, or trained benchmark quality is established by the synthetic tests. Memory on a 16 GB T4 at `seg-nano`, 312, batch 4 × accumulation 4 is an intended starting point, not a measured guarantee. Reduce the batch size if needed.
 - Source image rights remain unresolved.
 - The image-directory path keys the cache on path and stat, not on image bytes. A rename is a miss; a same-size in-place edit that preserves the modification time is served stale. Add `--verify-bytes` for a corpus that is restored or copied rather than written once.
-- A second GPU (`--teacher-device cuda:1`) removes VRAM contention but not serialisation: the fill runs synchronously inside the batch sampler on the main thread, so the training step still waits for each fill.
+- A cache entry is verified once per training process and then trusted for the remaining epochs; only `--verify-bytes` re-verifies every epoch. A file replaced mid-run with an identical size and mtime is not detected without it.
+- `omni data cache fill` and the trainer must agree on `--teacher-resolution`, `--teacher-precision`, `--sky-threshold` and the image root, or the prefill is a miss and the trainer fills in-loop.
+- A second GPU (`--teacher-device cuda:1`) removes VRAM contention but not serialisation: the in-loop fill runs synchronously inside the batch sampler on the main thread, so the training step still waits for each fill. Warm the cache with `omni data cache fill` to take that serialisation out of the run.
 - `mtime_ns` granularity is a filesystem property. On a 1-second-tick network volume, two writes with equal size in the same tick are indistinguishable. Measure before relying on sub-second freshness.
 - A teacher cache is not append-only across settings: changing `--teacher-precision`, `--teacher-resolution` or the sky threshold writes a disjoint key set into the same tree. `omni data cache prune` reports those entries as orphans.

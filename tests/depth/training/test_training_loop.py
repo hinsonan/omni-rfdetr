@@ -215,10 +215,9 @@ class LoopTest(unittest.TestCase):
             )
             self.assertEqual(prepare_collection(config), 0)
             train_no_crop, val = build_datasets(fixture.output, image_size=16, horizontal_flip=0.0, crop_prob=0.0)
-            # Nearest-neighbor resize preserves exact discrete inverse-depth values {0, 1, 2, 3, 4}.
+            # Depth values are resampled (bilinear, full-coverage validity), so only the range is pinned here.
             depth_map = train_no_crop[0]["targets"]["depth"]["inverse_depth"]
-            unique_vals = set(depth_map.unique().tolist())
-            self.assertTrue(unique_vals <= {0.0, 1.0, 2.0, 3.0, 4.0}, unique_vals)
+            self.assertTrue(float(depth_map.min()) >= 0.0 and float(depth_map.max()) <= 4.0)
             self.assertEqual(val[0]["geometry"]["crop"], None)
 
             # Synchronized random resized crop is deterministic per (seed, epoch, sample_id) and changes across epochs.
@@ -256,6 +255,126 @@ class LoopTest(unittest.TestCase):
                     device=torch.device("cpu"),
                     resume=output,
                 )
+
+    def test_selection_metric_picks_best_epoch_and_logs_sources(self) -> None:
+        model = ProbeModel()
+        rows = [{**sample(index), "sample_id": f"{'coco' if index % 2 else 'trans'}/{index}.jpg"} for index in range(6)]
+        val = [{**sample(index), "sample_id": f"{'coco' if index % 2 else 'trans'}/{index}.jpg"} for index in range(4)]
+        for metric in ("val_loss", "val_abs_rel", "val_delta1"):
+            with self.subTest(metric=metric), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "run"
+                recipe = probe_recipe(epochs=3, selection_metric=metric, val_diagnostics=4)
+                result = train_depth(model, rows, val, recipe, output, device=torch.device("cpu"))
+                history = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
+                objectives = [row["monitored_loss"] for row in history]
+                self.assertEqual(result["best_epoch"], objectives.index(min(objectives)))
+                self.assertAlmostEqual(result["best_loss"], min(objectives))
+                for row in history:
+                    self.assertEqual(row["selection_metric"], metric)
+                    expected = {
+                        "val_loss": row["val_loss"],
+                        "val_abs_rel": row["diagnostics"]["abs_rel"],
+                        "val_delta1": 1.0 - row["diagnostics"]["delta1"],
+                    }[metric]
+                    self.assertAlmostEqual(row["monitored_loss"], expected, places=6)
+                    self.assertEqual(set(row["val_sources"]), {"coco", "trans"})
+                    self.assertEqual(sum(stats["images"] for stats in row["val_sources"].values()), row["val_images"])
+                    self.assertGreaterEqual(row["failure_rate"], 0.0)
+                    self.assertLessEqual(row["failure_rate"], 1.0)
+                best = torch.load(
+                    output / "checkpoints" / "best_model" / "best_model.pt", map_location="cpu", weights_only=True
+                )
+                self.assertEqual(best["metadata"]["selection_metric"], metric)
+
+    def test_monitored_value_without_scored_images_cannot_win(self) -> None:
+        from omni.depth.training.epoch import EpochSummary
+        from omni.depth.training.train import _monitored_value
+
+        summary = EpochSummary(loss=0.5, images=1, skipped=0, loss_parts={})
+        unscored = {"images": 0.0, "failures": 3.0}
+        self.assertEqual(_monitored_value(probe_recipe(selection_metric="val_loss"), summary, unscored), (0.5, False))
+        self.assertEqual(
+            _monitored_value(probe_recipe(selection_metric="val_abs_rel"), summary, unscored), (float("inf"), False)
+        )
+        self.assertEqual(
+            _monitored_value(probe_recipe(selection_metric="val_delta1"), summary, unscored), (float("-inf"), True)
+        )
+
+    def test_validate_epoch_splits_loss_by_source(self) -> None:
+        from omni.depth.training.epoch import validate_epoch
+
+        model = ProbeModel()
+        rows = [
+            {**sample(0), "sample_id": "coco/a.jpg"},
+            {**sample(1), "sample_id": "trans/b.png"},
+            {**sample(2), "sample_id": "coco/c.jpg"},
+            {**sample(3), "source": "explicit", "sample_id": "coco/d.jpg"},
+            {**sample(4), "sample_id": "flat.jpg"},
+        ]
+        summary = validate_epoch(
+            model, model.depth_head, rows, probe_recipe(batch_size=2), torch.device("cpu"), "fp32", 0
+        )
+        self.assertEqual(set(summary.source_losses), {"coco", "trans", "explicit", "root"})
+        self.assertEqual(sum(stats["images"] for stats in summary.source_losses.values()), summary.images)
+        self.assertEqual(summary.source_losses["coco"]["images"], 2.0)
+        self.assertEqual(summary.source_losses["explicit"]["images"], 1.0)
+
+
+class ImageSplitTest(unittest.TestCase):
+    def test_stratify_by_dir_gives_each_source_its_share(self) -> None:
+        from omni.data.image_source import scan_image_directory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "images"
+            for name, count in (("coco", 20), ("trans", 10)):
+                (root / name).mkdir(parents=True)
+                for index in range(count):
+                    (root / name / f"{index:04d}.jpg").write_bytes(b"x" * (10 + index))
+            for index in range(5):
+                (root / f"flat{index}.jpg").write_bytes(b"y" * (100 + index))
+            split_out = Path(directory) / "split"
+            rows = scan_image_directory(root, holdout_fraction=0.2, stratify_by_dir=True, split_out=split_out)
+            counts: dict[str, dict[str, int]] = {}
+            for row in rows:
+                source = row["sample_id"].split("/", 1)[0] if "/" in row["sample_id"] else "root"
+                counts.setdefault(source, {"train": 0, "valid": 0})[row["partition"]] += 1
+            self.assertEqual(counts["coco"]["valid"], 4)
+            self.assertEqual(counts["trans"]["valid"], 2)
+            self.assertEqual(counts["root"]["valid"], 1)
+            manifest = json.loads((split_out / "manifest.json").read_text())
+            self.assertIs(manifest["stratify_by_dir"], True)
+
+
+class DiskPreflightTest(unittest.TestCase):
+    def test_low_disk_refuses_unless_overridden(self) -> None:
+        import argparse
+        from collections import namedtuple
+
+        from omni.depth.training.cli import _estimated_cache_bytes, _preflight_disk, _recipe, add_parser
+
+        parser = argparse.ArgumentParser()
+        add_parser(parser.add_subparsers(dest="command", required=True))
+        rows = [{"sample_id": f"{index}.jpg"} for index in range(1000)]
+        expected = _estimated_cache_bytes(1000, 504)
+        self.assertEqual(expected, 1000 * (int(504 * 504 * 0.75 * 2) + 4096))
+        self.assertEqual(_estimated_cache_bytes(1000, 504, "float32"), 1000 * (int(504 * 504 * 0.75 * 4) + 4096))
+        self.assertEqual(_estimated_cache_bytes(0, 504), 0)
+        self.assertEqual(
+            _recipe(parser.parse_args(["train", "depth", "--selection-metric", "val_delta1"])).selection_metric,
+            "val_delta1",
+        )
+        usage = namedtuple("usage", "total used free")
+        reserve = 5 * 1024**3
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            args = parser.parse_args(["train", "depth", "--images", directory])
+            with patch("omni.depth.training.cli.shutil.disk_usage", return_value=usage(0, 0, expected + reserve - 1)):
+                with self.assertRaisesRegex(ValueError, "allow-low-disk"):
+                    _preflight_disk(cache, rows, args)
+                overridden = parser.parse_args(["train", "depth", "--images", directory, "--allow-low-disk"])
+                _preflight_disk(cache, rows, overridden)
+            with patch("omni.depth.training.cli.shutil.disk_usage", return_value=usage(0, 0, expected + reserve)):
+                _preflight_disk(cache, rows, args)
 
 
 class CliTest(unittest.TestCase):

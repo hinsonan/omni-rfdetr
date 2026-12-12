@@ -108,9 +108,7 @@ def _prepare_inputs(
     return prediction, target, valid, native
 
 
-def _aggregate(
-    totals: list[Tensor], parts: dict[str, list[float]], skipped: int, prediction: Tensor
-) -> LossResult:
+def _aggregate(totals: list[Tensor], parts: dict[str, list[float]], skipped: int, prediction: Tensor) -> LossResult:
     """Average per-image totals and component values into one batch result.
 
     Args:
@@ -164,9 +162,7 @@ def _image_loss(
     total = terms.total
     parts = dict(terms.parts)
     if native is not None and native.shape[-2:] != prediction.shape[-2:]:
-        native_target, native_valid = _downsample(
-            target, valid, (int(native.shape[-2]), int(native.shape[-1]))
-        )
+        native_target, native_valid = _downsample(target, valid, (int(native.shape[-2]), int(native.shape[-1])))
         native_terms = _image_terms(
             native[index],
             native_target,
@@ -229,6 +225,8 @@ def _image_terms(
         The attached total plus detached component values, or ``None`` when the image has fewer than
         ``recipe.min_valid_pixels`` valid pixels.
     """
+    if recipe.mask_erode_px > 0:
+        valid = _erode_mask(valid, recipe.mask_erode_px)
     if int(valid.sum()) < recipe.min_valid_pixels:
         return None
     inverse_prediction = prediction.float()
@@ -243,7 +241,7 @@ def _image_terms(
         else F.relu(EPS - inverse_prediction)[valid].mean()
     )
     terms: dict[str, Tensor] = {"ssi": ssi, "gradient": gradient, "negative": negative}
-    total = ssi + recipe.gradient_weight * gradient + negative
+    total = ssi + recipe.gradient_weight * gradient + recipe.negative_weight * negative
     if include_penalty:
         _, variance, covariance, _, _ = _ols(prediction, target, valid)
         penalty = _alignment_penalty({"variance": variance, "covariance": covariance}, prediction, target, valid)
@@ -254,6 +252,21 @@ def _image_terms(
         terms["ranking"] = ranking
         total = total + recipe.ranking_weight * ranking
     return ImageTerms(total, {key: float(value.detach()) for key, value in terms.items()})
+
+
+def _erode_mask(valid: Tensor, radius: int) -> Tensor:
+    """Shrink a validity mask by ``radius`` pixels away from every invalid pixel.
+
+    Args:
+        valid: Boolean ``[H,W]`` validity mask.
+        radius: Erosion radius in pixels; a ``(2r+1)`` square structuring element.
+
+    Returns:
+        Boolean mask that is ``False`` within ``radius`` pixels of any invalid pixel.
+    """
+    invalid = (~valid).float()[None, None]
+    grown = F.max_pool2d(invalid, kernel_size=2 * radius + 1, stride=1, padding=radius)[0, 0]
+    return ~grown.bool()
 
 
 def _normalize_median_mad(values: Tensor, mask: Tensor) -> Tensor:
@@ -451,7 +464,7 @@ def _alignment_penalty(
 
 
 def _multiscale_gradient(aligned: Tensor, target: Tensor, mask: Tensor, scales: int) -> Tensor:
-    """Average gradient L1 over a strided 2x pyramid, stopping once a side drops below 4.
+    """Average gradient L1 over a 2x pyramid, stopping once a side drops below 4.
 
     Args:
         aligned: Median-MAD normalized prediction.
@@ -472,10 +485,25 @@ def _multiscale_gradient(aligned: Tensor, target: Tensor, mask: Tensor, scales: 
             used += 1
         if min(prediction.shape) < 4:
             break
-        prediction = prediction[::2, ::2]
-        reference = reference[::2, ::2]
-        valid = valid[::2, ::2]
+        prediction, reference, valid = _pool_level(prediction, reference, valid)
     return total / max(used, 1)
+
+
+def _pool_level(prediction: Tensor, reference: Tensor, mask: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """Halve one pyramid level with 2x2 averaging, keeping cells whose four pixels are all valid.
+
+    Args:
+        prediction: ``[H,W]`` prediction at the current level.
+        reference: ``[H,W]`` reference at the current level.
+        mask: Boolean valid pixels at the current level.
+
+    Returns:
+        Pooled prediction, pooled reference and the boolean mask of fully valid pooled cells.
+    """
+    pooled_prediction = F.avg_pool2d(prediction[None, None], kernel_size=2, stride=2)[0, 0]
+    pooled_reference = F.avg_pool2d(reference[None, None], kernel_size=2, stride=2)[0, 0]
+    pooled_valid = F.avg_pool2d(mask.float()[None, None], kernel_size=2, stride=2)[0, 0] == 1.0
+    return pooled_prediction, pooled_reference, pooled_valid
 
 
 def _gradient_l1(prediction: Tensor, target: Tensor, mask: Tensor) -> Tensor | None:
@@ -613,10 +641,7 @@ def _local_pairs(
     choice = torch.randint(0, offsets.shape[0], (pair_count,), device=device, generator=generator)
     candidate = index[base] + offsets[choice]
     height, width = prediction.shape
-    in_bounds = (
-        (candidate[:, 0] >= 0) & (candidate[:, 0] < height)
-        & (candidate[:, 1] >= 0) & (candidate[:, 1] < width)
-    )
+    in_bounds = (candidate[:, 0] >= 0) & (candidate[:, 0] < height) & (candidate[:, 1] >= 0) & (candidate[:, 1] < width)
     rows = candidate[:, 0].clamp(0, height - 1)
     columns = candidate[:, 1].clamp(0, width - 1)
     lookup = torch.full((height * width,), -1, dtype=torch.long, device=device)
@@ -624,6 +649,7 @@ def _local_pairs(
     neighbours = lookup[rows * width + columns]
     keep = in_bounds & (neighbours >= 0)
     return base[keep], neighbours[keep]
+
 
 def _downsample(target: Tensor, valid: Tensor, size: tuple[int, int]) -> tuple[Tensor, Tensor]:
     """Bilinear inverse-depth resize; supervise only cells covered entirely by valid pixels.

@@ -2,7 +2,8 @@
 
 The pretrained detector is never optimized. Every epoch trains the transferred
 DPT under the adopted recipe, evaluates the EMA shadow on the collection
-validation split, and selects ``checkpoints/best_model/best_model.pt`` by validation loss only. Held-out
+validation split, and selects ``checkpoints/best_model/best_model.pt`` by the
+recipe's ``selection_metric`` (validation loss by default). Held-out
 NYUv2/KITTI/DA-2K/DIODE images never enter this loop.
 
 A run is resumable: ``training_state.pt`` stores the raw head, EMA shadow,
@@ -67,6 +68,13 @@ from omni.depth.training.epoch import (
 from omni.depth.training.optim import adamw, set_adaptation_stage
 from omni.depth.training.recipe import DepthRecipe
 from omni.metrics.depth import depth_diagnostics
+
+_SELECTION_NOTES = {
+    "val_loss": "EMA training-split validation loss; never NYUv2, KITTI, DA-2K or DIODE",
+    "val_abs_rel": "EMA training-split diagnostic abs_rel, minimized; never NYUv2, KITTI, DA-2K or DIODE",
+    "val_delta1": "EMA training-split diagnostic delta1, minimized as 1 - delta1; never NYUv2, KITTI, DA-2K or DIODE",
+}
+_DIAGNOSTIC_KEYS = {"val_abs_rel": "abs_rel", "val_delta1": "delta1"}
 
 
 def train_depth(
@@ -360,8 +368,10 @@ def _head_payload(
         "recipe": recipe.to_dict(),
         "epoch": epoch,
         "best_val_loss": best,
+        "best_objective": "minimized; equals best_val_loss when selection_metric is val_loss",
         "stage": stage,
-        "selection": "EMA training-split validation loss; never NYUv2, KITTI, DA-2K or DIODE",
+        "selection_metric": recipe.selection_metric,
+        "selection": _SELECTION_NOTES[recipe.selection_metric],
         "weights": "ema",
         "diagnostics": diagnostics,
         "provenance": provenance or {},
@@ -410,9 +420,10 @@ def _run_epoch(
     )
     memory = memory_peak(device)
     diagnostics = depth_diagnostics(validation.samples)
-    improved = validation.loss < run.best
+    objective = _objective(recipe, validation, diagnostics)
+    improved = objective < run.best
     if improved:
-        run.best, run.best_epoch = validation.loss, epoch
+        run.best, run.best_epoch = objective, epoch
     payload = _head_payload(
         recipe, provenance, model, head, objects.ema, epoch, run.best, stage, diagnostics
     )
@@ -422,7 +433,17 @@ def _run_epoch(
     atomic_torch(checkpoint_path(run.output, epoch), payload)
     atomic_torch(epoch_task_head_path(run.output, epoch, DEPTH_HEAD), payload)
     row = _epoch_row(
-        recipe, run, train_stats, validation, diagnostics, objects.optimizer, stage, epoch, improved, started
+        recipe,
+        run,
+        train_stats,
+        validation,
+        diagnostics,
+        objects.optimizer,
+        stage,
+        epoch,
+        improved,
+        started,
+        objective,
     )
     row.update(memory)
     save_training_state(
@@ -445,6 +466,50 @@ def _run_epoch(
     protected = top_best_epochs(run.history, keep_best=objects.keep_best, metric="monitored_loss")
     objects.publisher.commit(epoch, history_rows=len(run.history), best_epoch=run.best_epoch, protected=protected)
     return _should_stop(recipe, run, epoch)
+
+
+def _objective(recipe: DepthRecipe, validation: EpochSummary, diagnostics: dict[str, float]) -> float:
+    """Return the minimized selection objective for one epoch.
+
+    Every selection metric becomes lower-is-better so ``run.best`` and the
+    ``monitored_loss`` history column keep one direction: ``val_delta1`` is
+    stored as ``1 - delta1``.
+
+    Args:
+        recipe: Recipe naming the selection metric.
+        validation: Validation summary for the epoch.
+        diagnostics: Evaluator-aligned means for the epoch.
+
+    Returns:
+        The objective to minimize; ``inf`` when a diagnostic metric has no scored images.
+    """
+    value, higher_is_better = _monitored_value(recipe, validation, diagnostics)
+    return 1.0 - value if higher_is_better else value
+
+
+def _monitored_value(
+    recipe: DepthRecipe, validation: EpochSummary, diagnostics: dict[str, float]
+) -> tuple[float, bool]:
+    """Read the epoch's selection metric and whether larger values are better.
+
+    Diagnostic metrics are averaged over the scored images. An epoch with no scored
+    images gets the worst value for its direction, so it can never become best.
+
+    Args:
+        recipe: Recipe naming the selection metric.
+        validation: Validation summary supplying ``loss`` for ``val_loss``.
+        diagnostics: Evaluator-aligned means with ``images`` and ``failures`` counts.
+
+    Returns:
+        ``(value, higher_is_better)`` for the selected metric.
+    """
+    if recipe.selection_metric == "val_loss":
+        return validation.loss, False
+    higher_is_better = recipe.selection_metric == "val_delta1"
+    key = _DIAGNOSTIC_KEYS[recipe.selection_metric]
+    if diagnostics.get("images", 0.0) < 1 or key not in diagnostics:
+        return (-math.inf if higher_is_better else math.inf), higher_is_better
+    return float(diagnostics[key]), higher_is_better
 
 
 def _log_epoch(
@@ -471,16 +536,35 @@ def _log_epoch(
     """
     tqdm.write(
         f"Epoch {row['epoch'] + 1}/{recipe.epochs} stage={row['stage']} "
-        f"train_loss={train_stats.loss:.5f} val_loss={validation.loss:.5f} "
-        f"best_val_loss={row['best_loss']:.5f}@{row['best_epoch'] + 1} improved={row['improved']} "
+        f"selection={recipe.selection_metric} train_loss={train_stats.loss:.5f} val_loss={validation.loss:.5f} "
+        f"best={row['best_loss']:.5f}@{row['best_epoch'] + 1} improved={row['improved']} "
         f"train_images={train_stats.images} val_images={validation.images} "
         f"train_skipped={train_stats.skipped} val_skipped={validation.skipped} "
         f"lr_adapter={lr_adapter:.3e} lr_preserve={lr_preserve:.3e} elapsed={elapsed:.1f}s"
     )
     tqdm.write(f"  train loss parts: {_format_parts(train_stats.loss_parts)}")
     tqdm.write(f"  val loss parts:   {_format_parts(validation.loss_parts)}")
+    if validation.source_losses:
+        tqdm.write(f"  val sources:      {_format_sources(validation.source_losses)}")
     if diagnostics:
-        tqdm.write(f"  validation teacher-label diagnostics: {_format_parts(diagnostics)}")
+        tqdm.write(
+            f"  validation teacher-label diagnostics: {_format_parts(diagnostics)} "
+            f"failure_rate={row['failure_rate']:.4f}"
+        )
+
+
+def _format_sources(sources: dict[str, dict[str, float]]) -> str:
+    """Render per-source validation loss and image counts on one line.
+
+    Args:
+        sources: Map of source name to its ``loss`` and ``images`` entries.
+
+    Returns:
+        Space-separated ``name=loss@images`` pairs in name order.
+    """
+    return " ".join(
+        f"{name}={stats['loss']:.5f}@{int(stats['images'])}" for name, stats in sorted(sources.items())
+    )
 
 
 def _format_parts(parts: dict[str, float]) -> str:
@@ -598,11 +682,12 @@ def _epoch_row(
     epoch: int,
     improved: bool,
     started: float,
+    objective: float,
 ) -> dict[str, Any]:
     """Assemble the history record written for one epoch.
 
     Args:
-        recipe: Unused; kept so every per-epoch call takes the same arguments.
+        recipe: Supplies the selection metric recorded with the row.
         run: Run state supplying the best loss and best epoch.
         train_stats: Training summary for the epoch.
         validation: Collection-validation summary for the epoch.
@@ -610,13 +695,16 @@ def _epoch_row(
         optimizer: Source of the reported adapter and preserve learning rates.
         stage: Adaptation stage name for the epoch.
         epoch: Zero-based index of the epoch.
-        improved: Whether validation loss beat the run best.
+        improved: Whether the selection objective beat the run best.
         started: ``time.perf_counter`` reading taken before the epoch began.
+        objective: Minimized selection objective computed for this epoch.
 
     Returns:
         The row appended to ``history.jsonl``.
     """
     elapsed = time.perf_counter() - started
+    scored = diagnostics.get("images", 0.0)
+    failed = diagnostics.get("failures", 0.0)
     return {
         "epoch": epoch,
         "stage": stage,
@@ -626,7 +714,10 @@ def _epoch_row(
         "val_loss": validation.loss,
         "val_images": validation.images,
         "val_skipped": validation.skipped,
-        "monitored_loss": validation.loss,
+        "val_sources": validation.source_losses,
+        "selection_metric": recipe.selection_metric,
+        "failure_rate": failed / (scored + failed) if scored + failed else 0.0,
+        "monitored_loss": objective,
         "best_loss": run.best,
         "best_epoch": run.best_epoch,
         "improved": improved,
@@ -637,3 +728,4 @@ def _epoch_row(
         "val_parts": validation.loss_parts,
         "elapsed_seconds": elapsed,
     }
+

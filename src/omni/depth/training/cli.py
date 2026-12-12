@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,8 @@ from omni.depth.training.recipe import DepthRecipe
 
 if TYPE_CHECKING:
     import torch
+
+_DISK_RESERVE_BYTES = 5 * 1024**3
 
 
 def add_parser(subparsers: Any) -> None:
@@ -91,6 +94,18 @@ def add_parser(subparsers: Any) -> None:
     depth.add_argument(
         "--allow-benchmark-path", action="store_true",
         help="Permit an image directory that looks like a pinned benchmark bundle",
+    )
+    depth.add_argument(
+        "--stratify-by-dir", action="store_true",
+        help="Draw the validation split within each top-level image directory",
+    )
+    depth.add_argument(
+        "--selection-metric", choices=("val_loss", "val_abs_rel", "val_delta1"), default=None,
+        help="Metric that picks the best epoch; defaults to the recipe value",
+    )
+    depth.add_argument(
+        "--allow-low-disk", action="store_true",
+        help="Start a cold fill even when the teacher cache may not fit on its volume",
     )
     add_artifact_arguments(depth)
     from omni.zero_shot.cli import add_train_parser
@@ -179,6 +194,7 @@ def _recipe(args: argparse.Namespace) -> DepthRecipe:
         "space": args.space,
         "limit_samples": args.limit_samples,
         "limit_batches": args.limit_batches,
+        "selection_metric": args.selection_metric,
     }
     payload = recipe.to_dict()
     payload.update({key: value for key, value in overrides.items() if value is not None})
@@ -296,6 +312,7 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
         verify_bytes=bool(args.verify_bytes),
     )
     rows = _rows_for(args, root, cache, recipe.seed, publish=True)
+    _preflight_disk(cache, rows, args)
     size = NATIVE_RESOLUTION[args.variant]
     _ensure_cache_index(cache, spec)
     train_data, val_data = build_imgdir_datasets(rows, spec, image_size=size, recipe=recipe)
@@ -530,6 +547,7 @@ def _rows_for(
         split_out=cache / "splits" if publish else None,
         allow_benchmark_path=bool(args.allow_benchmark_path),
         strict_split=bool(args.strict_split),
+        stratify_by_dir=bool(args.stratify_by_dir),
     )
 
 
@@ -586,6 +604,64 @@ def _device_or_none(name: str | None) -> torch.device | None:
     if device.type != "cuda":
         raise ValueError("--teacher-device must name a CUDA device; there is no CPU teacher path.")
     return device
+
+
+def _preflight_disk(cache: Path, rows: list[dict[str, Any]], args: argparse.Namespace) -> None:
+    """Refuse a cold fill whose remaining teacher cache would not fit on its volume.
+
+    Args:
+        cache: Teacher cache directory the fill writes into.
+        rows: Scanned rows for both splits.
+        args: Parsed flags carrying ``--teacher-resolution`` and ``--allow-low-disk``.
+
+    Raises:
+        ValueError: If the estimate exceeds the free space minus a 5 GB reserve and
+            ``--allow-low-disk`` is not set.
+    """
+    estimated, free = _cache_budget(cache, rows, args.teacher_resolution)
+    if estimated <= free - _DISK_RESERVE_BYTES or args.allow_low_disk:
+        return
+    raise ValueError(
+        f"The teacher cache under {cache} needs about {estimated / 1024**3:.1f} GB more, but only "
+        f"{free / 1024**3:.1f} GB is free on its volume (5 GB is kept in reserve). Free space, lower "
+        "--teacher-resolution, point --cache at a larger volume, or pass --allow-low-disk to proceed anyway."
+    )
+
+
+def _cache_budget(cache: Path, rows: list[dict[str, Any]], teacher_resolution: int) -> tuple[int, int]:
+    """Estimate the bytes still to write into the cache and the free space it would use.
+
+    Args:
+        cache: Teacher cache directory; it may not exist yet.
+        rows: Scanned rows, one cache entry each.
+        teacher_resolution: Teacher input side the entries are stored at.
+
+    Returns:
+        ``(estimated_bytes, free_bytes)``; free space is read from the nearest existing parent.
+    """
+    entries_root = cache / "entries"
+    existing = sum(1 for _ in entries_root.rglob("*.npz")) if entries_root.is_dir() else 0
+    estimated = _estimated_cache_bytes(max(0, len(rows) - existing), teacher_resolution)
+    probe = cache
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return estimated, shutil.disk_usage(probe).free
+
+
+def _estimated_cache_bytes(missing_count: int, teacher_resolution: int, storage_dtype: str = "float16") -> int:
+    """Estimate the uncompressed ``.npz`` bytes for the entries that are still missing.
+
+    Args:
+        missing_count: Entries not yet written.
+        teacher_resolution: Teacher input side in pixels.
+        storage_dtype: ``float16`` or ``float32``, the stored map precision.
+
+    Returns:
+        Estimated bytes; ``0`` when nothing is missing.
+    """
+    from omni.data.teacher_cache import estimate_entry_bytes
+
+    return missing_count * estimate_entry_bytes(teacher_resolution, storage_dtype)
 
 
 def _preflight_vram(
@@ -703,11 +779,13 @@ def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     print(f"images={root} train={train} val={valid} cache={cache}")
     print(
         f"space={recipe.space} effective_batch={recipe.effective_batch_size} "
-        f"epochs={recipe.epochs} selection=holdout-loss"
+        f"epochs={recipe.epochs} selection={recipe.selection_metric}"
     )
     covered = teacher_cache.coverage(rows, spec)
     share = 0.0 if not covered["total"] else 100.0 * covered["present"] / covered["total"]
     print(f"cache_coverage={covered['present']}/{covered['total']} ({share:.1f}%)")
+    estimated, free = _cache_budget(cache, rows, args.teacher_resolution)
+    print(f"estimated_cache_gb={estimated / 1024**3:.1f} free_disk_gb={free / 1024**3:.1f}")
     print(f"split_would_be_written_to={cache / 'splits'}")
     print("No model was loaded and no checkpoint was written.")
     return 0

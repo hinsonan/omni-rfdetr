@@ -55,6 +55,31 @@ class RecipeTest(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 DepthRecipe.from_dict(payload)
 
+    def test_selection_and_loss_fields_defaults_and_validation(self) -> None:
+        recipe = DepthRecipe()
+        self.assertEqual(recipe.selection_metric, "val_loss")
+        self.assertEqual(recipe.negative_weight, 1.0)
+        self.assertEqual(recipe.mask_erode_px, 0)
+        self.assertEqual(recipe.val_diagnostics, 512)
+        accepted = DepthRecipe.from_dict(
+            {"selection_metric": "val_abs_rel", "negative_weight": 0.0, "mask_erode_px": 2}
+        )
+        self.assertEqual(accepted.selection_metric, "val_abs_rel")
+        self.assertEqual(accepted.mask_erode_px, 2)
+        for payload in (
+            {"negative_weight": -0.5},
+            {"negative_weight": math.inf},
+            {"mask_erode_px": -1},
+            {"mask_erode_px": 1.5},
+            {"mask_erode_px": True},
+            {"selection_metric": "val_accuracy"},
+            {"selection_metric": "val_delta1", "val_diagnostics": 0},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                DepthRecipe.from_dict(payload)
+        loss_only = DepthRecipe.from_dict({"selection_metric": "val_loss", "val_diagnostics": 0})
+        self.assertEqual(loss_only.val_diagnostics, 0)
+
     def test_resolutions_cover_every_variant(self) -> None:
         variants = {"seg-nano", "seg-small", "seg-medium", "seg-large", "seg-xlarge", "seg-2xlarge"}
         self.assertEqual(set(NATIVE_RESOLUTION), variants)
