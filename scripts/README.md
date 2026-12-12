@@ -105,6 +105,15 @@ landed in, `provenance/index.json` accumulates per-source file counts, bytes and
 `## Provenance` table. Uploaded with the shards. `--upload-only` retries the last addition's
 push without repacking.
 
+**Card text and base sources.** `--description "..."` sets the card's intro paragraph and is
+stored in the manifest, so later additions keep it instead of regenerating boilerplate.
+`--base-provenance <json>` records the sources already inside a pack that has no per-file
+ledger (a pack repacked from an earlier dataset), as
+`{"sources": {"<name>": {"versions": [...], "files": N, "bytes": N, "licenses": [...],
+"dataset": "owner/repo"}}}`. Both are written to `manifest.json` and rendered on the card;
+`--refresh-card --add-to <pack>` re-renders and uploads only `README.md` and `manifest.json`,
+so an already-published pack can be relabelled without repacking or re-uploading shards.
+
 ### Stage, QA and append
 
 Three steps, because `omni data fetch` writes selection manifests rather than pack members:

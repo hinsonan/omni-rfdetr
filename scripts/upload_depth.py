@@ -72,6 +72,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     if args.preview_rows < 0:
         raise SystemExit("--preview-rows must not be negative.")
+    if args.refresh_card:
+        return _refresh_card(args)
+    if args.images is None:
+        raise SystemExit("--images is required unless --refresh-card is given.")
     images = args.images.expanduser().resolve()
     if not images.is_dir():
         raise SystemExit(f"--images is not a directory: {images}")
@@ -121,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
         "dataset_files": len(files),
         "shards": shards,
     }
+    _apply_card_metadata(manifest, args)
     (staging / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     _copy_extractor(staging)
     summary = _summarise(files, cache)
@@ -149,7 +154,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         The parsed namespace.
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--images", type=Path, required=True, help="Image directory to publish.")
+    parser.add_argument("--images", type=Path, help="Image directory to publish; omit only with --refresh-card.")
     parser.add_argument(
         "--cache", type=Path, help="Teacher cache; defaults to the sibling <images>.cache when present."
     )
@@ -186,6 +191,24 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--batch",
         default="",
         help="Batch name for --add-to provenance ledger (defaults to the ledger's batch or directory name).",
+    )
+    parser.add_argument(
+        "--description",
+        default="",
+        help="Card intro paragraph, stored in the manifest so later additions keep it.",
+    )
+    parser.add_argument(
+        "--base-provenance",
+        type=Path,
+        help=(
+            "JSON file of sources already in the pack ({\"sources\": {...}}), recorded in the manifest "
+            "and shown beside the added batches on the card."
+        ),
+    )
+    parser.add_argument(
+        "--refresh-card",
+        action="store_true",
+        help="With --add-to: re-render the card from the manifest and upload only README.md and manifest.json.",
     )
     parser.add_argument(
         "--upload-only",
@@ -289,6 +312,7 @@ def _add_to_pack(args: argparse.Namespace, images: Path) -> int:
     elif (pack / "provenance" / "index.json").is_file():
         prov_index = json.loads((pack / "provenance" / "index.json").read_text(encoding="utf-8"))
     manifest.setdefault("additions", []).append(addition_entry)
+    _apply_card_metadata(manifest, args)
     (pack / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     _copy_extractor(pack)
     summary = {
@@ -312,6 +336,94 @@ def _add_to_pack(args: argparse.Namespace, images: Path) -> int:
     print(f"  hf download {repo_id or '<repo>'} --repo-type dataset --local-dir omni-depth")
     print("  python omni-depth/extract_dataset.py --output <parent of image root>")
     return 0
+
+
+def _refresh_card(args: argparse.Namespace) -> int:
+    """Re-render a pack's card from its manifest and upload only the card and manifest.
+
+    Args:
+        args: Parsed arguments carrying ``--add-to``, optional card metadata and ``--no-upload``.
+
+    Returns:
+        Process exit status.
+
+    Raises:
+        SystemExit: If the pack cannot be read or the upload is not configured.
+    """
+    if args.add_to is None:
+        raise SystemExit("--refresh-card requires --add-to pointing at the pack directory.")
+    if args.images is not None:
+        raise SystemExit("--refresh-card reads only the pack; drop --images.")
+    pack = args.add_to.expanduser().resolve()
+    manifest_path = pack / "manifest.json"
+    if not manifest_path.is_file():
+        raise SystemExit(f"{pack} holds no manifest.json; --refresh-card needs an existing pack.")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("includes_cache"):
+        raise SystemExit("--refresh-card extends images-only packs; repack to change a cache pack.")
+    _apply_card_metadata(manifest, args)
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    repo_id = args.repo_id or str(manifest.get("repo_id") or "")
+    if args.repo_id and manifest.get("repo_id") and args.repo_id != manifest["repo_id"]:
+        raise SystemExit(
+            f"The pack was created for {manifest['repo_id']!r}, not {args.repo_id!r}."
+        )
+    index_path = pack / "provenance" / "index.json"
+    summary = {
+        "images": {"files": int(manifest["dataset_files"]), "bytes": int(manifest["dataset_bytes"])},
+        "provenance": json.loads(index_path.read_text(encoding="utf-8")) if index_path.is_file() else {},
+    }
+    (pack / "README.md").write_text(
+        _readme(repo_id, None, manifest, summary, manifest.get("preview")), encoding="utf-8"
+    )
+    print(f"Rewrote the card for {pack} ({summary['images']['files']} file(s)).")
+    if args.no_upload:
+        print("Upload skipped (--no-upload).")
+        return 0
+    if not repo_id:
+        raise SystemExit("--refresh-card needs --repo-id or a repo_id recorded in manifest.json.")
+    if not os.environ.get("HF_TOKEN"):
+        raise SystemExit("Set HF_TOKEN to a write-scoped token before uploading.")
+    from huggingface_hub import HfApi
+
+    api = HfApi()
+    for name, message in (
+        ("README.md", "Record the base sources and description on the card"),
+        ("manifest.json", "Record the base sources and description"),
+    ):
+        api.upload_file(
+            path_or_fileobj=str(pack / name),
+            path_in_repo=name,
+            repo_id=repo_id,
+            repo_type="dataset",
+            commit_message=message,
+        )
+    print(f"Uploaded README.md and manifest.json to https://huggingface.co/datasets/{repo_id}")
+    return 0
+
+
+def _apply_card_metadata(manifest: dict[str, Any], args: argparse.Namespace) -> None:
+    """Store the supplied card description and base sources in a manifest.
+
+    Args:
+        manifest: Manifest mapping modified in place.
+        args: Parsed arguments carrying ``--description`` and ``--base-provenance``.
+
+    Raises:
+        SystemExit: If the base provenance file is missing or malformed.
+    """
+    if args.description:
+        manifest["description"] = str(args.description)
+    if args.base_provenance is None:
+        return
+    path = args.base_provenance.expanduser().resolve()
+    if not path.is_file():
+        raise SystemExit(f"--base-provenance is not a file: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    sources = data.get("sources") if isinstance(data, dict) else None
+    if not isinstance(sources, dict) or not sources:
+        raise SystemExit('--base-provenance must be a JSON object with a non-empty "sources" mapping.')
+    manifest["base_provenance"] = {"sources": sources}
 
 
 def _addition_target(args: argparse.Namespace, images: Path) -> tuple[Path, dict[str, Any]]:
@@ -660,16 +772,22 @@ def _readme(
             "---",
             "",
         ]
+    description = str(manifest.get("description") or "").strip()
     intro = (
-        "An Omni depth dataset: an image directory and the DA3 teacher cache that labels it."
-        if has_cache
-        else "An Omni depth dataset: an image directory. No teacher cache is shipped, so the "
-        "first training epoch labels locally and fills a cache beside the images."
+        description
+        if description
+        else (
+            "An Omni depth dataset: an image directory and the DA3 teacher cache that labels it."
+            if has_cache
+            else "An Omni depth dataset: an image directory. No teacher cache is shipped, so the "
+            "first training epoch labels locally and fills a cache beside the images."
+        )
     )
     lines += [
         f"# {title}",
         "",
         intro,
+        "",
         "Files are packed into `shard-XXXX.tar`; `manifest.json` records each shard's size",
         "and SHA-256, and `extract_dataset.py` verifies both before writing anything.",
         "",
@@ -714,7 +832,9 @@ def _readme(
             "",
         ]
     prov_index = summary.get("provenance") or {}
-    prov_sources = prov_index.get("sources") if isinstance(prov_index, dict) else None
+    ledger_sources = prov_index.get("sources") if isinstance(prov_index, dict) else None
+    base_sources = (manifest.get("base_provenance") or {}).get("sources") or {}
+    prov_sources = {**base_sources, **(ledger_sources or {})}
     if prov_sources:
         lines += [
             "",
@@ -727,12 +847,19 @@ def _readme(
             info = prov_sources[source_name]
             versions = ", ".join(sorted(info.get("versions") or ()))
             licenses = ", ".join(sorted(info.get("licenses") or ()))
-            ledgers = ", ".join(f"`{p}`" for p in sorted(info.get("ledgers") or ()))
+            ledgers = ", ".join(f"`{p}`" for p in sorted(info.get("ledgers") or ())) or "—"
             size_gib = int(info.get("bytes", 0)) / 2**30
             lines.append(
                 f"| `{source_name}` | `{versions}` | {info.get('files', 0)} | "
                 f"{size_gib:.2f} GiB | {licenses} | {ledgers} |"
             )
+        for source_name in sorted(base_sources):
+            dataset = str((base_sources[source_name] or {}).get("dataset") or "")
+            note = f"`{source_name}` is the pack's base source"
+            if dataset:
+                note += f", repacked from `{dataset}`"
+            lines.append("")
+            lines.append(f"{note}; its images keep the source terms listed above.")
         lines.append("")
     lines += [
         "",

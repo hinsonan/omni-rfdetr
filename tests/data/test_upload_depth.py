@@ -442,3 +442,82 @@ def test_add_to_refuses_a_directory_that_is_not_a_pack(tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match="holds no manifest.json"):
         upload.main(["--images", str(images), "--add-to", str(empty), "--without-cache"])
 
+
+def _base_provenance(tmp_path: Path) -> Path:
+    """Write a base-source provenance file describing images already in a pack.
+
+    Args:
+        tmp_path: Test root.
+
+    Returns:
+        The JSON file's path.
+    """
+    path = tmp_path / "base-provenance.json"
+    path.write_text(
+        json.dumps(
+            {
+                "sources": {
+                    "coco": {
+                        "versions": ["2017"],
+                        "files": 4,
+                        "bytes": 106,
+                        "licenses": ["Annotations CC BY 4.0; images retain their own source terms."],
+                        "dataset": "someone/omni-depth-coco",
+                    }
+                }
+            }
+        )
+    )
+    return path
+
+
+def test_description_and_base_provenance_reach_the_card(tmp_path: Path) -> None:
+    """The card carries the supplied description and the sources already in the pack."""
+    images, _cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    out = tmp_path / "repo"
+    argv = [
+        "--images", str(images), "--without-cache", "--out", str(out),
+        "--description", "Depth adaptation images for the Omni head.",
+        "--base-provenance", str(_base_provenance(tmp_path)),
+    ]
+    assert upload.main(argv) == 0
+
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["description"] == "Depth adaptation images for the Omni head."
+    assert manifest["base_provenance"]["sources"]["coco"]["dataset"] == "someone/omni-depth-coco"
+    card = (out / "README.md").read_text()
+    assert "Depth adaptation images for the Omni head." in card
+    assert "| `coco` | `2017` | 4 | 0.00 GiB |" in card
+    assert "repacked from `someone/omni-depth-coco`" in card
+
+
+def test_refresh_card_rewrites_the_card_without_packing(tmp_path: Path) -> None:
+    """Re-rendering the card leaves the shards and counts untouched."""
+    images, _cache = _dataset(tmp_path)
+    upload = _load("upload_depth.py")
+    out = tmp_path / "repo"
+    assert upload.main(["--images", str(images), "--without-cache", "--out", str(out)]) == 0
+    before = json.loads((out / "manifest.json").read_text())
+    shards = sorted(path.name for path in out.glob("shard-*.tar"))
+
+    with pytest.raises(SystemExit, match="requires --add-to"):
+        upload.main(["--refresh-card"])
+    with pytest.raises(SystemExit, match="drop --images"):
+        upload.main(["--refresh-card", "--images", str(images), "--add-to", str(out)])
+
+    argv = [
+        "--add-to", str(out), "--refresh-card", "--no-upload",
+        "--description", "Depth adaptation images for the Omni head.",
+        "--base-provenance", str(_base_provenance(tmp_path)),
+    ]
+    assert upload.main(argv) == 0
+
+    after = json.loads((out / "manifest.json").read_text())
+    assert after["shards"] == before["shards"]
+    assert after["dataset_files"] == before["dataset_files"]
+    assert sorted(path.name for path in out.glob("shard-*.tar")) == shards
+    card = (out / "README.md").read_text()
+    assert "Depth adaptation images for the Omni head." in card
+    assert "| `coco` | `2017` | 4 |" in card
+
