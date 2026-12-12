@@ -1,8 +1,9 @@
 # Scripts
 
 Two jobs only: **download** a dataset, and **upload** one to Hugging Face. Staging and QA
-scripts prepare an addition but ship nothing themselves. Labelling is no longer a script —
-the DA3 teacher runs inside `omni train depth --images` and writes its cache beside the images.
+scripts prepare an addition but ship nothing themselves. Labelling is not a script: warm
+the cache with `omni data cache fill` before training, or let `omni train depth --images`
+fill it in-loop.
 
 | Script | What it does |
 |---|---|
@@ -30,14 +31,18 @@ zero-shot number cannot be trained on by accident.
 ## Train (no script)
 
 ```bash
+omni data cache fill --images "$OMNI_DATA_HOME/raw/coco/2017/train2017" \
+    --cache "$OMNI_DATA_HOME/coco-train.cache" --batch-size 16
+
 omni train depth --images "$OMNI_DATA_HOME/raw/coco/2017/train2017" \
     --cache "$OMNI_DATA_HOME/coco-train.cache" \
     --variant seg-nano --epochs 10 --output runs/depth/coco
 ```
 
-Epoch 1 runs the teacher and fills the cache; epochs 2+ are pure disk reads. The
-validation split and its digests are written to `<cache>/splits/` and recorded in
-`run.json`.
+The prefill labels the directory once, in batched, pooled teacher calls with no student on
+the GPU; every epoch is then pure disk reads. Without it, epoch 1 fills the cache inside
+the batch sampler, in series with training. Either way the validation split and its
+digests are written to `<cache>/splits/` and recorded in `run.json`.
 
 ## Upload
 

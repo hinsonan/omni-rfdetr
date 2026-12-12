@@ -24,8 +24,8 @@ flowchart TD
         O --> S["Frozen RF-DETR encoder<br/>trainable DPT decoder"]
         S --> LO["Masked adaptation loss<br/>SSI, gradient, ranking, penalty"]
         LO --> OP["AdamW, warmup/cosine, EMA"]
-        OP --> V["Validation loss on val split"]
-        V -->|best val loss| C["checkpoints/epoch-NNNN/ + best_model/"]
+        OP --> V["Validation loss and diagnostics on val split"]
+        V -->|best selection objective| C["checkpoints/epoch-NNNN/ + best_model/"]
         V --> J["history.jsonl, run.json, jobs/"]
         J --> W["CPU worker: plots/ and reports/"]
     end
@@ -38,7 +38,9 @@ Test and eval manifests are pinned for `omni eval depth` and are never read by t
 Training also accepts a plain image directory (`omni train depth --images <dir>
 --cache <dir>.cache`): the pinned DA3 teacher then runs inside the training process,
 caches each prediction on disk, and the first scan writes the train/valid partition
-beside the cache. No published collection is involved in that path; see
+beside the cache. For a large corpus, warm the cache first with `omni data cache fill`,
+which writes the same entries without a student competing for the GPU. No published
+collection is involved in that path; see
 [training/README.md](training/README.md#two-data-sources).
 
 ## Layout
@@ -107,6 +109,7 @@ which has no dry run.
 | `prepare standard\|depth\|detection` | Publish split-folder datasets |
 | `audit` | Recheck a detection dataset for leakage |
 | `cache status\|verify\|prune` | Inspect, re-check or prune a depth teacher cache |
+| `cache fill` | Warm a teacher cache for an image directory ahead of `omni train depth --images` |
 | `status` / `verify` | Show state / rehash every recorded artifact |
 | `view` | Browse a published depth or detection dataset locally |
 
@@ -117,7 +120,9 @@ which has no dry run.
 | `--collection`, `--dataset` | Prepared dataset directory, `dataset.json`, or bare name with `--root` |
 | `--images`, `--cache` | Image directory to train on directly, with the teacher cache (defaults to the sibling `<images>.cache`) |
 | `--split`, `--holdout`, `--holdout-fraction`, `--rescan` | Reuse the cache's written split, force validation paths, draw the holdout fraction (default 0.05), or rescan |
+| `--stratify-by-dir` | Draw the holdout within each top-level image directory rather than over the whole tree |
 | `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement, precision and label grid for `--images` runs |
+| `--selection-metric`, `--allow-low-disk` | Choose `val_loss` (default), `val_abs_rel` or `val_delta1`; skip the cache disk preflight |
 | `--output` | New run directory (or the resumed one) |
 | `--resume` | Continue from `training_state.pt` |
 | `--config` | Recipe YAML; the built-in defaults mirror `training/configs/da-adapt.yaml` |
@@ -141,6 +146,7 @@ Outputs: `recipe.json`, `history.jsonl`, and under `checkpoints/`: `best_model/`
 | `--max-images` | Deterministic per-benchmark limit; marked partial |
 | `--previews`, `--save-predictions` | Optional artifacts |
 | `--fail-fast`, `--dry-run` | Stop on first failure, or validate only |
+| `--min-coverage` | Fraction of each benchmark that must succeed for exit 0 (default 1.0); metrics stay complete-set and stay `null` on any failure |
 
 Outputs: `protocol.json`, `run.json`, `summary.json`, `failures.json`, `per_image.jsonl`,
 optional `previews/` and `predictions/`.
@@ -148,7 +154,8 @@ optional `previews/` and `predictions/`.
 ### `omni eval compare`
 
 Compares a student run with a same-protocol teacher run. Gates use paired images;
-`publication_ready` also needs full-benchmark coverage.
+`publication_ready` also needs full-benchmark coverage. `--min-coverage` (default 0.99)
+also requires that paired coverage to reach the threshold before `passed` can be true.
 
 ## Python API
 
@@ -172,8 +179,7 @@ depth-only view used by the trainer.
 
 - Held-out NYUv2, KITTI, DA-2K and DIODE images never train or select a checkpoint.
 - Datasets and manifests are immutable; existing outputs are never overwritten.
-- Checkpoint selection uses EMA validation loss only — a collection's `valid` split, or the
-  directory holdout written by `omni train depth --images`. Never a held-out benchmark.
+- Checkpoint selection uses an EMA validation objective on training data only — a collection's `valid` split, or the directory holdout written by `omni train depth --images`. The objective is `val_loss` by default; `val_abs_rel` and `val_delta1` are evaluator-aligned diagnostics on that same split. Never a held-out benchmark.
 - Evaluation failures are explicit; primary metrics are `null` unless every selected image succeeds.
 - Evaluation runs record protocol, code and runtime provenance; training runs record identity, code and environment provenance in `run.json`. Both record the launching command and, for training, the resolved CLI arguments, so a run can be replayed and audited without guessing.
 - `omni --help` and every subcommand help are model-free.
