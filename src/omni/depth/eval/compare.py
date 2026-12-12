@@ -18,7 +18,15 @@ import random
 from pathlib import Path
 from typing import Any
 
-from omni.depth.eval.config import DENSE_METRICS, GATES, LITERATURE, MIN_TEACHER_MAGNITUDE, REPORTED, Run
+from omni.depth.eval.config import (
+    DENSE_METRICS,
+    GATES,
+    LITERATURE,
+    MIN_PAIRED_COVERAGE,
+    MIN_TEACHER_MAGNITUDE,
+    REPORTED,
+    Run,
+)
 
 
 def load_run(path: str | Path) -> Run:
@@ -60,8 +68,25 @@ def compare_runs(
     *,
     bootstrap: int = 2000,
     seed: int = 42,
+    min_coverage: float = MIN_PAIRED_COVERAGE,
 ) -> dict[str, Any]:
-    """Compare a student run with a same-protocol teacher run."""
+    """Compare a student run with a same-protocol teacher run.
+
+    Args:
+        student: Run being judged.
+        teacher: Same-protocol reference run.
+        bootstrap: Paired bootstrap resamples; zero disables resampling.
+        seed: Seed for the bootstrap draws.
+        min_coverage: Minimum paired fraction of each selected benchmark for ``passed``.
+
+    Returns:
+        The schema-1 teacher-gap report.
+
+    Raises:
+        ValueError: If ``min_coverage`` is outside ``(0, 1]``.
+    """
+    if not 0.0 < min_coverage <= 1.0:
+        raise ValueError("min_coverage must be greater than 0 and at most 1.")
     left, right = protocol_identity(student.protocol), protocol_identity(teacher.protocol)
     if left != right:
         return {
@@ -86,16 +111,76 @@ def compare_runs(
     passed = True
     publication = True
     for name in names:
-        row = _compare_dataset(student, teacher, name, bootstrap=bootstrap, seed=seed)
+        row = _compare_dataset(student, teacher, name, bootstrap=bootstrap, seed=seed, min_coverage=min_coverage)
         datasets[name] = row
         passed = passed and bool(row["passed"])
         publication = publication and bool(row["passed"]) and bool(row["publication_ready_dataset"])
-    reason = None if passed else "One or more gates miss the paired teacher allowance or lack paired images."
+    reason = (
+        None
+        if passed
+        else "One or more gates miss the paired teacher allowance, lack paired images, or fall below min_coverage."
+    )
     return _report(passed, reason, left, datasets, run_record(student), run_record(teacher), publication)
 
 
+def _compare_dataset(
+    student: Run,
+    teacher: Run,
+    name: str,
+    *,
+    bootstrap: int,
+    seed: int,
+    min_coverage: float,
+) -> dict[str, Any]:
+    """Score one benchmark and require its paired coverage to meet the minimum.
 
-def _compare_dataset(student: Run, teacher: Run, name: str, *, bootstrap: int, seed: int) -> dict[str, Any]:
+    Args:
+        student: Run being judged.
+        teacher: Same-protocol reference run.
+        name: Benchmark key such as ``nyuv2``, ``kitti`` or ``da2k``.
+        bootstrap: Paired bootstrap resamples; zero disables resampling.
+        seed: Seed for the bootstrap draws.
+        min_coverage: Minimum paired fraction; below it the dataset cannot pass.
+
+    Returns:
+        The scored dataset row with ``paired_coverage``, ``min_coverage`` and
+        ``coverage_passed`` recorded; ``passed`` is false when coverage falls short.
+    """
+    row = _score_dataset(student, teacher, name, bootstrap=bootstrap, seed=seed)
+    has_rows = row["source"] == "paired"
+    paired_coverage = _paired_coverage(row["coverage"], has_rows, row["complete_both"])
+    coverage_passed = paired_coverage >= min_coverage
+    row.update(paired_coverage=paired_coverage, min_coverage=min_coverage, coverage_passed=coverage_passed)
+    if not coverage_passed:
+        message = f"Paired coverage {paired_coverage:.4f} is below min_coverage {min_coverage:.4f}."
+        row["passed"] = False
+        row["reason"] = message if row["reason"] is None else f"{message} {row['reason']}"
+    return row
+
+
+def _paired_coverage(coverage: dict[str, Any], has_rows: bool, complete_both: bool) -> float:
+    """Fraction of selected images that both runs scored for one benchmark.
+
+    Args:
+        coverage: Selected, successful and paired counts from ``_coverage``.
+        has_rows: Whether the comparison used per-image records (paired) rather than summaries.
+        complete_both: Whether both runs recorded every selected image as successful.
+
+    Returns:
+        The smaller of the two runs' paired fractions. Summary-only runs with every
+        selected image successful count as fully covered.
+    """
+    if not has_rows and complete_both:
+        return 1.0
+    if has_rows:
+        done = (coverage["paired_images"], coverage["paired_images"])
+    else:
+        done = (coverage["student_successful"], coverage["teacher_successful"])
+    total = (coverage["student_selected"], coverage["teacher_selected"])
+    return min(count / selected if selected else 0.0 for count, selected in zip(done, total, strict=True))
+
+
+def _score_dataset(student: Run, teacher: Run, name: str, *, bootstrap: int, seed: int) -> dict[str, Any]:
     """Score one benchmark on the images both runs finished.
 
     Args:

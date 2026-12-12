@@ -93,6 +93,8 @@ def _validate_flags(config: EvalConfig) -> None:
         raise ValueError("--max-images must be positive.")
     if config.previews < 0 or config.cpu_threads <= 0:
         raise ValueError("--previews must be nonnegative and --cpu-threads positive.")
+    if not 0.0 < config.min_coverage <= 1.0:
+        raise ValueError("--min-coverage must be greater than 0 and at most 1.")
     if config.model == "da3" and (
         config.checkpoint or config.base_weights or config.random_head or config.allow_untrained
     ):
@@ -231,7 +233,7 @@ def _evaluate(
         model_metadata: Provenance fields recorded in ``run.json``.
 
     Returns:
-        ``0`` only when every selected image succeeded and the run was not aborted.
+        ``0`` when the run was not aborted and every benchmark meets ``config.min_coverage``.
 
     Raises:
         BaseException: Any evaluation failure, re-raised after finalizing the run.
@@ -253,9 +255,9 @@ def _evaluate(
     except BaseException as error:
         aborted = True
         metadata["abort_reason"] = f"{type(error).__name__}: {error}"
-        _finalize(output, selections, records, failures, metadata, aborted, start)
+        _finalize(output, selections, records, failures, metadata, aborted, start, config.min_coverage)
         raise
-    return _finalize(output, selections, records, failures, metadata, aborted, start)
+    return _finalize(output, selections, records, failures, metadata, aborted, start, config.min_coverage)
 
 
 def _run_metadata(
@@ -493,6 +495,7 @@ def _finalize(
     metadata: dict[str, Any],
     aborted: bool,
     start: float,
+    min_coverage: float = 1.0,
 ) -> int:
     """Write the closing artifacts and return the process exit code.
 
@@ -504,9 +507,12 @@ def _finalize(
         metadata: ``run.json`` document whose ``status`` is updated in place.
         aborted: Whether the run stopped early, including after an exception.
         start: ``perf_counter`` reading taken before the first image.
+        min_coverage: Fraction of each selected benchmark that must succeed for exit ``0``.
 
     Returns:
-        ``0`` only when every selected image succeeded and the run was not aborted.
+        ``0`` when the run was not aborted and every benchmark meets ``min_coverage``
+        (with the default of ``1.0``, every selected image succeeded). Metrics stay
+        complete-set only and are ``null`` for any benchmark with a failure.
     """
     summary = summarize_run(selections, records)
     if aborted:
@@ -521,6 +527,6 @@ def _finalize(
     write_json(output / "failures.json", failures)
     write_json(output / "run.json", metadata)
     print(f"{status}: {output / 'summary.json'}")
-    succeeded = bool(summary["all_selected_succeeded"])
-    exit_code = 0 if succeeded and not aborted else 1
+    covered = all(dataset["coverage"] >= min_coverage for dataset in summary["datasets"].values())
+    exit_code = 0 if covered and not aborted else 1
     return exit_code

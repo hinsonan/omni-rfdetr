@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+#: Default minimum paired coverage for ``eval compare`` to report ``passed``.
+MIN_PAIRED_COVERAGE = 0.99
+
 
 @dataclass(frozen=True)
 class EvalConfig:
@@ -42,6 +45,7 @@ class EvalConfig:
     cpu_threads: int = 1
     fail_fast: bool = False
     dry_run: bool = False
+    min_coverage: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,7 @@ class CompareConfig:
     output: Path | None = None
     bootstrap: int = 2000
     seed: int = 42
+    min_coverage: float = MIN_PAIRED_COVERAGE
 
 
 @dataclass(frozen=True)

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.core.runtime import NATIVE_RESOLUTION
-from omni.depth.eval.config import CompareConfig, EvalConfig
+from omni.depth.eval.config import MIN_PAIRED_COVERAGE, CompareConfig, EvalConfig
 from omni.depth.eval.preflight import BENCHMARKS
 
 #: Same variants the trainer accepts, so the two commands cannot drift.
@@ -78,6 +78,12 @@ def _add_depth_parser(commands: Any) -> None:
     depth.add_argument(
         "--dry-run", action="store_true", help="Validate selected inputs/checksums; no model or output writes"
     )
+    depth.add_argument(
+        "--min-coverage",
+        type=float,
+        default=1.0,
+        help="Minimum fraction of each selected benchmark that must succeed for exit 0 (metrics stay strict)",
+    )
 
 
 def _add_compare_parser(commands: Any) -> None:
@@ -95,6 +101,12 @@ def _add_compare_parser(commands: Any) -> None:
     parser.add_argument("--output", type=Path, help="New JSON report path; omitted prints only")
     parser.add_argument("--bootstrap", type=int, default=2000, help="Paired bootstrap resamples (0 disables)")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--min-coverage",
+        type=float,
+        default=MIN_PAIRED_COVERAGE,
+        help="Minimum paired coverage per benchmark for a passing comparison",
+    )
 
 
 def _eval_config(args: argparse.Namespace) -> EvalConfig:
@@ -130,6 +142,7 @@ def _eval_config(args: argparse.Namespace) -> EvalConfig:
         cpu_threads=args.cpu_threads,
         fail_fast=args.fail_fast,
         dry_run=args.dry_run,
+        min_coverage=args.min_coverage,
     )
 
 
@@ -148,6 +161,7 @@ def _compare_config(args: argparse.Namespace) -> CompareConfig:
         output=args.output,
         bootstrap=args.bootstrap,
         seed=args.seed,
+        min_coverage=args.min_coverage,
     )
 
 
@@ -186,7 +200,13 @@ def _run_compare(config: CompareConfig) -> int:
             raise ValueError("--bootstrap must be nonnegative.")
         student = load_run(config.student)
         teacher = load_run(config.teacher)
-        report = compare_runs(student, teacher, bootstrap=config.bootstrap, seed=config.seed)
+        report = compare_runs(
+            student,
+            teacher,
+            bootstrap=config.bootstrap,
+            seed=config.seed,
+            min_coverage=config.min_coverage,
+        )
         print(format_report(report))
         if config.output is not None:
             output = config.output.expanduser().resolve()

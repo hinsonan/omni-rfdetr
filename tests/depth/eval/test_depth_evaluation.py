@@ -196,6 +196,27 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(result["failure_counts"], {"nonfinite_prediction": 1})
         self.assertEqual(len(json.loads((self.output / "failures.json").read_text())), 1)
 
+    def test_min_coverage_relaxes_exit_code_but_keeps_metrics_strict(self) -> None:
+        self.predictions["diode:0"][:] = np.nan
+        self.assertEqual(self.run_mock(["--min-coverage", "0.5"]), 0)
+        summary = json.loads((self.output / "summary.json").read_text())
+        self.assertEqual(summary["status"], "completed_with_failures")
+        self.assertIsNone(summary["datasets"]["diode"]["metrics"])
+        self.assertEqual(summary["datasets"]["diode"]["coverage"], 0.5)
+        self.assertIsNotNone(summary["datasets"]["nyuv2"]["metrics"])
+
+    def test_min_coverage_above_observed_coverage_still_fails(self) -> None:
+        self.predictions["diode:0"][:] = np.nan
+        self.assertEqual(self.run_mock(["--min-coverage", "0.75"]), 1)
+        summary = json.loads((self.output / "summary.json").read_text())
+        self.assertIsNone(summary["datasets"]["diode"]["metrics"])
+
+    def test_min_coverage_must_be_a_fraction(self) -> None:
+        for value in ("0", "-0.5", "1.01"):
+            with self.subTest(min_coverage=value):
+                self.assertEqual(self.run_mock(["--min-coverage", value]), 1)
+        self.assertFalse(self.output.exists())
+
     def test_fail_fast_marks_unattempted_samples(self) -> None:
         self.predictions["da2k:images/outdoor/0.png"][:] = np.nan
         self.assertEqual(self.run_mock(["--fail-fast"]), 1)

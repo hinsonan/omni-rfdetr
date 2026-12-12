@@ -111,7 +111,7 @@ class CompareTest(unittest.TestCase):
                 ],
                 complete=False,
             )
-            report = compare_runs(load_run(student), load_run(teacher), bootstrap=100)
+            report = compare_runs(load_run(student), load_run(teacher), bootstrap=100, min_coverage=0.3)
             self.assertTrue(report["comparable"])
             self.assertTrue(report["passed"])
             self.assertFalse(report["publication_ready"])
@@ -120,9 +120,66 @@ class CompareTest(unittest.TestCase):
             self.assertEqual(dataset["coverage"]["student_successful"], 2)
             self.assertEqual(dataset["coverage"]["teacher_successful"], 2)
             self.assertEqual(dataset["source"], "paired")
+            self.assertTrue(dataset["coverage_passed"])
+            self.assertAlmostEqual(dataset["paired_coverage"], 1 / 3)
             self.assertAlmostEqual(dataset["paired_metrics"]["student"]["abs_rel"], 0.11)
             self.assertIn("ci95_low", dataset["bootstrap"]["abs_rel"])
             self.assertEqual(dataset["bootstrap"]["abs_rel"]["student_better_share"], 0.0)
+
+    def test_low_paired_coverage_fails_even_when_gates_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            student = _write_run(
+                root / "student",
+                [
+                    _dense_row("nyuv2:a", 0.10, 0.90),
+                    _dense_row("nyuv2:b", 0.11, 0.89),
+                    _dense_row("nyuv2:c", 0.0, 0.0, status="failed"),
+                ],
+                complete=False,
+            )
+            teacher = _write_run(
+                root / "teacher",
+                [
+                    _dense_row("nyuv2:a", 0.0, 0.0, status="failed"),
+                    _dense_row("nyuv2:b", 0.10, 0.90),
+                    _dense_row("nyuv2:c", 0.11, 0.89),
+                ],
+                complete=False,
+            )
+            report = compare_runs(load_run(student), load_run(teacher), bootstrap=0)
+            dataset = report["datasets"]["nyuv2"]
+            self.assertTrue(dataset["gates"]["abs_rel"]["passed"])
+            self.assertFalse(dataset["coverage_passed"])
+            self.assertEqual(dataset["min_coverage"], 0.99)
+            self.assertFalse(dataset["passed"])
+            self.assertFalse(report["passed"])
+            self.assertFalse(report["publication_ready"])
+            self.assertIn("below min_coverage", dataset["reason"])
+
+    def test_paired_coverage_at_threshold_passes(self) -> None:
+        rows = [_dense_row(f"nyuv2:{index}", 0.10, 0.90) for index in range(100)]
+        degraded = [*rows[:99], _dense_row("nyuv2:99", 0.0, 0.0, status="failed")]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            student = _write_run(root / "student", rows, complete=True)
+            teacher = _write_run(root / "teacher", degraded, complete=False)
+            report = compare_runs(load_run(student), load_run(teacher), bootstrap=0)
+            dataset = report["datasets"]["nyuv2"]
+            self.assertEqual(dataset["paired_images"], 99)
+            self.assertTrue(dataset["coverage_passed"])
+            self.assertTrue(dataset["passed"])
+            self.assertTrue(report["passed"])
+
+    def test_min_coverage_must_be_a_fraction(self) -> None:
+        rows = [_dense_row("nyuv2:a", 0.10, 0.90)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            student = load_run(_write_run(root / "student", rows, complete=True))
+            teacher = load_run(_write_run(root / "teacher", rows, complete=True))
+            for value in (0.0, -0.1, 1.5):
+                with self.subTest(min_coverage=value), self.assertRaises(ValueError):
+                    compare_runs(student, teacher, min_coverage=value)
 
     def test_complete_full_runs_become_publication_ready(self) -> None:
         rows = [_dense_row("nyuv2:a", 0.10, 0.90), _dense_row("nyuv2:b", 0.12, 0.88)]
