@@ -207,6 +207,30 @@ def entry_path(cache: Path, key: str, teacher_revision: str) -> Path:
     return cache / "entries" / teacher_revision[:8] / key[:2] / f"{key}.npz"
 
 
+def estimate_entry_bytes(teacher_resolution: int, storage_dtype: str = "float16", *, aspect_ratio: float = 0.75) -> int:
+    """Estimate the uncompressed ``.npz`` size of one cache entry.
+
+    The estimate covers one inverse-depth map at the teacher's long side times the
+    expected short side, plus a fixed allowance for the zip and metadata members.
+
+    Args:
+        teacher_resolution: Teacher long side in pixels.
+        storage_dtype: On-disk depth dtype, ``float16`` or ``float32``.
+        aspect_ratio: Expected short-side over long-side ratio.
+
+    Returns:
+        Estimated bytes per entry.
+
+    Raises:
+        ValueError: If ``storage_dtype`` is not supported.
+    """
+    bytes_per_value = {"float16": 2, "float32": 4}.get(storage_dtype)
+    if bytes_per_value is None:
+        raise ValueError(f"Unsupported storage dtype: {storage_dtype!r}")
+    short_side = teacher_resolution * aspect_ratio
+    return int(teacher_resolution * short_side * bytes_per_value) + 4096
+
+
 def hash_file(path: Path) -> str:
     """Return the lowercase SHA-256 of one file, for the opt-in byte check.
 

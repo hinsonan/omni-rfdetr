@@ -39,6 +39,7 @@ def scan_image_directory(
     split_out: Path | None = None,
     allow_benchmark_path: bool = False,
     strict_split: bool = False,
+    stratify_by_dir: bool = False,
 ) -> list[dict[str, Any]]:
     """Scan once, assign partitions, and write the two split lists as a by-product.
 
@@ -54,6 +55,8 @@ def scan_image_directory(
         allow_benchmark_path: Permit images that a sibling ``evaluation.json``
             records as held-out benchmark data.
         strict_split: Raise instead of warning on cross-split equal file sizes.
+        stratify_by_dir: Draw ``valid`` within each top-level directory so every
+            source gets about ``holdout_fraction``; ignored when ``holdout`` is given.
 
     Returns:
         Rows sorted by posix relative path, each with a ``train``/``valid``
@@ -74,10 +77,14 @@ def scan_image_directory(
     excluded = Path(split_out).expanduser().resolve() if split_out is not None else None
     holdout_paths = _load_holdout(holdout, root) if holdout is not None else None
     benchmark_paths, benchmark_sizes = _benchmark_records(root)
+    entries = sorted(_iter_images(root, root, suffixes, excluded, set()), key=lambda item: item[1])
+    stratified = (
+        _stratified_valid([relative for _, relative in entries], seed, holdout_fraction)
+        if stratify_by_dir and holdout_paths is None
+        else None
+    )
     rows: list[dict[str, Any]] = []
-    for entry, relative in sorted(
-        _iter_images(root, root, suffixes, excluded, set()), key=lambda item: item[1]
-    ):
+    for entry, relative in entries:
         if "\n" in relative or "\r" in relative:
             raise ValueError(f"Image path contains a newline and cannot be written to a split list: {relative!r}")
         if not allow_benchmark_path:
@@ -89,6 +96,8 @@ def scan_image_directory(
                 )
         if holdout_paths is not None:
             split = "valid" if relative in holdout_paths else "train"
+        elif stratified is not None:
+            split = "valid" if relative in stratified else "train"
         else:
             split = "valid" if _drawn_valid(relative, seed, holdout_fraction) else "train"
         rows.append(row_for_image(entry, root, split))
@@ -104,7 +113,38 @@ def scan_image_directory(
     _check_valid_floor(rows)
     _check_shared_sizes(rows, strict=strict_split)
     if split_out is not None:
-        _write_scan_split(split_out, rows, root, holdout, holdout_fraction, seed)
+        _write_scan_split(split_out, rows, root, holdout, holdout_fraction, seed, stratify_by_dir)
+    return rows
+
+
+def list_images(
+    images: Path,
+    *,
+    extensions: Sequence[str] = (".jpg", ".jpeg", ".png", ".webp"),
+) -> list[dict[str, Any]]:
+    """List every matching image under ``images`` without assigning or checking splits.
+
+    Used by cache prefill so small directories (even one image) can be warmed without
+    triggering the training split's validation-floor or shared-size checks.
+
+    Args:
+        images: Directory holding the image tree.
+        extensions: File suffixes to keep, with or without a leading dot.
+
+    Returns:
+        Stat-only image rows sorted by posix relative path.
+
+    Raises:
+        ValueError: If the directory is missing or contains no matching images.
+    """
+    root = Path(images).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Image directory does not exist: {root}")
+    suffixes = _normalize_extensions(extensions)
+    entries = sorted(_iter_images(root, root, suffixes, None, set()), key=lambda item: item[1])
+    rows = [row_for_image(entry, root, "unsplit") for entry, _ in entries]
+    if not rows:
+        raise ValueError(f"No images with extensions {sorted(suffixes)} found under {root}.")
     return rows
 
 
@@ -300,6 +340,31 @@ def _drawn_valid(relative: str, seed: int, fraction: float) -> bool:
     return bucket < round(fraction * 10000)
 
 
+def _stratified_valid(relatives: Sequence[str], seed: int, fraction: float) -> set[str]:
+    """Pick each top-level directory's validation share by salted digest rank.
+
+    Args:
+        relatives: Posix relative paths of every scanned image.
+        seed: Salt shared with the flat draw.
+        fraction: Target validation share per directory.
+
+    Returns:
+        The relative paths assigned to ``valid``; directories with one image keep it in train.
+    """
+    groups: dict[str, list[str]] = {}
+    for relative in relatives:
+        source = relative.split("/", 1)[0] if "/" in relative else "root"
+        groups.setdefault(source, []).append(relative)
+    chosen: set[str] = set()
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        count = min(len(members) - 1, max(1, round(fraction * len(members))))
+        ranked = sorted(members, key=lambda item: hashlib.sha256(f"{seed}:{item}".encode()).digest())
+        chosen.update(ranked[:count])
+    return chosen
+
+
 def _check_valid_floor(rows: Sequence[dict[str, Any]]) -> None:
     """Reject an empty or vanishingly small validation split; warn below 100 images."""
     valid = sum(1 for row in rows if row["partition"] == "valid")
@@ -402,14 +467,22 @@ def _write_scan_split(
     holdout: Path | None,
     holdout_fraction: float,
     seed: int,
+    stratify_by_dir: bool = False,
 ) -> None:
     """Write the scan's own partitions, recording how they were drawn."""
+    if holdout is not None:
+        algorithm = "holdout-file"
+    elif stratify_by_dir:
+        algorithm = "sha256-rank-stratified-by-dir"
+    else:
+        algorithm = "sha256-salted-mod-10000"
     meta: dict[str, Any] = {
         "image_root": str(root),
-        "algorithm": "holdout-file" if holdout is not None else "sha256-salted-mod-10000",
+        "algorithm": algorithm,
         "seed": seed,
         "holdout_fraction": holdout_fraction,
         "holdout_file": str(Path(holdout).expanduser().resolve()) if holdout is not None else None,
+        "stratify_by_dir": bool(stratify_by_dir),
     }
     train = [row["sample_id"] for row in rows if row["partition"] == "train"]
     valid = [row["sample_id"] for row in rows if row["partition"] == "valid"]

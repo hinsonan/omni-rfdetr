@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from unittest import mock
+
 import numpy as np
 import pytest
 import torch
 from PIL import Image
 from torch.utils.data import RandomSampler
 
+from omni.data import teacher_cache
 from omni.data.image_source import scan_image_directory
 from omni.data.teacher_cache import CacheSpec
 from omni.depth.training.fill import (
@@ -147,3 +150,26 @@ def test_make_teacher_factory_returns_a_callable() -> None:
     """The factory is lazy: building it must not construct a teacher."""
     factory = make_teacher_factory(torch.device("cpu"), None, "fp32")
     assert callable(factory)
+
+
+@pytest.mark.parametrize("verify_bytes", [False, True])
+def test_set_epoch_reopens_entries_only_when_bytes_are_reverified(image_tree, verify_bytes) -> None:
+    """Epoch 2+ must not re-open verified entries unless byte verification is enabled."""
+    images, cache, rows = image_tree
+    spec = CacheSpec(
+        root=images,
+        cache=cache,
+        teacher_revision=TEACHER_REVISION,
+        code_revision=CODE_REVISION,
+        teacher_precision="fp32",
+        sky_threshold=0.3,
+        preprocess="da3-upper-bound-308",
+        verify_bytes=verify_bytes,
+    )
+    train, _ = build_imgdir_datasets(rows, spec, image_size=32, recipe=Recipe())
+    indices = list(range(len(train)))
+    train.fill(train.missing(indices), FakeTeacher())
+    train.set_epoch(1)
+    with mock.patch.object(teacher_cache, "read_entry", wraps=teacher_cache.read_entry) as read:
+        assert train.missing(indices) == []
+    assert read.call_count == (len(indices) if verify_bytes else 0)

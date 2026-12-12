@@ -35,7 +35,8 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 | `label_config.py` | `LabelConfig` recipe (kept torch-free so dry runs never import models) |
 | `label_session.py` | Resumable label scan, batching, checkpoints |
 | `teacher_cache.py` | Content-addressed in-training teacher cache (`CacheSpec`, entry IO, `index.json`, coverage/verify) behind `omni train depth --images` and `omni data cache` |
-| `image_source.py` | Torch-free image-directory scan: deterministic train/valid partition, split lists and manifest |
+| `cache_fill.py` | Batched, threaded prefill of that cache for an image directory (`omni data cache fill`) |
+| `image_source.py` | Torch-free image-directory scan: deterministic train/valid partition (flat or stratified by directory), split lists and manifest |
 | `prepare.py` | Depth selections; chains `--auto-label` before collection build |
 | `collection.py`, `collection_rows.py` | Joins COCO annotations, labels and held-out manifests |
 | `annotation_export.py` | Streaming filtered COCO annotation documents for published splits |
@@ -94,8 +95,9 @@ omni data verify
   - Depth has two data sources: a published collection built above (`--collection`), or a
     plain image directory (`omni train depth --images <dir> --cache <dir>.cache`), where the
     DA3 teacher runs inside training, caches its predictions, and writes the train/valid
-    split beside the cache on the first scan. See
-    [depth/training/README.md](../depth/training/README.md#two-data-sources).
+    split beside the cache on the first scan. For a large corpus, warm that cache first
+    with `omni data cache fill`, which writes the same entries without a student on the
+    GPU. See [depth/training/README.md](../depth/training/README.md#two-data-sources).
   - Zero-shot / few-shot detection: see [zero_shot/README.md](../zero_shot/README.md).
 
 ### Detection datasets (zero-shot and few-shot)
@@ -168,11 +170,12 @@ fail the audit. Novel-class boxes dropped from base and validation are counted i
 | `prepare standard\|depth\|detection` | Publish a dataset |
 | `audit` | Detection leakage audit |
 | `cache status\|verify\|prune` | Inspect, re-check, or prune a depth teacher cache (`--cache`); `verify` re-checks entries against the cache's split manifest, `prune` requires at least one of `--orphans`/`--older-than` plus `--force` |
+| `cache fill` | Warm a depth teacher cache for an image directory (`--images`, optional `--cache`) with batched teacher calls and pooled prepare/write threads |
 | `status` | Incomplete subsets and collections |
 | `verify` | Rehash every recorded artifact of selections, label sets and published datasets (teacher caches are checked with `cache verify` instead) |
 | `view` | Browse a published depth or detection dataset in a local Gradio app |
 
-Download and listing commands never import torch or load weights. Only the labeling paths (`label-depth`, `prepare depth --auto-label`, or `omni train depth --images` on a cold cache) load the teacher.
+Download and listing commands never import torch or load weights. Only the labeling paths (`label-depth`, `cache fill`, `prepare depth --auto-label`, or `omni train depth --images` on a cold cache) load the teacher.
 
 ### Dataset viewer
 
@@ -206,7 +209,7 @@ $OMNI_DATA_HOME/
 
 ## Dataset formats for training
 
-`omni train` reads immutable, checksum-verified datasets published under `datasets/<task>/<name>/` (not raw `selections/` or `labels/`). Depth training additionally accepts a raw image directory with `--images` (plus its teacher `--cache`); that path is not a published dataset — the directory scan and holdout are written beside the cache and freshness is checked by entry stat (or `--verify-bytes`), not by dataset receipts:
+`omni train` reads immutable, checksum-verified datasets published under `datasets/<task>/<name>/` (not raw `selections/` or `labels/`). Depth training additionally accepts a raw image directory with `--images` (plus its teacher `--cache`); that path is not a published dataset — the directory scan and holdout are written beside the cache and freshness is checked by entry stat (or `--verify-bytes`), not by dataset receipts. `omni data cache fill` writes those same entries ahead of time and is the recommended way to label a large directory:
 
 | Task | Command | `dataset.json` kind (`schema`) | Training inputs & formatting |
 |---|---|---|---|

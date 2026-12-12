@@ -519,6 +519,61 @@ def _add_cache_parser(commands: Any) -> None:
             )
             sub.add_argument("--orphans", action="store_true", help="Delete entries no split references")
             sub.add_argument("--force", action="store_true", help="Required to delete anything")
+    fill = subs.add_parser("fill", help="Warm the teacher cache for an image directory in batches")
+    fill.add_argument("--images", type=Path, required=True, help="Image directory to label")
+    fill.add_argument("--cache", type=Path, default=None, help="Teacher cache directory (default: <images>.cache)")
+    fill.add_argument("--batch-size", type=int, default=4, help="Maximum images per teacher call")
+    fill.add_argument("--workers", type=int, default=4, help="Threads preparing images")
+    fill.add_argument("--write-workers", type=int, default=2, help="Threads writing entries")
+    fill.add_argument("--teacher-resolution", type=int, default=504, help="Teacher long side in pixels")
+    fill.add_argument(
+        "--teacher-precision",
+        choices=("auto", "fp32", "fp16", "bf16"),
+        default="auto",
+        help="Teacher autocast precision; must match the training run",
+    )
+    fill.add_argument("--sky-threshold", type=float, default=0.3, help="Sky mask threshold")
+    fill.add_argument("--device", default="cuda", help="Teacher device")
+    fill.add_argument("--max-images", type=int, default=None, help="Label at most this many images")
+    fill.add_argument(
+        "--verify-bytes", action="store_true", help="Also check each entry's source SHA-256 before skipping"
+    )
+
+
+def _cache_fill(args: argparse.Namespace) -> int:
+    """Prefill the teacher cache for an image directory and report the outcome.
+
+    Args:
+        args: Parsed ``omni data cache fill`` flags.
+
+    Returns:
+        ``0`` when every image is present or was filled, ``1`` when any failed.
+    """
+    from omni.data.cache_fill import fill_cache
+
+    images = args.images.expanduser().resolve()
+    cache = (args.cache.expanduser() if args.cache else Path(f"{images}.cache")).resolve()
+    summary = fill_cache(
+        images,
+        cache,
+        teacher_resolution=args.teacher_resolution,
+        teacher_precision=args.teacher_precision,
+        sky_threshold=args.sky_threshold,
+        device=args.device,
+        batch_size=args.batch_size,
+        workers=args.workers,
+        write_workers=args.write_workers,
+        max_images=args.max_images,
+        verify_bytes=args.verify_bytes,
+    )
+    print(f"cache={cache}")
+    print(
+        f"total={summary['total']} already_present={summary['already_present']} "
+        f"filled={summary['filled']} failed={summary['failed']}"
+    )
+    for failure in summary["failures"][:20]:
+        print(f"failed: {failure['path']}: {failure['error']}", file=sys.stderr)
+    return 1 if summary["failed"] else 0
 
 
 def _cache_command(args: argparse.Namespace) -> int:
@@ -532,6 +587,8 @@ def _cache_command(args: argparse.Namespace) -> int:
     """
     from omni.data import teacher_cache
 
+    if args.cache_command == "fill":
+        return _cache_fill(args)
     cache = args.cache.expanduser().resolve()
     index = teacher_cache.load_index(cache)
     if args.cache_command == "status":

@@ -128,7 +128,8 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
             epoch: Zero-based epoch index.
         """
         self.epoch = int(epoch)
-        self._verified.clear()
+        if self.spec.verify_bytes:
+            self._verified.clear()
 
     @staticmethod
     def collate_fn(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
