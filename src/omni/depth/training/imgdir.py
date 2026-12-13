@@ -7,14 +7,18 @@ own a CUDA context and must not mutate the cache. Filling is the batch sampler's
 
 from __future__ import annotations
 
+import os
+import sys
 from collections import defaultdict
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from stat import S_ISREG
 from typing import Any
 
 import torch
 from torch.utils.data import Dataset
 
+from omni.core.storage import RootResolver, stat_worker_limit
 from omni.data import teacher_cache
 from omni.data.teacher import PreparedImage, Teacher, prepare_image
 from omni.data.teacher_cache import CacheSpec
@@ -45,6 +49,7 @@ def build_imgdir_datasets(
     image_size: int,
     recipe: Any,
     check_source_stat: bool = False,
+    refresh_source_stat: bool = False,
 ) -> tuple[ImageDirDataset, ImageDirDataset]:
     """Construct paired train/validation views over one scanned image directory.
 
@@ -53,7 +58,8 @@ def build_imgdir_datasets(
         spec: Cache identity and location.
         image_size: Square student input side for the chosen variant.
         recipe: Depth recipe supplying augmentation and seed settings.
-        check_source_stat: Validate snapshot stats lazily before using each image's cache entry.
+        check_source_stat: Validate saved source stats lazily before using each image's cache entry.
+        refresh_source_stat: Adopt a changed stat and recompute its label instead of failing.
 
     Returns:
         ``(train, valid)`` datasets; validation is never augmented.
@@ -69,6 +75,7 @@ def build_imgdir_datasets(
         crop_ratio=tuple(recipe.crop_ratio),
         seed=recipe.seed,
         check_source_stat=check_source_stat,
+        refresh_source_stat=refresh_source_stat,
     )
     valid = ImageDirDataset(
         [row for row in rows if row["partition"] == "valid"],
@@ -77,6 +84,7 @@ def build_imgdir_datasets(
         image_size=image_size,
         seed=recipe.seed,
         check_source_stat=check_source_stat,
+        refresh_source_stat=refresh_source_stat,
     )
     return train, valid
 
@@ -104,6 +112,7 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         crop_ratio: tuple[float, float] = (0.75, 1.33),
         seed: int = 42,
         check_source_stat: bool = False,
+        refresh_source_stat: bool = False,
     ) -> None:
         if split in {"valid", "test"} and (horizontal_flip or crop_prob):
             raise ValueError("Validation augmentation is disabled; use zero flip and crop.")
@@ -118,11 +127,24 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         self.seed, self.epoch = int(seed), 0
         self.failures: list[dict[str, str]] = []
         self.fill_stats: dict[str, int] = {"filled": 0, "skipped": 0, "missed": 0}
-        self._verified: set[int] = set()
+        self.refreshed = 0
+        self._verified = bytearray(len(self.rows))
         self._check_source_stat = check_source_stat
+        self._refresh_source_stat = refresh_source_stat
         self._keys = [spec.key_for(row["sample_id"]) for row in self.rows]
         self._sizes = [int(row["image"]["size"]) for row in self.rows]
         self._mtimes = [int(row["image"]["mtime_ns"]) for row in self.rows]
+        self._resolver: RootResolver | None = None
+        self._verify_pool: ThreadPoolExecutor | None = None
+        self._pid = os.getpid()
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop runtime-only helpers so a spawned DataLoader worker can pickle the dataset."""
+        state = self.__dict__.copy()
+        state["_resolver"] = None
+        state["_verify_pool"] = None
+        state["_verified"] = bytearray(len(self.rows))
+        return state
 
     def __len__(self) -> int:
         """Number of samples in this split."""
@@ -136,7 +158,7 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         """
         self.epoch = int(epoch)
         if self.spec.verify_bytes:
-            self._verified.clear()
+            self._verified = bytearray(len(self.rows))
 
     @staticmethod
     def collate_fn(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -148,7 +170,7 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
 
         Opens every entry, not just its stats, because a zero-length or truncated file
         is invisible to ``stat`` and a DataLoader worker must never repair the cache.
-        For resumed snapshots, enforce the original source stats before using the entry.
+        With ``check_source_stat``, saved source stats are checked before an entry is used.
 
         Args:
             indices: Flat dataset indices to check.
@@ -157,11 +179,13 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
             The subset that needs a teacher call, in input order.
         """
         out: list[int] = []
+        if self._check_source_stat:
+            pending = [index for index in indices if not self._verified[index]]
+            if pending:
+                self._verify_source_stats(pending)
         for index in indices:
-            if index in self._verified:
+            if self._verified[index]:
                 continue
-            if self._check_source_stat:
-                self._verify_source_stat(index)
             entry = teacher_cache.read_entry(
                 self.spec.path_for(self._keys[index]),
                 size=self._sizes[index],
@@ -175,24 +199,97 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
                 if digest is None or digest != teacher_cache.hash_file(self.spec.root / self._relpath(index)):
                     out.append(index)
                     continue
-            self._verified.add(index)
+            self._verified[index] = 1
         return out
 
-    def _verify_source_stat(self, index: int) -> None:
-        """Reject a missing or changed snapshot source before it can reuse a label."""
+    def close(self) -> None:
+        """Stop the verification pool once the dataset is no longer sampled."""
+        if self._verify_pool is not None:
+            self._verify_pool.shutdown(wait=False)
+            self._verify_pool = None
+
+    def _check_process(self) -> None:
+        """Drop helpers inherited across a fork so this process builds its own."""
+        pid = os.getpid()
+        if pid != self._pid:
+            self._resolver = None
+            self._verify_pool = None
+            self._pid = pid
+
+    def _source_resolver(self) -> RootResolver:
+        """Return the source resolver, building it lazily in the verifying process."""
+        self._check_process()
+        if self._resolver is None:
+            self._resolver = RootResolver(self.spec.root)
+        return self._resolver
+
+    def _verification_pool(self) -> ThreadPoolExecutor:
+        """Return the verification pool, starting it on first use."""
+        self._check_process()
+        if self._verify_pool is None:
+            self._verify_pool = ThreadPoolExecutor(max_workers=min(8, stat_worker_limit()))
+        return self._verify_pool
+
+    def _verify_source_stats(self, indices: Sequence[int]) -> None:
+        """Verify the saved stats of one batch in parallel on the resolver pool.
+
+        The resolver and pool are built here, in the calling thread, so workers never race
+        to build a second resolver.
+
+        Args:
+            indices: Unverified dataset indices from the current batch.
+
+        Raises:
+            ValueError: If any source is missing, changed or resolves outside the root.
+        """
+        if len(indices) < 2:
+            refreshed = [index for index in indices if self._verify_source_stat(index)]
+        else:
+            self._source_resolver()
+            pool = self._verification_pool()
+            stale = pool.map(self._verify_source_stat, indices)
+            refreshed = [index for index, changed in zip(indices, stale, strict=True) if changed]
+        for index in refreshed:
+            self.refreshed += 1
+            if self.refreshed <= 3:
+                print(
+                    f"Warning: source '{self._relpath(index)}' changed since the split index; "
+                    "its cached label will be recomputed.",
+                    file=sys.stderr,
+                )
+
+    def _verify_source_stat(self, index: int) -> bool:
+        """Check one saved source stat, refreshing it in split-index mode.
+
+        Args:
+            index: Flat dataset index.
+
+        Returns:
+            ``True`` when the stat changed and was adopted for refresh, otherwise ``False``.
+
+        Raises:
+            ValueError: If the source is missing, unreadable, changed outside refresh mode,
+                or resolves outside the root.
+        """
         relative = self._relpath(index)
         message = f"Snapshot source {relative!r} changed or is missing; retry with --rescan to recheck the split."
         try:
-            target = (self.spec.root / relative).resolve(strict=True)
-            if not target.is_relative_to(self.spec.root):
-                raise ValueError(f"Snapshot source {relative!r} resolves outside image root {self.spec.root}.")
-            current = target.stat()
-        except (OSError, RuntimeError) as error:
+            current = self._source_resolver().stat(relative)
+        except FileNotFoundError as error:
             raise ValueError(message) from error
-        if not S_ISREG(current.st_mode) or (current.st_size, current.st_mtime_ns) != (
-            self._sizes[index], self._mtimes[index]
-        ):
+        except OSError as error:
+            raise ValueError(f"Snapshot source {relative!r} cannot be read: {error}") from error
+        except ValueError as error:
+            raise ValueError(f"Snapshot source {relative!r} is not usable: {error}") from error
+        if not S_ISREG(current.st_mode):
             raise ValueError(message)
+        if (current.st_size, current.st_mtime_ns) == (self._sizes[index], self._mtimes[index]):
+            return False
+        if not self._refresh_source_stat:
+            raise ValueError(message)
+        self._sizes[index] = current.st_size
+        self._mtimes[index] = current.st_mtime_ns
+        return True
 
     def fill(self, indices: Sequence[int], teacher: Teacher | None) -> dict[str, int]:
         """Compute and cache the teacher map for every missing index.
@@ -367,7 +464,7 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
                     self.spec.tmp_dir,
                     dtype=self.spec.storage_dtype,
                 )
-                self._verified.add(index)
+                self._verified[index] = 1
                 written += 1
             except (OSError, ValueError) as error:
                 self._record_failure(relpath, error)

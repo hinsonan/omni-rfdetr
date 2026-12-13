@@ -36,7 +36,8 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 | `label_session.py` | Resumable label scan, batching, checkpoints |
 | `teacher_cache.py` | Content-addressed in-training teacher cache (`CacheSpec`, entry IO, `index.json`, coverage/verify) behind `omni train depth --images` and `omni data cache` |
 | `cache_fill.py` | Batched, threaded prefill of that cache for an image directory (`omni data cache fill`) |
-| `image_source.py` | Torch-free image-directory scan: deterministic train/valid partition (flat or stratified by directory), split lists and manifest |
+| `image_source.py` | Torch-free image-directory scan: deterministic train/valid partition (flat or stratified by directory), split lists and manifest, threaded stat rows |
+| `split_index.py` | Binary `rows.idx` beside a split: per-image size/mtime so a launch reads rows instead of statting the corpus |
 | `prepare.py` | Depth selections; chains `--auto-label` before collection build |
 | `collection.py`, `collection_rows.py` | Joins COCO annotations, labels and held-out manifests |
 | `annotation_export.py` | Streaming filtered COCO annotation documents for published splits |
@@ -98,6 +99,18 @@ omni data verify
     split beside the cache on the first scan. For a large corpus, warm that cache first
     with `omni data cache fill`, which writes the same entries without a student on the
     GPU. See [depth/training/README.md](../depth/training/README.md#two-data-sources).
+    The scan also writes `rows.idx` beside the split lists (`split_index.py`); later runs
+    read that index instead of statting every image. It is keyed to the image root,
+    manifest and both list digests, so a regenerated list, a moved root or a portable
+    manifest falls back to a fresh threaded stat, with a message saying so. The index caches
+    stats, not contents: changed bytes are still caught by the run's first-use check or
+    `--verify-bytes`. A default `--images` launch reuses a matching `<cache>/splits` and
+    prints its directory (`Reusing split ...`); images added since the scan are not picked
+    up until `--rescan` rewrites the split. An explicit `--split` is read-only and never gets
+    a `rows.idx`, except when it names `<cache>/splits` itself. An image reached through a
+    symlink must resolve inside the image root; point the scan at the linked store instead
+    of outside the root. A non-regular file carrying an image suffix (a FIFO or socket) stops
+    the scan with a non-regular-file error instead of being skipped.
   - Zero-shot / few-shot detection: see [zero_shot/README.md](../zero_shot/README.md).
 
 ### Detection datasets (zero-shot and few-shot)

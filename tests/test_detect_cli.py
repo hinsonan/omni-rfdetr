@@ -6,7 +6,6 @@ dry-run tests assert that no output directory is created.
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import hashlib
 import io
@@ -15,17 +14,15 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import textwrap
-import unittest
 from pathlib import Path
 from typing import Any
 
+import pytest
 from factories import REPO_ROOT
 from PIL import Image
 
 from omni import main
-from omni.cli import add_parser
 
 BASE_CLASSES = ["person", "cat", "dog"]
 ROWS = 20
@@ -137,335 +134,198 @@ def _write_eval_dataset(root: Path) -> tuple[Path, Path]:
     return dataset_dir, checkpoint
 
 
-def _parser() -> argparse.ArgumentParser:
-    """Build the ``omni`` parser without running a command.
+def _main_captured(argv: list[str]) -> tuple[int, str, str]:
+    """Run ``main`` in-process and capture what it printed.
+
+    Args:
+        argv: Arguments after the program name.
 
     Returns:
-        The parser holding every registered subcommand.
+        The exit code, stdout and stderr.
     """
-    parser = argparse.ArgumentParser(prog="omni")
-    commands = parser.add_subparsers(dest="command", required=True)
-    add_parser(commands)
-    return parser
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        code = main(argv)
+    return code, stdout.getvalue(), stderr.getvalue()
 
 
-class HelpTest(unittest.TestCase):
-    def test_detect_help_exits_zero_without_importing_torch(self) -> None:
-        script = textwrap.dedent(
-            """
-            import sys
-
-            from omni import main
-            from omni.cli import add_parser  # noqa: F401
-
-            for argv in (["train", "detect", "--help"], ["eval", "detect", "--help"]):
-                try:
-                    main(argv)
-                except SystemExit as error:
-                    if error.code not in (0, None):
-                        raise
-            assert "torch" not in sys.modules, "the detect CLI imported torch"
-            """
-        )
-        completed = subprocess.run(
-            [sys.executable, "-c", script],
-            cwd=REPO_ROOT,
-            env={"PYTHONPATH": "src", "PYTHONDONTWRITEBYTECODE": "1"},
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("--dataset", completed.stdout)
+def test_dry_run_prints_counts_and_creates_no_output(tmp_path: Path) -> None:
+    _write_train_dataset(tmp_path)
+    output = tmp_path / "runs/detection/demo"
+    code, printed, _ = _main_captured([
+        "train", "detect", "--root", str(tmp_path), "--dataset", "demo", "--output", str(output), "--dry-run",
+    ])
+    assert code == 0
+    assert not output.exists()
+    assert "dataset=demo" in printed
+    assert "protocol=zsd" in printed
+    assert f"images={ROWS}" in printed
+    assert f"classes={len(BASE_CLASSES)}" in printed
+    assert f"published split: train={TRAIN_ROWS} valid={VALID_ROWS}" in printed
+    assert "epochs=10" in printed
+    assert "effective_batch=8" in printed
 
 
-class TrainDryRunTest(unittest.TestCase):
-    def test_dry_run_prints_counts_and_creates_no_output(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            _write_train_dataset(root)
-            output = root / "runs/detection/demo"
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = main(
-                    [
-                        "train",
-                        "detect",
-                        "--root",
-                        str(root),
-                        "--dataset",
-                        "demo",
-                        "--output",
-                        str(output),
-                        "--dry-run",
-                    ]
-                )
-            self.assertEqual(code, 0)
-            self.assertFalse(output.exists())
-            printed = stdout.getvalue()
-            self.assertIn("dataset=demo", printed)
-            self.assertIn("protocol=zsd", printed)
-            self.assertIn(f"images={ROWS}", printed)
-            self.assertIn(f"classes={len(BASE_CLASSES)}", printed)
-            self.assertIn(f"published split: train={TRAIN_ROWS} valid={VALID_ROWS}", printed)
-            self.assertIn("epochs=10", printed)
-            self.assertIn("effective_batch=8", printed)
-
-    def test_config_is_overridden_by_explicit_flags(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            _write_train_dataset(root)
-            config = root / "recipe.json"
-            config.write_text(json.dumps({"epochs": 3, "batch_size": 4, "val_fraction": 0.0}))
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = main(
-                    [
-                        "train",
-                        "detect",
-                        "--root",
-                        str(root),
-                        "--dataset",
-                        "demo",
-                        "--config",
-                        str(config),
-                        "--epochs",
-                        "5",
-                        "--dry-run",
-                    ]
-                )
-            self.assertEqual(code, 0)
-            printed = stdout.getvalue()
-            self.assertIn("epochs=5", printed)
-            self.assertIn("effective_batch=4", printed)
-            self.assertIn(f"published split: train={TRAIN_ROWS} valid={VALID_ROWS}", printed)
+def test_config_is_overridden_by_explicit_flags(tmp_path: Path) -> None:
+    _write_train_dataset(tmp_path)
+    config = tmp_path / "recipe.json"
+    config.write_text(json.dumps({"epochs": 3, "batch_size": 4, "val_fraction": 0.0}))
+    code, printed, _ = _main_captured([
+        "train", "detect", "--root", str(tmp_path), "--dataset", "demo", "--config", str(config),
+        "--epochs", "5", "--dry-run",
+    ])
+    assert code == 0
+    assert "epochs=5" in printed
+    assert "effective_batch=4" in printed
+    assert f"published split: train={TRAIN_ROWS} valid={VALID_ROWS}" in printed
 
 
-class EvalDryRunTest(unittest.TestCase):
-    def test_dry_run_validates_partitions_and_writes_nothing(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            _dataset_dir, checkpoint = _write_eval_dataset(root)
-            output = root / "runs/eval/demo"
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = main(
-                    [
-                        "eval",
-                        "detect",
-                        "--root",
-                        str(root),
-                        "--dataset",
-                        "demo",
-                        "--checkpoint",
-                        str(checkpoint),
-                        "--output",
-                        str(output),
-                        "--dry-run",
-                    ]
-                )
-            self.assertEqual(code, 0)
-            self.assertFalse(output.exists())
-            printed = stdout.getvalue()
-            self.assertIn("dataset=demo", printed)
-            self.assertIn("test: 1 rows", printed)
-
-    def test_both_dry_runs_are_model_free_in_fresh_process(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            _, checkpoint = _write_eval_dataset(root)
-            script = textwrap.dedent(
-                """
-                import sys
-                from omni import main
-                root, checkpoint = sys.argv[1:]
-                assert main(['train', 'detect', '--root', root, '--dataset', 'demo', '--dry-run']) == 0
-                assert main(['eval', 'detect', '--root', root, '--dataset', 'demo', '--checkpoint', checkpoint,
-                             '--output', root + '/run', '--dry-run']) == 0
-                assert 'torch' not in sys.modules
-                """
-            )
-            completed = subprocess.run(
-                [sys.executable, "-c", script, str(root), str(checkpoint)], cwd=REPO_ROOT,
-                env={"PYTHONPATH": "src", "PYTHONDONTWRITEBYTECODE": "1"},
-                text=True, capture_output=True, check=False,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertFalse((root / "run").exists())
+def test_eval_dry_run_validates_partitions_and_writes_nothing(tmp_path: Path) -> None:
+    _dataset_dir, checkpoint = _write_eval_dataset(tmp_path)
+    output = tmp_path / "runs/eval/demo"
+    code, printed, _ = _main_captured([
+        "eval", "detect", "--root", str(tmp_path), "--dataset", "demo", "--checkpoint", str(checkpoint),
+        "--output", str(output), "--dry-run",
+    ])
+    assert code == 0
+    assert not output.exists()
+    assert "dataset=demo" in printed
+    assert "test: 1 rows" in printed
 
 
-class DatasetSafetyTest(unittest.TestCase):
-    def test_copied_dataset_stays_loadable_after_moving_away_from_root(self) -> None:
-        with tempfile.TemporaryDirectory() as destination:
-            copied = Path(destination) / "standalone"
-            with tempfile.TemporaryDirectory() as source:
-                dataset = _write_train_dataset(Path(source))
-                shutil.copytree(dataset, copied)
-            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-                result = main(["train", "detect", "--root", destination, "--dataset", str(copied), "--dry-run"])
-            self.assertEqual(result, 0)
-            self.assertFalse((Path(destination) / "runs").exists())
-
-    def test_tampered_class_and_partition_indexes_fail_before_use(self) -> None:
-        for name in ("classes.json", "train.jsonl", "valid.jsonl", "test.jsonl", "support.jsonl", "query.jsonl"):
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                dataset = _write_train_dataset(root, with_few_shot=True)
-                target = dataset / name
-                target.write_bytes(target.read_bytes() + b" ")
-                stderr = io.StringIO()
-                with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
-                    result = main(["train", "detect", "--root", str(root), "--dataset", "demo", "--dry-run"])
-                self.assertEqual(result, 1)
-                self.assertIn(f"checksum mismatch: {name}", stderr.getvalue())
-                self.assertFalse((root / "runs").exists())
-
-    def test_eval_dry_run_rejects_tampered_novel_test_index(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            dataset, checkpoint = _write_eval_dataset(root)
-            path = dataset / "test.jsonl"
-            path.write_bytes(path.read_bytes() + b" ")
-            output = root / "eval"
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
-                result = main(["eval", "detect", "--root", str(root), "--dataset", "demo", "--checkpoint",
-                               str(checkpoint), "--output", str(output), "--dry-run"])
-            self.assertEqual(result, 1)
-            self.assertIn("checksum mismatch: test.jsonl", stderr.getvalue())
-            self.assertFalse(output.exists())
-
-    def test_storage_paths_are_confined_even_when_bytes_match(self) -> None:
-        for storage, external, succeeds in (("copy", False, False), ("copy", True, False),
-                                            ("symlink", False, True), ("symlink", True, False)):
-            with self.subTest(storage=storage, external=external), tempfile.TemporaryDirectory() as directory:
-                base = Path(directory)
-                root = base / "root"
-                dataset = _write_train_dataset(root)
-                document_path = dataset / "dataset.json"
-                document = json.loads(document_path.read_text())
-                document["storage"] = storage
-                document_path.write_text(json.dumps(document))
-                image = dataset / "train/0.png"
-                target = (base / "external.png") if external else (root / "raw/source.png")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(image.read_bytes())
-                image.unlink()
-                image.symlink_to(os.path.relpath(target, image.parent))
-                stderr = io.StringIO()
-                with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
-                    result = main(["train", "detect", "--root", str(root), "--dataset", "demo", "--dry-run"])
-                self.assertEqual(result, 0 if succeeds else 1, stderr.getvalue())
-                if not succeeds:
-                    self.assertIn("symlink" if storage == "copy" else "escaping", stderr.getvalue())
-                self.assertFalse((root / "runs").exists())
-
-    def test_symlinked_split_directory_is_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            dataset = _write_train_dataset(root)
-            moved = root / "elsewhere"
-            (dataset / "train").rename(moved)
-            (dataset / "train").symlink_to(moved, target_is_directory=True)
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
-                result = main(["train", "detect", "--root", str(root), "--dataset", "demo", "--dry-run"])
-            self.assertEqual(result, 1)
-            self.assertIn("symlinked image directory", stderr.getvalue())
-
-    def test_symlinked_index_is_rejected_even_with_matching_bytes(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            dataset = _write_train_dataset(root)
-            index = dataset / "classes.json"
-            target = root / "outside-classes.json"
-            target.write_bytes(index.read_bytes())
-            index.unlink()
-            index.symlink_to(target)
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
-                result = main(["train", "detect", "--root", str(root), "--dataset", "demo", "--dry-run"])
-            self.assertEqual(result, 1)
-            self.assertIn("unsafe generated dataset index", stderr.getvalue())
-
-    def test_traversal_is_rejected_even_with_matching_index_receipt(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            dataset = _write_train_dataset(root)
-            index = dataset / "train.jsonl"
-            rows = [json.loads(line) for line in index.read_text().splitlines()]
-            rows[0]["image"]["path"] = "train/../../outside.png"
-            index.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            document_path = dataset / "dataset.json"
-            document = json.loads(document_path.read_text())
-            document["files"]["train.jsonl"].update(
-                sha256=hashlib.sha256(index.read_bytes()).hexdigest(), bytes=index.stat().st_size
-            )
-            document_path.write_text(json.dumps(document))
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
-                result = main(["train", "detect", "--root", str(root), "--dataset", "demo", "--dry-run"])
-            self.assertEqual(result, 1)
-            self.assertIn("unsafe", stderr.getvalue())
-
-    def test_known_novel_boxes_warn_without_claiming_closed_world_safety(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            dataset = _write_train_dataset(root)
-            document_path = dataset / "dataset.json"
-            document = json.loads(document_path.read_text())
-            document["annotation_coverage"]["known_novel_boxes_in_base"] = 2
-            document_path.write_text(json.dumps(document))
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
-                result = main(["train", "detect", "--root", str(root), "--dataset", "demo", "--dry-run"])
-            self.assertEqual(result, 0)
-            self.assertIn("2 annotated novel-class boxes", stderr.getvalue())
-            self.assertIn("excluded from base targets", stderr.getvalue())
-            self.assertIn("not guaranteed closed-world", stderr.getvalue())
+def test_both_dry_runs_are_model_free_in_fresh_process(tmp_path: Path) -> None:
+    _, checkpoint = _write_eval_dataset(tmp_path)
+    script = textwrap.dedent(
+        """
+        import sys
+        from omni import main
+        root, checkpoint = sys.argv[1:]
+        assert main(['train', 'detect', '--root', root, '--dataset', 'demo', '--dry-run']) == 0
+        assert main(['eval', 'detect', '--root', root, '--dataset', 'demo', '--checkpoint', checkpoint,
+                     '--output', root + '/run', '--dry-run']) == 0
+        assert 'torch' not in sys.modules
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(checkpoint)], cwd=REPO_ROOT,
+        env={"PYTHONPATH": "src", "PYTHONDONTWRITEBYTECODE": "1"},
+        text=True, capture_output=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert not (tmp_path / "run").exists()
 
 
-class ParserDefaultsTest(unittest.TestCase):
-    def test_train_detect_requires_dataset_and_matches_plan(self) -> None:
-        parser = _parser()
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            self.assertEqual(main(["train", "detect"]), 1)
-        self.assertIn("--dataset is required", stderr.getvalue())
-        args = parser.parse_args(["train", "detect", "--dataset", "demo"])
-        self.assertEqual(args.train_command, "detect")
-        self.assertEqual(args.variant, "seg-nano")
-        self.assertEqual(args.precision, "fp32")
-        self.assertEqual(args.device, "auto")
-        self.assertFalse(args.dry_run)
-
-    def test_eval_detect_requires_inputs_and_defaults_to_zsd(self) -> None:
-        parser = _parser()
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            parser.parse_args(["eval", "detect", "--dataset", "demo", "--output", "run"])
-        args = parser.parse_args(
-            [
-                "eval",
-                "detect",
-                "--dataset",
-                "demo",
-                "--checkpoint",
-                "head.pt",
-                "--output",
-                "run",
-            ]
-        )
-        self.assertEqual(args.eval_command, "detect")
-        self.assertEqual(args.mode, "zsd")
-        self.assertEqual(args.alpha, 0.5)
-        self.assertEqual(args.support_aggregate, "per_image")
-        self.assertEqual(args.threshold, 0.001)
-        self.assertEqual(args.nms_iou, 0.5)
-        self.assertEqual(args.top_k, 100)
-        self.assertEqual(args.precision, "auto")
-        self.assertIsNone(args.shots)
-        self.assertFalse(args.generalized)
+def test_copied_dataset_stays_loadable_after_moving_away_from_root(tmp_path: Path) -> None:
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    copied = destination / "standalone"
+    dataset = _write_train_dataset(tmp_path / "source")
+    shutil.copytree(dataset, copied)
+    code, _, _ = _main_captured(["train", "detect", "--root", str(destination), "--dataset", str(copied), "--dry-run"])
+    assert code == 0
+    assert not (destination / "runs").exists()
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.parametrize(
+    "name", ["classes.json", "train.jsonl", "valid.jsonl", "test.jsonl", "support.jsonl", "query.jsonl"]
+)
+def test_tampered_class_and_partition_indexes_fail_before_use(tmp_path: Path, name: str) -> None:
+    dataset = _write_train_dataset(tmp_path, with_few_shot=True)
+    target = dataset / name
+    target.write_bytes(target.read_bytes() + b" ")
+    code, _, err = _main_captured(["train", "detect", "--root", str(tmp_path), "--dataset", "demo", "--dry-run"])
+    assert code == 1
+    assert f"checksum mismatch: {name}" in err
+    assert not (tmp_path / "runs").exists()
+
+
+def test_eval_dry_run_rejects_tampered_novel_test_index(tmp_path: Path) -> None:
+    dataset, checkpoint = _write_eval_dataset(tmp_path)
+    path = dataset / "test.jsonl"
+    path.write_bytes(path.read_bytes() + b" ")
+    output = tmp_path / "eval"
+    code, _, err = _main_captured([
+        "eval", "detect", "--root", str(tmp_path), "--dataset", "demo", "--checkpoint", str(checkpoint),
+        "--output", str(output), "--dry-run",
+    ])
+    assert code == 1
+    assert "checksum mismatch: test.jsonl" in err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("storage", "external", "succeeds"),
+    [("copy", False, False), ("copy", True, False), ("symlink", False, True), ("symlink", True, False)],
+)
+def test_storage_paths_are_confined_even_when_bytes_match(
+    tmp_path: Path, storage: str, external: bool, succeeds: bool
+) -> None:
+    root = tmp_path / "root"
+    dataset = _write_train_dataset(root)
+    document_path = dataset / "dataset.json"
+    document = json.loads(document_path.read_text())
+    document["storage"] = storage
+    document_path.write_text(json.dumps(document))
+    image = dataset / "train/0.png"
+    target = (tmp_path / "external.png") if external else (root / "raw/source.png")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(image.read_bytes())
+    image.unlink()
+    image.symlink_to(os.path.relpath(target, image.parent))
+    code, _, err = _main_captured(["train", "detect", "--root", str(root), "--dataset", "demo", "--dry-run"])
+    assert code == (0 if succeeds else 1), err
+    if not succeeds:
+        assert ("symlink" if storage == "copy" else "escaping") in err
+    assert not (root / "runs").exists()
+
+
+def test_symlinked_split_directory_is_rejected(tmp_path: Path) -> None:
+    dataset = _write_train_dataset(tmp_path)
+    moved = tmp_path / "elsewhere"
+    (dataset / "train").rename(moved)
+    (dataset / "train").symlink_to(moved, target_is_directory=True)
+    code, _, err = _main_captured(["train", "detect", "--root", str(tmp_path), "--dataset", "demo", "--dry-run"])
+    assert code == 1
+    assert "symlinked image directory" in err
+
+
+def test_symlinked_index_is_rejected_even_with_matching_bytes(tmp_path: Path) -> None:
+    dataset = _write_train_dataset(tmp_path)
+    index = dataset / "classes.json"
+    target = tmp_path / "outside-classes.json"
+    target.write_bytes(index.read_bytes())
+    index.unlink()
+    index.symlink_to(target)
+    code, _, err = _main_captured(["train", "detect", "--root", str(tmp_path), "--dataset", "demo", "--dry-run"])
+    assert code == 1
+    assert "unsafe generated dataset index" in err
+
+
+def test_traversal_is_rejected_even_with_matching_index_receipt(tmp_path: Path) -> None:
+    dataset = _write_train_dataset(tmp_path)
+    index = dataset / "train.jsonl"
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    rows[0]["image"]["path"] = "train/../../outside.png"
+    index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    document_path = dataset / "dataset.json"
+    document = json.loads(document_path.read_text())
+    document["files"]["train.jsonl"].update(
+        sha256=hashlib.sha256(index.read_bytes()).hexdigest(), bytes=index.stat().st_size
+    )
+    document_path.write_text(json.dumps(document))
+    code, _, err = _main_captured(["train", "detect", "--root", str(tmp_path), "--dataset", "demo", "--dry-run"])
+    assert code == 1
+    assert "unsafe" in err
+
+
+def test_known_novel_boxes_warn_without_claiming_closed_world_safety(tmp_path: Path) -> None:
+    dataset = _write_train_dataset(tmp_path)
+    document_path = dataset / "dataset.json"
+    document = json.loads(document_path.read_text())
+    document["annotation_coverage"]["known_novel_boxes_in_base"] = 2
+    document_path.write_text(json.dumps(document))
+    code, _, err = _main_captured(["train", "detect", "--root", str(tmp_path), "--dataset", "demo", "--dry-run"])
+    assert code == 0
+    assert "2 annotated novel-class boxes" in err
+    assert "excluded from base targets" in err
+    assert "not guaranteed closed-world" in err

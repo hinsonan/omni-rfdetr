@@ -72,18 +72,35 @@ filled in-loop only for the missing entries.
 | Flag | Meaning |
 |---|---|
 | `--cache` | Teacher cache; defaults to the sibling `<images>.cache` |
-| `--split` | Reuse `<cache>/splits/{train,val}.txt` and skip the directory walk |
+| `--split` | Read a named split directory (`train.txt`, `val.txt`, `manifest.json`) instead of walking the images; read-only, it only gets a `rows.idx` when it is `<cache>/splits` itself |
 | `--holdout`, `--holdout-fraction` | Explicit validation paths, or the deterministic fraction (default 0.05) |
 | `--stratify-by-dir` | Draw the holdout within each top-level image directory instead of over the whole tree |
 | `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement and label grid |
-| `--rescan` | Bypass saved rows and `--split`; walk the image directory and rewrite `<cache>/splits` |
+| `--rescan` | Bypass saved rows, the cached split and `--split`; walk the image directory and rewrite `<cache>/splits`. The only way to pick up new images |
 | `--verify-bytes` | Bypass saved rows and check teacher-cache entries against per-image source digests |
 | `--strict-split` | Refuse train/valid images that share an exact byte size |
 | `--allow-low-disk` | Skip the cache disk preflight that refuses a cold fill which may not fit |
 
 The scan writes `<cache>/splits/{train.txt,val.txt,manifest.json}` from a single pass, so
 the partition is auditable and reproducible. `run.json` records the two list digests and
-the digest of the image stat records.
+the digest of the image stat records. The same pass writes `rows.idx`, a binary index of
+per-image size and modification time. A later launch reads that index instead of statting
+the corpus: 216k images take seconds rather than about an hour. The index is keyed to the
+image root, the manifest and both list digests, so a regenerated list, a moved root or a
+portable manifest falls back to a fresh stat (with a message saying so). It caches stats,
+not contents, and it is never written into a portable or read-only split. A cold read stats
+with a bounded thread pool (`OMNI_SCAN_THREADS` overrides the worker count) and resolves each
+directory once instead of twice per image.
+
+A default `--images` launch reuses the cache's own split. When `<cache>/splits` was drawn from
+the same image root, seed, holdout file (with the same digest), holdout fraction and
+`--stratify-by-dir`, the launch prints `Reusing split <cache>/splits` and reads its rows
+without walking the directory. Images added since the scan are therefore not picked up on
+that path. Run with `--rescan` to walk the directory again, rewrite the split and count the
+new images; a dry run with `--rescan` reports the new count but writes nothing. A stale or
+incomplete generated split falls back to a scan automatically. An explicit `--split` is read
+only: it never gets a `rows.idx`, so a split you supply keeps exactly its three files. Only
+`<cache>/splits` itself, named explicitly, is indexed like the scan's own output.
 
 Once an `--images` run passes preflight and its provenance is accepted, it saves
 `split-rows.json` before the first epoch, so early checkpoints can reuse it. A resume with the
@@ -91,13 +108,19 @@ same image root, split files and selection options can reuse those rows without 
 the image tree or statting every image at startup. This trusts the saved membership:
 new images are picked up only by a scan. As each listed image is first used, the batch
 sampler resolves its path under the image root and checks its size and modification
-time against the saved row before using or filling the teacher cache. A missing image,
-changed stat, or symlink that escapes the image root stops that resume. Same-size edits
+time against the saved row before using or filling the teacher cache. A missing image or
+a symlink that escapes the image root stops that resume. A changed stat stops a run-local
+snapshot, but a split index (`rows.idx`) instead refreshes the stat and refills that
+image's teacher label, printing a warning for the first three. `run.json` records the stat
+digest of the rows the launch started from, so an image refreshed during training keeps its
+earlier digest there and is refreshed again on the next launch. Same-size edits
 that preserve mtime require `--verify-bytes` to detect stale teacher labels. Older runs
 and unusable snapshots fall back to the usual scan or `--split` read. Use `--rescan`
 to check the whole directory or `--verify-bytes` to keep an explicit split and refresh
-its source stats; the normal resume provenance check still applies. A dry run always
-reads fresh source stats.
+its source stats; both bypass the index and rewrite it from current stats. A dry run
+writes nothing, prints whether it reused the index (with its age) or statted fresh, and
+still reads the index for an explicit `--split` unless `--verify-bytes` asks for a full
+re-stat.
 
 The cache is keyed on the resolved image root, the relative path, the teacher revision and
 code revision, the teacher precision, the sky threshold, the preprocessing identity and

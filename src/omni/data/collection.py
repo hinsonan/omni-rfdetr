@@ -220,22 +220,6 @@ class CollectionBuilder:
         if warn:
             self._warn_low_coverage(split, self.report["partitions"][split])
 
-    def add_evaluation(self) -> dict[str, Any] | None:
-        eval_sources = (
-            [read_manifest(self.root, path)[0] for path in self.config.eval_manifests]
-            if self.config.eval_manifests
-            else []
-        )
-        return pin_evaluation(
-            self.config,
-            self.root,
-            eval_sources,
-            used_keys=self.used_keys,
-            split_hashes=self.split_hashes,
-            inputs=self.inputs,
-            report=self.report,
-        )
-
     def add_extra(self, manifest_path: Path) -> None:
         """Add one depth-only RGB corpus for the published training split.
 
@@ -324,11 +308,25 @@ class CollectionBuilder:
             seen_hashes.update(hashes)
         self.report["train_val_overlap"] = 0
         self.report["unused_depth_labels"] = len(set(self.depth_rows) - self.used_keys)
+        eval_sources = (
+            [read_manifest(self.root, path)[0] for path in self.config.eval_manifests]
+            if self.config.eval_manifests
+            else []
+        )
+        evaluation = pin_evaluation(
+            self.config,
+            self.root,
+            eval_sources,
+            used_keys=self.used_keys,
+            split_hashes=self.split_hashes,
+            inputs=self.inputs,
+            report=self.report,
+        )
         contents = CollectionContents(
             partitions=self.partitions,
             taxonomy=self.taxonomy,
             report=self.report,
-            evaluation=self.add_evaluation(),
+            evaluation=evaluation,
             inputs=self.inputs,
             annotation_sets=self.annotation_sets,
             depth=self.depth,

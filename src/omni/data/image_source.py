@@ -12,12 +12,29 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import uuid
 from collections.abc import Iterator, Sequence
-from pathlib import Path, PurePosixPath
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from stat import S_ISREG
+from typing import Any, cast
 
-from omni.core.storage import atomic_json, safe_path, utc_now
+from omni.core.storage import (
+    RootResolver,
+    atomic_write_bytes,
+    json_bytes,
+    safe_path,
+    sha256,
+    stat_worker_limit,
+    utc_now,
+)
+from omni.data.split_index import (
+    SPLIT_INDEX,
+    read_split_index_rows,
+    split_index_binding,
+    write_split_index,
+)
 
 #: Split-list write size, in lines per chunk.
 _WRITE_CHUNK = 8192
@@ -77,32 +94,28 @@ def scan_image_directory(
     excluded = Path(split_out).expanduser().resolve() if split_out is not None else None
     holdout_paths = _load_holdout(holdout, root) if holdout is not None else None
     benchmark_paths, benchmark_sizes = _benchmark_records(root)
-    entries = sorted(_iter_images(root, root, suffixes, excluded, set()), key=lambda item: item[1])
+    relatives = sorted(_iter_images(root, root, suffixes, excluded, set()))
     stratified = (
-        _stratified_valid([relative for _, relative in entries], seed, holdout_fraction)
+        _stratified_valid(relatives, seed, holdout_fraction)
         if stratify_by_dir and holdout_paths is None
         else None
     )
-    rows: list[dict[str, Any]] = []
-    for entry, relative in entries:
+    partitions: list[tuple[str, str]] = []
+    for relative in relatives:
         if "\n" in relative or "\r" in relative:
             raise ValueError(f"Image path contains a newline and cannot be written to a split list: {relative!r}")
-        if not allow_benchmark_path:
-            hit = _benchmark_hit(relative, entry.stat(follow_symlinks=True).st_size, benchmark_paths, benchmark_sizes)
-            if hit is not None:
-                print(
-                    f"Warning: {relative} matches {hit} in evaluation.json; benchmark images must not train.",
-                    file=sys.stderr,
-                )
         if holdout_paths is not None:
             split = "valid" if relative in holdout_paths else "train"
         elif stratified is not None:
             split = "valid" if relative in stratified else "train"
         else:
             split = "valid" if _drawn_valid(relative, seed, holdout_fraction) else "train"
-        rows.append(row_for_image(entry, root, split))
+        partitions.append((relative, split))
+    rows = _stat_rows(root, partitions)
     if not rows:
         raise ValueError(f"No images with extensions {sorted(suffixes)} found under {root}.")
+    if not allow_benchmark_path:
+        _warn_benchmark_rows(rows, benchmark_paths, benchmark_sizes)
     if holdout_paths is not None:
         missing = holdout_paths - {row["sample_id"] for row in rows}
         if missing:
@@ -141,35 +154,17 @@ def list_images(
     if not root.is_dir():
         raise ValueError(f"Image directory does not exist: {root}")
     suffixes = _normalize_extensions(extensions)
-    entries = sorted(_iter_images(root, root, suffixes, None, set()), key=lambda item: item[1])
-    rows = [row_for_image(entry, root, "unsplit") for entry, _ in entries]
+    relatives = sorted(_iter_images(root, root, suffixes, None, set()))
+    rows = _stat_rows(root, [(relative, "unsplit") for relative in relatives])
     if not rows:
         raise ValueError(f"No images with extensions {sorted(suffixes)} found under {root}.")
     return rows
 
 
-def row_for_image(entry: os.DirEntry[str], root: Path, split: str) -> dict[str, Any]:
-    """Build one row from a directory entry: relative path, size, mtime, split.
-
-    Args:
-        entry: A regular-file entry produced while scanning ``root``.
-        root: Directory the entry's relative path is measured from.
-        split: ``train`` or ``valid`` partition to record.
-
-    Returns:
-        A compact row with a stat-only ``image`` record; no bytes are read.
-    """
-    stat = entry.stat(follow_symlinks=True)
-    relative = Path(entry.path).relative_to(root).as_posix()
-    return {
-        "sample_id": relative,
-        "partition": split,
-        "image": {"path": relative, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns},
-    }
-
-
-def read_split(split: Path, root: Path) -> list[dict[str, Any]]:
-    """Rebuild rows from a previously written split manifest, with no directory walk.
+def read_split(
+    split: Path, root: Path, *, write_index: bool = True, use_index: bool = True
+) -> list[dict[str, Any]]:
+    """Rebuild rows from a written split, preferring its saved stat index.
 
     The manifest's ``image_root`` pins the directory the scan ran against. A
     manifest that also records ``"portable": true`` may be read from any root,
@@ -181,18 +176,68 @@ def read_split(split: Path, root: Path) -> list[dict[str, Any]]:
             ``val.txt``.
         root: Image root the manifest was written against; must match unless the
             manifest is portable.
+        write_index: Save the rebuilt index beside the split when it was missing.
+        use_index: Read the saved index when it is usable. Pass ``False`` to
+            re-stat the images, as a content verification requires.
 
     Returns:
-        Rows sorted by relative path, rebuilt with one ``os.stat`` per image.
+        Rows sorted by relative path.
 
     Raises:
         ValueError: If the manifest is missing, the lists no longer match their
             digests, a listed image is absent, or a non-portable manifest was
             written for another root.
     """
-    paths, _ = read_split_index(split, root)
+    rows, _cached, _paths, _digests = read_split_rows(
+        split, root, write_index=write_index, use_index=use_index
+    )
+    return rows
+
+
+def read_split_rows(
+    split: Path,
+    root: Path,
+    *,
+    write_index: bool = True,
+    use_index: bool = True,
+    verbatim: bool = False,
+) -> tuple[list[dict[str, Any]], bool, list[tuple[str, str]], dict[str, str]]:
+    """Rebuild split rows and report where they came from, with the paths and digests read.
+
+    Args:
+        split: Directory containing ``manifest.json``, ``train.txt`` and ``val.txt``.
+        root: Image root the manifest was written against.
+        write_index: Save a rebuilt index beside the split when it was missing.
+        use_index: Read the saved index when it is usable.
+        verbatim: Keep whitespace inside listed paths; use for lists written by a scan.
+
+    Returns:
+        ``(rows, cached, paths, digests)``: the rows, whether they came from the saved
+        index rather than a fresh stat, and the validated ``(relative, partition)``
+        pairs and digests :func:`read_split_index` read from the same bytes.
+
+    Raises:
+        ValueError: If the manifest is missing, mismatched, the lists are stale or
+            overlapping, or a listed image is absent or unsafe.
+    """
+    split_dir = Path(split).expanduser().resolve()
     image_root = Path(root).expanduser().resolve()
-    return [_row_from_path(image_root, relative, partition) for relative, partition in paths]
+    paths, digests = read_split_index(split_dir, image_root, verbatim=verbatim)
+    binding = split_index_binding(image_root, digests)
+    if use_index:
+        cached = read_split_index_rows(split_dir / SPLIT_INDEX, paths, binding)
+        if cached is not None:
+            return cached, True, paths, digests
+        if (split_dir / SPLIT_INDEX).is_file():
+            print(
+                f"Split index {split_dir / SPLIT_INDEX} is unusable (stale or keyed to another root); "
+                "re-statting images.",
+                file=sys.stderr,
+            )
+    rows = _stat_rows(image_root, paths)
+    if write_index:
+        _write_split_index(split_dir, binding, rows)
+    return rows, False, paths, digests
 
 
 def read_split_index(
@@ -256,7 +301,7 @@ def write_split(
     train: Sequence[str],
     valid: Sequence[str],
     meta: dict[str, Any],
-) -> None:
+) -> dict[str, Any]:
     """Write ``train.txt``/``val.txt`` and ``manifest.json`` atomically.
 
     Args:
@@ -267,6 +312,9 @@ def write_split(
             ``holdout_fraction`` and ``holdout_file``. Record ``portable: True``
             when the partition should stay usable after the images move, as a
             published dataset's do.
+
+    Returns:
+        The manifest document written, so a caller can digest the bytes it wrote.
 
     Raises:
         ValueError: If the caller's metadata has no recordable ``image_root``.
@@ -284,7 +332,8 @@ def write_split(
     document["train_txt_sha256"] = train_digest
     document["val_txt_sha256"] = valid_digest
     document["created_utc"] = utc_now()
-    atomic_json(split_dir / "manifest.json", document)
+    atomic_write_bytes(split_dir / "manifest.json", json_bytes(document))
+    return document
 
 
 def _normalize_extensions(extensions: Sequence[str]) -> set[str]:
@@ -305,8 +354,8 @@ def _iter_images(
     suffixes: set[str],
     excluded: Path | None,
     visited: set[Path],
-) -> Iterator[tuple[os.DirEntry[str], str]]:
-    """Yield matching files beneath one directory, skipping caches and the split output."""
+) -> Iterator[str]:
+    """Yield matching relative paths beneath one directory, skipping caches and the split output."""
     resolved = directory.resolve()
     if resolved in visited:
         return
@@ -314,15 +363,19 @@ def _iter_images(
     with os.scandir(directory) as iterator:
         entries = sorted(iterator, key=lambda entry: entry.name)
     for entry in entries:
-        path = Path(entry.path)
         if entry.is_dir(follow_symlinks=True):
             if entry.name.endswith(".cache"):
                 continue
+            path = Path(entry.path)
             if excluded is not None and path.resolve() == excluded:
                 continue
             yield from _iter_images(path, root, suffixes, excluded, visited)
-        elif entry.is_file(follow_symlinks=True) and path.suffix.lower() in suffixes:
-            yield entry, path.relative_to(root).as_posix()
+            continue
+        if os.path.splitext(entry.name)[1].lower() not in suffixes:
+            continue
+        if entry.is_symlink() and not entry.is_file(follow_symlinks=True):
+            continue
+        yield os.path.relpath(entry.path, root).replace(os.sep, "/")
 
 
 def _load_holdout(holdout: Path, root: Path) -> set[str]:
@@ -490,7 +543,7 @@ def _write_scan_split(
     seed: int,
     stratify_by_dir: bool = False,
 ) -> None:
-    """Write the scan's own partitions, recording how they were drawn."""
+    """Write the scan's own partitions and their stat index, recording how they were drawn."""
     if holdout is not None:
         algorithm = "holdout-file"
     elif stratify_by_dir:
@@ -503,11 +556,19 @@ def _write_scan_split(
         "seed": seed,
         "holdout_fraction": holdout_fraction,
         "holdout_file": str(Path(holdout).expanduser().resolve()) if holdout is not None else None,
+        "holdout_sha256": sha256(holdout) if holdout is not None else None,
         "stratify_by_dir": bool(stratify_by_dir),
     }
     train = [row["sample_id"] for row in rows if row["partition"] == "train"]
     valid = [row["sample_id"] for row in rows if row["partition"] == "valid"]
-    write_split(split_out, train, valid, meta)
+    document = write_split(split_out, train, valid, meta)
+    split_dir = Path(split_out).expanduser().resolve()
+    digests = {
+        "manifest_sha256": hashlib.sha256(json_bytes(document)).hexdigest(),
+        "train_txt_sha256": document["train_txt_sha256"],
+        "val_txt_sha256": document["val_txt_sha256"],
+    }
+    _write_split_index(split_dir, split_index_binding(root, digests), rows)
 
 
 def _write_list(path: Path, relatives: Sequence[str]) -> str:
@@ -539,31 +600,133 @@ def _write_list(path: Path, relatives: Sequence[str]) -> str:
     return digest.hexdigest()
 
 
-def _row_from_path(root: Path, relative: str, partition: str) -> dict[str, Any]:
-    """Rebuild one row from a split-list path with a single ``os.stat``.
+def _stat_rows(root: Path, paths: Sequence[tuple[str, str]]) -> list[dict[str, Any]]:
+    """Build stat-only rows for validated paths with a bounded thread pool.
 
     Args:
-        root: Image root the path is relative to.
-        relative: Path text from ``train.txt`` or ``val.txt``.
-        partition: ``train`` or ``valid``.
+        root: Resolved root every path is measured from.
+        paths: ``(relative, partition)`` pairs in final row order.
 
     Returns:
-        One stat-only index row.
+        One stat-only row per path, in the same order.
 
     Raises:
-        ValueError: If the path is unsafe, whitespace-padded, or not a regular file.
+        ValueError: If a path is unsafe, whitespace-padded, missing or not a
+            regular file, or ``OMNI_SCAN_THREADS`` is invalid.
     """
-    if relative != relative.strip() or "\n" in relative or "\r" in relative:
-        raise ValueError(f"Split list path has stray whitespace or a newline: {relative!r}")
-    posix = PurePosixPath(relative)
-    if posix.is_absolute() or ".." in posix.parts or not posix.parts or "\\" in relative:
-        raise ValueError(f"Unsafe relative path in split list: {relative!r}")
-    target = safe_path(root, relative)
-    if not target.is_file():
-        raise ValueError(f"Split list names a missing file: {relative!r}")
-    stat = target.stat()
-    return {
-        "sample_id": relative,
-        "partition": partition,
-        "image": {"path": relative, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns},
-    }
+    resolver = RootResolver(root, (relative for relative, _ in paths))
+    rows: list[dict[str, Any] | None] = [None] * len(paths)
+    workers = _worker_count(len(paths))
+    chunk = len(paths) if workers == 1 else max(1, -(-len(paths) // (workers * 4)))
+    stop = threading.Event()
+
+    def run(start: int) -> None:
+        """Stat one contiguous chunk of paths into the shared result list."""
+        for index in range(start, min(start + chunk, len(paths))):
+            if stop.is_set():
+                return
+            relative, partition = paths[index]
+            if relative != relative.strip() or "\n" in relative or "\r" in relative:
+                raise ValueError(f"Split list path has stray whitespace or a newline: {relative!r}")
+            try:
+                info = resolver.stat(relative)
+            except FileNotFoundError as error:
+                raise ValueError(f"Split list names a missing file: {relative!r}") from error
+            except OSError as error:
+                raise ValueError(f"Cannot stat split path {relative!r}: {error}") from error
+            if not S_ISREG(info.st_mode):
+                raise ValueError(f"Split list names a non-regular file: {relative!r}")
+            rows[index] = {
+                "sample_id": relative,
+                "partition": partition,
+                "image": {"path": relative, "size": info.st_size, "mtime_ns": info.st_mtime_ns},
+            }
+
+    if workers == 1:
+        run(0)
+    else:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = []
+        try:
+            for start in range(0, len(paths), chunk):
+                futures.append(pool.submit(run, start))
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            stop.set()
+            for future in futures:
+                future.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+    return cast(list[dict[str, Any]], rows)
+
+
+def _worker_count(total: int) -> int:
+    """Size the stat pool to the work: one worker per 128 paths, up to the configured limit.
+
+    Args:
+        total: Number of paths to stat.
+
+    Returns:
+        A worker count between one and the configured limit.
+
+    Raises:
+        ValueError: If ``OMNI_SCAN_THREADS`` is not a positive integer.
+    """
+    return max(1, min(stat_worker_limit(), -(-total // 128)))
+
+
+def _write_split_index(
+    split_dir: Path, binding: dict[str, str], rows: Sequence[dict[str, Any]]
+) -> None:
+    """Save the stat index beside a split, ignoring a portable, read-only or unordered split.
+
+    The guard lives here rather than at each caller, so a scan and a rebuilt read
+    both leave a portable split untouched. The index is optional: rows that are not
+    strictly ordered (for example a hand-edited list naming one image twice) are left
+    unindexed rather than failing a run that would otherwise stat them.
+
+    Args:
+        split_dir: Resolved split directory.
+        binding: Identity the index is keyed to.
+        rows: Rows in split order.
+    """
+    try:
+        manifest = json.loads((split_dir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if manifest.get("portable") is True:
+        return
+    previous: str | None = None
+    for row in rows:
+        sample_id = row["sample_id"]
+        if previous is not None and sample_id <= previous:
+            return
+        previous = sample_id
+    try:
+        write_split_index(
+            split_dir / SPLIT_INDEX,
+            binding,
+            (row["image"]["size"] for row in rows),
+            (row["image"]["mtime_ns"] for row in rows),
+            len(rows),
+        )
+    except OSError:
+        return
+
+
+def _warn_benchmark_rows(
+    rows: Sequence[dict[str, Any]], paths: set[str], sizes: set[int]
+) -> None:
+    """Warn about scanned images that a sibling benchmark bundle records as held out."""
+    if not paths and not sizes:
+        return
+    for row in rows:
+        hit = _benchmark_hit(row["sample_id"], int(row["image"]["size"]), paths, sizes)
+        if hit is not None:
+            print(
+                f"Warning: {row['sample_id']} matches {hit} in evaluation.json; "
+                "benchmark images must not train.",
+                file=sys.stderr,
+            )

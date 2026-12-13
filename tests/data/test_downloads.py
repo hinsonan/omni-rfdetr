@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import tempfile
 import threading
-import unittest
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+
+import pytest
 
 from omni.core.storage import Budget
 from omni.data.subset import SubsetWriter, fetch_images
@@ -48,89 +48,75 @@ def _stub_download(
     return {"path": relative, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
 
 
-class BudgetTest(unittest.TestCase):
-    def test_spend_and_check_stay_consistent_under_concurrency(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="omni-budget-") as temporary:
-            budget = Budget(Path(temporary), 100_000, 10_000_000, 0)
-            threads, calls, amount = 8, 400, 3
-            barrier = threading.Barrier(threads)
+def test_spend_and_check_stay_consistent_under_concurrency(tmp_path: Path) -> None:
+    budget = Budget(tmp_path, 100_000, 10_000_000, 0)
+    threads, calls, amount = 8, 400, 3
+    barrier = threading.Barrier(threads)
 
-            def spend_many() -> None:
-                """Charge the budget from one worker thread."""
-                barrier.wait()
-                for _ in range(calls):
-                    budget.spend(transferred=amount, stored=amount)
+    def spend_many() -> None:
+        """Charge the budget from one worker thread."""
+        barrier.wait()
+        for _ in range(calls):
+            budget.spend(transferred=amount, stored=amount)
 
-            workers = [threading.Thread(target=spend_many) for _ in range(threads)]
-            for worker in workers:
-                worker.start()
-            for worker in workers:
-                worker.join()
+    workers = [threading.Thread(target=spend_many) for _ in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
 
-            total = threads * calls * amount
-            self.assertEqual(budget.transferred, total)
-            self.assertEqual(budget.stored, total)
-            self.assertEqual(budget.transfer_allowance(), 100_000 - total)
-            budget.check(10_000_000 - total)
-            budget.check(100_000 - total, network=True)
-            with self.assertRaises(ValueError):
-                budget.check(10_000_000 - total + 1)
-            with self.assertRaises(ValueError):
-                budget.check(100_000 - total + 1, network=True)
+    total = threads * calls * amount
+    assert budget.transferred == total
+    assert budget.stored == total
+    assert budget.transfer_allowance() == 100_000 - total
+    budget.check(10_000_000 - total)
+    budget.check(100_000 - total, network=True)
+    with pytest.raises(ValueError):
+        budget.check(10_000_000 - total + 1)
+    with pytest.raises(ValueError):
+        budget.check(100_000 - total + 1, network=True)
 
 
-class FetchImagesTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="omni-downloads-")
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+def test_parallel_fetch_publishes_the_same_manifest_as_sequential(tmp_path: Path) -> None:
+    sequential = _writer(tmp_path / "sequential", _samples())
+    parallel = _writer(tmp_path / "parallel", _samples())
+    with patch("omni.data.subset.download", _stub_download):
+        fetch_images(sequential, workers=1)
+        fetch_images(parallel, workers=4)
 
-    def test_parallel_fetch_publishes_the_same_manifest_as_sequential(self) -> None:
-        sequential = _writer(self.root / "sequential", _samples())
-        parallel = _writer(self.root / "parallel", _samples())
-        with patch("omni.data.subset.download", _stub_download):
-            fetch_images(sequential, workers=1)
-            fetch_images(parallel, workers=4)
-
-        self.assertEqual(parallel.manifest, sequential.manifest)
-        self.assertTrue(all(sample["status"] == "complete" for sample in parallel.manifest["samples"]))
-        for sample in parallel.manifest["samples"]:
-            self.assertTrue((parallel.budget.root / sample["path"]).is_file())
-
-    def test_checkpoints_publish_completed_samples_to_disk(self) -> None:
-        writer = _writer(self.root, _samples()[:4])
-        with patch("omni.data.subset.download", _stub_download):
-            fetch_images(writer, workers=2, checkpoint_every=2)
-
-        self.assertTrue(writer.path.is_file())
-        manifest = json.loads(writer.path.read_text())
-        self.assertEqual(len(manifest["samples"]), 4)
-        self.assertTrue(all(sample["status"] == "complete" for sample in manifest["samples"]))
-        self.assertEqual(writer.manifest, manifest)
-
-    def test_failure_marks_the_sample_missing_and_reraises(self) -> None:
-        def failing_download(
-            source: Any, relative: str, budget: Budget, *, attempts: int = 3, verbose: bool = True
-        ) -> dict[str, Any]:
-            """Fail immediately, standing in for an unreachable source."""
-            del source, relative, budget, attempts, verbose
-            raise OSError("boom")
-
-        writer = _writer(self.root, _samples()[:4])
-        with patch("omni.data.subset.download", failing_download):
-            with self.assertRaises(OSError):
-                fetch_images(writer, workers=2)
-
-        self.assertEqual(writer.manifest["samples"][0]["status"], "missing")
-        self.assertIn("boom", writer.manifest["samples"][0]["error"])
-
-    def test_non_positive_settings_are_rejected(self) -> None:
-        writer = _writer(self.root, _samples()[:1])
-        with self.assertRaises(ValueError):
-            fetch_images(writer, workers=0)
-        with self.assertRaises(ValueError):
-            fetch_images(writer, checkpoint_every=0)
+    assert parallel.manifest == sequential.manifest
+    assert all(sample["status"] == "complete" for sample in parallel.manifest["samples"])
+    for sample in parallel.manifest["samples"]:
+        assert (parallel.budget.root / sample["path"]).is_file()
+    with pytest.raises(ValueError):
+        fetch_images(parallel, workers=0)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_checkpoints_publish_completed_samples_to_disk(tmp_path: Path) -> None:
+    writer = _writer(tmp_path, _samples()[:4])
+    with patch("omni.data.subset.download", _stub_download):
+        fetch_images(writer, workers=2, checkpoint_every=2)
+
+    assert writer.path.is_file()
+    manifest = json.loads(writer.path.read_text())
+    assert len(manifest["samples"]) == 4
+    assert all(sample["status"] == "complete" for sample in manifest["samples"])
+    assert writer.manifest == manifest
+    with pytest.raises(ValueError):
+        fetch_images(writer, checkpoint_every=0)
+
+
+def test_failure_marks_the_sample_missing_and_reraises(tmp_path: Path) -> None:
+    def failing_download(
+        source: Any, relative: str, budget: Budget, *, attempts: int = 3, verbose: bool = True
+    ) -> dict[str, Any]:
+        """Fail immediately, standing in for an unreachable source."""
+        del source, relative, budget, attempts, verbose
+        raise OSError("boom")
+
+    writer = _writer(tmp_path, _samples()[:4])
+    with patch("omni.data.subset.download", failing_download), pytest.raises(OSError):
+        fetch_images(writer, workers=2)
+
+    assert writer.manifest["samples"][0]["status"] == "missing"
+    assert "boom" in writer.manifest["samples"][0]["error"]

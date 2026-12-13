@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from omni.core.storage import sha256
+from omni.core.storage import sha256, unique_temp
 
 MANIFEST = "run.json"
 HISTORY = "history.jsonl"
@@ -45,14 +45,18 @@ def write_json(path: Path, payload: Any) -> None:
         path: Destination file.
         payload: JSON-safe value; NaN and infinity are rejected.
     """
-    temporary = path.with_name(path.name + ".tmp")
+    temporary = unique_temp(path)
     text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     temporary.parent.mkdir(parents=True, exist_ok=True)
-    with temporary.open("w") as stream:
-        stream.write(text)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    try:
+        with temporary.open("w") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def read_json(path: Path) -> Any:

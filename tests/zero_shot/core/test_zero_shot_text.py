@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import tempfile
-import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch.nn import functional as F  # noqa: N812
 
@@ -39,82 +38,83 @@ def _encode_prompts(prompts: tuple[str, ...]) -> torch.Tensor:
     ])
 
 
-class TextBankTest(unittest.TestCase):
-    def setUp(self) -> None:
-        torch.manual_seed(0)
-        embeddings = F.normalize(torch.randn(3, 768), dim=-1)
-        self.bank = TextBank(
-            names=("cat", "dog", "bird"),
-            embeddings=embeddings,
+@pytest.fixture
+def bank() -> TextBank:
+    """Return a three-class bank with unit-norm random embeddings."""
+    torch.manual_seed(0)
+    return TextBank(
+        names=("cat", "dog", "bird"),
+        embeddings=F.normalize(torch.randn(3, 768), dim=-1),
+        template="a photo of a {class}",
+        model=SIGLIP_MODEL,
+        sha256="a" * 64,
+    )
+
+
+def test_support_exposes_labels_space_and_public_key(bank: TextBank) -> None:
+    support = bank.support(_StubModel("seg-nano:312:deadbeef"))
+    assert support.labels == ("cat", "dog", "bird")
+    assert support.space == "siglip2"
+    assert support.feature_key == "seg-nano:312:deadbeef"
+    assert support.source == SIGLIP_MODEL
+    assert support.embeddings.device.type == "cpu"
+    torch.testing.assert_close(support.embeddings, bank.embeddings)
+
+
+def test_save_load_round_trips_provenance(bank: TextBank, tmp_path: Path) -> None:
+    path = tmp_path / "text_bank.pt"
+    save_text_bank(bank, path)
+    loaded = load_text_bank(path)
+    assert loaded.names == bank.names
+    assert loaded.template == bank.template
+    assert loaded.model == bank.model
+    assert loaded.sha256 == bank.sha256
+    assert loaded.dim == bank.dim
+    torch.testing.assert_close(loaded.embeddings, bank.embeddings)
+
+
+def test_bank_rejects_wrong_shape() -> None:
+    with pytest.raises(ValueError):
+        TextBank(
+            names=("cat", "dog"),
+            embeddings=torch.zeros(3, 768),
             template="a photo of a {class}",
             model=SIGLIP_MODEL,
-            sha256="a" * 64,
+            sha256="b" * 64,
         )
 
-    def test_support_exposes_labels_space_and_public_key(self) -> None:
-        support = self.bank.support(_StubModel("seg-nano:312:deadbeef"))
-        self.assertEqual(support.labels, ("cat", "dog", "bird"))
-        self.assertEqual(support.space, "siglip2")
-        self.assertEqual(support.feature_key, "seg-nano:312:deadbeef")
-        self.assertEqual(support.source, SIGLIP_MODEL)
-        self.assertEqual(support.embeddings.device.type, "cpu")
-        torch.testing.assert_close(support.embeddings, self.bank.embeddings)
 
-    def test_save_load_round_trips_provenance(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "text_bank.pt"
-            save_text_bank(self.bank, path)
-            loaded = load_text_bank(path)
-        self.assertEqual(loaded.names, self.bank.names)
-        self.assertEqual(loaded.template, self.bank.template)
-        self.assertEqual(loaded.model, self.bank.model)
-        self.assertEqual(loaded.sha256, self.bank.sha256)
-        self.assertEqual(loaded.dim, self.bank.dim)
-        torch.testing.assert_close(loaded.embeddings, self.bank.embeddings)
-
-    def test_bank_rejects_wrong_shape(self) -> None:
-        with self.assertRaises(ValueError):
-            TextBank(
-                names=("cat", "dog"),
-                embeddings=torch.zeros(3, 768),
-                template="a photo of a {class}",
-                model=SIGLIP_MODEL,
-                sha256="b" * 64,
-            )
-
-    def test_build_rejects_bad_recipe_before_encoding(self) -> None:
-        with self.assertRaises(ValueError):
-            build_text_bank(("cat",), "no placeholder")
-        with self.assertRaises(ValueError):
-            build_text_bank(("cat", "cat"))
-
-    def test_digest_tracks_order_synonyms_and_embeddings(self) -> None:
-        with patch("omni.zero_shot.core.text.encode_siglip_text", side_effect=_encode_prompts):
-            original = build_text_bank(("cat", "dog"))
-            repeated = build_text_bank(("cat", "dog"))
-            reordered = build_text_bank(("dog", "cat"))
-            synonym = build_text_bank(("cat", "dog"), synonyms={"kitten": "cat"})
-        with patch(
-            "omni.zero_shot.core.text.encode_siglip_text", side_effect=lambda prompts: -_encode_prompts(prompts)
-        ):
-            changed_vectors = build_text_bank(("cat", "dog"))
-        self.assertEqual(original.sha256, repeated.sha256)
-        self.assertEqual(len({original.sha256, reordered.sha256, synonym.sha256, changed_vectors.sha256}), 4)
-
-    def test_build_lowercases_prompts_and_supports_multi_template_ensemble(self) -> None:
-        captured: list[tuple[str, ...]] = []
-
-        def record(prompts: tuple[str, ...]) -> torch.Tensor:
-            captured.append(prompts)
-            return _encode_prompts(prompts)
-
-        with patch("omni.zero_shot.core.text.encode_siglip_text", side_effect=record):
-            bank = build_text_bank(("Traffic Light",), templates=DEFAULT_TEMPLATES)
-        self.assertEqual(len(captured), 1)
-        self.assertEqual(len(captured[0]), len(DEFAULT_TEMPLATES))
-        self.assertTrue(all(prompt == prompt.lower() for prompt in captured[0]))
-        self.assertAlmostEqual(float(bank.embeddings[0].norm()), 1.0, places=5)
+def test_build_rejects_bad_recipe_before_encoding() -> None:
+    with pytest.raises(ValueError):
+        build_text_bank(("cat",), "no placeholder")
+    with pytest.raises(ValueError):
+        build_text_bank(("cat", "cat"))
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_digest_tracks_order_synonyms_and_embeddings() -> None:
+    with patch("omni.zero_shot.core.text.encode_siglip_text", side_effect=_encode_prompts):
+        original = build_text_bank(("cat", "dog"))
+        repeated = build_text_bank(("cat", "dog"))
+        reordered = build_text_bank(("dog", "cat"))
+        synonym = build_text_bank(("cat", "dog"), synonyms={"kitten": "cat"})
+    with patch(
+        "omni.zero_shot.core.text.encode_siglip_text", side_effect=lambda prompts: -_encode_prompts(prompts)
+    ):
+        changed_vectors = build_text_bank(("cat", "dog"))
+    assert original.sha256 == repeated.sha256
+    assert len({original.sha256, reordered.sha256, synonym.sha256, changed_vectors.sha256}) == 4
+
+
+def test_build_lowercases_prompts_and_supports_multi_template_ensemble() -> None:
+    captured: list[tuple[str, ...]] = []
+
+    def record(prompts: tuple[str, ...]) -> torch.Tensor:
+        captured.append(prompts)
+        return _encode_prompts(prompts)
+
+    with patch("omni.zero_shot.core.text.encode_siglip_text", side_effect=record):
+        bank = build_text_bank(("Traffic Light",), templates=DEFAULT_TEMPLATES)
+    assert len(captured) == 1
+    assert len(captured[0]) == len(DEFAULT_TEMPLATES)
+    assert all(prompt == prompt.lower() for prompt in captured[0])
+    assert float(bank.embeddings[0].norm()) == pytest.approx(1.0, abs=5e-6)

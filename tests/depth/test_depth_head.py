@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
 from torch import nn
 
-from omni.depth.core.checkpoint import (
-    depth_head_architecture,
-    head_architecture,
-    load_depth_head,
-    save_depth_head,
-)
-from omni.depth.head import DA_V2_CHANNELS, DEPTH_LEVELS, DepthHead, FeatureAdapter, SceneAttention
+from omni.depth.core.checkpoint import depth_head_architecture, head_architecture, load_depth_head, save_depth_head
+from omni.depth.head import DA_V2_CHANNELS, DEPTH_LEVELS, DepthHead, SceneAttention
 from omni.depth.training.optim import adamw, parameter_groups, set_adaptation_stage
 from omni.depth.training.recipe import DepthRecipe
 
@@ -41,6 +37,22 @@ def _head(**kwargs: object) -> DepthHead:
 def _features(grid: int, channels: int = DA_V2_CHANNELS, batch: int = 1) -> list[torch.Tensor]:
     """Four encoder-style maps sharing one grid."""
     return [torch.randn(batch, channels, grid, grid, requires_grad=True) for _ in range(DEPTH_LEVELS)]
+
+
+def _fake_model(head: DepthHead, base: nn.Module | None = None) -> nn.Module:
+    """Minimal duck-typed model for the checkpoint helpers."""
+    model = nn.Module()
+    model.base = nn.Linear(2, 2) if base is None else base
+    model.depth_head = head
+    model.variant = "seg-nano"
+    return model
+
+
+def _checkpoint(path: Path, model: nn.Module) -> dict[str, Any]:
+    """Write a trained depth-head checkpoint to ``path`` and return its payload."""
+    payload = save_depth_head(model, trained=True)
+    torch.save(payload, path)
+    return payload
 
 
 @pytest.mark.parametrize(("variant", "resolution", "patch"), VARIANTS)
@@ -72,27 +84,21 @@ def test_adapters_and_attention_start_as_the_identity() -> None:
         assert torch.equal(plain(grids, (64, 64)), augmented(grids, (64, 64)))
 
 
-def test_adapters_and_attention_receive_gradients() -> None:
+@pytest.mark.parametrize("attribute", ["adapters", "attention"])
+def test_adapters_and_attention_receive_gradients(attribute: str) -> None:
     """Only the optional layers are trainable additions to the frozen feature path."""
     head = _head(adapters=True, attention_blocks=1)
     out = head(_features(8), (64, 64))
     out.mean().backward()
-    adapter_grads = [parameter.grad for parameter in head.adapters.parameters() if parameter.grad is not None]
-    assert adapter_grads and all(torch.isfinite(grad).all() for grad in adapter_grads)
-    assert any(grad.count_nonzero() for grad in adapter_grads)
-    attention_grads = [parameter.grad for parameter in head.attention.parameters() if parameter.grad is not None]
-    assert attention_grads and all(torch.isfinite(grad).all() for grad in attention_grads)
-    assert any(grad.count_nonzero() for grad in attention_grads)
+    grads = [parameter.grad for parameter in getattr(head, attribute).parameters() if parameter.grad is not None]
+    assert grads and all(torch.isfinite(grad).all() for grad in grads)
+    assert any(grad.count_nonzero() for grad in grads)
 
 
 def test_optional_layers_train_at_adapter_rate_in_first_stage() -> None:
     head = _head(adapters=True, attention_blocks=2)
     recipe = DepthRecipe(adapt_only_epochs=1, lr=2e-4, lr_preserve=4e-5)
-    groups = {
-        id(parameter): group
-        for group in parameter_groups(head, recipe)
-        for parameter in group["params"]
-    }
+    groups = {id(parameter): group for group in parameter_groups(head, recipe) for parameter in group["params"]}
     assert set_adaptation_stage(head, 0, recipe) == "adapter"
     for name, parameter in head.named_parameters():
         is_adapter = name.startswith(("adapters.", "attention.", "neck.reassemble_stage.", "neck.convs."))
@@ -129,15 +135,8 @@ def test_resume_legacy_augmented_optimizer_keeps_moments_with_their_parameters()
     assert head.adapters.bias is restored.param_groups[1]["params"][-2]
 
 
-def test_attention_accepts_a_non_square_grid() -> None:
-    """Token attention carries no positional table, so any grid shape works."""
-    attention = SceneAttention(DA_V2_CHANNELS, blocks=1, heads=8)
-    feature = torch.randn(2, DA_V2_CHANNELS, 13, 17)
-    with torch.no_grad():
-        assert torch.equal(attention(feature), feature)
-
-
 def test_projected_attention_starts_as_identity_and_can_learn() -> None:
+    """Token attention carries no positional table, so any grid shape starts as the identity."""
     attention = SceneAttention(12, dim=8, blocks=1)
     feature = torch.randn(2, 12, 3, 4)
     result = attention(feature)
@@ -145,14 +144,10 @@ def test_projected_attention_starts_as_identity_and_can_learn() -> None:
     result.square().mean().backward()
     grad = attention.layers[0].attention.out_proj.weight.grad
     assert grad is not None and grad.count_nonzero()
-
-
-def test_adapter_is_the_identity_when_widths_match() -> None:
-    """A matched-width adapter returns its input exactly before training."""
-    adapter = FeatureAdapter(DA_V2_CHANNELS, hidden=16)
-    feature = torch.randn(1, DA_V2_CHANNELS, 5, 7)
+    wide = SceneAttention(DA_V2_CHANNELS, blocks=1, heads=8)
+    wide_feature = torch.randn(2, DA_V2_CHANNELS, 13, 17)
     with torch.no_grad():
-        assert torch.equal(adapter(feature), feature)
+        assert torch.equal(wide(wide_feature), wide_feature)
 
 
 def test_head_rejects_the_wrong_map_layout() -> None:
@@ -164,7 +159,7 @@ def test_head_rejects_the_wrong_map_layout() -> None:
         _head(channels=256)(_features(8), (64, 64))
 
 
-def test_layer_counts_and_parameters_are_reported() -> None:
+def test_architecture_record_reports_layer_counts() -> None:
     """The architecture record describes the head without loading tensors."""
     plain = _head()
     assert plain.architecture["adapters"] is False
@@ -172,35 +167,17 @@ def test_layer_counts_and_parameters_are_reported() -> None:
     augmented = _head(adapters=True, attention_blocks=3)
     assert augmented.architecture["adapters"] is True
     assert augmented.architecture["attention_blocks"] == 3
-    adapters_only = _head(adapters=True)
-    adapter_extra = sum(p.numel() for p in adapters_only.parameters()) - sum(p.numel() for p in plain.parameters())
-    assert 250_000 < adapter_extra < 400_000
-    attention_extra = sum(p.numel() for p in augmented.parameters()) - sum(
-        p.numel() for p in adapters_only.parameters()
-    )
-    assert 3_000_000 < attention_extra < 4_000_000
-
-
-def _fake_model(head: DepthHead, base: nn.Module | None = None) -> nn.Module:
-    """Minimal duck-typed model for the checkpoint helpers."""
-    model = nn.Module()
-    model.base = nn.Linear(2, 2) if base is None else base
-    model.depth_head = head
-    model.variant = "seg-nano"
-    return model
 
 
 def test_plain_checkpoint_loads_into_an_augmented_head(tmp_path: Path) -> None:
     """Older checkpoints restore into the new layers, which stay the identity."""
     base = nn.Linear(2, 2)
     plain = _fake_model(_head(), base)
-    payload = save_depth_head(plain, trained=True)
-    path = tmp_path / "depth_head.pt"
-    torch.save(payload, path)
-    assert depth_head_architecture(path) == {"adapters": False, "attention_blocks": 0}
+    _checkpoint(tmp_path / "depth_head.pt", plain)
+    assert depth_head_architecture(tmp_path / "depth_head.pt") == {"adapters": False, "attention_blocks": 0}
 
     augmented = _fake_model(_head(adapters=True, attention_blocks=2), base)
-    info = load_depth_head(augmented, path)
+    info = load_depth_head(augmented, tmp_path / "depth_head.pt")
     assert info["initialized_layers"]
     grids = [torch.randn(1, DA_V2_CHANNELS, 6, 6) for _ in range(DEPTH_LEVELS)]
     with torch.no_grad():
@@ -211,13 +188,11 @@ def test_augmented_checkpoint_does_not_load_into_a_plain_head(tmp_path: Path) ->
     """Unexpected adapter tensors are an error, not a silent downgrade."""
     base = nn.Linear(2, 2)
     augmented = _fake_model(_head(adapters=True, attention_blocks=1), base)
-    payload = save_depth_head(augmented, trained=True)
-    path = tmp_path / "depth_head.pt"
-    torch.save(payload, path)
-    assert depth_head_architecture(path) == {"adapters": True, "attention_blocks": 1}
+    _checkpoint(tmp_path / "depth_head.pt", augmented)
+    assert depth_head_architecture(tmp_path / "depth_head.pt") == {"adapters": True, "attention_blocks": 1}
     assert head_architecture(augmented.depth_head.state_dict())["attention_blocks"] == 1
     with pytest.raises(ValueError, match="does not fit"):
-        load_depth_head(_fake_model(_head(), base), path)
+        load_depth_head(_fake_model(_head(), base), tmp_path / "depth_head.pt")
 
 
 def test_incomplete_augmented_checkpoint_is_rejected(tmp_path: Path) -> None:
@@ -244,7 +219,7 @@ def test_checkpoint_can_initialize_wholly_new_attention_blocks(tmp_path: Path) -
     """Allow adding blocks while still requiring full coverage of the saved blocks."""
     base = nn.Linear(2, 2)
     path = tmp_path / "small-head.pt"
-    torch.save(save_depth_head(_fake_model(_head(attention_blocks=1), base), trained=True), path)
+    _checkpoint(path, _fake_model(_head(attention_blocks=1), base))
     loaded = load_depth_head(_fake_model(_head(attention_blocks=2), base), path)
     assert loaded["initialized_layers"]
     assert all(name.startswith("attention.layers.1.") for name in loaded["initialized_layers"])

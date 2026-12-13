@@ -13,7 +13,6 @@ row helpers live in ``omni.zero_shot.eval.common``.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sys
 from collections.abc import Sequence
@@ -24,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from omni.core.artifacts import command_state, write_json
 from omni.core.paths import resolve_dataset
 from omni.core.storage import sha256
+from omni.data.fsod import support_order_key
 from omni.zero_shot.core.index import read_published_classes, read_published_partition, validate_published_splits
 from omni.zero_shot.eval.common import (
     ZeroShotEvalConfig,
@@ -40,6 +40,7 @@ from omni.zero_shot.eval.common import (
 from omni.zero_shot.eval.eval import (
     decode_query_scores,
     encode_image_queries,
+    protocol_fields,
     resolve_eval_templates,
     score_banks,
     summarize,
@@ -229,7 +230,9 @@ def nested_support_rows(
     selected: dict[str, list[dict[str, Any]]] = {}
     for name in classes:
         candidates = [row for row in rows if name in row.get("support_classes", ())]
-        candidates.sort(key=lambda row: hashlib.sha256(f"{seed}:{row['sample_id']}".encode()).hexdigest())
+        candidates.sort(
+            key=lambda row: support_order_key(seed=seed, group=name, sample_id=row["sample_id"], episode=None)
+        )
         if len(candidates) < shots:
             raise ValueError(f"Not enough support images for {name!r}: {len(candidates)} < {shots}")
         selected[str(name)] = candidates[:shots]
@@ -459,24 +462,12 @@ def _protocol(
     Returns:
         Template, blending, threshold, NMS, shot, seed and digest fields.
     """
-    from omni.zero_shot.core.metrics import DEFAULT_IOU_THRESHOLDS
-
-    template, templates = resolve_eval_templates(config.template, checkpoint)
     return {
-        "schema": 1,
+        **protocol_fields(config, checkpoint),
         "mode": "fsod",
-        "template": template,
-        "templates": list(templates),
-        "alpha": config.alpha,
-        "threshold": config.threshold,
-        "nms_iou": config.nms_iou,
-        "top_k": config.top_k,
-        "iou_thresholds": list(DEFAULT_IOU_THRESHOLDS),
         "shots": list(shot_counts),
         "dataset_shots": declared,
         "seed": seed,
-        "support_aggregate": config.support_aggregate,
-        "visual_space": config.visual_space,
         "calibrate_blend": True,
         "checkpoint_sha256": str(checkpoint.get("sha256", "")),
     }

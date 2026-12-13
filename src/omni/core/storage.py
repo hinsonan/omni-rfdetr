@@ -14,26 +14,176 @@ import re
 import shutil
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from stat import S_ISLNK
 from typing import IO, Any
 
 #: Streaming copy size for hashing and extraction.
 CHUNK = 1024 * 1024
+#: Distinct parent directories above which ``RootResolver.warm`` resolves on a pool.
+_PARALLEL_WARM = 512
 
 
 def safe_path(root: Path, relative: str) -> Path:
     """Reject absolute/traversal paths and symlinks escaping the selected root."""
-    posix = PurePosixPath(relative)
-    if posix.is_absolute() or ".." in posix.parts or "\\" in relative or not posix.parts:
-        raise ValueError(f"Unsafe relative path: {relative!r}")
-    target = root.joinpath(*posix.parts)
+    target = root.joinpath(*_relative_parts(relative))
     if not target.resolve().is_relative_to(root.resolve()):
         raise ValueError(f"Path escapes its root: {relative!r}")
     return target
+
+
+def stat_worker_limit() -> int:
+    """Resolve the stat worker limit from ``OMNI_SCAN_THREADS`` or the CPU count.
+
+    Returns:
+        A positive worker limit.
+
+    Raises:
+        ValueError: If ``OMNI_SCAN_THREADS`` is not a positive integer.
+    """
+    configured = os.environ.get("OMNI_SCAN_THREADS")
+    if configured is None:
+        return min(32, 4 * (os.cpu_count() or 4))
+    try:
+        limit = int(configured)
+    except ValueError as error:
+        raise ValueError(f"OMNI_SCAN_THREADS must be a positive integer, got {configured!r}.") from error
+    if limit < 1:
+        raise ValueError(f"OMNI_SCAN_THREADS must be a positive integer, got {configured!r}.")
+    return limit
+
+
+class RootResolver:
+    """Stat many relative paths under one root with one resolve per directory.
+
+    A split list is already validated lexically, so resolving the target is only
+    needed when the final name is a symlink. The parent directory is resolved once
+    and cached, which turns a cold split read from two ``resolve`` calls per image
+    into one ``lstat`` and a handful of directory resolutions.
+    """
+
+    def __init__(self, root: Path, relatives: Iterable[str] | None = None) -> None:
+        """Pin the root and optionally pre-resolve every parent in ``relatives``.
+
+        Args:
+            root: Root every relative path is measured from.
+            relatives: Paths whose parent directories should be cached up front.
+        """
+        self.root = Path(root).expanduser().resolve()
+        self._parents: dict[str, Path] = {}
+        self._lock = threading.Lock()
+        if relatives is not None:
+            self.warm(relatives)
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop the lock so a resolver can be pickled to a worker process."""
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Rebuild the lock a pickled resolver cannot carry."""
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
+
+    def warm(self, relatives: Iterable[str]) -> None:
+        """Resolve and cache each distinct parent directory under the root.
+
+        Args:
+            relatives: Relative posix paths whose parents should be cached.
+
+        Raises:
+            ValueError: If a parent directory resolves outside the root.
+        """
+        keys = {_parent_key(relative) for relative in relatives}
+        if len(keys) <= _PARALLEL_WARM:
+            for key in keys:
+                self._parent(key)
+            return
+        workers = min(stat_worker_limit(), max(1, len(keys) // 256))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for key, resolved in zip(keys, pool.map(self._resolve_parent, keys), strict=True):
+                self._parents[key] = resolved
+
+    def stat(self, relative: str) -> os.stat_result:
+        """Stat one file under the root, following only a contained symlink.
+
+        Args:
+            relative: Relative posix path below :attr:`root`.
+
+        Returns:
+            The file's ``os.stat_result``.
+
+        Raises:
+            ValueError: If the path is unsafe, a symlink loops, or a symlink
+                resolves outside the root.
+            OSError: If the file or one of its parent directories is missing.
+        """
+        parts = _relative_parts(relative)
+        parent = self._parent(_join_parts(parts[:-1]))
+        target = os.path.join(str(parent), parts[-1])
+        info = os.lstat(target)
+        if S_ISLNK(info.st_mode):
+            try:
+                resolved = Path(target).resolve(strict=True)
+            except RuntimeError as error:  # A symlink loop before Python 3.13.
+                raise ValueError(f"Path is a symlink loop: {relative!r}") from error
+            if not resolved.is_relative_to(self.root):
+                raise ValueError(f"Path escapes its root: {relative!r}")
+            info = os.stat(resolved)
+        return info
+
+    def _parent(self, key: str) -> Path:
+        """Return the cached, resolved parent directory for one parent key."""
+        cached = self._parents.get(key)
+        if cached is not None:
+            return cached
+        with self._lock:
+            cached = self._parents.get(key)
+            if cached is None:
+                self._parents[key] = cached = self._resolve_parent(key)
+        return cached
+
+    def _resolve_parent(self, key: str) -> Path:
+        """Resolve and validate one parent directory key under the root."""
+        directory = self.root.joinpath(*PurePosixPath(key).parts) if key else self.root
+        resolved = directory.resolve()
+        if not resolved.is_relative_to(self.root):
+            raise ValueError(f"Path escapes its root: {key!r}")
+        return resolved
+
+
+def _relative_parts(relative: str) -> tuple[str, ...]:
+    """Validate a relative posix path and return its parts.
+
+    Args:
+        relative: Path text from a split list or a caller.
+
+    Returns:
+        The validated parts, never empty.
+
+    Raises:
+        ValueError: If the path is empty, absolute, traversing or uses a backslash.
+    """
+    posix = PurePosixPath(relative)
+    if posix.is_absolute() or ".." in posix.parts or "\\" in relative or not posix.parts:
+        raise ValueError(f"Unsafe relative path: {relative!r}")
+    return posix.parts
+
+
+def _join_parts(parts: tuple[str, ...]) -> str:
+    """Join validated path parts back to the relative text used as a cache key."""
+    return "/".join(parts)
+
+
+def _parent_key(relative: str) -> str:
+    """Return the validated parent directory text of one relative path."""
+    return _join_parts(_relative_parts(relative)[:-1])
 
 
 def hash_file(path: Path, algorithm: str = "sha256") -> str:
@@ -84,7 +234,7 @@ def json_bytes(
 
 def atomic_write_bytes(path: Path, payload: bytes) -> None:
     """Write bytes to a unique temporary file beside ``path`` and replace atomically."""
-    temporary = _unique_temp(path)
+    temporary = unique_temp(path)
     try:
         with temporary.open("xb") as stream:
             stream.write(payload)
@@ -109,44 +259,45 @@ def atomic_json(
     given, which data-root manifests need; run artifacts use ``write_json`` (fsync).
     """
     payload = json_bytes(value, sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=allow_nan)
-    if budget is None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(path, payload)
-        return
-    budget.check(len(payload))  # Old and temporary files coexist until replace.
+    if budget is not None:
+        budget.check(len(payload))  # Old and temporary files coexist until replace.
+        path = safe_path(budget.root, path.relative_to(budget.root).as_posix())
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = _unique_temp(safe_path(budget.root, path.relative_to(budget.root).as_posix()))
     previous_size = path.stat().st_size if path.exists() else 0
+    atomic_write_bytes(path, payload)
+    if budget is not None:
+        budget.spend(stored=len(payload) - previous_size)
+
+
+def unique_temp(path: Path) -> Path:
+    """Return a collision-free temporary sibling path for atomic replacement."""
+    suffix = f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    return path.with_name(path.name + suffix)
+
+
+def atomic_copy(source: Path, destination: Path) -> None:
+    """Copy a file to ``destination`` atomically via a temporary sibling."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = unique_temp(destination)
     try:
-        with temporary.open("xb") as stream:
-            stream.write(payload)
-        temporary.replace(path)
+        shutil.copy2(source, temporary)
+        temporary.replace(destination)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    budget.spend(stored=len(payload) - previous_size)
-
-
-def _unique_temp(path: Path) -> Path:
-    """Return a collision-free temporary sibling path for atomic replacement.
-
-    Args:
-        path: Target file path whose parent holds the temporary file.
-
-    Returns:
-        A sibling path tagged with process id, thread id and random hex.
-    """
-    suffix = f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
-    return path.with_name(path.name + suffix)
 
 
 def atomic_torch(path: Path, value: Any) -> None:
     import torch
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    torch.save(value, temporary)
-    temporary.replace(path)
+    temporary = unique_temp(path)
+    try:
+        torch.save(value, temporary)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 @dataclass
