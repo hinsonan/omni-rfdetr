@@ -98,8 +98,10 @@ same image root, split files and selection options can reuse those rows without 
 the image tree or statting every image at startup. This trusts the saved membership:
 new images are picked up only by a scan. As each listed image is first used, the batch
 sampler resolves its path under the image root and checks its size and modification
-time against the saved row before using or filling the teacher cache. A missing image,
-changed stat, or symlink that escapes the image root stops that resume. Same-size edits
+time against the saved row before using or filling the teacher cache. A missing image or
+a symlink that escapes the image root stops that resume. A changed stat stops a run-local
+snapshot, but a split index (`rows.idx`) instead refreshes the stat and refills that
+image's teacher label, printing a warning for the first three. Same-size edits
 that preserve mtime require `--verify-bytes` to detect stale teacher labels. Older runs
 and unusable snapshots fall back to the usual scan or `--split` read. Use `--rescan`
 to check the whole directory or `--verify-bytes` to keep an explicit split and refresh

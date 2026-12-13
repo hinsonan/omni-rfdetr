@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import pickle
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import numpy as np
@@ -11,9 +13,11 @@ import torch
 from PIL import Image
 from torch.utils.data import RandomSampler
 
+from omni.core.storage import RootResolver
 from omni.data import teacher_cache
 from omni.data.image_source import scan_image_directory
 from omni.data.teacher_cache import CacheSpec
+from omni.depth.training import imgdir
 from omni.depth.training.fill import (
     FillBatchSampler,
     attach_teacher,
@@ -188,3 +192,61 @@ def test_dataset_pickles_and_rebuilds_its_runtime_helpers(image_tree) -> None:
     train.close()
     assert train.missing(list(range(len(train)))) == list(range(len(train)))
     train.close()
+
+
+@pytest.mark.parametrize("refresh", [True, False])
+def test_changed_source_refreshes_for_index_rows_and_fails_for_snapshots(image_tree, refresh) -> None:
+    """A split index refreshes a changed stat; a run-local snapshot still fails on it."""
+    images, cache, rows = image_tree
+    spec = _spec(images, cache)
+    train, _valid = build_imgdir_datasets(rows, spec, image_size=64, recipe=Recipe)
+    train.fill(train.missing(list(range(len(train)))), FakeTeacher())
+    train.close()
+    (images / train.rows[0]["sample_id"]).write_bytes(b"different-size")
+    checked, _valid = build_imgdir_datasets(
+        rows, spec, image_size=64, recipe=Recipe, check_source_stat=True, refresh_source_stat=refresh
+    )
+    if refresh:
+        assert checked.missing([0]) == [0]
+        assert checked.refreshed == 1
+    else:
+        with pytest.raises(ValueError, match="changed or is missing"):
+            checked.missing([0])
+    checked.close()
+
+
+def test_source_resolver_is_built_once_for_a_parallel_batch(image_tree, monkeypatch) -> None:
+    """Parallel verification must share one resolver instead of building one per worker."""
+    images, cache, rows = image_tree
+    spec = _spec(images, cache)
+    built: list[RootResolver] = []
+
+    class CountingResolver(RootResolver):
+        """Record each construction before delegating to the real resolver."""
+
+        def __init__(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
+            built.append(self)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(imgdir, "RootResolver", CountingResolver)
+    train, _valid = build_imgdir_datasets(rows, spec, image_size=64, recipe=Recipe, check_source_stat=True)
+    try:
+        assert train.missing(list(range(4))) == list(range(4))
+        assert len(built) == 1
+    finally:
+        train.close()
+
+
+def test_helpers_are_rebuilt_in_a_forked_process(image_tree) -> None:
+    """A dataset inherited across fork must not reuse the parent's verification pool."""
+    images, cache, rows = image_tree
+    spec = _spec(images, cache)
+    train, _valid = build_imgdir_datasets(rows, spec, image_size=64, recipe=Recipe, check_source_stat=True)
+    try:
+        assert train.missing(list(range(4))) == list(range(4))
+        with mock.patch.object(imgdir.os, "getpid", return_value=os.getpid() + 1):
+            with mock.patch.object(imgdir, "ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pool:
+                assert train.missing(list(range(4))) == list(range(4))
+        assert pool.call_count == 1
+    finally:
+        train.close()
