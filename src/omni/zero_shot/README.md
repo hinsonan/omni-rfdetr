@@ -257,7 +257,8 @@ flowchart TD
 
 ### Few-shot details
 
-- `nested_support_rows` sorts each class's candidates by `sha256(f"{seed}:{sample_id}")`. Shots 1/2/5/10 are nested.
+- `nested_support_rows` sorts each class's candidates by the same key as the published build, `support_order_key(seed=..., group=<class>, sample_id=...)` in `omni.data.fsod`. Shots 1/2/5/10 are nested.
+- Protocol note: few-shot evaluations at `k` below the declared shots that ran before this key change selected a different support subset. Do not compare their mAP with results produced after the change.
 - `support_prototypes` uses `encode_support(..., space=visual_space, aggregate=...)`. `--visual-space siglip2` uses the adapted head; `raw` uses normalized pooled backbone features. Boxes in one image are averaged before images under `per_image`.
 - Support and query are disjoint by `sample_id` and RGB digest. The evaluator rechecks identities, digests and references to the test index.
 - `alpha=1` is zero-shot, `alpha=0` is pure prototypes. Blended text and visual scores are distribution-aligned before mixing; the run records `calibrate_blend: true` in its protocol.

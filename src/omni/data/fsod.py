@@ -527,6 +527,25 @@ def _native_box(box: dict[str, Any], width: int, height: int) -> list[float] | N
     return [x, y, box_w, box_h]
 
 
+def support_order_key(*, seed: int, group: str, sample_id: str, episode: int | None = None) -> bytes:
+    """Return the stable digest that orders one class's support candidates.
+
+    The evaluation side reuses this key so that a k-shot selection is a prefix of
+    the published order.
+
+    Args:
+        seed: Sampling seed.
+        group: Novel class name the candidate is ranked for.
+        sample_id: Candidate's sample identifier.
+        episode: Optional episode index for independent episodes.
+
+    Returns:
+        SHA-256 digest bytes used as the sort key.
+    """
+    prefix = f"{seed}" if episode is None else f"{seed}:{episode}"
+    return hashlib.sha256(f"{prefix}:{group}:{sample_id}".encode()).digest()
+
+
 def _sample_shots(
     rows: list[dict[str, Any]],
     classes: list[str],
@@ -558,7 +577,6 @@ def _sample_shots(
         raise ValueError("shots must be positive.")
     by_id = {row["sample_id"]: row for row in rows}
     selected: dict[str, set[str]] = {}
-    prefix = f"{seed}" if episode is None else f"{seed}:{episode}"
     for name in classes:
         candidates = [row for row in rows if _has_non_crowd_class(row, name)]
         if len(candidates) < shots:
@@ -566,7 +584,9 @@ def _sample_shots(
                 f"Not enough images for novel class {name!r}: {len(candidates)} < {shots}."
             )
         candidates.sort(
-            key=lambda row: hashlib.sha256(f"{prefix}:{name}:{row['sample_id']}".encode()).digest()
+            key=lambda row: support_order_key(
+                seed=seed, group=name, sample_id=row["sample_id"], episode=episode
+            )
         )
         for row in candidates[:shots]:
             selected.setdefault(row["sample_id"], set()).add(name)
