@@ -32,6 +32,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
+from omni.core.storage import atomic_write_bytes
 from omni.data.teacher_pins import TEACHER
 
 DEFAULT_PREPROCESS = "da3-upper-bound-504"
@@ -504,6 +505,42 @@ def load_index(cache: Path) -> dict[str, Any]:
     return value
 
 
+def record_index(cache: Path, spec: CacheSpec) -> None:
+    """Record the cache identity in ``index.json``, refusing a different image root.
+
+    ``index.json`` has a single writer of record: this run. Counters are advisory.
+
+    Args:
+        cache: Cache root.
+        spec: Cache identity to record.
+
+    Raises:
+        ValueError: If the cache already belongs to another image root.
+    """
+    recorded = load_index(cache).get("image_root")
+    if recorded and Path(recorded) != spec.root:
+        raise ValueError(
+            f"Cache {cache} belongs to image root {recorded}, not {spec.root}. "
+            "Use a different --cache or the matching images."
+        )
+    update_index(
+        cache,
+        schema=3,
+        kind="omni-teacher-cache",
+        image_root=str(spec.root),
+        teacher={
+            "model": TEACHER,
+            "revision": spec.teacher_revision,
+            "code_revision": spec.code_revision,
+            "precision": spec.teacher_precision,
+            "sky_threshold": spec.sky_threshold,
+        },
+        preprocess=spec.preprocess,
+        dtype=spec.storage_dtype,
+        key_version="omni-depth-teacher-v3-root",
+    )
+
+
 def update_index(cache: Path, **fields: Any) -> None:
     """Merge fields into ``index.json`` under an exclusive lock.
 
@@ -540,14 +577,7 @@ def _write_index(cache: Path, index: dict[str, Any]) -> None:
         cache: Cache root.
         index: Mapping to serialise.
     """
-    payload = json.dumps(index, indent=2, sort_keys=True).encode()
-    temporary = cache / f"index.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        temporary.write_bytes(payload)
-        os.replace(temporary, cache / "index.json")
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(cache / "index.json", json.dumps(index, indent=2, sort_keys=True).encode())
 
 
 def _acquire_lock(lock: Path) -> int:

@@ -61,16 +61,7 @@ def fetch_hypersim(job: FetchJob, writer: SubsetWriter) -> None:
         job: Selection parameters; ``max_per_group`` caps frames per scene (default 25).
         writer: Manifest writer for this selection.
     """
-    index_path = job.option("index")
-    if index_path:
-        _fetch_indexed(
-            job,
-            writer,
-            index_path=index_path,
-            default_license="CC-BY-SA-3.0",
-            default_license_url="https://creativecommons.org/licenses/by-sa/3.0/",
-            default_cap=25,
-        )
+    if _fetch_from_index(job, writer, "hypersim"):
         return
     version, raw = raw_location("hypersim")
     csv_record = _download_meta(HYPERSIM_SPLIT, "hypersim", version, raw, writer)
@@ -106,16 +97,7 @@ def fetch_mapillary(job: FetchJob, writer: SubsetWriter) -> None:
         job: Selection parameters; ``max_per_group`` caps frames per sequence (default 10).
         writer: Manifest writer for this selection.
     """
-    index_path = job.option("index")
-    if index_path:
-        _fetch_indexed(
-            job,
-            writer,
-            index_path=index_path,
-            default_license="CC-BY-SA-4.0",
-            default_license_url="https://creativecommons.org/licenses/by-sa/4.0/",
-            default_cap=10,
-        )
+    if _fetch_from_index(job, writer, "mapillary"):
         return
     token = job.option("token") or os.environ.get("MAPILLARY_ACCESS_TOKEN", "")
     if not token:
@@ -138,17 +120,7 @@ def fetch_openaerialmap(job: FetchJob, writer: SubsetWriter) -> None:
         job: Selection parameters; ``max_per_group`` caps images per provider (default 50).
         writer: Manifest writer for this selection.
     """
-    index_path = job.option("index")
-    if index_path:
-        _fetch_indexed(
-            job,
-            writer,
-            index_path=index_path,
-            default_license="CC-BY-4.0",
-            default_license_url="https://creativecommons.org/licenses/by/4.0/",
-            default_cap=50,
-            require_permissive_oam=True,
-        )
+    if _fetch_from_index(job, writer, "openaerialmap"):
         return
     rows = _query_openaerialmap(job.count or 500, writer)
     cap = job.max_per_group if job.max_per_group is not None else 50
@@ -163,16 +135,7 @@ def fetch_trans10k(job: FetchJob, writer: SubsetWriter) -> None:
             HF dataset files for ``rdyzakya/Trans10K-v2``.
         writer: Manifest writer for this selection.
     """
-    index_path = job.option("index")
-    if index_path:
-        _fetch_indexed(
-            job,
-            writer,
-            index_path=index_path,
-            default_license="Apache-2.0-academic",
-            default_license_url="https://github.com/xieenze/Segment_Transparent_Objects",
-            default_cap=None,
-        )
+    if _fetch_from_index(job, writer, "trans10k"):
         return
     repo = job.option("hf_repo") or "rdyzakya/Trans10K-v2"
     rows = _query_hf_image_files(
@@ -192,16 +155,7 @@ def fetch_blendedmvs(job: FetchJob, writer: SubsetWriter) -> None:
         job: Selection parameters; ``max_per_group`` caps views per scene (default 20).
         writer: Manifest writer for this selection.
     """
-    index_path = job.option("index")
-    if index_path:
-        _fetch_indexed(
-            job,
-            writer,
-            index_path=index_path,
-            default_license="CC-BY-4.0",
-            default_license_url="https://creativecommons.org/licenses/by/4.0/",
-            default_cap=20,
-        )
+    if _fetch_from_index(job, writer, "blendedmvs"):
         return
     base_url = (job.option("base_url") or "").rstrip("/")
     if not base_url:
@@ -229,16 +183,7 @@ def fetch_suim(job: FetchJob, writer: SubsetWriter) -> None:
             files for ``SatwikKambham/suim``.
         writer: Manifest writer for this selection.
     """
-    index_path = job.option("index")
-    if index_path:
-        _fetch_indexed(
-            job,
-            writer,
-            index_path=index_path,
-            default_license="MIT-code-verify-images",
-            default_license_url="https://irvlab.cs.umn.edu/resources/suim-dataset",
-            default_cap=None,
-        )
+    if _fetch_from_index(job, writer, "suim"):
         return
     repo = job.option("hf_repo") or "SatwikKambham/suim"
     rows = _query_hf_image_files(
@@ -258,16 +203,7 @@ def fetch_tartanair(job: FetchJob, writer: SubsetWriter) -> None:
         job: Selection parameters; ``max_per_group`` caps frames per trajectory (default 25).
         writer: Manifest writer for this selection.
     """
-    index_path = job.option("index")
-    if index_path:
-        _fetch_indexed(
-            job,
-            writer,
-            index_path=index_path,
-            default_license="CC-BY-4.0",
-            default_license_url="https://creativecommons.org/licenses/by/4.0/",
-            default_cap=25,
-        )
+    if _fetch_from_index(job, writer, "tartanair"):
         return
     raw_envs = job.option("environments") or "abandonedfactory,amusement,carwelding"
     envs = [e.strip() for e in raw_envs.split(",") if e.strip()]
@@ -297,6 +233,36 @@ def fetch_tartanair(job: FetchJob, writer: SubsetWriter) -> None:
     for record in records:
         writer.manifest["sources"].append(record)
         record_source(writer.budget.root, "tartanair", version, record)
+
+
+#: Local-index defaults per dataset: license, license URL, default cap and OAM strictness.
+_INDEXED_DEFAULTS: dict[str, tuple[str, str, int | None, bool]] = {
+    "hypersim": ("CC-BY-SA-3.0", "https://creativecommons.org/licenses/by-sa/3.0/", 25, False),
+    "mapillary": ("CC-BY-SA-4.0", "https://creativecommons.org/licenses/by-sa/4.0/", 10, False),
+    "openaerialmap": ("CC-BY-4.0", "https://creativecommons.org/licenses/by/4.0/", 50, True),
+    "trans10k": ("Apache-2.0-academic", "https://github.com/xieenze/Segment_Transparent_Objects", None, False),
+    "blendedmvs": ("CC-BY-4.0", "https://creativecommons.org/licenses/by/4.0/", 20, False),
+    "suim": ("MIT-code-verify-images", "https://irvlab.cs.umn.edu/resources/suim-dataset", None, False),
+    "tartanair": ("CC-BY-4.0", "https://creativecommons.org/licenses/by/4.0/", 25, False),
+}
+
+
+def _fetch_from_index(job: FetchJob, writer: SubsetWriter, dataset: str) -> bool:
+    """Fetch from the job's local index when one is given and report whether it did."""
+    index_path = job.option("index")
+    if not index_path:
+        return False
+    license_id, license_url, cap, strict = _INDEXED_DEFAULTS[dataset]
+    _fetch_indexed(
+        job,
+        writer,
+        index_path=index_path,
+        default_license=license_id,
+        default_license_url=license_url,
+        default_cap=cap,
+        require_permissive_oam=strict,
+    )
+    return True
 
 
 def _fetch_indexed(

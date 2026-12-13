@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from omni.core.paths import label_set_dir, resolve_label_set, resolve_selection
 from omni.data.collection import CollectionConfig
+from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION, TEACHER
 
 if TYPE_CHECKING:
     from omni.data.label_config import LabelConfig
@@ -126,9 +127,8 @@ def _validate_label_set(config: CollectionConfig, path: Path) -> None:
     if (
         manifest.get("status") != "complete"
         or sidecar.get("hash") != digest
-        or recipe.get("teacher") != "depth-anything/DA3MONO-LARGE"
-        or recipe.get("model_revision") != "f465978e618db8cc79c83b8bbf24964857db1875"
-        or recipe.get("code_revision") != "3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
+        or (recipe.get("teacher"), recipe.get("model_revision"), recipe.get("code_revision"))
+        != (TEACHER, MODEL_REVISION, CODE_REVISION)
     ):
         raise ValueError("Label set is incomplete, stale or not the pinned DA3 recipe.")
     manifests = [config.train_manifest]
@@ -137,14 +137,19 @@ def _validate_label_set(config: CollectionConfig, path: Path) -> None:
     if config.test_manifest:
         manifests.append(config.test_manifest)
     manifests.extend(config.extra_manifests)
-    expected = []
-    for selection in manifests:
-        source = json.loads(selection.read_text())
-        for sample in source["samples"]:
-            rgb = next(asset for asset in sample["assets"] if asset.get("role", "image") in {"rgb", "image"})
-            expected.append({"image_key": sample["image_key"], "sha256": rgb["sha256"], "role": source["role"]})
-    if recipe.get("inputs") != sorted(expected, key=lambda row: row["image_key"]):
+    if recipe.get("inputs") != _expected_inputs(manifests):
         raise ValueError("Label set input identity or coverage does not match the selected images.")
+
+
+def _expected_inputs(manifests: list[Path]) -> list[dict[str, Any]]:
+    """Return the sorted image identities that a label set must cover."""
+    expected = []
+    for path in manifests:
+        source = json.loads(path.read_text())
+        for sample in source["samples"]:
+            image = next(a for a in sample["assets"] if a.get("role", "image") in {"rgb", "image"})
+            expected.append({"image_key": sample["image_key"], "sha256": image["sha256"], "role": source["role"]})
+    return sorted(expected, key=lambda row: row["image_key"])
 
 
 def _check_label_options(options: LabelConfig) -> None:
@@ -355,7 +360,6 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
     """
     from omni.core.runtime import library_versions, resolve_device_precision
     from omni.data.collection_rows import SKIPPED_SUPERVISION
-    from omni.data.teacher import CODE_REVISION, MODEL_REVISION, TEACHER
 
     directory = label_set_dir(root, "depth", label_set)
     manifest_path, recipe_path = directory / "manifest.json", directory / "recipe.json"
@@ -380,14 +384,7 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
     )
     recipe: dict[str, Any] = json.loads(recipe_path.read_text())
     label_recipe = manifest.get("recipe", {})
-    expected_inputs = []
-    for path in manifests:
-        source = json.loads(path.read_text())
-        for sample in source["samples"]:
-            image = next(a for a in sample["assets"] if a.get("role", "image") in {"rgb", "image"})
-            expected_inputs.append({
-                "image_key": sample["image_key"], "sha256": image["sha256"], "role": source["role"]
-            })
+    expected_inputs = _expected_inputs(manifests)
     return (
         recipe.get("name") == label_set
         and recipe.get("inputs") == sorted({path.relative_to(root).as_posix() for path in manifests})
@@ -399,7 +396,7 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
         and recipe.get("storage_dtype") == label_config.storage_dtype
         and recipe.get("precision") == precision
         and label_recipe.get("sky_threshold") == label_config.sky_threshold
-        and label_recipe.get("inputs") == sorted(expected_inputs, key=lambda row: row["image_key"])
+        and label_recipe.get("inputs") == expected_inputs
         and label_recipe.get("libraries") == library_versions()
         and recipe.get("hash") == hashlib.sha256(json.dumps(label_recipe, sort_keys=True).encode()).hexdigest()
     )
