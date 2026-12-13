@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import threading
-import unittest
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
+
+import pytest
 
 from omni.data.transfer import HttpClient
 
@@ -43,33 +46,28 @@ class _Handler(BaseHTTPRequestHandler):
         del args
 
 
-class HttpClientTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
-
-    def test_redirect_is_followed_to_the_payload(self) -> None:
-        with HttpClient(timeout=10) as client:
-            with client.open(f"{self.base}/redirect", {}) as response:
-                self.assertEqual(response.status, 200)
-                self.assertEqual(response.read(), _PAYLOAD)
-
-    def test_error_status_raises(self) -> None:
-        from urllib.error import HTTPError
-
-        with HttpClient(timeout=10) as client:
-            with self.assertRaises(HTTPError):
-                with client.open(f"{self.base}/missing", {}):
-                    pass
-
-    def test_json_body_is_decoded(self) -> None:
-        with HttpClient(timeout=10) as client:
-            self.assertEqual(client.fetch_json(f"{self.base}/json"), {"ok": True})
+@pytest.fixture
+def base() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_redirect_is_followed_to_the_payload(base: str) -> None:
+    with HttpClient(timeout=10) as client, client.open(f"{base}/redirect", {}) as response:
+        assert response.status == 200
+        assert response.read() == _PAYLOAD
+
+
+def test_error_status_raises(base: str) -> None:
+    with HttpClient(timeout=10) as client, pytest.raises(HTTPError):
+        with client.open(f"{base}/missing", {}):
+            pass
+
+
+def test_json_body_is_decoded(base: str) -> None:
+    with HttpClient(timeout=10) as client:
+        assert client.fetch_json(f"{base}/json") == {"ok": True}

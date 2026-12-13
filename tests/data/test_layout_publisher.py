@@ -121,35 +121,6 @@ def test_receipt_detects_tampering_and_missing_link(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("platform,symbol", [("linux", "renameat2"), ("darwin", "renamex_np")])
-def test_native_rename_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, symbol: str) -> None:
-    dest = tmp_path / "dataset"
-
-    def rename(*arguments: object) -> int:
-        source = arguments[1] if platform == "linux" else arguments[0]
-        target = arguments[3] if platform == "linux" else arguments[1]
-        os.rename(source, target)  # Simulate a successful native call, not its exclusivity.
-        return 0
-
-    native = Mock(side_effect=rename)
-    library = SimpleNamespace(**{symbol: native})
-    loader = Mock(return_value=library)
-    monkeypatch.setattr(layout.sys, "platform", platform)
-    monkeypatch.setattr(layout.ctypes, "CDLL", loader)
-    layout.publish_layout(tmp_path, dest, {"file": b"data"}, storage="copy", dry_run=False)
-    loader.assert_called_once_with(None, use_errno=True)
-    arguments = native.call_args.args
-    if platform == "linux":
-        assert arguments[0] == arguments[2] == -100  # AT_FDCWD
-        assert arguments[3:] == (os.fsencode(dest), 1)  # RENAME_NOREPLACE
-        assert native.argtypes == [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    else:
-        assert arguments[1:] == (os.fsencode(dest), 4)  # RENAME_EXCL
-        assert native.argtypes == [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-    assert native.restype == ctypes.c_int
-    assert (dest / "file").read_bytes() == b"data"
-
-
-@pytest.mark.parametrize("platform,symbol", [("linux", "renameat2"), ("darwin", "renamex_np")])
 def test_native_collision_preserves_competing_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, symbol: str
 ) -> None:
@@ -171,6 +142,12 @@ def test_native_collision_preserves_competing_destination(
     assert not (dest / "file").exists()
     assert not list(tmp_path.glob(".dataset.staging-*"))
     native.assert_called_once()
+    arguments = native.call_args.args
+    if platform == "linux":
+        assert arguments[0] == arguments[2] == -100  # AT_FDCWD
+        assert arguments[3:] == (os.fsencode(dest), 1)  # RENAME_NOREPLACE
+    else:
+        assert arguments[1:] == (os.fsencode(dest), 4)  # RENAME_EXCL
 
 
 @pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Native no-replace rename unavailable")
