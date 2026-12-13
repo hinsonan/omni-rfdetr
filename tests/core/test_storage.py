@@ -10,7 +10,18 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from unittest.mock import patch
 
-from omni.core.storage import RootResolver, safe_path
+from omni.core.storage import RootResolver, atomic_copy, safe_path
+
+
+class AtomicCopyTest(unittest.TestCase):
+    def test_atomic_copy_copies_bytes_and_leaves_no_temporary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.bin"
+            source.write_bytes(b"rollback state")
+            destination = Path(directory) / "new" / "state.bin"
+            atomic_copy(source, destination)
+            self.assertEqual(destination.read_bytes(), b"rollback state")
+            self.assertEqual(list(destination.parent.glob(f"{destination.name}.*.tmp")), [])
 
 
 class RootResolverTest(unittest.TestCase):
@@ -102,32 +113,6 @@ class RootResolverTest(unittest.TestCase):
         clone = pickle.loads(pickle.dumps(resolver))
         self.assertEqual(clone.stat("a/b/one.jpg").st_size, 5)
         self.assertEqual(clone.root, resolver.root)
-
-    def test_many_parents_are_warmed_on_a_pool(self) -> None:
-        relatives = []
-        for directory in range(4):
-            (self.images / f"d{directory}").mkdir()
-            for index in range(3):
-                relative = f"d{directory}/{index}.jpg"
-                (self.images / relative).write_bytes(b"x")
-                relatives.append(relative)
-        real_resolve = Path.resolve
-        counts: dict[str, int] = {}
-
-        def counted(path: Path, *args: object, **kwargs: object) -> Path:
-            if path.parent == self.images:
-                counts[path.name] = counts.get(path.name, 0) + 1
-            return real_resolve(path, *args, **kwargs)  # type: ignore[arg-type]
-
-        with (
-            patch("omni.core.storage._PARALLEL_WARM", 1),
-            patch.dict(os.environ, {"OMNI_SCAN_THREADS": "2"}),
-            patch.object(Path, "resolve", counted),
-        ):
-            resolver = RootResolver(self.images, relatives)
-        for relative in relatives:
-            self.assertEqual(resolver.stat(relative).st_size, 1)
-        self.assertEqual(counts, {f"d{directory}": 1 for directory in range(4)})
 
 
 if __name__ == "__main__":

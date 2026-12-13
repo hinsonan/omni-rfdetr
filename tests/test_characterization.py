@@ -7,8 +7,6 @@ documented artifacts and their top-level keys do not silently disappear.
 from __future__ import annotations
 
 import json
-import tempfile
-import unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -87,105 +85,75 @@ MANIFEST_KEYS = {
 }
 
 
-class TrainingArtifactTest(unittest.TestCase):
-    def test_run_writes_expected_files_and_keys(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "run"
-            train_depth(
-                ProbeModel(),
-                [sample(index) for index in range(4)],
-                [sample(index) for index in range(2)],
-                probe_recipe(epochs=1),
-                output,
-                device=torch.device("cpu"),
-            )
-            self.assertEqual(
-                {path.name for path in output.iterdir()},
-                {
-                    "recipe.json",
-                    "history.jsonl",
-                    "run.json",
-                    "checkpoints",
-                    "jobs",
-                    "reports",
-                    "plots",
-                },
-            )
-            self.assertEqual(
-                {path.name for path in (output / "checkpoints").iterdir()},
-                {"best_model", "training_state.pt", "epoch-0000"},
-            )
-            self.assertEqual(
-                {path.name for path in (output / "checkpoints" / "best_model").iterdir()},
-                {"best_model.pt", "depth_head.pt"},
-            )
-            self.assertEqual(
-                {path.name for path in (output / "checkpoints" / "epoch-0000").iterdir()},
-                {"epoch-0000.pt", "state-0000.pt", "depth_head.pt"},
-            )
-            row = json.loads((output / "history.jsonl").read_text().splitlines()[0])
-            self.assertTrue(HISTORY_KEYS <= set(row))
-            checkpoint = torch.load(
-                output / "checkpoints" / "best_model" / "best_model.pt", map_location="cpu", weights_only=True
-            )
-            self.assertTrue(CHECKPOINT_KEYS <= set(checkpoint))
-            self.assertEqual(checkpoint["training_status"], "trained")
+def _names(directory: Path) -> set[str]:
+    """Return the names of the entries directly inside ``directory``.
+
+    Args:
+        directory: Directory to list.
+
+    Returns:
+        The set of entry names.
+    """
+    return {path.name for path in directory.iterdir()}
 
 
-class CollectionArtifactTest(unittest.TestCase):
-    def test_prepare_writes_expected_files_and_keys(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            fixture = make_collection_root(root)
-            config = CollectionConfig(
-                root=root,
-                name="fixture",
-                train_manifest=fixture.paths["train"],
-                val_manifest=fixture.paths["val"],
-                depth_manifest=fixture.paths["depth"],
-            )
-            self.assertEqual(prepare_collection(config), 0)
-            self.assertEqual(
-                {path.name for path in fixture.output.iterdir()},
-                {"DATACARD.md", "dataset.json", "taxonomy.json", "report.json", "_omni_assets.json", "train", "valid"},
-            )
-            collection = json.loads((fixture.output / "dataset.json").read_text())
-            self.assertTrue(COLLECTION_KEYS <= set(collection))
-            self.assertEqual(collection["kind"], "omni-depth-dataset")
-            self.assertEqual(collection["counts"], {"train": 2, "valid": 1})
-            for split in ("train", "valid"):
-                self.assertTrue((fixture.output / split / "depth.jsonl").is_file())
-                self.assertTrue((fixture.output / split / "_annotations.coco.json").is_file())
+def test_training_run_writes_expected_files_and_keys(tmp_path: Path) -> None:
+    output = tmp_path / "run"
+    train_depth(
+        ProbeModel(),
+        [sample(index) for index in range(4)],
+        [sample(index) for index in range(2)],
+        probe_recipe(epochs=1),
+        output,
+        device=torch.device("cpu"),
+    )
+    assert _names(output) == {"recipe.json", "history.jsonl", "run.json", "checkpoints", "jobs", "reports", "plots"}
+    assert _names(output / "checkpoints") == {"best_model", "training_state.pt", "epoch-0000"}
+    assert _names(output / "checkpoints" / "best_model") == {"best_model.pt", "depth_head.pt"}
+    assert _names(output / "checkpoints" / "epoch-0000") == {"epoch-0000.pt", "state-0000.pt", "depth_head.pt"}
+    row = json.loads((output / "history.jsonl").read_text().splitlines()[0])
+    assert HISTORY_KEYS <= set(row)
+    checkpoint = torch.load(
+        output / "checkpoints" / "best_model" / "best_model.pt", map_location="cpu", weights_only=True
+    )
+    assert CHECKPOINT_KEYS <= set(checkpoint)
+    assert checkpoint["training_status"] == "trained"
 
 
-class EvaluationArtifactTest(unittest.TestCase):
-    def test_eval_writes_expected_files_and_summary_keys(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            fixture = make_eval_root(Path(directory))
-            predictor = lambda _path, row: fixture.predictions[row["image_key"]]  # noqa: E731
-            with patch(
-                "omni.depth.eval.predictors.load_predictor",
-                return_value=(predictor, {"model": "fixture"}),
-            ):
-                self.assertEqual(main(fixture.command), 0)
-            self.assertEqual(
-                {path.name for path in fixture.output.iterdir()},
-                {"protocol.json", "run.json", "summary.json", "failures.json", "per_image.jsonl"},
-            )
-            summary = json.loads((fixture.output / "summary.json").read_text())
-            self.assertTrue(SUMMARY_KEYS <= set(summary))
-            self.assertEqual(set(summary["datasets"]), {"da2k", "diode", "nyuv2", "kitti"})
+def test_collection_prepare_writes_expected_files_and_keys(tmp_path: Path) -> None:
+    fixture = make_collection_root(tmp_path)
+    config = CollectionConfig(
+        root=tmp_path,
+        name="fixture",
+        train_manifest=fixture.paths["train"],
+        val_manifest=fixture.paths["val"],
+        depth_manifest=fixture.paths["depth"],
+    )
+    assert prepare_collection(config) == 0
+    assert _names(fixture.output) == {
+        "DATACARD.md", "dataset.json", "taxonomy.json", "report.json", "_omni_assets.json", "train", "valid",
+    }
+    collection = json.loads((fixture.output / "dataset.json").read_text())
+    assert COLLECTION_KEYS <= set(collection)
+    assert collection["kind"] == "omni-depth-dataset"
+    assert collection["counts"] == {"train": 2, "valid": 1}
+    for split in ("train", "valid"):
+        assert (fixture.output / split / "depth.jsonl").is_file()
+        assert (fixture.output / split / "_annotations.coco.json").is_file()
 
 
-class FetchArtifactTest(unittest.TestCase):
-    def test_fetch_manifest_keeps_its_top_level_keys(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+def test_eval_writes_expected_files_and_summary_keys(tmp_path: Path) -> None:
+    fixture = make_eval_root(tmp_path)
+    predictor = lambda _path, row: fixture.predictions[row["image_key"]]  # noqa: E731
+    with patch("omni.depth.eval.predictors.load_predictor", return_value=(predictor, {"model": "fixture"})):
+        assert main(fixture.command) == 0
+    assert _names(fixture.output) == {"protocol.json", "run.json", "summary.json", "failures.json", "per_image.jsonl"}
+    summary = json.loads((fixture.output / "summary.json").read_text())
+    assert SUMMARY_KEYS <= set(summary)
+    assert set(summary["datasets"]) == {"da2k", "diode", "nyuv2", "kitti"}
 
-            self.assertEqual(run_stub_fetch(root), 0)
-            manifest = json.loads((root / "selections/da2k/test-smoke-1-seed42/manifest.json").read_text())
-            self.assertTrue(MANIFEST_KEYS <= set(manifest))
 
-
-if __name__ == "__main__":
-    unittest.main()
+def test_fetch_manifest_keeps_its_top_level_keys(tmp_path: Path) -> None:
+    assert run_stub_fetch(tmp_path) == 0
+    manifest = json.loads((tmp_path / "selections/da2k/test-smoke-1-seed42/manifest.json").read_text())
+    assert MANIFEST_KEYS <= set(manifest)
