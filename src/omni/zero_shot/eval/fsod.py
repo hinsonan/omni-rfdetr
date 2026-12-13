@@ -40,6 +40,7 @@ from omni.zero_shot.eval.common import (
 from omni.zero_shot.eval.eval import (
     decode_query_scores,
     encode_image_queries,
+    protocol_fields,
     resolve_eval_templates,
     score_banks,
     summarize,
@@ -461,24 +462,12 @@ def _protocol(
     Returns:
         Template, blending, threshold, NMS, shot, seed and digest fields.
     """
-    from omni.zero_shot.core.metrics import DEFAULT_IOU_THRESHOLDS
-
-    template, templates = resolve_eval_templates(config.template, checkpoint)
     return {
-        "schema": 1,
+        **protocol_fields(config, checkpoint),
         "mode": "fsod",
-        "template": template,
-        "templates": list(templates),
-        "alpha": config.alpha,
-        "threshold": config.threshold,
-        "nms_iou": config.nms_iou,
-        "top_k": config.top_k,
-        "iou_thresholds": list(DEFAULT_IOU_THRESHOLDS),
         "shots": list(shot_counts),
         "dataset_shots": declared,
         "seed": seed,
-        "support_aggregate": config.support_aggregate,
-        "visual_space": config.visual_space,
         "calibrate_blend": True,
         "checkpoint_sha256": str(checkpoint.get("sha256", "")),
     }

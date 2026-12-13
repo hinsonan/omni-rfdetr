@@ -894,6 +894,18 @@ def _protocol(config: ZeroShotEvalConfig, checkpoint: dict[str, Any]) -> dict[st
     Returns:
         Template, blending, threshold, NMS, IoU, shot, mode and digest fields.
     """
+    return {
+        **protocol_fields(config, checkpoint),
+        "base_bias": config.base_bias,
+        "shots": list(config.shots) if config.shots is not None else None,
+        "mode": config.mode,
+        "generalized": config.generalized,
+        "checkpoint_sha256": checkpoint["sha256"],
+    }
+
+
+def protocol_fields(config: ZeroShotEvalConfig, checkpoint: dict[str, Any]) -> dict[str, Any]:
+    """Return the protocol fields that zero-shot and few-shot runs both record."""
     from omni.zero_shot.core.metrics import DEFAULT_IOU_THRESHOLDS
 
     template, templates = resolve_eval_templates(config.template, checkpoint)
@@ -902,17 +914,12 @@ def _protocol(config: ZeroShotEvalConfig, checkpoint: dict[str, Any]) -> dict[st
         "template": template,
         "templates": list(templates),
         "alpha": config.alpha,
-        "base_bias": config.base_bias,
         "threshold": config.threshold,
         "nms_iou": config.nms_iou,
         "top_k": config.top_k,
         "iou_thresholds": list(DEFAULT_IOU_THRESHOLDS),
-        "shots": list(config.shots) if config.shots is not None else None,
-        "mode": config.mode,
-        "generalized": config.generalized,
         "support_aggregate": config.support_aggregate,
         "visual_space": config.visual_space,
-        "checkpoint_sha256": checkpoint["sha256"],
     }
 
 
