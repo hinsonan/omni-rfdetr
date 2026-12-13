@@ -24,6 +24,20 @@ class RecipeTest(unittest.TestCase):
         recipe = DepthRecipe.from_dict(payload)
         self.assertEqual(recipe.effective_batch_size, recipe.batch_size * recipe.accumulation)
 
+    def test_tuned_v2_recipe_loads(self) -> None:
+        recipe = DepthRecipe.from_yaml(
+            REPO_ROOT / "src/omni/depth/training/configs/da-adapt-v2.yaml"
+        )
+        self.assertEqual(recipe.name, "da-adapt-v2")
+        self.assertEqual(recipe.ema_decay, 0.999)
+        self.assertEqual(recipe.crop_prob, 0.7)
+        self.assertEqual(recipe.crop_scale, (0.4, 1.0))
+        self.assertEqual(recipe.gradient_weight, 2.5)
+        self.assertEqual(recipe.ranking_weight, 0.25)
+        self.assertEqual(recipe.ranking_pairs, 4096)
+        self.assertEqual(recipe.ranking_local_fraction, 0.35)
+        self.assertEqual(recipe.selection_metric, "val_loss")
+
     def test_roundtrip_and_replace(self) -> None:
         recipe = DepthRecipe()
         self.assertEqual(DepthRecipe.from_dict(recipe.to_dict()), recipe)

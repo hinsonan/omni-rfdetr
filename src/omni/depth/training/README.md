@@ -133,6 +133,7 @@ Per epoch:
 ### Loss
 
 Defaults are in [configs/da-adapt.yaml](configs/da-adapt.yaml).
+The optional [configs/da-adapt-v2.yaml](configs/da-adapt-v2.yaml) recipe targets ordinal ordering (DA-2K), SSI overfitting, and long-epoch EMA stability; select it with `--config`.
 
 - **Trimmed SSI L1** on inverse depth: prediction and target are each normalized to zero median and unit mean absolute deviation on valid pixels (differentiable), so the loss is affine-invariant without a detached fit. The largest 20% residuals are dropped; validation keeps every pixel.
 - **Multi-scale gradient matching** on a masked 2×2-average pyramid over the normalized maps, 4 levels, weight 2.0. Pooled cells are kept only where all four source pixels are valid, so a high-frequency edge is averaged rather than aliased by strided subsampling.
@@ -147,7 +148,7 @@ Defaults are in [configs/da-adapt.yaml](configs/da-adapt.yaml).
 - Adapter projections (`reassemble`, `neck.convs`) use `lr` (2e-4). Transferred fusion/head weights use `lr_preserve` (4e-5).
 - No weight decay on biases or normalization parameters.
 - Warmup and cosine decay per optimizer step. Gradient clipping after accumulation.
-- EMA decay 0.995 is a ceiling: the step-based ramp `min(decay, (1+n)/(10+n))` reaches it after roughly 1,790 optimizer steps, so a full 20-epoch COCO run uses the full 0.995. Effective batch is `batch_size × accumulation` (default 16).
+- EMA decay is a ceiling: the step-based ramp `min(decay, (1+n)/(10+n))` reaches 0.995 after roughly 1,790 optimizer steps, or 0.999 after roughly 8,990 with v2. Effective batch is `batch_size × accumulation` (default 16).
 - Gradient accumulation weights each microbatch by its supervised image count, so it matches a single batch over the window.
 - CUDA FP16 uses a gradient scaler. A skipped overflow skips that optimizer, EMA and scheduler step. BF16 needs no scaler. CPU is FP32 only.
 
@@ -185,7 +186,7 @@ Notes:
 
 - Plots and reports are produced by a CPU-only worker process that reads only `history.jsonl` and `jobs/`. It never imports torch or uses the GPU. Training continues if it fails; `--no-report` disables it.
 - Metrics use torchmetrics inside the synchronous validation pass, on CPU-side values. Zero-shot validation mAP50 selects checkpoints; mAP50-95 is logged but not used for selection. Depth diagnostics come from `omni.metrics.depth.DepthDiagnostics`, which matches `pseudo_label_diagnostics` exactly.
-- Resume refuses a changed collection, variant or precision (epoch horizon excluded); `--allow-mismatch` can relax collection and precision differences, and the override is recorded in `run.json`. A changed recipe or variant is always refused.
+- Resume checks collection, variant and precision; `--allow-mismatch` can relax collection and precision differences, and the override is recorded in `run.json`.
 - Existing run directories are never overwritten.
 - Checkpoints record collection hashes, variant, Python and torch versions, and that benchmarks were not used.
 - `history.jsonl` epoch fields are zero-based. Console epochs are one-based.
@@ -202,9 +203,9 @@ omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
   --config src/omni/depth/training/configs/da-adapt.yaml
 ```
 
-- Checks the collection identity, variant, precision and recipe (epoch horizon excluded) against `best_model.pt`. `--allow-mismatch` can relax collection and precision differences and is recorded in `run.json`; a changed variant or recipe is always refused.
+- Checks the collection identity, variant, precision and recipe against `best_model.pt`. `--allow-mismatch` can relax collection and precision differences and is recorded in `run.json`.
 - Restores optimizer, scheduler, EMA, RNG and FP16 scaler state.
-- Recipe changes are refused, except increasing `--epochs`. That recomputes the cosine schedule and can change the learning rate abruptly.
+- On `--resume`, `--epochs`, `--patience` and `--selection-metric` can be adjusted. Changing `selection_metric` re-selects `best_model.pt` from the saved history; changing `--epochs` recomputes the cosine schedule and can change the learning rate abruptly.
 - The recipe gained `selection_metric`, `negative_weight` and `mask_erode_px`, and `val_diagnostics` defaulted to 64 before this revision. A run started under the old recipe will fail the identity check on resume; `--allow-mismatch` records the difference and proceeds.
 - `--resume` and `--output` must name the same directory.
 

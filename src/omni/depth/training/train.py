@@ -135,6 +135,11 @@ def train_depth(
         raise ValueError(f"Run already reached epoch {run.start_epoch}; increase --epochs to continue.")
     base_fingerprint = freeze_base(model)
     if run.state is not None:
+        saved_recipe = run.state.get("recipe", {})
+        if saved_recipe.get("selection_metric") != recipe.selection_metric:
+            run.best, run.best_epoch = _best_from_history(
+                run.history, recipe.selection_metric, run.start_epoch - 1 if run.history else 0
+            )
         restore_best_head(run.output, DEPTH_HEAD, run.best_epoch)
         _validate_resume_base(run.output, base_fingerprint, getattr(model, "variant", None))
     identity = run_identity(
@@ -485,6 +490,41 @@ def _objective(recipe: DepthRecipe, validation: EpochSummary, diagnostics: dict[
     """
     value, higher_is_better = _monitored_value(recipe, validation, diagnostics)
     return 1.0 - value if higher_is_better else value
+
+
+def _best_from_history(
+    history: list[dict[str, Any]], selection_metric: str, fallback_epoch: int
+) -> tuple[float, int]:
+    """Find the best finite historical objective for a selection metric.
+
+    Args:
+        history: Completed epoch rows from the resumed run.
+        selection_metric: Metric whose minimized objective should be selected.
+        fallback_epoch: Epoch to retain when no history row has a finite value.
+
+    Returns:
+        The best objective and its epoch, or ``(inf, fallback_epoch)`` when unavailable.
+    """
+    best = float("inf")
+    best_epoch = fallback_epoch
+    for row in history:
+        if selection_metric == "val_loss":
+            raw_value = row.get("val_loss")
+        else:
+            diagnostics = row.get("diagnostics")
+            key = _DIAGNOSTIC_KEYS[selection_metric]
+            raw_value = diagnostics.get(key) if isinstance(diagnostics, dict) else None
+        if raw_value is None:
+            continue
+        try:
+            objective = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if selection_metric == "val_delta1":
+            objective = 1.0 - objective
+        if math.isfinite(objective) and objective < best:
+            best, best_epoch = objective, int(row.get("epoch", fallback_epoch))
+    return best, best_epoch
 
 
 def _monitored_value(

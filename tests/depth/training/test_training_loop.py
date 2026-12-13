@@ -245,16 +245,101 @@ class LoopTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "run"
             train_depth(model, [sample(0)], [sample(0)], recipe, output, device=torch.device("cpu"))
-            with self.assertRaises(ValueError):
-                train_depth(
+            for changes in ({"lr": 3e-3}, {"gradient_weight": 3.0}):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    train_depth(
+                        model,
+                        [sample(0)],
+                        [sample(0)],
+                        recipe.replace(**changes, epochs=2),
+                        output,
+                        device=torch.device("cpu"),
+                        resume=output,
+                    )
+
+    def test_resume_selection_metric_recomputes_best_and_patience_from_history(self) -> None:
+        from omni.depth.training.epoch import EpochSummary
+
+        model = ProbeModel()
+        rows = [sample(index) for index in range(2)]
+        losses = [10.0 - epoch for epoch in range(10)] + [1.1, 1.2]
+        diagnostics = [
+            {"images": 1.0, "failures": 0.0, "abs_rel": 0.1 + epoch}
+            for epoch in range(10)
+        ] + [
+            {"images": 1.0, "failures": 0.0, "abs_rel": 10.1},
+            {"images": 1.0, "failures": 0.0, "abs_rel": 11.1},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+
+            def fake_train_and_validate(*args: object, **kwargs: object) -> tuple[EpochSummary, EpochSummary]:
+                epoch = int(args[-1])
+                return (
+                    EpochSummary(loss=1.0, images=1, skipped=0, loss_parts={}),
+                    EpochSummary(loss=losses[epoch], images=1, skipped=0, loss_parts={}),
+                )
+
+            with patch(
+                "omni.depth.training.train._train_and_validate", side_effect=fake_train_and_validate
+            ), patch("omni.depth.training.train.depth_diagnostics", side_effect=diagnostics):
+                initial = train_depth(
                     model,
-                    [sample(0)],
-                    [sample(0)],
-                    recipe.replace(lr=3e-3, epochs=2),
+                    rows,
+                    rows,
+                    probe_recipe(epochs=10, patience=20, selection_metric="val_abs_rel"),
+                    output,
+                    device=torch.device("cpu"),
+                    keep_checkpoints=20,
+                    report=False,
+                )
+                self.assertEqual(initial["best_epoch"], 0)
+                resumed = train_depth(
+                    model,
+                    rows,
+                    rows,
+                    probe_recipe(epochs=20, patience=2, selection_metric="val_loss"),
                     output,
                     device=torch.device("cpu"),
                     resume=output,
+                    keep_checkpoints=20,
+                    report=False,
                 )
+
+            self.assertEqual([row["epoch"] for row in resumed["history"]], list(range(12)))
+            self.assertEqual(resumed["best_epoch"], 9)
+            self.assertAlmostEqual(resumed["best_loss"], 1.0)
+            best = torch.load(
+                output / "checkpoints" / "best_model" / "best_model.pt", map_location="cpu", weights_only=True
+            )
+            self.assertEqual(best["metadata"]["epoch"], 9)
+            self.assertEqual(best["metadata"]["selection_metric"], "val_abs_rel")
+            active_recipe = json.loads((output / "recipe.json").read_text())
+            self.assertEqual(active_recipe["selection_metric"], "val_loss")
+            self.assertEqual(active_recipe["patience"], 2)
+            self.assertEqual(active_recipe["epochs"], 20)
+
+    def test_resume_with_changed_patience(self) -> None:
+        model = ProbeModel()
+        rows = [sample(0), sample(1)]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            train_depth(
+                model, rows, rows, probe_recipe(epochs=1, patience=8), output, device=torch.device("cpu"),
+                report=False,
+            )
+            result = train_depth(
+                model,
+                rows,
+                rows,
+                probe_recipe(epochs=2, patience=1),
+                output,
+                device=torch.device("cpu"),
+                resume=output,
+                report=False,
+            )
+            self.assertEqual(len(result["history"]), 2)
+            self.assertEqual(json.loads((output / "recipe.json").read_text())["patience"], 1)
 
     def test_selection_metric_picks_best_epoch_and_logs_sources(self) -> None:
         model = ProbeModel()

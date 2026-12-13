@@ -1,7 +1,7 @@
 """Pseudo-label diagnostics on collection validation, using evaluator-style alignment.
 
 Values compare a prediction with the teacher label, not with benchmark ground
-truth. They are reported for monitoring only and never select a checkpoint.
+truth. They monitor teacher agreement and may select a checkpoint on validation data.
 """
 
 from __future__ import annotations
@@ -41,8 +41,24 @@ def image_diagnostics(sample: DiagnosticSample) -> dict[str, float] | None:
     if int(mask.sum()) < MIN_VALID_PIXELS:
         return None
     pseudo_depth = 1.0 / np.clip(target_inverse, 1e-6, None)
+    valid_depth = pseudo_depth[mask]
+    valid_min = float(valid_depth.min())
+    valid_max = float(valid_depth.max())
+    median_depth = float(np.median(valid_depth))
+
+    # Keep the lower bound below every teacher depth, including values near the
+    # absolute floor, while retaining a positive range for aligned_metrics.
+    low = max(valid_min * 0.5, 1e-6)
+    if low >= valid_min:
+        low = valid_min * 0.5
+    if low <= 0.0:
+        return None
+
+    high = min(valid_max * 1.5, median_depth * 50.0)
+    if high <= valid_min or float(np.mean(valid_depth > high)) > 0.05:
+        high = valid_max * 1.5
     try:
-        metrics, _, _ = aligned_metrics(inverse, pseudo_depth, mask, (1e-4, 1e6))
+        metrics, _, _ = aligned_metrics(inverse, pseudo_depth, mask, (low, high))
     except EvaluationError:
         return None
     return {key: float(value) for key, value in metrics.items()}

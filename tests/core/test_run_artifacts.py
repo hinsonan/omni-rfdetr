@@ -200,6 +200,21 @@ class IdentityTest(unittest.TestCase):
         )
         self.assertEqual(first, moved)
 
+    def test_resume_mutable_recipe_fields_do_not_change_identity(self) -> None:
+        base = probe_recipe(epochs=3, patience=4, selection_metric="val_abs_rel").to_dict()
+        changed = probe_recipe(epochs=8, patience=1, selection_metric="val_delta1").to_dict()
+        first = run_identity(variant="seg-nano", precision="fp32", recipe=base, provenance=None)
+        second = run_identity(variant="seg-nano", precision="fp32", recipe=changed, provenance=None)
+        self.assertEqual(first, second)
+
+        for field, value in (("lr", 0.02), ("gradient_weight", 3.0)):
+            altered = probe_recipe(epochs=3, patience=4, selection_metric="val_abs_rel").replace(**{field: value})
+            identity = run_identity(
+                variant="seg-nano", precision="fp32", recipe=altered.to_dict(), provenance=None
+            )
+            with self.subTest(field=field):
+                self.assertNotEqual(first, identity)
+
     def test_precision_or_counts_change_identity(self) -> None:
         recipe = probe_recipe().to_dict()
         base = run_identity(variant="seg-nano", precision="fp32", recipe=recipe, provenance=None)

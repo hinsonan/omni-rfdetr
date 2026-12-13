@@ -34,6 +34,8 @@ DETECTION_HEAD = "detection_head.pt"
 #: Subdirectory holding every model file of a run: per-epoch checkpoints, their
 #: paired resume states, the best head and the latest training state.
 CHECKPOINT_DIR = "checkpoints"
+# Recipe fields that may change without changing the trained run identity.
+RESUME_MUTABLE_RECIPE_KEYS = ("epochs", "patience", "selection_metric")
 
 
 def write_json(path: Path, payload: Any) -> None:
@@ -185,7 +187,8 @@ def run_identity(
     collection.pop("path", None)
     images = dict((provenance or {}).get("images") or {})
     images.pop("cache", None)
-    plan = {key: value for key, value in recipe.items() if key != "epochs"}
+    # These settings affect continuation policy, not the optimization plan itself.
+    plan = {key: value for key, value in recipe.items() if key not in RESUME_MUTABLE_RECIPE_KEYS}
     return {
         "variant": variant,
         "precision": precision,

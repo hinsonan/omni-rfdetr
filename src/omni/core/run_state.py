@@ -24,6 +24,7 @@ from torch import Tensor, nn
 
 from omni.core.artifacts import (
     CHECKPOINT_DIR,
+    RESUME_MUTABLE_RECIPE_KEYS,
     TRAINING_STATE,
     best_head_path,
     best_task_head_path,
@@ -31,6 +32,7 @@ from omni.core.artifacts import (
     read_history,
     state_checkpoint_path,
     training_state_path,
+    write_json,
 )
 from omni.core.optim import ModelEMA, WarmupCosine
 from omni.core.storage import atomic_torch
@@ -147,6 +149,9 @@ def _resume_run(output: Path, resume: Path, recipe: RunRecipe) -> RunState:
     resumed_epoch = int(state["epoch"])
     history = _truncate_history(output, resumed_epoch)
     _truncate_jobs(output, resumed_epoch)
+    current_recipe = recipe.to_dict()
+    if state["recipe"] != current_recipe:
+        write_json(output / "recipe.json", current_recipe)
     root_state = training_state_path(output)
     if state_path != root_state:
         _copy_atomic(state_path, root_state)
@@ -277,7 +282,7 @@ def restore_best_head(output: Path, filename: str, best_epoch: int) -> None:
 def _validate_state(state: dict[str, Any], recipe: RunRecipe) -> None:
     """Check that a saved state still describes the run being started.
 
-    Extending the epoch horizon is allowed; changing the objective or optimizer is not.
+    Continuation settings may change; the optimization plan itself must still match.
 
     Args:
         state: Document loaded from ``training_state.pt``.
@@ -292,9 +297,9 @@ def _validate_state(state: dict[str, Any], recipe: RunRecipe) -> None:
     current = recipe.to_dict()
     if saved == current:
         return
-    saved_plan = {key: value for key, value in saved.items() if key != "epochs"}
-    current_plan = {key: value for key, value in current.items() if key != "epochs"}
-    # Extending the epoch horizon is allowed; changing the objective or optimizer is not.
+    saved_plan = {key: value for key, value in saved.items() if key not in RESUME_MUTABLE_RECIPE_KEYS}
+    current_plan = {key: value for key, value in current.items() if key not in RESUME_MUTABLE_RECIPE_KEYS}
+    # Only continuation policy is mutable; the optimization plan remains fixed.
     if saved_plan != current_plan or recipe.epochs < int(saved.get("epochs", 0)):
         raise ValueError("training_state.pt recipe does not match this run.")
 
