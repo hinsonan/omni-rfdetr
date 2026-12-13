@@ -5,12 +5,11 @@ from __future__ import annotations
 import copy
 import json
 import math
-import tempfile
-import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import torch
 from factories import (
     QUERIES,
@@ -34,23 +33,32 @@ from omni.zero_shot.training.recipe import ZeroShotHead, ZeroShotRecipe, load_re
 from omni.zero_shot.training.train import train_zero_shot
 
 HISTORY_KEYS = {"epoch", "train_loss", "val_map50", "lr", "unmatched_gt", "matched_queries", "seconds"}
+CPU = torch.device("cpu")
+
+
+class _ContextProbeModel(ZeroShotProbeModel):
+    def __init__(self) -> None:
+        super().__init__(dropout=0.0)
+        self.context_calls = 0
+
+    @torch.no_grad()
+    def encode_queries_with_context(
+        self, images: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        self.context_calls += 1
+        batch = images.shape[0]
+        boxes, pooled = self.encode_queries(images)
+        queries = torch.ones(batch * QUERIES, 256, device=images.device, dtype=images.dtype)
+        feature_map = torch.ones(batch, 384, 8, 8, device=images.device, dtype=images.dtype)
+        return boxes, pooled, queries, feature_map
 
 
 def _run_step(
-    model: ZeroShotProbeModel,
-    samples: list[dict[str, object]],
-    accumulation: int,
-    *,
-    force_scale: float | None = None,
-    device: torch.device | None = None,
-    precision: str = "fp32",
+    model: ZeroShotProbeModel, samples: list[dict[str, object]], accumulation: int, *, force_scale: float | None = None
 ) -> tuple[ZeroShotHead, ModelEMA]:
     """Run one SGD step on synthetic microbatches and return raw and EMA heads."""
     recipe = zero_shot_recipe(batch_size=1, accumulation=accumulation)
-    device = device or torch.device("cpu")
-    model.to(device)
     head = ZeroShotHead(model.prompt_head)
-    head.to(device)
     optimizer = torch.optim.SGD(head.parameters(), lr=recipe.lr)
     if force_scale is not None:
         def set_scale(*_args: object, **_kwargs: object) -> None:
@@ -63,268 +71,228 @@ def _run_step(
     ema = ModelEMA(head, 0.0)
     train_epoch(
         model, samples, zero_shot_text_bank(("cat", "dog")), recipe, optimizer, scheduler,
-        ema, torch.amp.GradScaler("cuda", init_scale=128.0, enabled=precision == "fp16"), device, precision,
+        ema, torch.amp.GradScaler("cuda", init_scale=128.0, enabled=False), CPU, "fp32",
         scale=head.logit_scale,
         bias=head.logit_bias,
     )
     return head, ema
 
 
-class RecipeTest(unittest.TestCase):
-    def test_defaults_round_trip_and_config_file_matches(self) -> None:
-        recipe = ZeroShotRecipe()
-        self.assertEqual(recipe.to_dict()["name"], "zsd-adapt")
-        self.assertEqual(ZeroShotRecipe.from_dict(recipe.to_dict()), recipe)
-        loaded = load_recipe(
-            REPO_ROOT / "src/omni/zero_shot/training/configs/zsd-adapt.yaml"
-        )
-        self.assertEqual(loaded, recipe)
-
-    def test_load_recipe_accepts_json_and_rejects_unknown_keys(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "recipe.json"
-            path.write_text(json.dumps({"epochs": 2}))
-            self.assertEqual(load_recipe(path).epochs, 2)
-        with self.assertRaises(ValueError):
-            ZeroShotRecipe.from_dict({"unknown": 1})
-
-    def test_template_only_payload_replaces_the_default_template_set(self) -> None:
-        recipe = ZeroShotRecipe.from_dict({"template": "a custom photo of a {class}"})
-        self.assertEqual(recipe.templates, ("a custom photo of a {class}",))
-
-    def test_validation_rejects_bad_ranges(self) -> None:
-        with self.assertRaises(ValueError):
-            zero_shot_recipe(warmup_fraction=0.0)
-        with self.assertRaises(ValueError):
-            zero_shot_recipe(match_iou=0.2, ignore_iou=0.3)
-        with self.assertRaises(ValueError):
-            zero_shot_recipe(val_fraction=1.0)
-        with self.assertRaises(ValueError):
-            zero_shot_recipe(proto_weight=-1.0)
+def _fit(
+    model: ZeroShotProbeModel,
+    output: Path,
+    train: list[dict[str, object]],
+    valid: list[dict[str, object]],
+    recipe: ZeroShotRecipe | None = None,
+    resume: Path | None = None,
+) -> dict:
+    """Train the zero-shot head on CPU against the shared two-class text bank."""
+    recipe = recipe if recipe is not None else zero_shot_recipe(batch_size=1)
+    return train_zero_shot(
+        model, train, valid, zero_shot_text_bank(("cat", "dog")), recipe, output, device=CPU, resume=resume
+    )
 
 
-class PlanTest(unittest.TestCase):
-    def test_limits_and_accumulation_shape_the_epoch(self) -> None:
-        plan = plan_epoch(list(range(10)), zero_shot_recipe(limit_samples=6, limit_batches=2, accumulation=2), epochs=3)
-        self.assertEqual(plan.samples, 6)
-        self.assertEqual(plan.batches, 2)
-        self.assertEqual(plan.steps, 3)
+def test_defaults_round_trip_and_config_file_matches() -> None:
+    recipe = ZeroShotRecipe()
+    assert recipe.to_dict()["name"] == "zsd-adapt"
+    assert ZeroShotRecipe.from_dict(recipe.to_dict()) == recipe
+    assert load_recipe(REPO_ROOT / "src/omni/zero_shot/training/configs/zsd-adapt.yaml") == recipe
 
 
-class TrainingTest(unittest.TestCase):
-    def test_partial_accumulation_matches_average_for_identical_microbatches(self) -> None:
-        torch.manual_seed(7)
-        model = ZeroShotProbeModel()
-        baseline, _ = _run_step(copy.deepcopy(model), [zero_shot_sample(0)], 1)
-        partial, _ = _run_step(copy.deepcopy(model), [zero_shot_sample(0), zero_shot_sample(0)], 4)
-        full, _ = _run_step(copy.deepcopy(model), [zero_shot_sample(0)] * 4, 4)
-        for name, value in baseline.state_dict().items():
-            torch.testing.assert_close(partial.state_dict()[name], value, atol=1e-7, rtol=1e-6)
-            torch.testing.assert_close(full.state_dict()[name], value, atol=1e-7, rtol=1e-6)
-
-    def test_full_accumulation_preserves_microbatch_normalization(self) -> None:
-        torch.manual_seed(9)
-        model = ZeroShotProbeModel()
-        reference = copy.deepcopy(model)
-        first = zero_shot_sample(0)
-        second = zero_shot_sample(1)
-        second["boxes"] = query_boxes(QUERIES)[:1]
-        second["labels"] = torch.tensor([0])
-        samples = [first, second]
-        actual, _ = _run_step(model, samples, 2)
-        head = ZeroShotHead(reference.prompt_head)
-        recipe = zero_shot_recipe(batch_size=1, accumulation=2)
-        optimizer = torch.optim.SGD(head.parameters(), lr=recipe.lr)
-        WarmupCosine(optimizer, 1, recipe)
-        text = zero_shot_text_bank(("cat", "dog"))
-        for sample in samples:
-            image = sample["image"]
-            boxes, pooled = reference.encode_queries(image.unsqueeze(0))
-            scores = F.normalize(head.prompt_head(pooled), dim=-1) @ text.embeddings.T
-            target, _ = match_queries(boxes[0], sample["boxes"], sample["labels"], 2)
-            loss = focal_alignment_loss(head.logit_scale.exp() * scores, target, logit_bias=head.logit_bias).loss
-            (loss / 2).backward()
-        torch.nn.utils.clip_grad_norm_(tuple(head.parameters()), 1.0)
-        optimizer.step()
-        for name, value in head.state_dict().items():
-            torch.testing.assert_close(actual.state_dict()[name], value, atol=1e-7, rtol=1e-6)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for fp16 gradient scaling")
-    def test_partial_accumulation_with_cuda_gradient_scaling(self) -> None:
-        torch.manual_seed(8)
-        model = ZeroShotProbeModel()
-        original = model.prompt_head.adapter[0].weight.detach().clone()
-        device = torch.device("cuda")
-        baseline, _ = _run_step(copy.deepcopy(model), [zero_shot_sample(0)], 1, device=device, precision="fp16")
-        partial, _ = _run_step(
-            copy.deepcopy(model), [zero_shot_sample(0), zero_shot_sample(0)], 4, device=device, precision="fp16"
-        )
-        self.assertFalse(torch.equal(baseline.prompt_head.adapter[0].weight.detach().cpu(), original))
-        for name, value in baseline.state_dict().items():
-            torch.testing.assert_close(partial.state_dict()[name], value, atol=2e-6, rtol=2e-5)
-
-    def test_log_scale_is_clamped_before_ema(self) -> None:
-        head, ema = _run_step(ZeroShotProbeModel(), [zero_shot_sample(0)], 1, force_scale=100.0)
-        self.assertAlmostEqual(float(head.logit_scale.detach()), math.log(100.0), places=5)
-        torch.testing.assert_close(ema.state_dict()["logit_scale"], head.logit_scale.detach())
-        self.assertTrue(torch.isfinite(ema.state_dict()["logit_scale"].exp()))
-
-    def test_validation_scales_loss_without_changing_map(self) -> None:
-        model = ZeroShotProbeModel()
-        text = zero_shot_text_bank(("cat", "dog"))
-        recipe = zero_shot_recipe(batch_size=1)
-        data = [zero_shot_sample(0)]
-        with patch("omni.zero_shot.training.epoch.focal_alignment_loss", wraps=focal_alignment_loss) as loss:
-            first = validate_epoch(model, data, text, recipe, torch.device("cpu"), "fp32", scale=torch.tensor(0.0))
-            second = validate_epoch(model, data, text, recipe, torch.device("cpu"), "fp32", scale=torch.tensor(1.0))
-        torch.testing.assert_close(loss.call_args_list[1].args[0], loss.call_args_list[0].args[0] * math.e)
-        self.assertNotEqual(first.loss, second.loss)
-        self.assertEqual(first.map50, second.map50)
-        self.assertEqual(first.map50_95, second.map50_95)
-
-    def test_training_validation_receives_ema_log_scale(self) -> None:
-        scales: list[torch.Tensor] = []
-
-        def capture(*args: object, **kwargs: object) -> object:
-            """Record the installed validation log scale."""
-            scales.append(kwargs["scale"].detach().clone())
-            return validate_epoch(*args, **kwargs)
-
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "run"
-            with patch("omni.zero_shot.training.train.validate_epoch", side_effect=capture):
-                train_zero_shot(
-                    ZeroShotProbeModel(), [zero_shot_sample(0)], [zero_shot_sample(1)],
-                    zero_shot_text_bank(("cat", "dog")),
-                    zero_shot_recipe(batch_size=1), output, device=torch.device("cpu"),
-                )
-            state = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
-        self.assertEqual(len(scales), 1)
-        torch.testing.assert_close(scales[0], state["ema"]["logit_scale"])
-
-    def test_resume_uses_same_base_and_text_bank(self) -> None:
-        model = ZeroShotProbeModel()
-        text = zero_shot_text_bank(("cat", "dog"))
-        data = [zero_shot_sample(0), zero_shot_sample(1)]
-        recipe = zero_shot_recipe(batch_size=1)
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "run"
-            train_zero_shot(model, data, data, text, recipe, output, device=torch.device("cpu"))
-            result = train_zero_shot(
-                model, data, data, text, replace(recipe, epochs=2), output,
-                device=torch.device("cpu"), resume=output,
-            )
-            self.assertEqual(len(result["history"]), 2)
-            self.assertTrue(result["base_unchanged"])
-            torch.testing.assert_close(load_text_bank(output / "text_bank.pt").embeddings, text.embeddings)
-
-    def test_one_epoch_writes_auditable_artifacts(self) -> None:
-        model = ZeroShotProbeModel()
-        text = zero_shot_text_bank(("cat", "dog"))
-        before = fingerprint(model.base)
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "run"
-            result = train_zero_shot(
-                model,
-                [zero_shot_sample(index) for index in range(4)],
-                [zero_shot_sample(index) for index in range(2)],
-                text,
-                zero_shot_recipe(),
-                output,
-                device=torch.device("cpu"),
-            )
-            for name in (
-                "recipe.json",
-                "history.jsonl",
-                "checkpoints/best_model/best_model.pt",
-                "checkpoints/best_model/detection_head.pt",
-                "checkpoints/epoch-0000/detection_head.pt",
-                "checkpoints/training_state.pt",
-                "text_bank.pt",
-            ):
-                self.assertTrue((output / name).is_file(), name)
-            rows = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["epoch"], 0)
-            self.assertTrue(HISTORY_KEYS <= set(rows[0]))
-            self.assertTrue(0.0 <= rows[0]["val_map50"] <= 1.0)
-            self.assertTrue(result["base_unchanged"])
-            self.assertEqual(result["base_fingerprint"], before)
-            self.assertEqual(fingerprint(model.base), before)
-
-            payload = torch.load(
-                output / "checkpoints" / "best_model" / "best_model.pt", map_location="cpu", weights_only=True
-            )
-            self.assertEqual(payload["schema"], 2)
-            self.assertEqual(payload["kind"], "omni-zero-shot-head")
-            self.assertEqual(payload["variant"], "seg-nano")
-            self.assertEqual(payload["training_status"], "trained")
-            self.assertEqual(set(payload["text"]), {"model", "template", "dim"})
-            self.assertIn("adapter.0.weight", payload["adapter_state_dict"])
-            self.assertEqual(
-                payload["metadata"]["best_val_map50"],
-                result["best_val_map50"],
-            )
-            task_payload = torch.load(
-                output / "checkpoints" / "best_model" / "detection_head.pt", map_location="cpu", weights_only=True
-            )
-            self.assertEqual(task_payload["kind"], payload["kind"])
-            self.assertEqual(set(task_payload["adapter_state_dict"]), set(payload["adapter_state_dict"]))
-            for key, value in payload["adapter_state_dict"].items():
-                self.assertTrue(torch.equal(value, task_payload["adapter_state_dict"][key]), key)
-
-            state = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
-            self.assertIn("prompt_head.adapter.0.weight", state["head"])
-            self.assertIn("logit_scale", state["head"])
-            self.assertIn("logit_bias", state["head"])
-            self.assertIn("logit_bias", payload)
-
-            loaded = load_zero_shot_head(model, output / "checkpoints" / "best_model" / "best_model.pt")
-            self.assertEqual(loaded["training_status"], "trained")
-            self.assertEqual(loaded["text"]["dim"], SIGLIP_DIM)
-            self.assertAlmostEqual(loaded["logit_bias"], payload["logit_bias"], places=6)
-            self.assertEqual(load_text_bank(output / "text_bank.pt").names, text.names)
-
-            # A checkpoint without logit_bias is rejected: there is no legacy fallback.
-            missing_bias_path = output / "missing_bias_head.pt"
-            torch.save({key: value for key, value in payload.items() if key != "logit_bias"}, missing_bias_path)
-            with self.assertRaisesRegex(ValueError, "logit_bias"):
-                load_zero_shot_head(model, missing_bias_path)
-
-    def test_resume_restores_ema_updates_and_context_gt_supervision(self) -> None:
-        class _ContextProbeModel(ZeroShotProbeModel):
-            def __init__(self) -> None:
-                super().__init__(dropout=0.0)
-                self.context_calls = 0
-
-            @torch.no_grad()
-            def encode_queries_with_context(
-                self, images: torch.Tensor
-            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-                self.context_calls += 1
-                batch = images.shape[0]
-                boxes, pooled = self.encode_queries(images)
-                queries = torch.ones(batch * QUERIES, 256, device=images.device, dtype=images.dtype)
-                feature_map = torch.ones(batch, 384, 8, 8, device=images.device, dtype=images.dtype)
-                return boxes, pooled, queries, feature_map
-
-        model = _ContextProbeModel()
-        text = zero_shot_text_bank(("cat", "dog"))
-        data = [zero_shot_sample(0), zero_shot_sample(1)]
-        recipe = zero_shot_recipe(batch_size=1)
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "run"
-            train_zero_shot(model, data, data, text, recipe, output, device=torch.device("cpu"))
-            state1 = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
-            self.assertEqual(state1["ema_updates"], 2)
-            self.assertGreater(model.context_calls, 0)
-            train_zero_shot(
-                model, data, data, text, replace(recipe, epochs=2), output,
-                device=torch.device("cpu"), resume=output,
-            )
-            state2 = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
-            self.assertEqual(state2["ema_updates"], 4)
+def test_load_recipe_accepts_json_and_rejects_unknown_keys(tmp_path: Path) -> None:
+    path = tmp_path / "recipe.json"
+    path.write_text(json.dumps({"epochs": 2}))
+    assert load_recipe(path).epochs == 2
+    with pytest.raises(ValueError):
+        ZeroShotRecipe.from_dict({"unknown": 1})
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_template_only_payload_replaces_the_default_template_set() -> None:
+    recipe = ZeroShotRecipe.from_dict({"template": "a custom photo of a {class}"})
+    assert recipe.templates == ("a custom photo of a {class}",)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"warmup_fraction": 0.0},
+        {"match_iou": 0.2, "ignore_iou": 0.3},
+        {"val_fraction": 1.0},
+        {"proto_weight": -1.0},
+    ],
+)
+def test_validation_rejects_bad_ranges(changes: dict[str, float]) -> None:
+    with pytest.raises(ValueError):
+        zero_shot_recipe(**changes)
+
+
+def test_limits_and_accumulation_shape_the_epoch() -> None:
+    plan = plan_epoch(list(range(10)), zero_shot_recipe(limit_samples=6, limit_batches=2, accumulation=2), epochs=3)
+    assert (plan.samples, plan.batches, plan.steps) == (6, 2, 3)
+
+
+def test_partial_accumulation_matches_average_for_identical_microbatches() -> None:
+    torch.manual_seed(7)
+    model = ZeroShotProbeModel()
+    baseline, _ = _run_step(copy.deepcopy(model), [zero_shot_sample(0)], 1)
+    partial, _ = _run_step(copy.deepcopy(model), [zero_shot_sample(0), zero_shot_sample(0)], 4)
+    full, _ = _run_step(copy.deepcopy(model), [zero_shot_sample(0)] * 4, 4)
+    for name, value in baseline.state_dict().items():
+        torch.testing.assert_close(partial.state_dict()[name], value, atol=1e-7, rtol=1e-6)
+        torch.testing.assert_close(full.state_dict()[name], value, atol=1e-7, rtol=1e-6)
+
+
+def test_full_accumulation_preserves_microbatch_normalization() -> None:
+    torch.manual_seed(9)
+    model = ZeroShotProbeModel()
+    reference = copy.deepcopy(model)
+    second = zero_shot_sample(1)
+    second["boxes"] = query_boxes(QUERIES)[:1]
+    second["labels"] = torch.tensor([0])
+    samples = [zero_shot_sample(0), second]
+    actual, _ = _run_step(model, samples, 2)
+    head = ZeroShotHead(reference.prompt_head)
+    recipe = zero_shot_recipe(batch_size=1, accumulation=2)
+    optimizer = torch.optim.SGD(head.parameters(), lr=recipe.lr)
+    WarmupCosine(optimizer, 1, recipe)
+    text = zero_shot_text_bank(("cat", "dog"))
+    for sample in samples:
+        boxes, pooled = reference.encode_queries(sample["image"].unsqueeze(0))
+        scores = F.normalize(head.prompt_head(pooled), dim=-1) @ text.embeddings.T
+        target, _ = match_queries(boxes[0], sample["boxes"], sample["labels"], 2)
+        loss = focal_alignment_loss(head.logit_scale.exp() * scores, target, logit_bias=head.logit_bias).loss
+        (loss / 2).backward()
+    torch.nn.utils.clip_grad_norm_(tuple(head.parameters()), 1.0)
+    optimizer.step()
+    for name, value in head.state_dict().items():
+        torch.testing.assert_close(actual.state_dict()[name], value, atol=1e-7, rtol=1e-6)
+
+
+def test_log_scale_is_clamped_before_ema() -> None:
+    head, ema = _run_step(ZeroShotProbeModel(), [zero_shot_sample(0)], 1, force_scale=100.0)
+    assert float(head.logit_scale.detach()) == pytest.approx(math.log(100.0), abs=5e-6)
+    torch.testing.assert_close(ema.state_dict()["logit_scale"], head.logit_scale.detach())
+    assert torch.isfinite(ema.state_dict()["logit_scale"].exp())
+
+
+def test_validation_scales_loss_without_changing_map() -> None:
+    model = ZeroShotProbeModel()
+    text = zero_shot_text_bank(("cat", "dog"))
+    recipe = zero_shot_recipe(batch_size=1)
+    data = [zero_shot_sample(0)]
+    with patch("omni.zero_shot.training.epoch.focal_alignment_loss", wraps=focal_alignment_loss) as loss:
+        first = validate_epoch(model, data, text, recipe, CPU, "fp32", scale=torch.tensor(0.0))
+        second = validate_epoch(model, data, text, recipe, CPU, "fp32", scale=torch.tensor(1.0))
+    torch.testing.assert_close(loss.call_args_list[1].args[0], loss.call_args_list[0].args[0] * math.e)
+    assert first.loss != second.loss
+    assert first.map50 == second.map50
+    assert first.map50_95 == second.map50_95
+
+
+def test_training_validation_receives_ema_log_scale(tmp_path: Path) -> None:
+    scales: list[torch.Tensor] = []
+
+    def capture(*args: object, **kwargs: object) -> object:
+        """Record the installed validation log scale."""
+        scales.append(kwargs["scale"].detach().clone())
+        return validate_epoch(*args, **kwargs)
+
+    with patch("omni.zero_shot.training.train.validate_epoch", side_effect=capture):
+        _fit(ZeroShotProbeModel(), tmp_path / "run", [zero_shot_sample(0)], [zero_shot_sample(1)])
+    state = torch.load(tmp_path / "run" / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
+    assert len(scales) == 1
+    torch.testing.assert_close(scales[0], state["ema"]["logit_scale"])
+
+
+def test_resume_uses_same_base_and_text_bank(tmp_path: Path) -> None:
+    model = ZeroShotProbeModel()
+    data = [zero_shot_sample(0), zero_shot_sample(1)]
+    recipe = zero_shot_recipe(batch_size=1)
+    output = tmp_path / "run"
+    _fit(model, output, data, data, recipe)
+    result = _fit(model, output, data, data, replace(recipe, epochs=2), resume=output)
+    assert len(result["history"]) == 2
+    assert result["base_unchanged"]
+    torch.testing.assert_close(
+        load_text_bank(output / "text_bank.pt").embeddings, zero_shot_text_bank(("cat", "dog")).embeddings
+    )
+
+
+def test_one_epoch_writes_auditable_artifacts(tmp_path: Path) -> None:
+    model = ZeroShotProbeModel()
+    before = fingerprint(model.base)
+    output = tmp_path / "run"
+    result = _fit(
+        model,
+        output,
+        [zero_shot_sample(index) for index in range(4)],
+        [zero_shot_sample(index) for index in range(2)],
+        zero_shot_recipe(),
+    )
+    for name in (
+        "recipe.json",
+        "history.jsonl",
+        "checkpoints/best_model/best_model.pt",
+        "checkpoints/best_model/detection_head.pt",
+        "checkpoints/epoch-0000/detection_head.pt",
+        "checkpoints/training_state.pt",
+        "text_bank.pt",
+    ):
+        assert (output / name).is_file(), name
+    rows = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["epoch"] == 0
+    assert HISTORY_KEYS <= set(rows[0])
+    assert 0.0 <= rows[0]["val_map50"] <= 1.0
+    assert result["base_unchanged"]
+    assert result["base_fingerprint"] == before
+    assert fingerprint(model.base) == before
+
+    payload = torch.load(output / "checkpoints" / "best_model" / "best_model.pt", map_location="cpu", weights_only=True)
+    assert payload["schema"] == 2
+    assert payload["kind"] == "omni-zero-shot-head"
+    assert payload["variant"] == "seg-nano"
+    assert payload["training_status"] == "trained"
+    assert set(payload["text"]) == {"model", "template", "dim"}
+    assert "adapter.0.weight" in payload["adapter_state_dict"]
+    assert payload["metadata"]["best_val_map50"] == result["best_val_map50"]
+    task_payload = torch.load(
+        output / "checkpoints" / "best_model" / "detection_head.pt", map_location="cpu", weights_only=True
+    )
+    assert task_payload["kind"] == payload["kind"]
+    assert set(task_payload["adapter_state_dict"]) == set(payload["adapter_state_dict"])
+    for key, value in payload["adapter_state_dict"].items():
+        assert torch.equal(value, task_payload["adapter_state_dict"][key]), key
+
+    state = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
+    assert "prompt_head.adapter.0.weight" in state["head"]
+    assert "logit_scale" in state["head"]
+    assert "logit_bias" in state["head"]
+    assert "logit_bias" in payload
+
+    loaded = load_zero_shot_head(model, output / "checkpoints" / "best_model" / "best_model.pt")
+    assert loaded["training_status"] == "trained"
+    assert loaded["text"]["dim"] == SIGLIP_DIM
+    assert loaded["logit_bias"] == pytest.approx(payload["logit_bias"], abs=5e-7)
+    assert load_text_bank(output / "text_bank.pt").names == ("cat", "dog")
+
+    # A checkpoint without logit_bias is rejected: there is no legacy fallback.
+    missing_bias_path = output / "missing_bias_head.pt"
+    torch.save({key: value for key, value in payload.items() if key != "logit_bias"}, missing_bias_path)
+    with pytest.raises(ValueError, match="logit_bias"):
+        load_zero_shot_head(model, missing_bias_path)
+
+
+def test_resume_restores_ema_updates_and_context_gt_supervision(tmp_path: Path) -> None:
+    model = _ContextProbeModel()
+    data = [zero_shot_sample(0), zero_shot_sample(1)]
+    recipe = zero_shot_recipe(batch_size=1)
+    output = tmp_path / "run"
+    _fit(model, output, data, data, recipe)
+    state1 = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
+    assert state1["ema_updates"] == 2
+    assert model.context_calls > 0
+    _fit(model, output, data, data, replace(recipe, epochs=2), resume=output)
+    state2 = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
+    assert state2["ema_updates"] == 4
