@@ -81,6 +81,17 @@ def add_parser(subparsers: Any) -> None:
     )
     depth.add_argument("--verify-bytes", action="store_true", help="Upgrade the cache with per-image digests")
     depth.add_argument(
+        "--depth-adapters",
+        action="store_true",
+        help="Add depth-only per-stage adapters between the frozen encoder and the DPT decoder",
+    )
+    depth.add_argument(
+        "--depth-attention",
+        type=int,
+        default=0,
+        help="Depth-only scene-attention blocks over the deepest encoder stage",
+    )
+    depth.add_argument(
         "--teacher-device", default=None, help="CUDA device for the DA3 teacher; defaults to the training device"
     )
     depth.add_argument(
@@ -146,12 +157,15 @@ def run(args: argparse.Namespace) -> int:
             crop_ratio=recipe.crop_ratio,
             seed=recipe.seed,
         )
+        adapters, attention = _depth_layout(args)
         model = OmniRFDETR(
             args.variant,
             weights=args.base_weights,
             device=device,
             depth=True,
             depth_pretrained=not args.random_head,
+            depth_adapters=adapters,
+            depth_attention=attention,
         )
         result = train_depth(
             model,
@@ -231,6 +245,39 @@ def _device_precision(args: argparse.Namespace, purpose: str = "depth training")
                 return resolved, "bf16" if torch.cuda.is_bf16_supported() else "fp32"
         return resolved, "fp32"
     return resolve_device_precision(args.device, args.precision, purpose=purpose)
+
+
+def _depth_layout(args: argparse.Namespace) -> tuple[bool, int]:
+    """Resolve the depth-only layers, requiring a resumed run's saved head to match.
+
+    Args:
+        args: Parsed flags carrying ``--resume``, ``--depth-adapters`` and
+            ``--depth-attention``.
+
+    Returns:
+        ``(adapters, attention_blocks)`` for the model about to be built.
+
+    Raises:
+        ValueError: If the resumed head was built with another layout; architecture is
+            part of a run's optimizer state, so it cannot change mid-run.
+    """
+    requested = (bool(args.depth_adapters), int(args.depth_attention))
+    if args.resume is None:
+        return requested
+    from omni.core.run_state import load_training_state, resume_state_path
+    from omni.depth.core.checkpoint import head_architecture
+
+    path = resume_state_path(args.resume)
+    if not path.is_file():
+        return requested
+    stored = head_architecture(load_training_state(path).get("head", {}))
+    saved = (bool(stored["adapters"]), int(stored["attention_blocks"]))
+    if saved != requested:
+        raise ValueError(
+            f"The resumed run's head has adapters={saved[0]} attention_blocks={saved[1]}; pass matching "
+            "--depth-adapters/--depth-attention, or start a fresh --output to change the depth head."
+        )
+    return requested
 
 
 def _provenance(collection: Path, variant: str) -> dict[str, Any]:
@@ -320,12 +367,15 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     attach_teacher(train_data, factory)
     attach_teacher(val_data, factory)
     _preflight_vram(device, args, rows, spec, teacher_device)
+    adapters, attention = _depth_layout(args)
     model = OmniRFDETR(
         args.variant,
         weights=args.base_weights,
         device=device,
         depth=True,
         depth_pretrained=not args.random_head,
+        depth_adapters=adapters,
+        depth_attention=attention,
     )
     result = train_depth(
         model,

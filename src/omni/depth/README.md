@@ -49,6 +49,7 @@ collection is involved in that path; see
 |---|---|
 | `../cli.py` | Top-level `omni` dispatch |
 | `training/cli.py`, `eval/cli.py` | `omni train` / `omni eval`; detect commands delegate to `omni.zero_shot.cli` |
+| `head.py` | Trainable depth head: DA-V2 Small DPT, optional depth-only adapters and scene attention |
 | `core/` | Checkpoints, metrics, diagnostics, depth array contracts |
 | `training/` | Recipe, losses, optimizer, dataset, epochs, training run, `configs/da-adapt.yaml` |
 | `eval/` | Preflight, predictors, run, reports, previews, teacher-gap compare |
@@ -127,6 +128,8 @@ which has no dry run.
 | `--resume` | Continue from `training_state.pt` |
 | `--config` | Recipe YAML; the built-in defaults mirror `training/configs/da-adapt.yaml` |
 | `--variant` | Seg variant; sets the native square size |
+| `--depth-adapters` | Add one residual adapter per encoder stage between the frozen encoder and the DPT decoder |
+| `--depth-attention` | Add N zero-initialized transformer blocks over the deepest encoder stage |
 | `--space` | `inverse` (default) or `depth` objective |
 | `--limit-samples`, `--limit-batches` | Deterministic smoke limits |
 | `--dry-run` | Validate metadata and recipe only |
@@ -140,7 +143,8 @@ Outputs: `recipe.json`, `history.jsonl`, and under `checkpoints/`: `best_model/`
 | `--benchmarks` | Any of `da2k`, `diode`, `nyuv2`, `kitti` |
 | `--manifest` | Explicit manifests when a benchmark has several selections |
 | `--collection` | Pinned held-out bundle from a collection |
-| `--checkpoint` | Omni depth-head checkpoint |
+| `--checkpoint` | Omni depth-head checkpoint; its adapters/attention layout is read from the stored tensors |
+| `--depth-adapters`, `--depth-attention` | Layout for a head with no checkpoint; optional when `--checkpoint` already records it |
 | `--model` | `omni` or `da3` teacher |
 | `--kitti-crop` | `none` (default, Eigen-652 ground truth), `garg` or `eigen` crop |
 | `--max-images` | Deterministic per-benchmark limit; marked partial |
@@ -156,6 +160,28 @@ optional `previews/` and `predictions/`.
 Compares a student run with a same-protocol teacher run. Gates use paired images;
 `publication_ready` also needs full-benchmark coverage. `--min-coverage` (default 0.99)
 also requires that paired coverage to reach the threshold before `passed` can be true.
+
+## Depth-only layers
+
+`omni.depth.head.DepthHead` is the trainable part of the model: a transferred
+Depth Anything V2 Small DPT decoder on four frozen RF-DETR encoder maps. Two optional
+modules give the depth branch its own capacity while the shared encoder stays frozen:
+
+- `FeatureAdapter` — one residual conv adapter per stage, re-targeting the encoder
+  features to the distribution the decoder was trained on. A stage wider than DA-V2's
+  384 channels gets a 1x1 skip projection, so the head also works for a wider encoder.
+- `SceneAttention` — pre-norm transformer blocks over the deepest stage's spatial
+  tokens, for whole-image reasoning. Token attention carries no positional table, so
+  one stack serves every variant grid, from `seg-nano` (26x26) to `seg-2xlarge` (64x64).
+
+Both are the identity at initialization: the adapter's residual projection and the
+attention block's output projections start at zero, so attaching them to a trained
+head reproduces its predictions bit for bit until they train. That is also why an
+older checkpoint without these tensors still loads (the layers keep their initialized
+values) while a checkpoint that does contain them is refused by a head without them.
+
+Architecture is part of a run, not a resumable setting: `--resume` requires the flags
+to match the saved head, and changing the head means a fresh `--output` run.
 
 ## Python API
 
@@ -187,5 +213,7 @@ depth-only view used by the trainer.
 ## Known limitations
 
 - Trainer, resume and teacher-gap comparison are experimental. See [training/README.md](training/README.md#limitations).
+- `--depth-attention` costs quadratic time in the stage grid, and its blocks hold no
+  learned positional bias, so spatial context comes only from the encoder maps.
 - `omni train depth --dry-run` checks metadata and, with `--images`, scans the directory (writing
   nothing). Use `omni data prepare depth --dry-run` or `omni data verify` for full data preflight.

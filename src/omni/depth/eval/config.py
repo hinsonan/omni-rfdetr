@@ -33,6 +33,8 @@ class EvalConfig:
     base_weights: Path | None = None
     allow_untrained: bool = False
     random_head: bool = False
+    depth_adapters: bool = False
+    depth_attention: int = 0
     device: str = "auto"
     precision: str = "fp32"
     process_res: int = 504

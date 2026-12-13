@@ -266,7 +266,13 @@ def _build_training(
     ema = ModelEMA(head, recipe.ema_decay)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and precision == "fp16")
     if run.state is not None:
-        head.load_state_dict(run.state["head"], strict=True)
+        try:
+            head.load_state_dict(run.state["head"], strict=True)
+        except RuntimeError as error:
+            raise ValueError(
+                "The resumed checkpoint was written for a different depth head; start a fresh --output "
+                "run when adding --depth-adapters or --depth-attention."
+            ) from error
         ema.load_state_dict(run.state["ema"])
         ema.num_updates = int(run.state.get("ema_updates", 0))
         optimizer.load_state_dict(run.state["optimizer"])
@@ -379,6 +385,7 @@ def _head_payload(
         "selection": _SELECTION_NOTES[recipe.selection_metric],
         "weights": "ema",
         "diagnostics": diagnostics,
+        "head_architecture": getattr(model.depth_head, "architecture", None),
         "provenance": provenance or {},
     }
     with using_state(head, ema.shadow):

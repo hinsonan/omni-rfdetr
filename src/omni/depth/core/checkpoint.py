@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.core.storage import sha256
+from omni.depth.head import ADAPTER_PREFIX, ATTENTION_PREFIX
 
 
 def save_depth_head(model: Any, *, trained: bool, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -26,22 +27,25 @@ def save_depth_head(model: Any, *, trained: bool, metadata: dict[str, Any] | Non
         "target": "relative_inverse_depth",
         "base_fingerprint": fingerprint(model.base),
         "training_status": "trained" if trained else "untrained",
+        "head_architecture": head_architecture(model.depth_head.state_dict()),
         "depth_head_state_dict": {k: v.detach().cpu().clone() for k, v in model.depth_head.state_dict().items()},
         "metadata": metadata or {},
     }
 
 
 def load_depth_head(model: Any, path: Path, *, allow_untrained: bool = False) -> dict[str, Any]:
-    """Strictly load head-only tensors; never deserialize arbitrary Python objects."""
+    """Load head-only tensors, defaulting layers absent from older checkpoints.
+
+    A checkpoint written before the optional adapters/attention existed has no tensors
+    for them. Those layers start as the identity, so restoring every stored tensor and
+    leaving them at their initialized values reproduces the checkpoint's predictions;
+    any other missing or unexpected tensor is still an error.
+    """
     import torch
 
     from omni.prompts import fingerprint
 
-    # Older training checkpoints may preserve torch.__version__ as a TorchVersion
-    # subclass in JSON-safe provenance. Allow that metadata type while retaining
-    # weights-only loading for all other checkpoint contents.
-    with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    checkpoint = _read_checkpoint(torch, path)
     if (
         not isinstance(checkpoint, dict)
         or checkpoint.get("schema") != 1
@@ -57,11 +61,76 @@ def load_depth_head(model: Any, path: Path, *, allow_untrained: bool = False) ->
     if status not in {"trained", "untrained"} or (status == "untrained" and not allow_untrained):
         raise ValueError("Checkpoint is untrained/unspecified; use --allow-untrained only for an explicit baseline.")
     json.dumps(checkpoint.get("metadata", {}), allow_nan=False)
-    model.depth_head.load_state_dict(checkpoint["depth_head_state_dict"], strict=True)
+    state = checkpoint["depth_head_state_dict"]
+    missing, unexpected = model.depth_head.load_state_dict(state, strict=False)
+    initialized = [name for name in missing if name.startswith((ADAPTER_PREFIX, ATTENTION_PREFIX))]
+    required = [name for name in missing if name not in initialized]
+    if unexpected or required:
+        raise ValueError(
+            "Depth checkpoint does not fit this head: "
+            f"missing {sorted(required)[:4]}, unexpected {sorted(unexpected)[:4]}."
+        )
     return {
         "checkpoint": str(path.resolve()),
         "sha256": sha256(path),
         "training_status": status,
         "base_fingerprint": checkpoint["base_fingerprint"],
+        "head_architecture": head_architecture(state),
+        "initialized_layers": sorted(initialized),
         "metadata": checkpoint.get("metadata", {}),
     }
+
+
+def depth_head_architecture(path: Path) -> dict[str, Any]:
+    """Infer the optional depth layers a checkpoint holds before building its head.
+
+    Args:
+        path: Schema-1 depth-head checkpoint.
+
+    Returns:
+        ``{"adapters": bool, "attention_blocks": int}`` matching the stored tensors.
+
+    Raises:
+        ValueError: If the checkpoint carries no depth-head state dict.
+    """
+    import torch
+
+    checkpoint = _read_checkpoint(torch, path)
+    state = checkpoint.get("depth_head_state_dict") if isinstance(checkpoint, dict) else None
+    if not isinstance(state, dict) or not state:
+        raise ValueError(f"Not a depth-head checkpoint: {path}")
+    return head_architecture(state)
+
+
+def head_architecture(state: dict[str, Any]) -> dict[str, Any]:
+    """Count the optional depth layers a head state dict contains.
+
+    Args:
+        state: ``depth_head.state_dict()``-style mapping.
+
+    Returns:
+        ``{"adapters": bool, "attention_blocks": int}``; a plain DPT head is ``False``/``0``.
+    """
+    blocks = 0
+    for name in state:
+        parts = name.split(".")
+        if len(parts) > 2 and parts[0] == "attention" and parts[1] == "layers" and parts[2].isdigit():
+            blocks = max(blocks, int(parts[2]) + 1)
+    return {"adapters": any(name.startswith(ADAPTER_PREFIX) for name in state), "attention_blocks": blocks}
+
+
+def _read_checkpoint(torch: Any, path: Path) -> Any:
+    """Read a schema-1 checkpoint under weights-only loading.
+
+    Args:
+        torch: The imported torch module, kept as an argument to keep this import lazy.
+        path: Checkpoint file.
+
+    Returns:
+        The deserialized checkpoint mapping.
+    """
+    # Older training checkpoints may preserve torch.__version__ as a TorchVersion
+    # subclass in JSON-safe provenance. Allow that metadata type while retaining
+    # weights-only loading for all other checkpoint contents.
+    with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+        return torch.load(path, map_location="cpu", weights_only=True)
