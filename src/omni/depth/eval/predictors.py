@@ -67,16 +67,33 @@ def _load_omni(
     """
     import torch
 
+    from omni.depth.core.checkpoint import depth_head_architecture
     from omni.model import OmniRFDETR
     from omni.prompts import fingerprint
 
     dtype = _autocast_dtype(precision)
+    adapters, attention = config.depth_adapters, config.depth_attention
+    if config.checkpoint:
+        # The stored tensors describe the head better than a flag does: an adapter
+        # checkpoint cannot load into a plain head, and vice versa.
+        stored = depth_head_architecture(config.checkpoint)
+        if (config.depth_adapters or config.depth_attention) and (
+            stored["adapters"] != adapters or stored["attention_blocks"] != attention
+        ):
+            raise ValueError(
+                f"{config.checkpoint} holds adapters={stored['adapters']} "
+                f"attention_blocks={stored['attention_blocks']}, but --depth-adapters/--depth-attention "
+                "ask for another layout; drop the flags to follow the checkpoint."
+            )
+        adapters, attention = bool(stored["adapters"]), int(stored["attention_blocks"])
     model = OmniRFDETR(
         config.variant,
         weights=config.base_weights,
         device=device,
         depth=True,
         depth_pretrained=not (config.random_head or config.checkpoint),
+        depth_adapters=adapters,
+        depth_attention=attention,
     )
     metadata: dict[str, Any] = (
         load_depth_head(model, config.checkpoint, allow_untrained=config.allow_untrained)
@@ -96,6 +113,7 @@ def _load_omni(
             "variant": model.variant,
             "runtime": runtime,
             "depth_head_fingerprint": fingerprint(model.depth_head),
+            "depth_head_architecture": model.depth_head.architecture,
             # ``depth/eval/predictors.py`` -> ``eval`` -> ``depth`` -> ``omni``.
             "model_source_sha256": sha256(Path(__file__).parents[2] / "model.py"),
             "input_resolution": model.config.resolution,

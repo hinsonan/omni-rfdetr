@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -94,6 +94,7 @@ def train_depth(
     allow_mismatch: bool = False,
     depth_pretrained: bool = True,
     arguments: dict[str, Any] | None = None,
+    on_run_ready: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Adapt ``model.depth_head`` and return the run summary.
 
@@ -120,6 +121,7 @@ def train_depth(
         depth_pretrained: Whether the depth head started from transferred DA-V2 weights;
             ``False`` trains the entire decoder at ``recipe.lr`` from epoch 0.
         arguments: Resolved CLI flags recorded in ``run.json`` so the launch is auditable.
+        on_run_ready: Write source artifacts after run provenance is accepted, before any epoch runs.
 
     Returns:
         History, best loss and epoch, output path, resume source, and base identity.
@@ -154,7 +156,7 @@ def train_depth(
             arguments=arguments,
         )
     else:
-        verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
+        verify_resume(run.output, identity, allow_mismatch=allow_mismatch, saved_recipe=run.state["recipe"])
         update_manifest(run.output, status="running")
     model.to(device)
     seed_all(recipe.seed)
@@ -166,6 +168,8 @@ def train_depth(
     if reporter is not None:
         reporter.start()
     try:
+        if on_run_ready is not None:
+            on_run_ready()
         _log_start(run, recipe, plan, val_data, device, precision, provenance)
         _run_epochs(model, head, train_data, val_data, recipe, run, objects, provenance, device, precision)
         if not best_head_path(run.output).is_file():
@@ -266,7 +270,13 @@ def _build_training(
     ema = ModelEMA(head, recipe.ema_decay)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and precision == "fp16")
     if run.state is not None:
-        head.load_state_dict(run.state["head"], strict=True)
+        try:
+            head.load_state_dict(run.state["head"], strict=True)
+        except RuntimeError as error:
+            raise ValueError(
+                "The resumed checkpoint was written for a different depth head; start a fresh --output "
+                "run when adding --depth-adapters or --depth-attention."
+            ) from error
         ema.load_state_dict(run.state["ema"])
         ema.num_updates = int(run.state.get("ema_updates", 0))
         optimizer.load_state_dict(run.state["optimizer"])
@@ -379,6 +389,7 @@ def _head_payload(
         "selection": _SELECTION_NOTES[recipe.selection_metric],
         "weights": "ema",
         "diagnostics": diagnostics,
+        "head_architecture": getattr(model.depth_head, "architecture", None),
         "provenance": provenance or {},
     }
     with using_state(head, ema.shadow):

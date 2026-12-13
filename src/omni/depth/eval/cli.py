@@ -58,6 +58,17 @@ def _add_depth_parser(commands: Any) -> None:
     depth.add_argument(
         "--random-head", action="store_true", help="Random instead of transferred decoder; no checkpoint"
     )
+    depth.add_argument(
+        "--depth-adapters",
+        action="store_true",
+        help="Build the depth-only per-stage adapters (identity until trained; inferred from a checkpoint)",
+    )
+    depth.add_argument(
+        "--depth-attention",
+        type=int,
+        default=0,
+        help="Depth-only scene-attention blocks over the deepest stage (identity until trained)",
+    )
     depth.add_argument("--device", default="auto")
     depth.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="fp32")
     depth.add_argument("--process-res", type=int, default=504, help="DA3 longest side, multiple of 14")
@@ -130,6 +141,8 @@ def _eval_config(args: argparse.Namespace) -> EvalConfig:
         base_weights=args.base_weights,
         allow_untrained=args.allow_untrained,
         random_head=args.random_head,
+        depth_adapters=args.depth_adapters,
+        depth_attention=args.depth_attention,
         device=args.device,
         precision=args.precision,
         process_res=args.process_res,

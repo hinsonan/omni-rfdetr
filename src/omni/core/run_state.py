@@ -138,7 +138,7 @@ def _resume_run(output: Path, resume: Path, recipe: RunRecipe) -> RunState:
         FileNotFoundError: If the state file is missing.
         ValueError: If ``output`` is not that run's directory or the recipe no longer matches.
     """
-    state_path = _state_path(resume)
+    state_path = resume_state_path(resume)
     if not state_path.is_file():
         raise FileNotFoundError(state_path)
     output = output.expanduser().resolve()
@@ -166,7 +166,7 @@ def _resume_run(output: Path, resume: Path, recipe: RunRecipe) -> RunState:
     )
 
 
-def _state_path(resume: Path) -> Path:
+def resume_state_path(resume: Path) -> Path:
     """Resolve the training state path for a resume argument.
 
     Args:

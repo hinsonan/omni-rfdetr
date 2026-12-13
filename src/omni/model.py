@@ -21,47 +21,8 @@ from torch.nn import functional as F  # noqa: N812
 from torchvision.ops import batched_nms  # type: ignore[import-untyped]
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
+from omni.depth.head import DA_V2_CHANNELS, DepthHead
 from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead, PromptSupport, encode_siglip_text, fingerprint
-
-
-class _DepthAnythingHead(nn.Module):
-    """Reuse DA-V2 Small's DPT decoder, not its encoder, on four RF-DETR maps.
-
-    Matching stage/channel shapes permit weight transfer, not out-of-the-box depth
-    quality: the decoder must be adapted to the frozen RF-DETR feature distribution.
-    """
-
-    def __init__(self, *, pretrained: bool) -> None:
-        super().__init__()
-        # Optional depth boundary: ordinary box/mask use needs no depth model download.
-        from transformers import DepthAnythingConfig, DepthAnythingForDepthEstimation
-
-        if pretrained:
-            source = DepthAnythingForDepthEstimation.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
-        else:
-            source = DepthAnythingForDepthEstimation(DepthAnythingConfig())  # type: ignore[no-untyped-call]
-        # Register only the decoder. The teacher's ViT is discarded, not run or saved.
-        self.neck = source.neck
-        self.head = source.head
-        # Replace the final hard ReLU with Softplus to prevent dead-zero regions and DA-2K ties.
-        if hasattr(self.head, "activation2"):
-            self.head.activation2 = nn.Softplus(beta=1.0)  # type: ignore[assignment]
-        # This controls interpolation only (no learned weights). Supply the requested
-        # output dimensions to head.forward rather than DA's original stride-14 size.
-        self.head.patch_size = 1
-
-    def forward(self, features: list[Tensor], output_size: tuple[int, int]) -> Tensor:
-        """Return nonnegative relative inverse depth [B,H,W], larger = nearer."""
-        if len(features) != 4 or any(feature.ndim != 4 or feature.shape[1] != 384 for feature in features):
-            raise ValueError("Depth Anything V2 Small requires four [B,384,Hf,Wf] encoder maps.")
-        # RF-DETR already returns normalized BCHW maps without CLS tokens. Skip only
-        # HF's token-to-map reshape; keep all pretrained projection/reassembly layers.
-        reassembled = [
-            layer(feature) for layer, feature in zip(self.neck.reassemble_stage.layers, features, strict=True)
-        ]
-        projected = [conv(feature) for conv, feature in zip(self.neck.convs, reassembled, strict=True)]
-        fused = self.neck.fusion_stage(projected)
-        return self.head(fused, *output_size)  # type: ignore[no-any-return]
 
 
 class OmniRFDETR(nn.Module):
@@ -79,6 +40,8 @@ class OmniRFDETR(nn.Module):
         device: str | torch.device | None = None,
         depth: bool = False,
         depth_pretrained: bool = True,
+        depth_adapters: bool = False,
+        depth_attention: int = 0,
         prompts: bool = False,
     ) -> None:
         """Load frozen Seg weights; optionally attach a trainable DA-V2 Small decoder.
@@ -86,6 +49,8 @@ class OmniRFDETR(nn.Module):
         ``depth=True`` enables depth for any supported Seg size. ``depth_pretrained=False``
         initializes its decoder randomly instead of downloading DA-V2 Small.
         Neither option loads a depth head trained on RF-DETR features.
+        ``depth_adapters``/``depth_attention`` add depth-only capacity that starts as the
+        identity, so both work on every variant and disturb no trained decoder.
         ``prompts=True`` adds raw visual matching and a random SigLIP-space adapter;
         it does not load a pretrained open-vocabulary detector.
         """
@@ -130,10 +95,20 @@ class OmniRFDETR(nn.Module):
         # Freezing stops parameter gradients; eval() separately disables training-time
         # behavior, including extra query groups and dropout.
         self.base.requires_grad_(False)
-        # All six Seg sizes expose four 384-channel maps. Within a variant those maps
-        # share one spatial grid, and the grid differs across sizes; the same DPT
-        # decoder accepts each grid without channel adapters.
-        self.depth_head = _DepthAnythingHead(pretrained=depth_pretrained) if depth else None
+        # Every supported variant exposes four same-width encoder maps on one spatial
+        # grid; the grid differs across sizes, which the DPT decoder accepts as is.
+        # Read the width from the encoder rather than assuming one, so the depth-only
+        # layers keep working if a future checkpoint is wider than DA-V2's 384.
+        self.depth_head = (
+            DepthHead(
+                pretrained=depth_pretrained,
+                adapters=depth_adapters,
+                attention_blocks=depth_attention,
+                channels=_encoder_channels(self.base),
+            )
+            if depth
+            else None
+        )
         query_dim = int(getattr(self.base.transformer, "d_model", 256))
         self.prompt_head = PromptHead(query_dim=query_dim) if prompts else None
         # Hash the frozen encoder once. Cached visual prototypes must not silently
@@ -153,12 +128,21 @@ class OmniRFDETR(nn.Module):
         device: str | torch.device | None = None,
         depth: bool = False,
         depth_pretrained: bool = True,
+        depth_adapters: bool = False,
+        depth_attention: int = 0,
         prompts: bool = False,
     ) -> "OmniRFDETR":
         """Download/cache an official Seg checkpoint, or load compatible local base weights."""
         # A convenience constructor, not a separate checkpoint-loading implementation.
         return cls(
-            variant, weights=weights, device=device, depth=depth, depth_pretrained=depth_pretrained, prompts=prompts
+            variant,
+            weights=weights,
+            device=device,
+            depth=depth,
+            depth_pretrained=depth_pretrained,
+            depth_adapters=depth_adapters,
+            depth_attention=depth_attention,
+            prompts=prompts,
         )
 
     @property
@@ -597,3 +581,21 @@ class OmniRFDETR(nn.Module):
         size = self.config.resolution
         tensor = tvf.normalize(tvf.resize(tensor, [size, size], antialias=False), self.means, self.stds)
         return image, tensor
+
+
+def _encoder_channels(base: nn.Module) -> int:
+    """Read the frozen encoder's stage width, falling back to DA-V2's own width.
+
+    Args:
+        base: The RF-DETR module registered as ``OmniRFDETR.base``.
+
+    Returns:
+        Channel count shared by the four encoder maps the depth head consumes.
+    """
+    backbone = getattr(base, "backbone", None)
+    encoder = getattr(backbone[0], "encoder", None) if isinstance(backbone, nn.ModuleList) else None
+    for owner in (encoder, getattr(encoder, "encoder", None)):
+        width = getattr(owner, "embed_dim", None)
+        if isinstance(width, int) and width > 0:
+            return width
+    return DA_V2_CHANNELS

@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from omni.data.teacher_cache import (
+    CacheSpec,
     cache_key,
     entry_is_fresh,
     entry_path,
@@ -92,6 +93,21 @@ class TestCacheKey:
 
     def test_key_is_stable_for_the_same_inputs(self, tmp_path: Path) -> None:
         assert _key(tmp_path) == _key(tmp_path)
+
+    def test_spec_uses_pinned_root_without_changing_keys(self, tmp_path: Path) -> None:
+        dataset = tmp_path / "dataset"
+        dataset.mkdir()
+        alias = tmp_path / "alias"
+        alias.symlink_to(dataset)
+        spec = CacheSpec(
+            dataset.resolve(), tmp_path / "cache", REVISION, "code-v1", "float16", 0.2, "da3-518-resize",
+            root_is_resolved=True,
+        )
+        names = ["scene.png", "other.png"]
+        expected = [_key(alias, name) for name in names]
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+            assert [spec.key_for(name) for name in names] == expected
+        resolve.assert_not_called()
 
 
 class TestEntryPath:

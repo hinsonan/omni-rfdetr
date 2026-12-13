@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
+from stat import S_ISREG
 from typing import Any
 
 import torch
@@ -43,6 +44,7 @@ def build_imgdir_datasets(
     *,
     image_size: int,
     recipe: Any,
+    check_source_stat: bool = False,
 ) -> tuple[ImageDirDataset, ImageDirDataset]:
     """Construct paired train/validation views over one scanned image directory.
 
@@ -51,6 +53,7 @@ def build_imgdir_datasets(
         spec: Cache identity and location.
         image_size: Square student input side for the chosen variant.
         recipe: Depth recipe supplying augmentation and seed settings.
+        check_source_stat: Validate snapshot stats lazily before using each image's cache entry.
 
     Returns:
         ``(train, valid)`` datasets; validation is never augmented.
@@ -65,6 +68,7 @@ def build_imgdir_datasets(
         crop_scale=tuple(recipe.crop_scale),
         crop_ratio=tuple(recipe.crop_ratio),
         seed=recipe.seed,
+        check_source_stat=check_source_stat,
     )
     valid = ImageDirDataset(
         [row for row in rows if row["partition"] == "valid"],
@@ -72,6 +76,7 @@ def build_imgdir_datasets(
         "valid",
         image_size=image_size,
         seed=recipe.seed,
+        check_source_stat=check_source_stat,
     )
     return train, valid
 
@@ -98,6 +103,7 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         crop_scale: tuple[float, float] = (0.5, 1.0),
         crop_ratio: tuple[float, float] = (0.75, 1.33),
         seed: int = 42,
+        check_source_stat: bool = False,
     ) -> None:
         if split in {"valid", "test"} and (horizontal_flip or crop_prob):
             raise ValueError("Validation augmentation is disabled; use zero flip and crop.")
@@ -113,6 +119,7 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         self.failures: list[dict[str, str]] = []
         self.fill_stats: dict[str, int] = {"filled": 0, "skipped": 0, "missed": 0}
         self._verified: set[int] = set()
+        self._check_source_stat = check_source_stat
         self._keys = [spec.key_for(row["sample_id"]) for row in self.rows]
         self._sizes = [int(row["image"]["size"]) for row in self.rows]
         self._mtimes = [int(row["image"]["mtime_ns"]) for row in self.rows]
@@ -141,6 +148,7 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
 
         Opens every entry, not just its stats, because a zero-length or truncated file
         is invisible to ``stat`` and a DataLoader worker must never repair the cache.
+        For resumed snapshots, enforce the original source stats before using the entry.
 
         Args:
             indices: Flat dataset indices to check.
@@ -152,6 +160,8 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         for index in indices:
             if index in self._verified:
                 continue
+            if self._check_source_stat:
+                self._verify_source_stat(index)
             entry = teacher_cache.read_entry(
                 self.spec.path_for(self._keys[index]),
                 size=self._sizes[index],
@@ -167,6 +177,22 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
                     continue
             self._verified.add(index)
         return out
+
+    def _verify_source_stat(self, index: int) -> None:
+        """Reject a missing or changed snapshot source before it can reuse a label."""
+        relative = self._relpath(index)
+        message = f"Snapshot source {relative!r} changed or is missing; retry with --rescan to recheck the split."
+        try:
+            target = (self.spec.root / relative).resolve(strict=True)
+            if not target.is_relative_to(self.spec.root):
+                raise ValueError(f"Snapshot source {relative!r} resolves outside image root {self.spec.root}.")
+            current = target.stat()
+        except (OSError, RuntimeError) as error:
+            raise ValueError(message) from error
+        if not S_ISREG(current.st_mode) or (current.st_size, current.st_mtime_ns) != (
+            self._sizes[index], self._mtimes[index]
+        ):
+            raise ValueError(message)
 
     def fill(self, indices: Sequence[int], teacher: Teacher | None) -> dict[str, int]:
         """Compute and cache the teacher map for every missing index.

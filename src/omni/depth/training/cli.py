@@ -13,6 +13,7 @@ import os
 import platform
 import shutil
 import sys
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -77,9 +78,22 @@ def add_parser(subparsers: Any) -> None:
     depth.add_argument(
         "--rescan",
         action="store_true",
-        help="Ignore --split, walk the image directory again and rewrite <cache>/splits",
+        help="Bypass saved splits and resume rows, walk the directory and rewrite <cache>/splits",
     )
-    depth.add_argument("--verify-bytes", action="store_true", help="Upgrade the cache with per-image digests")
+    depth.add_argument(
+        "--verify-bytes", action="store_true", help="Restat images on startup and verify teacher-cache source digests"
+    )
+    depth.add_argument(
+        "--depth-adapters",
+        action="store_true",
+        help="Add depth-only per-stage adapters between the frozen encoder and the DPT decoder",
+    )
+    depth.add_argument(
+        "--depth-attention",
+        type=int,
+        default=0,
+        help="Depth-only scene-attention blocks over the deepest encoder stage",
+    )
     depth.add_argument(
         "--teacher-device", default=None, help="CUDA device for the DA3 teacher; defaults to the training device"
     )
@@ -146,12 +160,15 @@ def run(args: argparse.Namespace) -> int:
             crop_ratio=recipe.crop_ratio,
             seed=recipe.seed,
         )
+        adapters, attention = _depth_layout(args)
         model = OmniRFDETR(
             args.variant,
             weights=args.base_weights,
             device=device,
             depth=True,
             depth_pretrained=not args.random_head,
+            depth_adapters=adapters,
+            depth_attention=attention,
         )
         result = train_depth(
             model,
@@ -233,6 +250,39 @@ def _device_precision(args: argparse.Namespace, purpose: str = "depth training")
     return resolve_device_precision(args.device, args.precision, purpose=purpose)
 
 
+def _depth_layout(args: argparse.Namespace) -> tuple[bool, int]:
+    """Resolve the depth-only layers, requiring a resumed run's saved head to match.
+
+    Args:
+        args: Parsed flags carrying ``--resume``, ``--depth-adapters`` and
+            ``--depth-attention``.
+
+    Returns:
+        ``(adapters, attention_blocks)`` for the model about to be built.
+
+    Raises:
+        ValueError: If the resumed head was built with another layout; architecture is
+            part of a run's optimizer state, so it cannot change mid-run.
+    """
+    requested = (bool(args.depth_adapters), int(args.depth_attention))
+    if args.resume is None:
+        return requested
+    from omni.core.run_state import load_training_state, resume_state_path
+    from omni.depth.core.checkpoint import head_architecture
+
+    path = resume_state_path(args.resume)
+    if not path.is_file():
+        return requested
+    stored = head_architecture(load_training_state(path).get("head", {}))
+    saved = (bool(stored["adapters"]), int(stored["attention_blocks"]))
+    if saved != requested:
+        raise ValueError(
+            f"The resumed run's head has adapters={saved[0]} attention_blocks={saved[1]}; pass matching "
+            "--depth-adapters/--depth-attention, or start a fresh --output to change the depth head."
+        )
+    return requested
+
+
 def _provenance(collection: Path, variant: str) -> dict[str, Any]:
     """Collect the identity recorded with a run.
 
@@ -286,6 +336,7 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     _validate_image_args(args)
     output = resolve_run_output(args.output, args.resume)
     from omni.core.trainer import seed_all
+    from omni.data.split_snapshot import SPLIT_SNAPSHOT, write_split_snapshot
     from omni.data.teacher_cache import CacheSpec
     from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION
     from omni.depth.training.fill import attach_teacher, make_teacher_factory
@@ -296,6 +347,7 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     device, precision = _device_precision(args)
     teacher_device = _device_or_none(args.teacher_device)
     teacher_precision = _teacher_precision(args, teacher_device or device)
+    adapters, attention = _depth_layout(args)
     seed_all(recipe.seed)
     root = args.images.resolve()
     if not root.is_dir():
@@ -310,12 +362,16 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
         sky_threshold=0.3,
         preprocess=f"da3-upper-bound-{args.teacher_resolution}",
         verify_bytes=bool(args.verify_bytes),
+        root_is_resolved=True,
     )
-    rows = _rows_for(args, root, cache, recipe.seed, publish=True)
+    rows, split_binding, reused_rows = _image_rows_for_run(args, root, cache, recipe.seed, output)
+    provenance = _images_provenance(args, root, cache, rows, spec, split_binding["digests"])
     _preflight_disk(cache, rows, args)
     size = NATIVE_RESOLUTION[args.variant]
     _ensure_cache_index(cache, spec)
-    train_data, val_data = build_imgdir_datasets(rows, spec, image_size=size, recipe=recipe)
+    train_data, val_data = build_imgdir_datasets(
+        rows, spec, image_size=size, recipe=recipe, check_source_stat=reused_rows
+    )
     factory = make_teacher_factory(device, teacher_device, teacher_precision)
     attach_teacher(train_data, factory)
     attach_teacher(val_data, factory)
@@ -326,6 +382,11 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
         device=device,
         depth=True,
         depth_pretrained=not args.random_head,
+        depth_adapters=adapters,
+        depth_attention=attention,
+    )
+    save_snapshot = None if reused_rows else partial(
+        write_split_snapshot, output / SPLIT_SNAPSHOT, split_binding, rows, provenance["images"]["stat_sha256"]
     )
     result = train_depth(
         model,
@@ -336,8 +397,9 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
         device=device,
         precision=precision,
         resume=args.resume,
-        provenance=_images_provenance(args, root, cache, rows, spec),
+        provenance=provenance,
         depth_pretrained=not args.random_head,
+        on_run_ready=save_snapshot,
         **artifact_options(args),
     )
     _write_cache_stats(output, train_data, cache, result)
@@ -357,7 +419,7 @@ def _validate_image_args(args: argparse.Namespace) -> None:
     Raises:
         ValueError: If a device, resolution or split flag is unusable.
     """
-    if args.split is not None and (args.holdout is not None or args.holdout_fraction is not None):
+    if args.split is not None and not args.rescan and (args.holdout is not None or args.holdout_fraction is not None):
         raise ValueError("--split already carries both lists; drop --holdout/--holdout-fraction.")
     if args.teacher_resolution < 14:
         raise ValueError("--teacher-resolution must be at least 14 (the DA3 patch size).")
@@ -442,6 +504,7 @@ def _images_provenance(
     cache: Path,
     rows: list[dict[str, Any]],
     spec: Any,
+    split_digests: dict[str, str],
 ) -> dict[str, Any]:
     """Describe a directory run well enough to reproduce its split and cache.
 
@@ -451,15 +514,15 @@ def _images_provenance(
         cache: Resolved cache directory.
         rows: Scanned rows for both splits.
         spec: Cache identity used for this run.
+        split_digests: Digests verified against the active split files.
 
     Returns:
         A provenance mapping that ``run_identity`` digests on resume.
     """
     import torch
 
-    split_dir = args.split if args.split is not None and not args.rescan else cache / "splits"
-    manifest = split_dir / "manifest.json"
-    payload = json.loads(manifest.read_text()) if manifest.is_file() else {}
+    from omni.data.split_snapshot import image_stat_digest
+
     return {
         "images": {
             "root": str(root),
@@ -468,9 +531,9 @@ def _images_provenance(
                 "train": sum(1 for row in rows if row["partition"] == "train"),
                 "valid": sum(1 for row in rows if row["partition"] == "valid"),
             },
-            "train_txt_sha256": payload.get("train_txt_sha256") or _list_digest(split_dir / "train.txt"),
-            "val_txt_sha256": payload.get("val_txt_sha256") or _list_digest(split_dir / "val.txt"),
-            "stat_sha256": _stat_digest(rows),
+            "train_txt_sha256": split_digests["train_txt_sha256"],
+            "val_txt_sha256": split_digests["val_txt_sha256"],
+            "stat_sha256": image_stat_digest(rows),
             "teacher": {
                 "revision": spec.teacher_revision,
                 "code_revision": spec.code_revision,
@@ -485,38 +548,50 @@ def _images_provenance(
     }
 
 
-def _list_digest(path: Path) -> str | None:
-    """Digest one split list so a resume can detect an edited partition.
+def _image_rows_for_run(
+    args: argparse.Namespace, root: Path, cache: Path, seed: int, output: Path
+) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
+    """Load reusable rows or take the usual scan/explicit split path."""
+    from omni.data.image_source import read_split_index
+    from omni.data.split_snapshot import SPLIT_SNAPSHOT, load_split_snapshot
 
-    Args:
-        path: Split list path.
+    explicit = args.split is not None and not args.rescan
+    split = (args.split if explicit else cache / "splits").expanduser().resolve()
+    snapshot = output / SPLIT_SNAPSHOT
+    binding = {"root": str(root), "split": str(split), "selection": _split_selection(args, seed, explicit)}
+    if args.resume is not None and not args.rescan and not args.verify_bytes and snapshot.is_file():
+        try:
+            paths, digests = read_split_index(split, root, verbatim=not explicit)
+        except (OSError, ValueError):
+            pass  # A generated split can be rebuilt; an explicit split is validated again below.
+        else:
+            rows = load_split_snapshot(snapshot, paths, {**binding, "digests": digests})
+            if rows is not None:
+                print(f"Reusing saved split rows from {snapshot}.", flush=True)
+                return rows, {**binding, "digests": digests}, True
+    rows = _rows_for(args, root, cache, seed, publish=True)
+    paths, digests = read_split_index(split, root, verbatim=not explicit)
+    if paths != [(row["sample_id"], row["partition"]) for row in rows]:
+        raise ValueError(f"Split lists in {split} changed while reading image rows; retry the command.")
+    return rows, {**binding, "digests": digests}, False
 
-    Returns:
-        Hexadecimal SHA-256, or ``None`` when the file is absent.
-    """
-    if not path.is_file():
-        return None
-    import hashlib
 
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _split_selection(args: argparse.Namespace, seed: int, explicit: bool) -> dict[str, Any]:
+    """Record the inputs to an implicit split so an option change forces a scan."""
+    from omni.core.storage import sha256
 
-
-def _stat_digest(rows: list[dict[str, Any]]) -> str:
-    """Digest every image's path, size and mtime so an in-place edit is detectable.
-
-    Args:
-        rows: Scanned rows for both splits.
-
-    Returns:
-        Hexadecimal SHA-256 over the sorted stat triples.
-    """
-    import hashlib
-
-    digest = hashlib.sha256()
-    for row in sorted(rows, key=lambda item: item["sample_id"]):
-        image = row["image"]
-        digest.update(f"{row['sample_id']}\t{image['size']}\t{image['mtime_ns']}\n".encode())
-    return digest.hexdigest()
+    if explicit:
+        return {"explicit": True}
+    holdout = args.holdout.expanduser().resolve() if args.holdout is not None else None
+    return {
+        "seed": seed,
+        "holdout": str(holdout) if holdout is not None else None,
+        "holdout_sha256": sha256(holdout) if holdout is not None else None,
+        "holdout_fraction": 0.05 if args.holdout_fraction is None else args.holdout_fraction,
+        "stratify_by_dir": bool(args.stratify_by_dir),
+        "strict_split": bool(args.strict_split),
+        "allow_benchmark_path": bool(args.allow_benchmark_path),
+    }
 
 
 def _rows_for(

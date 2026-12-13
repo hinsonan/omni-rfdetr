@@ -43,6 +43,9 @@ class CacheSpec:
 
     Kept free of torch so ``omni train depth --dry-run`` can estimate coverage
     without importing a model.
+
+    Set ``root_is_resolved`` when the caller already pinned ``root`` with
+    ``Path.resolve()``, so generating keys does not repeat the same resolution.
     """
 
     root: Path
@@ -54,6 +57,7 @@ class CacheSpec:
     preprocess: str = DEFAULT_PREPROCESS
     storage_dtype: str = "float16"
     verify_bytes: bool = False
+    root_is_resolved: bool = False
 
     def key_for(self, relpath: str) -> str:
         """Return the cache key for one image relative to the configured root.
@@ -64,9 +68,9 @@ class CacheSpec:
         Returns:
             Lowercase hexadecimal cache key.
         """
-        return cache_key(
+        return _cache_key(
             relpath,
-            self.root,
+            str(self.root if self.root_is_resolved else self.root.resolve()),
             teacher_revision=self.teacher_revision,
             code_revision=self.code_revision,
             preprocess=self.preprocess,
@@ -173,10 +177,34 @@ def cache_key(
     Returns:
         The 64-character lowercase SHA-256 hex digest.
     """
+    return _cache_key(
+        relpath,
+        str(root.resolve()),
+        teacher_revision=teacher_revision,
+        code_revision=code_revision,
+        preprocess=preprocess,
+        teacher_precision=teacher_precision,
+        sky_threshold=sky_threshold,
+        storage_dtype=storage_dtype,
+    )
+
+
+def _cache_key(
+    relpath: str,
+    resolved_root: str,
+    *,
+    teacher_revision: str,
+    code_revision: str,
+    preprocess: str,
+    teacher_precision: str,
+    sky_threshold: float,
+    storage_dtype: str,
+) -> str:
+    """Hash the cache identity using an already-resolved source root."""
     normalized = PurePosixPath(relpath).as_posix().lstrip("/")
     payload = {
         "key_version": "omni-depth-teacher-v3-root",
-        "root": str(root.resolve()),
+        "root": resolved_root,
         "relpath": normalized,
         "teacher": {
             "model": TEACHER_MODEL,

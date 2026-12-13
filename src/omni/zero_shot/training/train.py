@@ -150,7 +150,7 @@ def train_zero_shot(
             arguments=arguments,
         )
     else:
-        verify_resume(run.output, identity, allow_mismatch=allow_mismatch)
+        verify_resume(run.output, identity, allow_mismatch=allow_mismatch, saved_recipe=run.state["recipe"])
         update_manifest(run.output, status="running")
     model.to(device)
     head.to(device)
