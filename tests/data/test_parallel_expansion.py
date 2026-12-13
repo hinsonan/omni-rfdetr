@@ -32,21 +32,16 @@ def _make_zip_bytes(members: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> Path:
+    """Write ``rows`` as one JSON object per line and return ``path``."""
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    return path
+
+
 def _fake_download_factory(payloads: dict[str, bytes]) -> Any:
     """Build a stub ``download`` that writes bytes from ``payloads`` and returns a receipt."""
 
-    def _stub(
-        source: Any,
-        relative: str,
-        budget: Budget,
-        *,
-        attempts: int = 3,
-        verbose: bool = True,
-        client: Any = None,
-        host_limiter: Any = None,
-        headers: Any = None,
-    ) -> dict[str, Any]:
-        del attempts, verbose, client, headers
+    def _stub(source: Any, relative: str, budget: Budget, *, host_limiter: Any = None, **_: Any) -> dict[str, Any]:
         if host_limiter is not None:
             with host_limiter.acquire(source.url):
                 time.sleep(0.005)
@@ -154,49 +149,26 @@ def test_parallel_multi_dataset_plan_fetch_and_state(tmp_path: Path) -> None:
             "scene_b/frame_0000.jpg": b"img-b0",
         }
     )
-    hs_index = tmp_path / "hypersim.jsonl"
-    hs_rows = [
-        {
-            "id": "a_0",
-            "group_id": "scene_a",
-            "archive_url": "https://h.test/s.zip",
-            "archive_member": "scene_a/frame_0000.jpg",
-        },
-        {
-            "id": "a_1",
-            "group_id": "scene_a",
-            "archive_url": "https://h.test/s.zip",
-            "archive_member": "scene_a/frame_0001.jpg",
-        },
-        {
-            "id": "b_0",
-            "group_id": "scene_b",
-            "archive_url": "https://h.test/s.zip",
-            "archive_member": "scene_b/frame_0000.jpg",
-        },
-    ]
-    hs_index.write_text("\n".join(json.dumps(row) for row in hs_rows) + "\n")
-    oam_index = tmp_path / "oam.jsonl"
-    oam_index.write_text(
-        "\n".join(
-            json.dumps(row)
-            for row in [
-                {"id": "oam_ok_1", "group_id": "p1", "url": "https://oam.test/1.jpg", "license": "CC-BY 4.0"},
-                {"id": "oam_nc", "group_id": "p1", "url": "https://oam.test/nc.jpg", "license": "CC-BY-NC 4.0"},
-                {"id": "oam_ok_2", "group_id": "p2", "url": "https://oam.test/2.jpg", "license": "CC-BY-SA-4.0"},
-            ]
-        )
-        + "\n"
+    archive = "https://h.test/s.zip"
+    hs_index = _write_jsonl(
+        tmp_path / "hypersim.jsonl",
+        [
+            {"id": "a_0", "group_id": "scene_a", "archive_url": archive, "archive_member": "scene_a/frame_0000.jpg"},
+            {"id": "a_1", "group_id": "scene_a", "archive_url": archive, "archive_member": "scene_a/frame_0001.jpg"},
+            {"id": "b_0", "group_id": "scene_b", "archive_url": archive, "archive_member": "scene_b/frame_0000.jpg"},
+        ],
     )
-    mp_index = tmp_path / "mapillary.jsonl"
-    mp_index.write_text(
-        "\n".join(
-            json.dumps(row)
-            for row in [
-                {"id": f"mp_{i}", "group_id": "seq_1", "url": f"https://mp.test/{i}.jpg"} for i in range(4)
-            ]
-        )
-        + "\n"
+    oam_index = _write_jsonl(
+        tmp_path / "oam.jsonl",
+        [
+            {"id": "oam_ok_1", "group_id": "p1", "url": "https://oam.test/1.jpg", "license": "CC-BY 4.0"},
+            {"id": "oam_nc", "group_id": "p1", "url": "https://oam.test/nc.jpg", "license": "CC-BY-NC 4.0"},
+            {"id": "oam_ok_2", "group_id": "p2", "url": "https://oam.test/2.jpg", "license": "CC-BY-SA-4.0"},
+        ],
+    )
+    mp_index = _write_jsonl(
+        tmp_path / "mapillary.jsonl",
+        [{"id": f"mp_{i}", "group_id": "seq_1", "url": f"https://mp.test/{i}.jpg"} for i in range(4)],
     )
 
     plan_path = tmp_path / "plan.yaml"
@@ -279,8 +251,7 @@ jobs:
 
 def test_keep_going_records_failure_and_completes_other_datasets(tmp_path: Path) -> None:
     """With keep_going=True, one failing dataset does not abort sibling parallel datasets."""
-    good_index = tmp_path / "suim.jsonl"
-    good_index.write_text(json.dumps({"id": "u1", "url": "https://suim.test/u1.jpg"}) + "\n")
+    good_index = _write_jsonl(tmp_path / "suim.jsonl", [{"id": "u1", "url": "https://suim.test/u1.jpg"}])
     bad_job = FetchJob("blendedmvs", "train", 1, 42, "train", frozenset(), name="bad-bmvs")
     good_job = FetchJob(
         "suim", "train", 1, 42, "train", frozenset(), name="good-suim", options=(("index", str(good_index)),)
