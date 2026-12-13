@@ -209,12 +209,6 @@ def _file_record(path: Path) -> dict:
     return {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "bytes": path.stat().st_size}
 
 
-def _publish(dataset: Path, document: dict) -> None:
-    """Write ``dataset.json`` with a checksum record for every file already in ``dataset``."""
-    files = {path.name: _file_record(path) for path in dataset.iterdir() if path.is_file()}
-    (dataset / "dataset.json").write_text(json.dumps({**document, "files": files}))
-
-
 def _published_dataset(root: Path) -> Path:
     """Write a minimal explicit split dataset for evaluation tests."""
     dataset = root / "datasets/detection/demo"
@@ -237,17 +231,17 @@ def _published_dataset(root: Path) -> Path:
         }
         (dataset / f"{name}.jsonl").write_text(json.dumps(row) + "\n")
     (dataset / "classes.json").write_text(json.dumps({"base": ["person"], "novel": ["cat"]}))
-    _publish(
-        dataset,
-        {
-            "schema": 2,
-            "kind": "omni-detection-dataset",
-            "name": "demo",
-            "protocol": "zsd",
-            "storage": "copy",
-            "counts": {"train": 1, "valid": 1, "test": 1},
-        },
-    )
+    files = {path.name: _file_record(path) for path in dataset.iterdir() if path.is_file()}
+    document = {
+        "schema": 2,
+        "kind": "omni-detection-dataset",
+        "name": "demo",
+        "protocol": "zsd",
+        "storage": "copy",
+        "counts": {"train": 1, "valid": 1, "test": 1},
+        "files": files,
+    }
+    (dataset / "dataset.json").write_text(json.dumps(document))
     return dataset
 
 
@@ -272,6 +266,20 @@ def _payload(checkpoint: Path, template: str = "a photo of a {class}") -> dict:
     }
 
 
+def _config(root: Path, dataset: Path, output: Path, **changes: object) -> ZeroShotEvalConfig:
+    """Build a CPU fp32 evaluation config over the published dataset with no previews."""
+    options: dict[str, object] = {
+        "root": root,
+        "dataset": dataset,
+        "checkpoint": _checkpoint(root),
+        "output": output,
+        "device": "cpu",
+        "precision": "fp32",
+        "previews": 0,
+    }
+    return ZeroShotEvalConfig(**{**options, **changes})
+
+
 def _evaluate(config: ZeroShotEvalConfig, model: _StubModel, payload: dict, bank=_fake_build_text_bank) -> int:
     """Run ``evaluate_detection`` with the detector, checkpoint and text bank stubbed out."""
     with patch("omni.model.OmniRFDETR", return_value=model), patch(
@@ -282,19 +290,10 @@ def _evaluate(config: ZeroShotEvalConfig, model: _StubModel, payload: dict, bank
 
 def test_run_writes_summary_with_documented_blocks(tmp_path: Path) -> None:
     dataset_dir = _published_dataset(tmp_path)
-    checkpoint = _checkpoint(tmp_path)
-    output = tmp_path / "runs/eval/demo"
-    config = ZeroShotEvalConfig(
-        root=tmp_path,
-        dataset=dataset_dir / "dataset.json",
-        checkpoint=checkpoint,
-        output=output,
-        device="cpu",
-        precision="fp32",
-        previews=0,
-    )
+    config = _config(tmp_path, dataset_dir / "dataset.json", tmp_path / "runs/eval/demo")
+    output = config.output
     model = _StubModel(torch.tensor([[0.0, 0.0, 0.2, 0.2]]), torch.stack([_one_hot(0)]))
-    assert _evaluate(config, model, _payload(checkpoint)) == 0
+    assert _evaluate(config, model, _payload(config.checkpoint)) == 0
     summary = json.loads((output / "summary.json").read_text())
     assert summary["schema"] == 1
     assert summary["kind"] == "omni-zero-shot-eval"
@@ -318,18 +317,8 @@ def test_generalized_reports_base_novel_harmonic_mean_and_uses_checkpoint_templa
     doc = json.loads(doc_path.read_text())
     doc["annotation_coverage"] = {"generalized_test": True}
     doc_path.write_text(json.dumps(doc))
-    checkpoint = _checkpoint(tmp_path)
-    output = tmp_path / "runs/eval/gzsd"
-    config = ZeroShotEvalConfig(
-        root=tmp_path,
-        dataset=doc_path,
-        checkpoint=checkpoint,
-        output=output,
-        generalized=True,
-        base_bias=-0.5,
-        device="cpu",
-        precision="fp32",
-        previews=0,
+    config = _config(
+        tmp_path, doc_path, tmp_path / "runs/eval/gzsd", generalized=True, base_bias=-0.5
     )
     model = _StubModel(torch.tensor([[0.0, 0.0, 0.2, 0.2]]), torch.stack([_one_hot(1)]))
     seen_templates: list[str] = []
@@ -338,23 +327,17 @@ def test_generalized_reports_base_novel_harmonic_mean_and_uses_checkpoint_templa
         seen_templates.append(template)
         return _fake_build_text_bank(names, template, **kwargs)
 
-    assert _evaluate(config, model, _payload(checkpoint, "a cropped {class}"), recording_bank) == 0
-    gzsd = json.loads((output / "summary.json").read_text())["benchmarks"]["generalized"]
+    assert _evaluate(config, model, _payload(config.checkpoint, "a cropped {class}"), recording_bank) == 0
+    gzsd = json.loads((config.output / "summary.json").read_text())["benchmarks"]["generalized"]
     assert {"base_mAP50", "novel_mAP50", "harmonic_mean_mAP50"} <= set(gzsd)
     assert seen_templates == ["a cropped {class}", "a cropped {class}"]
-    protocol = json.loads((output / "protocol.json").read_text())
+    protocol = json.loads((config.output / "protocol.json").read_text())
     assert protocol["template"] == "a cropped {class}"
     assert protocol["base_bias"] == -0.5
 
 
 def test_dry_run_verifies_paths_without_creating_output(tmp_path: Path) -> None:
     dataset_dir = _published_dataset(tmp_path)
-    config = ZeroShotEvalConfig(
-        root=tmp_path,
-        dataset=dataset_dir / "dataset.json",
-        checkpoint=_checkpoint(tmp_path),
-        output=tmp_path / "runs/eval/demo",
-        dry_run=True,
-    )
+    config = _config(tmp_path, dataset_dir / "dataset.json", tmp_path / "runs/eval/demo", dry_run=True)
     assert evaluate_detection(config) == 0
     assert not config.output.exists()

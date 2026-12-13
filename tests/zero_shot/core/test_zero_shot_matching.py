@@ -52,7 +52,7 @@ def test_bipartite_matching_beats_greedy_on_overlapping_boxes() -> None:
     assert stats == {"matched_gt": 2, "unmatched_gt": 0, "matched_queries": 2, "background_queries": 0}
 
 
-def test_empty_ground_truth_makes_every_query_background() -> None:
+def test_empty_sides_make_every_query_background_or_unmatched() -> None:
     target, stats = match_queries(
         torch.tensor([[0.1, 0.1, 0.2, 0.2], [0.3, 0.3, 0.4, 0.4]]), torch.zeros((0, 4)), torch.zeros(0), 3
     )
@@ -72,9 +72,8 @@ def test_matched_background_and_ignored_queries_together() -> None:
     assert stats == {"matched_gt": 1, "unmatched_gt": 0, "matched_queries": 1, "background_queries": 1}
 
 
-def test_threshold_validation() -> None:
+@pytest.mark.parametrize("kwargs", [{"match_iou": 1.2}, {"match_iou": 0.5, "ignore_iou": 0.6}])
+def test_threshold_validation(kwargs: dict[str, float]) -> None:
     boxes = torch.tensor([[0.0, 0.0, 1.0, 1.0]])
     with pytest.raises(ValueError):
-        match_queries(boxes, boxes, torch.tensor([0]), 1, match_iou=1.2)
-    with pytest.raises(ValueError):
-        match_queries(boxes, boxes, torch.tensor([0]), 1, match_iou=0.5, ignore_iou=0.6)
+        match_queries(boxes, boxes, torch.tensor([0]), 1, **kwargs)

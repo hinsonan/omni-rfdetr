@@ -24,29 +24,29 @@ def test_loss_decreases_as_logits_grow_more_confident() -> None:
     assert float(strong.loss) < float(weak.loss)
 
 
-def test_ignore_entries_contribute_nothing() -> None:
+def test_ignore_entries_contribute_nothing_and_counts_exclude_them() -> None:
     target = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]])
     first = focal_alignment_loss(torch.tensor([[5.0, -5.0], [-5.0, 5.0], [-5.0, -5.0]]), target)
     second = focal_alignment_loss(torch.tensor([[5.0, -5.0], [-5.0, 5.0], [50.0, 50.0]]), target)
     torch.testing.assert_close(first.loss, second.loss)
     assert first.positives == 2
     assert first.negatives == 2
+    partial = focal_alignment_loss(torch.zeros(2, 3), torch.tensor([[1.0, 0.0, -1.0], [0.0, -1.0, -1.0]]))
+    assert partial.positives == 1
+    assert partial.negatives == 2
 
 
-def test_counts_exclude_ignore_entries() -> None:
-    target = torch.tensor([[1.0, 0.0, -1.0], [0.0, -1.0, -1.0]])
-    result = focal_alignment_loss(torch.zeros(2, 3), target)
-    assert result.positives == 1
-    assert result.negatives == 2
-
-
-def test_rejects_mismatched_shapes_and_bad_parameters() -> None:
+@pytest.mark.parametrize(
+    ("logits", "target", "kwargs"),
+    [
+        (torch.zeros(2, 3), torch.zeros(2, 2), {}),
+        (torch.zeros(1, 1), torch.zeros(1, 1), {"alpha": 1.5}),
+        (torch.zeros(1, 1), torch.zeros(1, 1), {"gamma": -1.0}),
+    ],
+)
+def test_rejects_mismatched_shapes_and_bad_parameters(logits: torch.Tensor, target: torch.Tensor, kwargs: dict) -> None:
     with pytest.raises(ValueError):
-        focal_alignment_loss(torch.zeros(2, 3), torch.zeros(2, 2))
-    with pytest.raises(ValueError):
-        focal_alignment_loss(torch.zeros(1, 1), torch.zeros(1, 1), alpha=1.5)
-    with pytest.raises(ValueError):
-        focal_alignment_loss(torch.zeros(1, 1), torch.zeros(1, 1), gamma=-1.0)
+        focal_alignment_loss(logits, target, **kwargs)
 
 
 def test_prototype_stub_is_explicit() -> None:
