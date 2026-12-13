@@ -365,7 +365,6 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
         ``True`` when the existing manifest is complete and its recipe records
         the same inputs, teacher and label settings.
     """
-    from omni.core.artifacts import code_fingerprint
     from omni.core.runtime import library_versions, resolve_device_precision
     from omni.data.collection_rows import SKIPPED_SUPERVISION
     from omni.data.teacher import CODE_REVISION, MODEL_REVISION, TEACHER
@@ -413,11 +412,6 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
         and recipe.get("precision") == precision
         and label_recipe.get("sky_threshold") == label_config.sky_threshold
         and label_recipe.get("inputs") == sorted(expected_inputs, key=lambda row: row["image_key"])
-        and label_recipe.get("generator_sha256") == code_fingerprint([
-            Path(__file__).with_name("pseudo_labels.py"),
-            Path(__file__).with_name("teacher.py"),
-            Path(__file__).with_name("label_session.py"),
-        ])
         and label_recipe.get("libraries") == library_versions()
         and recipe.get("hash") == hashlib.sha256(json.dumps(label_recipe, sort_keys=True).encode()).hexdigest()
     )
