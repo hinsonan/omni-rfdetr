@@ -23,6 +23,7 @@ from omni.zero_shot.eval.fsod import (
 )
 
 METRIC_KEYS = {"mAP50", "mAP50_95", "per_class_ap50", "num_images", "num_gt", "num_detections"}
+BOX = ((0.0, 0.0, 10.0, 10.0),)
 
 
 def _row(
@@ -42,10 +43,81 @@ def _row(
 
 def _nested_rows() -> list[dict[str, Any]]:
     """Return six cat and four dog support rows sharing one box."""
-    box = ((0.0, 0.0, 10.0, 10.0),)
-    return [_row(f"cat-{index}", ("cat",), box) for index in range(6)] + [
-        _row(f"dog-{index}", ("dog",), box) for index in range(4)
+    return [_row(f"cat-{index}", ("cat",), BOX) for index in range(6)] + [
+        _row(f"dog-{index}", ("dog",), BOX) for index in range(4)
     ]
+
+
+def _file_record(path: Path) -> dict:
+    """Return the ``{path, sha256, bytes}`` record a published document stores for a file."""
+    return {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "bytes": path.stat().st_size}
+
+
+def _write_rows(path: Path, rows: list[dict]) -> None:
+    """Write one JSON object per line."""
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _published_fsod(root: Path) -> Path:
+    """Write a minimal explicit support/query dataset with real split-local images."""
+    dataset = root / "datasets/detection/demo"
+    dataset.mkdir(parents=True)
+    rows = {
+        "train": [_row("train", ("person",), BOX)],
+        "valid": [_row("valid", ("person",), BOX)],
+        "test": [
+            _row("cat-image", ("cat",), BOX),
+            _row("dog-image", ("dog",), BOX),
+            _row("query-1", ("cat",), ((0.0, 0.0, 50.0, 25.0),)),
+        ],
+    }
+    for index, (split, entries) in enumerate(rows.items()):
+        for number, row in enumerate(entries):
+            image = dataset / split / f"{number}.png"
+            image.parent.mkdir(exist_ok=True)
+            Image.new("RGB", (100, 50), (index * 40, number * 40, 0)).save(image)
+            row["image"] = {
+                "path": f"{split}/{number}.png",
+                "width": 100,
+                "height": 50,
+                "sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
+            }
+            for box in row["targets"]["detection"]["boxes"]:
+                box["class_id"] = {"person": 0, "cat": 1, "dog": 2}[box["class"]]
+        _write_rows(dataset / f"{split}.jsonl", entries)
+    _write_rows(dataset / "support.jsonl", rows["test"][:2])
+    _write_rows(dataset / "query.jsonl", rows["test"][2:])
+    (dataset / "classes.json").write_text(json.dumps({"base": ["person"], "novel": ["cat", "dog"]}))
+    files = {path.name: _file_record(path) for path in dataset.iterdir() if path.is_file()}
+    document = {
+        "schema": 2,
+        "kind": "omni-detection-dataset",
+        "name": "demo",
+        "protocol": "fsod",
+        "storage": "copy",
+        "shots": 1,
+        "seed": 42,
+        "counts": {"train": 1, "valid": 1, "test": 3, "support": 2, "query": 1},
+        "files": files,
+    }
+    (dataset / "dataset.json").write_text(json.dumps(document))
+    return dataset
+
+
+def _config(root: Path, dataset: Path, output: Path, **changes: object) -> ZeroShotEvalConfig:
+    """Build a CPU fp32 few-shot config over a published dataset with no previews."""
+    options: dict[str, object] = {
+        "root": root,
+        "dataset": dataset,
+        "checkpoint": root / "head.pt",
+        "output": output,
+        "mode": "fsod",
+        "shots": (1,),
+        "device": "cpu",
+        "precision": "fp32",
+        "previews": 0,
+    }
+    return ZeroShotEvalConfig(**{**options, **changes})
 
 
 def test_selection_is_deterministic_and_nested() -> None:
@@ -69,8 +141,7 @@ def test_selection_is_deterministic_and_nested() -> None:
 
 
 def test_declared_shots_select_the_whole_published_set() -> None:
-    box = ((0.0, 0.0, 10.0, 10.0),)
-    rows = [_row(f"{name}-{index}", (name,), box) for name in ("cat", "dog") for index in range(2)]
+    rows = [_row(f"{name}-{index}", (name,), BOX) for name in ("cat", "dog") for index in range(2)]
     selected = nested_support_rows(rows, ("cat", "dog"), 2, 42)
     for name in ("cat", "dog"):
         assert sorted(row["sample_id"] for row in selected[name]) == [f"{name}-0", f"{name}-1"]
@@ -110,19 +181,16 @@ def test_row_without_the_designated_box_is_rejected() -> None:
 
 def test_support_prototypes_excludes_iscrowd_and_supports_raw_space() -> None:
     model = StubFewShotModel()
+    boxes = [
+        {"class": "cat", "bbox": [1.0, 2.0, 3.0, 4.0], "iscrowd": 0},
+        {"class": "cat", "bbox": [5.0, 6.0, 7.0, 8.0], "iscrowd": 1},
+    ]
     rows = [
         {
             "sample_id": "cat-image",
             "support_classes": ["cat"],
             "image": {"path": "raw/cat.png"},
-            "targets": {
-                "detection": {
-                    "boxes": [
-                        {"class": "cat", "bbox": [1.0, 2.0, 3.0, 4.0], "iscrowd": 0},
-                        {"class": "cat", "bbox": [5.0, 6.0, 7.0, 8.0], "iscrowd": 1},
-                    ]
-                }
-            },
+            "targets": {"detection": {"boxes": boxes}},
         }
     ]
     prototypes = support_prototypes(model, rows, ("cat",), 1, 42, space="raw")
@@ -130,62 +198,6 @@ def test_support_prototypes_excludes_iscrowd_and_supports_raw_space() -> None:
     assert prototypes.adapter_key is None
     assert model.calls[0]["space"] == "raw"
     assert model.calls[0]["boxes"] == [[[1.0, 2.0, 4.0, 6.0]]]
-
-
-def _file_record(path: Path) -> dict:
-    """Return the ``{path, sha256, bytes}`` record a published document stores for a file."""
-    return {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "bytes": path.stat().st_size}
-
-
-def _write_rows(path: Path, rows: list[dict]) -> None:
-    """Write one JSON object per line."""
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-
-
-def _published_fsod(root: Path) -> Path:
-    """Write a minimal explicit support/query dataset with real split-local images."""
-    dataset = root / "datasets/detection/demo"
-    dataset.mkdir(parents=True)
-    rows = {
-        "train": [_row("train", ("person",), ((0.0, 0.0, 10.0, 10.0),))],
-        "valid": [_row("valid", ("person",), ((0.0, 0.0, 10.0, 10.0),))],
-        "test": [
-            _row("cat-image", ("cat",), ((0.0, 0.0, 10.0, 10.0),)),
-            _row("dog-image", ("dog",), ((0.0, 0.0, 10.0, 10.0),)),
-            _row("query-1", ("cat",), ((0.0, 0.0, 50.0, 25.0),)),
-        ],
-    }
-    for index, (split, entries) in enumerate(rows.items()):
-        for number, row in enumerate(entries):
-            image = dataset / split / f"{number}.png"
-            image.parent.mkdir(exist_ok=True)
-            Image.new("RGB", (100, 50), (index * 40, number * 40, 0)).save(image)
-            row["image"] = {
-                "path": f"{split}/{number}.png",
-                "width": 100,
-                "height": 50,
-                "sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
-            }
-            for box in row["targets"]["detection"]["boxes"]:
-                box["class_id"] = {"person": 0, "cat": 1, "dog": 2}[box["class"]]
-        _write_rows(dataset / f"{split}.jsonl", entries)
-    _write_rows(dataset / "support.jsonl", rows["test"][:2])
-    _write_rows(dataset / "query.jsonl", rows["test"][2:])
-    (dataset / "classes.json").write_text(json.dumps({"base": ["person"], "novel": ["cat", "dog"]}))
-    files = {path.name: _file_record(path) for path in dataset.iterdir() if path.is_file()}
-    document = {
-        "schema": 2,
-        "kind": "omni-detection-dataset",
-        "name": "demo",
-        "protocol": "fsod",
-        "storage": "copy",
-        "shots": 1,
-        "seed": 42,
-        "counts": {"train": 1, "valid": 1, "test": 3, "support": 2, "query": 1},
-        "files": files,
-    }
-    (dataset / "dataset.json").write_text(json.dumps(document))
-    return dataset
 
 
 def test_shared_sample_id_is_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -196,39 +208,18 @@ def test_shared_sample_id_is_rejected(tmp_path: Path, capsys: pytest.CaptureFixt
     document = json.loads(document_path.read_text())
     document["files"]["query.jsonl"] = _file_record(dataset_dir / "query.jsonl")
     document_path.write_text(json.dumps(document))
-    output = tmp_path / "runs/eval/demo"
-    config = ZeroShotEvalConfig(
-        root=tmp_path,
-        dataset=document_path,
-        checkpoint=tmp_path / "head.pt",
-        output=output,
-        mode="fsod",
-        shots=(1,),
-        device="cpu",
-        precision="fp32",
-    )
+    config = _config(tmp_path, document_path, tmp_path / "runs/eval/demo")
     with pytest.raises(ValueError, match="share"):
         _check_disjoint([shared], [shared])
     assert evaluate_fsod(config) == 1
     assert "overlapping" in capsys.readouterr().err
-    assert not output.exists()
+    assert not config.output.exists()
 
 
 def test_run_writes_nested_shot_blocks_and_protocol(tmp_path: Path) -> None:
     dataset_dir = _published_fsod(tmp_path)
-    output = tmp_path / "runs/eval/demo"
-    config = ZeroShotEvalConfig(
-        root=tmp_path,
-        dataset=dataset_dir / "dataset.json",
-        checkpoint=tmp_path / "head.pt",
-        output=output,
-        mode="fsod",
-        shots=(1,),
-        alpha=0.75,
-        device="cpu",
-        precision="fp32",
-        previews=0,
-    )
+    config = _config(tmp_path, dataset_dir / "dataset.json", tmp_path / "runs/eval/demo", alpha=0.75)
+    output = config.output
     model = StubFewShotModel({"cat": torch.tensor([0.0, 1.0]), "dog": torch.tensor([1.0, 0.0])})
     with patch("omni.zero_shot.core.text.build_text_bank", new=fake_build_text_bank):
         assert evaluate_fsod(config, model) == 0
@@ -283,18 +274,7 @@ def test_query_features_cached_once_across_multiple_shots(tmp_path: Path) -> Non
     doc["files"]["support.jsonl"] = _file_record(support_path)
     doc["files"]["test.jsonl"] = _file_record(test_path)
     doc_path.write_text(json.dumps(doc))
-    config = ZeroShotEvalConfig(
-        root=tmp_path,
-        dataset=doc_path,
-        checkpoint=tmp_path / "head.pt",
-        output=tmp_path / "runs/eval/multi",
-        mode="fsod",
-        shots=(1, 2),
-        alpha=0.75,
-        device="cpu",
-        precision="fp32",
-        previews=0,
-    )
+    config = _config(tmp_path, doc_path, tmp_path / "runs/eval/multi", shots=(1, 2), alpha=0.75)
 
     class _CountingModel(StubFewShotModel):
         def __init__(self) -> None:

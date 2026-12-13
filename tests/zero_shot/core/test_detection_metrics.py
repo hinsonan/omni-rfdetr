@@ -26,16 +26,11 @@ def _truth(boxes: list[list[float]], labels: list[str]) -> dict:
     return {"boxes": torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4), "labels": labels}
 
 
-def test_identical_and_disjoint_boxes() -> None:
+def test_iou_matrix_identical_disjoint_and_empty_sets() -> None:
     boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
     assert float(iou_matrix(boxes, boxes)[0, 0]) == 1.0
-    disjoint = torch.tensor([[20.0, 20.0, 30.0, 30.0]])
-    assert float(iou_matrix(boxes, disjoint)[0, 0]) == 0.0
-
-
-def test_empty_sets_keep_both_dimensions() -> None:
+    assert float(iou_matrix(boxes, torch.tensor([[20.0, 20.0, 30.0, 30.0]]))[0, 0]) == 0.0
     empty = torch.zeros((0, 4))
-    boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
     assert tuple(iou_matrix(empty, boxes).shape) == (0, 1)
     assert tuple(iou_matrix(boxes, empty).shape) == (1, 0)
 
@@ -93,9 +88,7 @@ def test_duplicate_detection_counts_as_false_positive() -> None:
 @pytest.mark.parametrize(
     ("detections", "ground_truth", "per_class", "num_gt", "num_detections"),
     [
-        pytest.param(
-            [_image([], [])], [_truth([[0, 0, 10, 10]], ["cat"])], {"cat": 0.0}, 1, 0, id="no-detections"
-        ),
+        pytest.param([_image([], [])], [_truth([[0, 0, 10, 10]], ["cat"])], {"cat": 0.0}, 1, 0, id="no-detections"),
         pytest.param(
             [_image([[0, 0, 10, 10]], ["cat"], [0.9]), _image([], [])],
             [_truth([], []), _truth([], [])],
