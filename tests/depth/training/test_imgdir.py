@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import pickle
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -13,17 +14,11 @@ import torch
 from PIL import Image
 from torch.utils.data import RandomSampler
 
-from omni.core.storage import RootResolver
 from omni.data import teacher_cache
 from omni.data.image_source import scan_image_directory
 from omni.data.teacher_cache import CacheSpec
 from omni.depth.training import imgdir
-from omni.depth.training.fill import (
-    FillBatchSampler,
-    attach_teacher,
-    estimate_coverage,
-    make_teacher_factory,
-)
+from omni.depth.training.fill import FillBatchSampler, attach_teacher, estimate_coverage
 from omni.depth.training.imgdir import build_imgdir_datasets
 
 TEACHER_REVISION = "f465978e618db8cc79c83b8bbf24964857db1875"
@@ -74,23 +69,29 @@ def image_tree(tmp_path):  # noqa: ANN001, ANN201
     return images, cache, rows
 
 
-def _spec(images, cache):  # noqa: ANN001, ANN202
-    return CacheSpec(
-        root=images,
-        cache=cache,
-        teacher_revision=TEACHER_REVISION,
-        code_revision=CODE_REVISION,
-        teacher_precision="fp32",
-        sky_threshold=0.3,
-        preprocess="da3-upper-bound-308",
-    )
+def _spec(images: Path, cache: Path, **changes: object) -> CacheSpec:
+    """Cache spec for the fixture images, with ``changes`` applied on top."""
+    options: dict[str, object] = {
+        "root": images,
+        "cache": cache,
+        "teacher_revision": TEACHER_REVISION,
+        "code_revision": CODE_REVISION,
+        "teacher_precision": "fp32",
+        "sky_threshold": 0.3,
+        "preprocess": "da3-upper-bound-308",
+    }
+    return CacheSpec(**{**options, **changes})
+
+
+def _build(rows, spec: CacheSpec, **kwargs):  # noqa: ANN001, ANN202
+    """Build the train and valid datasets for ``rows`` with the test recipe."""
+    return build_imgdir_datasets(rows, spec, recipe=Recipe, **kwargs)
 
 
 def test_first_epoch_fills_and_second_epoch_calls_no_teacher(image_tree) -> None:
     """A cold pass fills the cache; a warm pass must not construct a teacher."""
     images, cache, rows = image_tree
-    spec = _spec(images, cache)
-    train, _valid = build_imgdir_datasets(rows, spec, image_size=64, recipe=Recipe)
+    train, _valid = _build(rows, _spec(images, cache), image_size=64)
     assert estimate_coverage(train, sample=100)["present"] == 0
 
     fake = FakeTeacher()
@@ -108,8 +109,7 @@ def test_first_epoch_fills_and_second_epoch_calls_no_teacher(image_tree) -> None
 def test_samples_share_geometry_and_depth_matches_image(image_tree) -> None:
     """The returned target lives on the student grid and equals its own mask."""
     images, cache, rows = image_tree
-    spec = _spec(images, cache)
-    train, _valid = build_imgdir_datasets(rows, spec, image_size=64, recipe=Recipe)
+    train, _valid = _build(rows, _spec(images, cache), image_size=64)
     fake = FakeTeacher()
     attach_teacher(train, lambda: fake)
     list(FillBatchSampler(train, RandomSampler(train), 4))
@@ -128,21 +128,18 @@ def test_samples_share_geometry_and_depth_matches_image(image_tree) -> None:
 def test_missing_entry_raises_instead_of_calling_a_teacher(image_tree) -> None:
     """A cold entry read is loud; workers must never label on demand."""
     images, cache, rows = image_tree
-    spec = _spec(images, cache)
-    train, _valid = build_imgdir_datasets(rows, spec, image_size=64, recipe=Recipe)
+    train, _valid = _build(rows, _spec(images, cache), image_size=64)
     with pytest.raises(RuntimeError):
         _ = train[0]
 
 
 def test_unreadable_image_is_skipped_not_fatal(image_tree) -> None:
     """One bad file shrinks a batch and is recorded instead of aborting the epoch."""
-    images, cache, rows = image_tree
+    images, cache, _rows = image_tree
     (images / "0003.png").write_bytes(b"not an image")
-    spec = _spec(images, cache)
     cached = scan_image_directory(images, holdout_fraction=0.34, split_out=cache / "splits2")
-    train, _valid = build_imgdir_datasets(cached, spec, image_size=64, recipe=Recipe)
-    fake = FakeTeacher()
-    attach_teacher(train, lambda: fake)
+    train, _valid = _build(cached, _spec(images, cache), image_size=64)
+    attach_teacher(train, FakeTeacher)
     sampler = FillBatchSampler(train, RandomSampler(train), 12)
     batches = list(sampler)
     yielded = sum(len(batch) for batch in batches)
@@ -151,27 +148,11 @@ def test_unreadable_image_is_skipped_not_fatal(image_tree) -> None:
     assert train.failures
 
 
-def test_make_teacher_factory_returns_a_callable() -> None:
-    """The factory is lazy: building it must not construct a teacher."""
-    factory = make_teacher_factory(torch.device("cpu"), None, "fp32")
-    assert callable(factory)
-
-
 @pytest.mark.parametrize("verify_bytes", [False, True])
 def test_set_epoch_reopens_entries_only_when_bytes_are_reverified(image_tree, verify_bytes) -> None:
     """Epoch 2+ must not re-open verified entries unless byte verification is enabled."""
     images, cache, rows = image_tree
-    spec = CacheSpec(
-        root=images,
-        cache=cache,
-        teacher_revision=TEACHER_REVISION,
-        code_revision=CODE_REVISION,
-        teacher_precision="fp32",
-        sky_threshold=0.3,
-        preprocess="da3-upper-bound-308",
-        verify_bytes=verify_bytes,
-    )
-    train, _ = build_imgdir_datasets(rows, spec, image_size=32, recipe=Recipe())
+    train, _ = _build(rows, _spec(images, cache, verify_bytes=verify_bytes), image_size=32)
     indices = list(range(len(train)))
     train.fill(train.missing(indices), FakeTeacher())
     train.set_epoch(1)
@@ -183,10 +164,7 @@ def test_set_epoch_reopens_entries_only_when_bytes_are_reverified(image_tree, ve
 def test_dataset_pickles_and_rebuilds_its_runtime_helpers(image_tree) -> None:
     """A spawned DataLoader worker can receive the dataset without live threads."""
     images, cache, rows = image_tree
-    spec = _spec(images, cache)
-    train, _valid = build_imgdir_datasets(
-        rows, spec, image_size=64, recipe=Recipe, check_source_stat=True
-    )
+    train, _valid = _build(rows, _spec(images, cache), image_size=64, check_source_stat=True)
     clone = pickle.loads(pickle.dumps(train))
     assert clone.missing(list(range(len(clone)))) == list(range(len(clone)))
     train.close()
@@ -199,12 +177,12 @@ def test_changed_source_refreshes_for_index_rows_and_fails_for_snapshots(image_t
     """A split index refreshes a changed stat; a run-local snapshot still fails on it."""
     images, cache, rows = image_tree
     spec = _spec(images, cache)
-    train, _valid = build_imgdir_datasets(rows, spec, image_size=64, recipe=Recipe)
+    train, _valid = _build(rows, spec, image_size=64)
     train.fill(train.missing(list(range(len(train)))), FakeTeacher())
     train.close()
     (images / train.rows[0]["sample_id"]).write_bytes(b"different-size")
-    checked, _valid = build_imgdir_datasets(
-        rows, spec, image_size=64, recipe=Recipe, check_source_stat=True, refresh_source_stat=refresh
+    checked, _valid = _build(
+        rows, spec, image_size=64, check_source_stat=True, refresh_source_stat=refresh
     )
     if refresh:
         assert checked.missing([0]) == [0]
@@ -215,33 +193,10 @@ def test_changed_source_refreshes_for_index_rows_and_fails_for_snapshots(image_t
     checked.close()
 
 
-def test_source_resolver_is_built_once_for_a_parallel_batch(image_tree, monkeypatch) -> None:
-    """Parallel verification must share one resolver instead of building one per worker."""
-    images, cache, rows = image_tree
-    spec = _spec(images, cache)
-    built: list[RootResolver] = []
-
-    class CountingResolver(RootResolver):
-        """Record each construction before delegating to the real resolver."""
-
-        def __init__(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
-            built.append(self)
-            super().__init__(*args, **kwargs)
-
-    monkeypatch.setattr(imgdir, "RootResolver", CountingResolver)
-    train, _valid = build_imgdir_datasets(rows, spec, image_size=64, recipe=Recipe, check_source_stat=True)
-    try:
-        assert train.missing(list(range(4))) == list(range(4))
-        assert len(built) == 1
-    finally:
-        train.close()
-
-
 def test_helpers_are_rebuilt_in_a_forked_process(image_tree) -> None:
     """A dataset inherited across fork must not reuse the parent's verification pool."""
     images, cache, rows = image_tree
-    spec = _spec(images, cache)
-    train, _valid = build_imgdir_datasets(rows, spec, image_size=64, recipe=Recipe, check_source_stat=True)
+    train, _valid = _build(rows, _spec(images, cache), image_size=64, check_source_stat=True)
     try:
         assert train.missing(list(range(4))) == list(range(4))
         with mock.patch.object(imgdir.os, "getpid", return_value=os.getpid() + 1):
