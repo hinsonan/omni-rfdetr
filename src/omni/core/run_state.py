@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import random
-import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -35,7 +34,7 @@ from omni.core.artifacts import (
     write_json,
 )
 from omni.core.optim import ModelEMA, WarmupCosine
-from omni.core.storage import atomic_torch
+from omni.core.storage import atomic_copy, atomic_torch, atomic_write_bytes
 from omni.core.worker import JOBS
 
 
@@ -154,7 +153,7 @@ def _resume_run(output: Path, resume: Path, recipe: RunRecipe) -> RunState:
         write_json(output / "recipe.json", current_recipe)
     root_state = training_state_path(output)
     if state_path != root_state:
-        _copy_atomic(state_path, root_state)
+        atomic_copy(state_path, root_state)
     return RunState(
         output=output,
         start_epoch=resumed_epoch + 1,
@@ -208,19 +207,6 @@ def _run_dir_from_state_path(state_path: Path) -> Path:
     return state_path.parent
 
 
-def _copy_atomic(source: Path, destination: Path) -> None:
-    """Copy a file to ``destination`` atomically via a temporary sibling.
-
-    Args:
-        source: Existing file to copy.
-        destination: Target path to replace.
-    """
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(destination.name + ".tmp")
-    shutil.copy2(source, temporary)
-    temporary.replace(destination)
-
-
 def _truncate_history(output: Path, max_epoch: int) -> list[dict[str, Any]]:
     """Load ``history.jsonl`` and drop any rows beyond ``max_epoch``.
 
@@ -235,9 +221,8 @@ def _truncate_history(output: Path, max_epoch: int) -> list[dict[str, Any]]:
     kept = [row for row in rows if int(row.get("epoch", -1)) <= max_epoch]
     if len(kept) != len(rows):
         path = output / "history.jsonl"
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text("".join(json.dumps(row, sort_keys=True, allow_nan=False) + "\n" for row in kept))
-        temporary.replace(path)
+        payload = "".join(json.dumps(row, sort_keys=True, allow_nan=False) + "\n" for row in kept)
+        atomic_write_bytes(path, payload.encode())
     return kept
 
 
@@ -275,8 +260,8 @@ def restore_best_head(output: Path, filename: str, best_epoch: int) -> None:
     if not snapshot.is_file():
         snapshot = output / f"epoch-{best_epoch:04d}.pt"
     if snapshot.is_file():
-        _copy_atomic(snapshot, best_head_path(output))
-        _copy_atomic(snapshot, best_task_head_path(output, filename))
+        atomic_copy(snapshot, best_head_path(output))
+        atomic_copy(snapshot, best_task_head_path(output, filename))
 
 
 def _validate_state(state: dict[str, Any], recipe: RunRecipe) -> None:

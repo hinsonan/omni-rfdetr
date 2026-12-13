@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.core.artifacts import read_history
+from omni.core.storage import unique_temp
 
 Series = list[tuple[float, float]]
 
@@ -56,7 +57,7 @@ def _draw_figure(path: Path, rows: list[dict[str, Any]], draw: Callable[..., boo
     FigureCanvasAgg(figure)
     if not draw(figure, rows):
         return False
-    temporary = path.with_name(f".{path.stem}.tmp.png")
+    temporary = unique_temp(path)
     figure.savefig(temporary, format="png", dpi=110)
     temporary.replace(path)
     return True

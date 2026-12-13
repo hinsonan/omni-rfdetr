@@ -234,7 +234,7 @@ def json_bytes(
 
 def atomic_write_bytes(path: Path, payload: bytes) -> None:
     """Write bytes to a unique temporary file beside ``path`` and replace atomically."""
-    temporary = _unique_temp(path)
+    temporary = unique_temp(path)
     try:
         with temporary.open("xb") as stream:
             stream.write(payload)
@@ -269,24 +269,29 @@ def atomic_json(
         budget.spend(stored=len(payload) - previous_size)
 
 
-def _unique_temp(path: Path) -> Path:
-    """Return a collision-free temporary sibling path for atomic replacement.
-
-    Args:
-        path: Target file path whose parent holds the temporary file.
-
-    Returns:
-        A sibling path tagged with process id, thread id and random hex.
-    """
+def unique_temp(path: Path) -> Path:
+    """Return a collision-free temporary sibling path for atomic replacement."""
     suffix = f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
     return path.with_name(path.name + suffix)
+
+
+def atomic_copy(source: Path, destination: Path) -> None:
+    """Copy a file onto ``destination`` through a unique temporary sibling."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = unique_temp(destination)
+    try:
+        shutil.copy2(source, temporary)
+        temporary.replace(destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def atomic_torch(path: Path, value: Any) -> None:
     import torch
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = _unique_temp(path)
+    temporary = unique_temp(path)
     try:
         torch.save(value, temporary)
         temporary.replace(path)
