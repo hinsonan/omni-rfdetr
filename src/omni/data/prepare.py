@@ -299,10 +299,12 @@ def prepare_depth(config: CollectionConfig, *, auto_label: bool, label_options: 
         )
     if auto_label:
         label_config = _label_config(config, root, label_set, label_options)
+        from omni.data.pseudo_labels import generate_labels
+
         if label_options.dry_run:
-            return _generate(label_config)
+            return generate_labels(label_config)
         if not _recipe_matches(root, label_set, label_config):
-            _generate(label_config)
+            generate_labels(label_config)
         _validate_label_set(config, resolve_label_set(root, label_set))
     return _prepare(config, root, resolve_label_set(root, label_set), label_set=label_set)
 
@@ -331,20 +333,6 @@ def _label_config(
                    *((config.test_manifest,) if config.test_manifest else ()), *config.extra_manifests),
         name=label_set,
     )
-
-
-def _generate(label_config: LabelConfig) -> int:
-    """Generate or resume the labels for one recipe.
-
-    Args:
-        label_config: Fully resolved label recipe.
-
-    Returns:
-        The exit status from ``generate_labels``.
-    """
-    from omni.data.pseudo_labels import generate_labels
-
-    return generate_labels(label_config)
 
 
 def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bool:
