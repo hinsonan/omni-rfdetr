@@ -15,6 +15,7 @@ import shutil
 import threading
 import uuid
 from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,6 +25,8 @@ from typing import IO, Any
 
 #: Streaming copy size for hashing and extraction.
 CHUNK = 1024 * 1024
+#: Distinct parent directories above which ``RootResolver.warm`` resolves on a pool.
+_PARALLEL_WARM = 512
 
 
 def safe_path(root: Path, relative: str) -> Path:
@@ -32,6 +35,27 @@ def safe_path(root: Path, relative: str) -> Path:
     if not target.resolve().is_relative_to(root.resolve()):
         raise ValueError(f"Path escapes its root: {relative!r}")
     return target
+
+
+def stat_worker_limit() -> int:
+    """Resolve the stat worker limit from ``OMNI_SCAN_THREADS`` or the CPU count.
+
+    Returns:
+        A positive worker limit.
+
+    Raises:
+        ValueError: If ``OMNI_SCAN_THREADS`` is not a positive integer.
+    """
+    configured = os.environ.get("OMNI_SCAN_THREADS")
+    if configured is None:
+        return min(32, 4 * (os.cpu_count() or 4))
+    try:
+        limit = int(configured)
+    except ValueError as error:
+        raise ValueError(f"OMNI_SCAN_THREADS must be a positive integer, got {configured!r}.") from error
+    if limit < 1:
+        raise ValueError(f"OMNI_SCAN_THREADS must be a positive integer, got {configured!r}.")
+    return limit
 
 
 class RootResolver:
@@ -56,14 +80,35 @@ class RootResolver:
         if relatives is not None:
             self.warm(relatives)
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop the lock so a resolver can be pickled to a worker process."""
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Rebuild the lock a pickled resolver cannot carry."""
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
+
     def warm(self, relatives: Iterable[str]) -> None:
         """Resolve and cache each distinct parent directory under the root.
 
         Args:
             relatives: Relative posix paths whose parents should be cached.
+
+        Raises:
+            ValueError: If a parent directory resolves outside the root.
         """
-        for key in {_parent_key(relative) for relative in relatives}:
-            self._parent(key)
+        keys = {_parent_key(relative) for relative in relatives}
+        if len(keys) <= _PARALLEL_WARM:
+            for key in keys:
+                self._parent(key)
+            return
+        workers = min(stat_worker_limit(), max(1, len(keys) // 256))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for key, resolved in zip(keys, pool.map(self._resolve_parent, keys), strict=True):
+                self._parents[key] = resolved
 
     def stat(self, relative: str) -> os.stat_result:
         """Stat one file under the root, following only a contained symlink.
@@ -75,7 +120,8 @@ class RootResolver:
             The file's ``os.stat_result``.
 
         Raises:
-            ValueError: If the path is unsafe or a symlink escapes the root.
+            ValueError: If the path is unsafe, a symlink loops, or a symlink
+                resolves outside the root.
             OSError: If the file or one of its parent directories is missing.
         """
         parts = _relative_parts(relative)
@@ -83,7 +129,10 @@ class RootResolver:
         target = os.path.join(str(parent), parts[-1])
         info = os.lstat(target)
         if S_ISLNK(info.st_mode):
-            resolved = Path(target).resolve(strict=True)
+            try:
+                resolved = Path(target).resolve(strict=True)
+            except RuntimeError as error:  # A symlink loop before Python 3.13.
+                raise ValueError(f"Path is a symlink loop: {relative!r}") from error
             if not resolved.is_relative_to(self.root):
                 raise ValueError(f"Path escapes its root: {relative!r}")
             info = os.stat(resolved)
@@ -97,12 +146,16 @@ class RootResolver:
         with self._lock:
             cached = self._parents.get(key)
             if cached is None:
-                directory = self.root.joinpath(*PurePosixPath(key).parts) if key else self.root
-                resolved = directory.resolve()
-                if not resolved.is_relative_to(self.root):
-                    raise ValueError(f"Path escapes its root: {key!r}")
-                self._parents[key] = cached = resolved
+                self._parents[key] = cached = self._resolve_parent(key)
         return cached
+
+    def _resolve_parent(self, key: str) -> Path:
+        """Resolve and validate one parent directory key under the root."""
+        directory = self.root.joinpath(*PurePosixPath(key).parts) if key else self.root
+        resolved = directory.resolve()
+        if not resolved.is_relative_to(self.root):
+            raise ValueError(f"Path escapes its root: {key!r}")
+        return resolved
 
 
 def _relative_parts(relative: str) -> tuple[str, ...]:

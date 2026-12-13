@@ -126,12 +126,15 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         self._keys = [spec.key_for(row["sample_id"]) for row in self.rows]
         self._sizes = [int(row["image"]["size"]) for row in self.rows]
         self._mtimes = [int(row["image"]["mtime_ns"]) for row in self.rows]
-        self._resolver = RootResolver(spec.root, (row["sample_id"] for row in self.rows))
-        self._verify_pool = (
-            ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
-            if check_source_stat
-            else None
-        )
+        self._resolver: RootResolver | None = None
+        self._verify_pool: ThreadPoolExecutor | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop runtime-only helpers so a spawned DataLoader worker can pickle the dataset."""
+        state = self.__dict__.copy()
+        state["_resolver"] = None
+        state["_verify_pool"] = None
+        return state
 
     def __len__(self) -> int:
         """Number of samples in this split."""
@@ -189,6 +192,24 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
             self._verified.add(index)
         return out
 
+    def close(self) -> None:
+        """Stop the verification pool once the dataset is no longer sampled."""
+        if self._verify_pool is not None:
+            self._verify_pool.shutdown(wait=False)
+            self._verify_pool = None
+
+    def _source_resolver(self) -> RootResolver:
+        """Return the source resolver, building it in the process that verifies stats."""
+        if self._resolver is None:
+            self._resolver = RootResolver(self.spec.root, (row["sample_id"] for row in self.rows))
+        return self._resolver
+
+    def _verification_pool(self) -> ThreadPoolExecutor:
+        """Return the verification pool, starting it on first use."""
+        if self._verify_pool is None:
+            self._verify_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+        return self._verify_pool
+
     def _verify_source_stats(self, indices: Sequence[int]) -> None:
         """Verify the saved stats of one batch in parallel on the resolver pool.
 
@@ -198,11 +219,11 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         Raises:
             ValueError: If any source is missing, changed or resolves outside the root.
         """
-        if self._verify_pool is None or len(indices) < 2:
+        if len(indices) < 2:
             for index in indices:
                 self._verify_source_stat(index)
             return
-        for _ in self._verify_pool.map(self._verify_source_stat, indices):
+        for _ in self._verification_pool().map(self._verify_source_stat, indices):
             continue
 
     def _verify_source_stat(self, index: int) -> None:
@@ -210,13 +231,11 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         relative = self._relpath(index)
         message = f"Snapshot source {relative!r} changed or is missing; retry with --rescan to recheck the split."
         try:
-            current = self._resolver.stat(relative)
+            current = self._source_resolver().stat(relative)
         except OSError as error:
             raise ValueError(message) from error
         except ValueError as error:
-            raise ValueError(
-                f"Snapshot source {relative!r} resolves outside image root {self.spec.root}."
-            ) from error
+            raise ValueError(f"Snapshot source {relative!r} is not usable: {error}") from error
         if not S_ISREG(current.st_mode) or (current.st_size, current.st_mtime_ns) != (
             self._sizes[index], self._mtimes[index]
         ):

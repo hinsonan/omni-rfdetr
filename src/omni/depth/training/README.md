@@ -104,8 +104,9 @@ that preserve mtime require `--verify-bytes` to detect stale teacher labels. Old
 and unusable snapshots fall back to the usual scan or `--split` read. Use `--rescan`
 to check the whole directory or `--verify-bytes` to keep an explicit split and refresh
 its source stats; both bypass the index and rewrite it from current stats. A dry run
-writes nothing, and still reads the index for an explicit `--split` unless
-`--verify-bytes` asks for fresh stats.
+writes nothing, prints whether it reused the index (with its age) or statted fresh, and
+still reads the index for an explicit `--split` unless `--verify-bytes` asks for a full
+re-stat.
 
 The cache is keyed on the resolved image root, the relative path, the teacher revision and
 code revision, the teacher precision, the sky threshold, the preprocessing identity and

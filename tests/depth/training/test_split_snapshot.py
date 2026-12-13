@@ -189,6 +189,6 @@ def test_snapshot_source_is_verified_on_first_use(command, change: str) -> None:
         source.symlink_to(outside)
     assert main([*argv, "--resume", str(resume)]) == 0
     train_data = trainer.call_args.args[1]
-    expected = "resolves outside image root" if change == "outside" else "changed or is missing"
+    expected = "escapes its root" if change == "outside" else "changed or is missing"
     with pytest.raises(ValueError, match=expected):
         train_data.missing([0])

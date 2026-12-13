@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -518,6 +520,33 @@ for argv in (["--help"], ["data", "prepare", "depth", "--help"], ["train", "dept
             check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_images_dry_run_reports_a_saved_split_index(self) -> None:
+        """A dry run names the index it reused, and --verify-bytes re-stats it."""
+        from omni.data.image_source import scan_image_directory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "images"
+            root.mkdir()
+            for index in range(60):
+                (root / f"{index:04d}.jpg").write_bytes(b"x" * (10 + index))
+            splits = Path(directory) / "splits"
+            scan_image_directory(root, holdout_fraction=0.25, split_out=splits)
+            cache = Path(directory) / "cache"
+            argv = [
+                "train", "depth", "--dry-run", "--images", str(root),
+                "--split", str(splits), "--cache", str(cache),
+            ]
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(main(argv), 0)
+            self.assertIn("split_rows=index", output.getvalue())
+            self.assertIn("--verify-bytes", output.getvalue())
+            self.assertFalse(cache.exists(), "a dry run must not create the cache")
+
+            (root / "0000.jpg").unlink()
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main([*argv, "--verify-bytes"]), 1)
 
     def test_images_dry_run_writes_nothing_and_validates(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

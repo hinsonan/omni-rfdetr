@@ -19,7 +19,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any, cast
 
-from omni.core.storage import RootResolver, atomic_json, safe_path, utc_now
+from omni.core.storage import RootResolver, atomic_json, safe_path, stat_worker_limit, utc_now
 from omni.data.split_index import (
     SPLIT_INDEX,
     read_split_index_rows,
@@ -589,8 +589,10 @@ def _stat_rows(root: Path, paths: Sequence[tuple[str, str]]) -> list[dict[str, A
                 raise ValueError(f"Split list path has stray whitespace or a newline: {relative!r}")
             try:
                 info = resolver.stat(relative)
-            except OSError as error:
+            except FileNotFoundError as error:
                 raise ValueError(f"Split list names a missing file: {relative!r}") from error
+            except OSError as error:
+                raise ValueError(f"Cannot stat split path {relative!r}: {error}") from error
             if not S_ISREG(info.st_mode):
                 raise ValueError(f"Split list names a non-regular file: {relative!r}")
             rows[index] = {
@@ -609,7 +611,7 @@ def _stat_rows(root: Path, paths: Sequence[tuple[str, str]]) -> list[dict[str, A
 
 
 def _worker_count(total: int) -> int:
-    """Resolve the effective stat worker count from ``OMNI_SCAN_THREADS`` or CPUs.
+    """Clamp the configured stat worker limit to the work available.
 
     Args:
         total: Number of paths to stat.
@@ -620,17 +622,7 @@ def _worker_count(total: int) -> int:
     Raises:
         ValueError: If ``OMNI_SCAN_THREADS`` is not a positive integer.
     """
-    configured = os.environ.get("OMNI_SCAN_THREADS")
-    if configured is None:
-        limit = min(32, 4 * (os.cpu_count() or 4))
-    else:
-        try:
-            limit = int(configured)
-        except ValueError as error:
-            raise ValueError(f"OMNI_SCAN_THREADS must be a positive integer, got {configured!r}.") from error
-        if limit < 1:
-            raise ValueError(f"OMNI_SCAN_THREADS must be a positive integer, got {configured!r}.")
-    return max(1, min(limit, total // 1024 or 1))
+    return max(1, min(stat_worker_limit(), total // 1024 or 1))
 
 
 def _write_split_index(

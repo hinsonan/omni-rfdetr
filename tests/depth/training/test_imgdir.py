@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 from unittest import mock
 
 import numpy as np
@@ -173,3 +174,17 @@ def test_set_epoch_reopens_entries_only_when_bytes_are_reverified(image_tree, ve
     with mock.patch.object(teacher_cache, "read_entry", wraps=teacher_cache.read_entry) as read:
         assert train.missing(indices) == []
     assert read.call_count == (len(indices) if verify_bytes else 0)
+
+
+def test_dataset_pickles_and_rebuilds_its_runtime_helpers(image_tree) -> None:
+    """A spawned DataLoader worker can receive the dataset without live threads."""
+    images, cache, rows = image_tree
+    spec = _spec(images, cache)
+    train, _valid = build_imgdir_datasets(
+        rows, spec, image_size=64, recipe=Recipe, check_source_stat=True
+    )
+    clone = pickle.loads(pickle.dumps(train))
+    assert clone.missing(list(range(len(clone)))) == list(range(len(clone)))
+    train.close()
+    assert train.missing(list(range(len(train)))) == list(range(len(train)))
+    train.close()

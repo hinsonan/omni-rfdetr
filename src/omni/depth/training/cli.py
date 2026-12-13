@@ -388,21 +388,25 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     save_snapshot = None if reused_rows else partial(
         write_split_snapshot, output / SPLIT_SNAPSHOT, split_binding, rows, provenance["images"]["stat_sha256"]
     )
-    result = train_depth(
-        model,
-        train_data,
-        val_data,
-        recipe,
-        output,
-        device=device,
-        precision=precision,
-        resume=args.resume,
-        provenance=provenance,
-        depth_pretrained=not args.random_head,
-        on_run_ready=save_snapshot,
-        **artifact_options(args),
-    )
-    _write_cache_stats(output, train_data, cache, result)
+    try:
+        result = train_depth(
+            model,
+            train_data,
+            val_data,
+            recipe,
+            output,
+            device=device,
+            precision=precision,
+            resume=args.resume,
+            provenance=provenance,
+            depth_pretrained=not args.random_head,
+            on_run_ready=save_snapshot,
+            **artifact_options(args),
+        )
+        _write_cache_stats(output, train_data, cache, result)
+    finally:
+        train_data.close()
+        val_data.close()
     print(f"Best validation loss {result['best_loss']:.5f} at epoch {result['best_epoch'] + 1}.")
     print(f"Checkpoint: {best_head_path(output)}")
     if train_data.failures:
@@ -841,7 +845,7 @@ def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     _validate_image_args(args)
     root = args.images.resolve()
     cache = (args.cache or Path(f"{root}.cache")).resolve()
-    rows, _cached = _rows_for(args, root, cache, recipe.seed, publish=False)
+    rows, cached = _rows_for(args, root, cache, recipe.seed, publish=False)
     train = sum(1 for row in rows if row["partition"] == "train")
     valid = sum(1 for row in rows if row["partition"] == "valid")
     spec = teacher_cache.CacheSpec(
@@ -856,6 +860,7 @@ def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     )
     print(f"recipe={recipe.name} variant={args.variant} native={NATIVE_RESOLUTION[args.variant]}")
     print(f"images={root} train={train} val={valid} cache={cache}")
+    _print_rows_source(args, cache, cached)
     print(
         f"space={recipe.space} effective_batch={recipe.effective_batch_size} "
         f"epochs={recipe.epochs} selection={recipe.selection_metric}"
@@ -868,6 +873,34 @@ def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     print(f"split_would_be_written_to={cache / 'splits'}")
     print("No model was loaded and no checkpoint was written.")
     return 0
+
+
+def _print_rows_source(args: argparse.Namespace, cache: Path, cached: bool) -> None:
+    """Report whether a dry run reused saved split stats and how old they are.
+
+    Args:
+        args: Parsed flags carrying ``--split`` and ``--rescan``.
+        cache: Resolved cache directory.
+        cached: Whether the rows came from the split's saved stat index.
+    """
+    from datetime import datetime, timezone
+
+    from omni.data.split_index import SPLIT_INDEX
+
+    if not cached:
+        print("split_rows=fresh stat")
+        return
+    split = args.split if args.split is not None and not args.rescan else cache / "splits"
+    index = Path(split).expanduser().resolve() / SPLIT_INDEX
+    try:
+        stamp = datetime.fromtimestamp(index.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OSError:
+        print(f"split_rows=index {index} (stats cached; pass --verify-bytes to re-stat images)")
+        return
+    print(
+        f"split_rows=index {index} written {stamp} "
+        "(stats cached; pass --verify-bytes to re-stat images)"
+    )
 
 
 def _dry_run(args: argparse.Namespace, recipe: DepthRecipe) -> int:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import pickle
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,6 +90,44 @@ class RootResolverTest(unittest.TestCase):
         resolver = RootResolver(self.images, (relative for relative in ["a/b/one.jpg"]))
         self.assertEqual(resolver.stat("a/b/one.jpg").st_size, 5)
         self.assertEqual(os.path.basename(str(resolver.root)), "images")
+
+    def test_a_symlink_loop_is_reported_as_an_unsafe_path(self) -> None:
+        (self.images / "loop-a.jpg").symlink_to("loop-b.jpg")
+        (self.images / "loop-b.jpg").symlink_to("loop-a.jpg")
+        with self.assertRaisesRegex(ValueError, "symlink loop"):
+            RootResolver(self.images).stat("loop-a.jpg")
+
+    def test_a_resolver_survives_pickling_without_its_lock(self) -> None:
+        resolver = RootResolver(self.images)
+        clone = pickle.loads(pickle.dumps(resolver))
+        self.assertEqual(clone.stat("a/b/one.jpg").st_size, 5)
+        self.assertEqual(clone.root, resolver.root)
+
+    def test_many_parents_are_warmed_on_a_pool(self) -> None:
+        relatives = []
+        for directory in range(4):
+            (self.images / f"d{directory}").mkdir()
+            for index in range(3):
+                relative = f"d{directory}/{index}.jpg"
+                (self.images / relative).write_bytes(b"x")
+                relatives.append(relative)
+        real_resolve = Path.resolve
+        counts: dict[str, int] = {}
+
+        def counted(path: Path, *args: object, **kwargs: object) -> Path:
+            if path.parent == self.images:
+                counts[path.name] = counts.get(path.name, 0) + 1
+            return real_resolve(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch("omni.core.storage._PARALLEL_WARM", 1),
+            patch.dict(os.environ, {"OMNI_SCAN_THREADS": "2"}),
+            patch.object(Path, "resolve", counted),
+        ):
+            resolver = RootResolver(self.images, relatives)
+        for relative in relatives:
+            self.assertEqual(resolver.stat(relative).st_size, 1)
+        self.assertEqual(counts, {f"d{directory}": 1 for directory in range(4)})
 
 
 if __name__ == "__main__":

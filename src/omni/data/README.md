@@ -104,7 +104,8 @@ omni data verify
     manifest and both list digests, so a regenerated list, a moved root or a portable
     manifest falls back to a fresh threaded stat. The index caches stats, not contents:
     changed bytes are still caught by the run's first-use check or `--verify-bytes`, and
-    `--rescan` rebuilds it.
+    `--rescan` rebuilds it. An image reached through a symlink must resolve inside the
+    image root; point the scan at the linked store instead of outside the root.
   - Zero-shot / few-shot detection: see [zero_shot/README.md](../zero_shot/README.md).
 
 ### Detection datasets (zero-shot and few-shot)
