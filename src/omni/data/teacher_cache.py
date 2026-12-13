@@ -483,20 +483,6 @@ def _digest_array(value: str, field: str) -> NDArray[Any]:
     return array
 
 
-def entry_is_fresh(entry: dict[str, Any], *, size: int, mtime_ns: int) -> bool:
-    """Whether a loaded entry still matches the source file's current size and mtime.
-
-    Args:
-        entry: A dict returned by :func:`read_entry`.
-        size: Current source file size in bytes.
-        mtime_ns: Current source modification time in nanoseconds.
-
-    Returns:
-        ``True`` when both stored values equal the current ones.
-    """
-    return bool(entry["source_size"] == size and entry["source_mtime_ns"] == mtime_ns)
-
-
 def load_index(cache: Path) -> dict[str, Any]:
     """Return the cache index, or an empty mapping when it does not exist yet.
 

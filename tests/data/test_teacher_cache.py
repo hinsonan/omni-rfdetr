@@ -13,7 +13,6 @@ import pytest
 from omni.data.teacher_cache import (
     CacheSpec,
     cache_key,
-    entry_is_fresh,
     entry_path,
     load_index,
     read_entry,
@@ -155,18 +154,6 @@ class TestRoundTrip:
         with np.load(hashed) as arrays:
             assert "source_sha256" in arrays.files
             assert arrays["source_sha256"].tobytes() == bytes.fromhex("ab" * 32)
-
-
-class TestFreshness:
-    def test_size_and_mtime_combination(self, tmp_path: Path) -> None:
-        root = tmp_path / "dataset"
-        cache = tmp_path / "cache"
-        entry = _read(_write(cache, root, np.ones((2, 2), dtype=np.float32)))
-        assert entry is not None
-        assert entry_is_fresh(entry, size=123, mtime_ns=456)
-        assert not entry_is_fresh(entry, size=124, mtime_ns=456)
-        assert not entry_is_fresh(entry, size=123, mtime_ns=457)
-        assert not entry_is_fresh(entry, size=124, mtime_ns=457)
 
 
 class TestReadFailures:
