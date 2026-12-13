@@ -142,6 +142,11 @@ def _lines(axis: Any, series: dict[str, Series], title: str, ylabel: str) -> boo
     return drawn
 
 
+def _single_axis(figure: Any, series: dict[str, Series], title: str, ylabel: str) -> bool:
+    """Draw named series on the figure's only axis."""
+    return _lines(figure.add_subplot(1, 1, 1), series, title, ylabel)
+
+
 def _loss(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     """Train and validation loss with the best epoch marked.
 
@@ -193,9 +198,8 @@ def _learning_rate(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     Returns:
         Whether a learning-rate series was drawn.
     """
-    axis = figure.add_subplot(1, 1, 1)
     series = {"adapter": _series(rows, "lr"), "preserve": _series(rows, "lr_preserve")}
-    return _lines(axis, series, "learning rate", "lr")
+    return _single_axis(figure, series, "learning rate", "lr")
 
 
 def _supervision(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
@@ -208,9 +212,8 @@ def _supervision(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     Returns:
         Whether any count series was drawn.
     """
-    axis = figure.add_subplot(1, 1, 1)
-    return _lines(
-        axis,
+    return _single_axis(
+        figure,
         {
             "train images": _series(rows, "train_images"),
             "train skipped": _series(rows, "train_skipped"),
@@ -232,9 +235,8 @@ def _timing(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     Returns:
         Whether a timing series was drawn.
     """
-    axis = figure.add_subplot(1, 1, 1)
     series = _series(rows, "elapsed_seconds") or _series(rows, "seconds")
-    return _lines(axis, {"epoch seconds": series}, "time per epoch", "seconds")
+    return _single_axis(figure, {"epoch seconds": series}, "time per epoch", "seconds")
 
 
 def _memory(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
@@ -247,9 +249,8 @@ def _memory(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     Returns:
         Whether a memory series was drawn.
     """
-    axis = figure.add_subplot(1, 1, 1)
-    return _lines(
-        axis,
+    return _single_axis(
+        figure,
         {
             "peak allocated": _series(rows, "peak_gpu_allocated_mb"),
             "peak reserved": _series(rows, "peak_gpu_reserved_mb"),
@@ -269,17 +270,9 @@ def _diagnostics(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     Returns:
         Whether any diagnostic series was drawn.
     """
-    names = sorted({name for row in rows for name in (row.get("diagnostics") or {})})
-    series = {
-        name: [
-            (float(row["epoch"]) + 1.0, float(row["diagnostics"][name]))
-            for row in rows
-            if _finite((row.get("diagnostics") or {}).get(name))
-        ]
-        for name in names
-    }
-    axis = figure.add_subplot(1, 1, 1)
-    return _lines(axis, series, "validation teacher-label diagnostics", "value")
+    return _single_axis(
+        figure, _part_series(rows, "diagnostics"), "validation teacher-label diagnostics", "value"
+    )
 
 
 def _metric(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
@@ -292,8 +285,7 @@ def _metric(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     Returns:
         Whether a metric series was drawn.
     """
-    axis = figure.add_subplot(1, 1, 1)
-    return _lines(axis, {"validation mAP50": _series(rows, "val_map50")}, "base validation mAP50", "mAP50")
+    return _single_axis(figure, {"validation mAP50": _series(rows, "val_map50")}, "base validation mAP50", "mAP50")
 
 
 _FIGURES: tuple[tuple[str, Callable[..., bool]], ...] = (
