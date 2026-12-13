@@ -190,6 +190,21 @@ def read_split(split: Path, root: Path) -> list[dict[str, Any]]:
             digests, a listed image is absent, or a non-portable manifest was
             written for another root.
     """
+    paths, _ = read_split_index(split, root)
+    image_root = Path(root).expanduser().resolve()
+    return [_row_from_path(image_root, relative, partition) for relative, partition in paths]
+
+
+def read_split_index(
+    split: Path, root: Path, *, verbatim: bool = False
+) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """Read the validated split paths and file digests without accessing any images.
+
+    The paths are sorted in the same order as ``read_split``. The digests are
+    computed from the current manifest and both lists, even for older manifests
+    that did not record list digests themselves. Use ``verbatim`` for lists
+    written by an image scan, where whitespace can be part of a filename.
+    """
     split_dir = Path(split).expanduser().resolve()
     image_root = Path(root).expanduser().resolve()
     manifest_path = split_dir / "manifest.json"
@@ -197,7 +212,10 @@ def read_split(split: Path, root: Path) -> list[dict[str, Any]]:
         raise ValueError(
             f"Split manifest not found: {manifest_path}. Run the scan without --split first to write it."
         )
-    manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Invalid split manifest: {manifest_path}")
     recorded = manifest.get("image_root")
     matches = isinstance(recorded, str) and Path(recorded).expanduser().resolve() == image_root
     if not matches and manifest.get("portable") is not True:
@@ -205,29 +223,32 @@ def read_split(split: Path, root: Path) -> list[dict[str, Any]]:
             f"Split was written for image root {recorded!r}, not {str(image_root)!r}. "
             "A portable manifest (portable: true) may be read from any root; rerun the scan otherwise."
         )
-    for name, field in (("train.txt", "train_txt_sha256"), ("val.txt", "val_txt_sha256")):
+    digests = {"manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest()}
+    paths: list[tuple[str, str]] = []
+    train: set[str] = set()
+    for name, field, partition in (
+        ("train.txt", "train_txt_sha256", "train"), ("val.txt", "val_txt_sha256", "valid")
+    ):
         expected = manifest.get(field)
         listing = split_dir / name
-        if expected and listing.is_file():
-            actual = hashlib.sha256(listing.read_bytes()).hexdigest()
-            if actual != expected:
-                raise ValueError(
-                    f"{listing} no longer matches the manifest digest; rerun the scan to regenerate it."
-                )
-    train_rows: list[dict[str, Any]] = []
-    valid_rows: list[dict[str, Any]] = []
-    for name, partition, sink in (
-        ("train.txt", "train", train_rows),
-        ("val.txt", "valid", valid_rows),
-    ):
-        for relative in _read_list(split_dir / name):
-            sink.append(_row_from_path(image_root, relative, partition))
-    overlap = {row["sample_id"] for row in train_rows} & {row["sample_id"] for row in valid_rows}
-    if overlap:
-        raise ValueError(f"Split lists overlap on {len(overlap)} image(s); rerun the scan.")
-    rows = train_rows + valid_rows
-    rows.sort(key=lambda row: row["sample_id"])
-    return rows
+        contents = listing.read_bytes()
+        actual = digests[field] = hashlib.sha256(contents).hexdigest()
+        if expected and actual != expected:
+            raise ValueError(f"{listing} no longer matches the manifest digest; rerun the scan to regenerate it.")
+        text = contents.decode("utf-8")
+        if verbatim:
+            relatives = [line for line in text.split("\n") if line]
+        else:
+            relatives = [line.strip() for line in text.splitlines() if line.strip()]
+        if partition == "train":
+            train.update(relatives)
+        else:
+            overlap = train.intersection(relatives)
+            if overlap:
+                raise ValueError(f"Split lists overlap on {len(overlap)} image(s); rerun the scan.")
+        paths.extend((relative, partition) for relative in relatives)
+    paths.sort()
+    return paths, digests
 
 
 def write_split(
@@ -516,11 +537,6 @@ def _write_list(path: Path, relatives: Sequence[str]) -> str:
         temporary.unlink(missing_ok=True)
         raise
     return digest.hexdigest()
-
-
-def _read_list(path: Path) -> list[str]:
-    """Read non-empty relative paths from one split list."""
-    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def _row_from_path(root: Path, relative: str, partition: str) -> dict[str, Any]:

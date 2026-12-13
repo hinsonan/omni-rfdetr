@@ -22,6 +22,7 @@ from factories import (
 from omni.core.artifacts import (
     checkpoint_path,
     command_state,
+    digest,
     prune_checkpoints,
     run_identity,
     start_manifest,
@@ -224,6 +225,31 @@ class IdentityTest(unittest.TestCase):
         )
         self.assertNotEqual(base, other_precision)
         self.assertNotEqual(base, other_counts)
+
+    def test_legacy_resume_upgrades_only_a_matching_recipe(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            original = probe_recipe(epochs=3, patience=4, selection_metric="val_abs_rel").to_dict()
+            changed = probe_recipe(epochs=8, patience=1, selection_metric="val_loss")
+            identity = run_identity(variant="seg-nano", precision="fp32", recipe=changed.to_dict(), provenance=None)
+            legacy = {**identity, "recipe_sha256": digest({k: v for k, v in original.items() if k != "epochs"})}
+            start_manifest(output, identity=legacy, environment={})
+
+            different_recipe = run_identity(
+                variant="seg-nano", precision="fp32", recipe=changed.replace(lr=0.02).to_dict(), provenance=None
+            )
+            with self.assertRaisesRegex(ValueError, "recipe_sha256"):
+                verify_resume(output, different_recipe, allow_mismatch=False, saved_recipe=original)
+            with self.assertRaisesRegex(ValueError, "precision"):
+                verify_resume(output, dict(identity, precision="fp16"), allow_mismatch=False, saved_recipe=original)
+            self.assertEqual(json.loads((output / "run.json").read_text())["identity"], legacy)
+
+            verify_resume(output, identity, allow_mismatch=False, saved_recipe=original)
+            manifest = json.loads((output / "run.json").read_text())
+            self.assertEqual(manifest["identity"], identity)
+            self.assertEqual(manifest["identity_sha256"], digest(identity))
+            self.assertEqual(manifest["resume_overrides"], [])
+            verify_resume(output, identity, allow_mismatch=False, saved_recipe=changed.to_dict())
 
     def test_resume_refuses_mismatch_and_records_explicit_override(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

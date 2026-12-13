@@ -188,15 +188,19 @@ def run_identity(
     images = dict((provenance or {}).get("images") or {})
     images.pop("cache", None)
     # These settings affect continuation policy, not the optimization plan itself.
-    plan = {key: value for key, value in recipe.items() if key not in RESUME_MUTABLE_RECIPE_KEYS}
     return {
         "variant": variant,
         "precision": precision,
-        "recipe_sha256": digest(plan),
+        "recipe_sha256": _recipe_digest(recipe, RESUME_MUTABLE_RECIPE_KEYS),
         "collection_sha256": digest(
             {"collection": collection, "data": (provenance or {}).get("data"), "images": images}
         ),
     }
+
+
+def _recipe_digest(recipe: dict[str, Any], excluded: tuple[str, ...]) -> str:
+    """Hash the recipe fields included in a run's identity."""
+    return digest({key: value for key, value in recipe.items() if key not in excluded})
 
 
 def environment_state(device: Any) -> dict[str, Any]:
@@ -310,13 +314,16 @@ def update_manifest(output: Path, **fields: Any) -> None:
     write_json(path, payload)
 
 
-def verify_resume(output: Path, identity: dict[str, Any], *, allow_mismatch: bool) -> None:
+def verify_resume(
+    output: Path, identity: dict[str, Any], *, allow_mismatch: bool, saved_recipe: dict[str, Any] | None = None
+) -> None:
     """Refuse to resume a run whose recorded identity differs, unless explicitly allowed.
 
     Args:
         output: Run directory being resumed.
         identity: Identity of the resume request.
         allow_mismatch: Permit differences; each one is recorded in ``resume_overrides``.
+        saved_recipe: Recipe from the resume checkpoint, used to verify older recipe hashes.
 
     Raises:
         ValueError: If ``run.json`` is missing or the identity differs without ``allow_mismatch``.
@@ -326,17 +333,36 @@ def verify_resume(output: Path, identity: dict[str, Any], *, allow_mismatch: boo
         raise ValueError("Cannot verify this run's provenance: run.json is missing.")
     manifest = read_json(path)
     recorded = manifest.get("identity", {})
+    upgraded = _upgrade_recipe_identity(recorded, identity, saved_recipe)
     differences = {
-        key: {"recorded": recorded.get(key), "requested": identity.get(key)}
-        for key in sorted(set(recorded) | set(identity))
-        if recorded.get(key) != identity.get(key)
+        key: {"recorded": upgraded.get(key), "requested": identity.get(key)}
+        for key in sorted(set(upgraded) | set(identity))
+        if upgraded.get(key) != identity.get(key)
     }
-    if not differences:
-        return
-    if not allow_mismatch:
-        raise ValueError(f"Resume identity differs from the original run: {', '.join(differences)}.")
-    manifest["resume_overrides"].append({"utc": _now(), "command": command_state(), "differences": differences})
-    write_json(path, manifest)
+    if differences:
+        if not allow_mismatch:
+            raise ValueError(f"Resume identity differs from the original run: {', '.join(differences)}.")
+        manifest["resume_overrides"].append({"utc": _now(), "command": command_state(), "differences": differences})
+    if upgraded != recorded:
+        manifest.update(identity=upgraded, identity_sha256=digest(upgraded))
+    if differences or upgraded != recorded:
+        write_json(path, manifest)
+
+
+def _upgrade_recipe_identity(
+    recorded: dict[str, Any], requested: dict[str, Any], saved_recipe: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Translate a proven epochs-only hash after matching the saved optimization plan."""
+    old_hash = recorded.get("recipe_sha256")
+    new_hash = requested.get("recipe_sha256")
+    if (
+        old_hash != new_hash
+        and saved_recipe is not None
+        and old_hash == _recipe_digest(saved_recipe, ("epochs",))
+        and new_hash == _recipe_digest(saved_recipe, RESUME_MUTABLE_RECIPE_KEYS)
+    ):
+        return {**recorded, "recipe_sha256": new_hash}
+    return recorded
 
 
 def epoch_checkpoint_dir(output: Path, epoch: int) -> Path:

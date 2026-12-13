@@ -130,7 +130,8 @@ class SceneAttention(nn.Module):
             nn.Identity() if self.dim == self.channels else nn.Conv2d(self.dim, self.channels, 1)
         )
         if isinstance(self.project_out, nn.Conv2d):
-            nn.init.zeros_(self.project_out.weight)
+            # The blocks already return zero delta. Keep the projection weights
+            # nonzero so the loss can reach the blocks from the first step.
             assert self.project_out.bias is not None
             nn.init.zeros_(self.project_out.bias)
         self.layers = nn.ModuleList(_ZeroInitBlock(self.dim, self.attention_heads) for _ in range(self.blocks))
@@ -277,7 +278,7 @@ class DepthHead(nn.Module):
 
 
 def _head_count(dim: int, heads: int) -> int:
-    """Largest head count at most ``heads`` that divides ``dim`` evenly.
+    """Find the largest head count at most ``heads`` that divides ``dim`` evenly.
 
     Args:
         dim: Token width to split across heads.

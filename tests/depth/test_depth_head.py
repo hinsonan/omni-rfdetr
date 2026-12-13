@@ -15,6 +15,8 @@ from omni.depth.core.checkpoint import (
     save_depth_head,
 )
 from omni.depth.head import DA_V2_CHANNELS, DEPTH_LEVELS, DepthHead, FeatureAdapter, SceneAttention
+from omni.depth.training.optim import adamw, parameter_groups, set_adaptation_stage
+from omni.depth.training.recipe import DepthRecipe
 
 #: ``(variant, resolution, patch)`` for every RF-DETR size, from the upstream configs.
 VARIANTS = (
@@ -77,8 +79,54 @@ def test_adapters_and_attention_receive_gradients() -> None:
     out.mean().backward()
     adapter_grads = [parameter.grad for parameter in head.adapters.parameters() if parameter.grad is not None]
     assert adapter_grads and all(torch.isfinite(grad).all() for grad in adapter_grads)
+    assert any(grad.count_nonzero() for grad in adapter_grads)
     attention_grads = [parameter.grad for parameter in head.attention.parameters() if parameter.grad is not None]
     assert attention_grads and all(torch.isfinite(grad).all() for grad in attention_grads)
+    assert any(grad.count_nonzero() for grad in attention_grads)
+
+
+def test_optional_layers_train_at_adapter_rate_in_first_stage() -> None:
+    head = _head(adapters=True, attention_blocks=2)
+    recipe = DepthRecipe(adapt_only_epochs=1, lr=2e-4, lr_preserve=4e-5)
+    groups = {
+        id(parameter): group
+        for group in parameter_groups(head, recipe)
+        for parameter in group["params"]
+    }
+    assert set_adaptation_stage(head, 0, recipe) == "adapter"
+    for name, parameter in head.named_parameters():
+        is_adapter = name.startswith(("adapters.", "attention.", "neck.reassemble_stage.", "neck.convs."))
+        assert parameter.requires_grad == is_adapter, name
+        assert groups[id(parameter)]["lr"] == (recipe.lr if is_adapter else recipe.lr_preserve), name
+    assert head.attention is not None
+    assert groups[id(head.attention.layers[0].norm_attention.weight)]["weight_decay"] == 0
+    assert groups[id(head.attention.layers[0].attention.in_proj_weight)]["weight_decay"] == recipe.weight_decay
+    assert set_adaptation_stage(head, 1, recipe) == "decoder"
+    assert all(parameter.requires_grad for parameter in head.parameters())
+
+
+def test_resume_legacy_augmented_optimizer_keeps_moments_with_their_parameters() -> None:
+    head = nn.Module()
+    head.neck = nn.Module()
+    head.neck.convs = nn.Linear(2, 2)
+    head.head = nn.Linear(2, 2)
+    head.adapters = nn.Linear(2, 2)
+    head.attention = nn.Linear(2, 2)
+    restored = adamw(head, DepthRecipe())
+    legacy = torch.optim.AdamW([
+        {"name": "adapter_decay", "params": [head.neck.convs.weight]},
+        {"name": "adapter_no_decay", "params": [head.neck.convs.bias]},
+        {"name": "preserve_decay", "params": [head.head.weight, head.adapters.weight, head.attention.weight]},
+        {"name": "preserve_no_decay", "params": [head.head.bias, head.adapters.bias, head.attention.bias]},
+    ])
+    for index, parameter in enumerate(head.parameters(), start=1):
+        parameter.grad = torch.full_like(parameter, index)
+    legacy.step()
+    restored.load_state_dict(legacy.state_dict())
+    for parameter in head.parameters():
+        assert torch.equal(restored.state[parameter]["exp_avg"], legacy.state[parameter]["exp_avg"])
+    assert head.attention.weight is restored.param_groups[0]["params"][-1]
+    assert head.adapters.bias is restored.param_groups[1]["params"][-2]
 
 
 def test_attention_accepts_a_non_square_grid() -> None:
@@ -87,6 +135,16 @@ def test_attention_accepts_a_non_square_grid() -> None:
     feature = torch.randn(2, DA_V2_CHANNELS, 13, 17)
     with torch.no_grad():
         assert torch.equal(attention(feature), feature)
+
+
+def test_projected_attention_starts_as_identity_and_can_learn() -> None:
+    attention = SceneAttention(12, dim=8, blocks=1)
+    feature = torch.randn(2, 12, 3, 4)
+    result = attention(feature)
+    assert torch.equal(result, feature)
+    result.square().mean().backward()
+    grad = attention.layers[0].attention.out_proj.weight.grad
+    assert grad is not None and grad.count_nonzero()
 
 
 def test_adapter_is_the_identity_when_widths_match() -> None:
@@ -160,3 +218,33 @@ def test_augmented_checkpoint_does_not_load_into_a_plain_head(tmp_path: Path) ->
     assert head_architecture(augmented.depth_head.state_dict())["attention_blocks"] == 1
     with pytest.raises(ValueError, match="does not fit"):
         load_depth_head(_fake_model(_head(), base), path)
+
+
+def test_incomplete_augmented_checkpoint_is_rejected(tmp_path: Path) -> None:
+    """Reject missing trained tensors even when they belong to optional layers."""
+    model = _fake_model(_head(attention_blocks=1))
+    payload = save_depth_head(model, trained=True)
+    state = payload["depth_head_state_dict"]
+    keys = [name for name in state if name.startswith("attention.")]
+    path = tmp_path / "incomplete.pt"
+
+    del state[keys[0]]
+    torch.save(payload, path)
+    with pytest.raises(ValueError, match="does not fit.*missing"):
+        load_depth_head(model, path)
+
+    for name in keys[1:]:
+        del state[name]
+    torch.save(payload, path)
+    with pytest.raises(ValueError, match="architecture metadata"):
+        depth_head_architecture(path)
+
+
+def test_checkpoint_can_initialize_wholly_new_attention_blocks(tmp_path: Path) -> None:
+    """Allow adding blocks while still requiring full coverage of the saved blocks."""
+    base = nn.Linear(2, 2)
+    path = tmp_path / "small-head.pt"
+    torch.save(save_depth_head(_fake_model(_head(attention_blocks=1), base), trained=True), path)
+    loaded = load_depth_head(_fake_model(_head(attention_blocks=2), base), path)
+    assert loaded["initialized_layers"]
+    assert all(name.startswith("attention.layers.1.") for name in loaded["initialized_layers"])

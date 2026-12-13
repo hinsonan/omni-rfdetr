@@ -62,8 +62,15 @@ def load_depth_head(model: Any, path: Path, *, allow_untrained: bool = False) ->
         raise ValueError("Checkpoint is untrained/unspecified; use --allow-untrained only for an explicit baseline.")
     json.dumps(checkpoint.get("metadata", {}), allow_nan=False)
     state = checkpoint["depth_head_state_dict"]
+    architecture = _checkpoint_architecture(checkpoint, state)
     missing, unexpected = model.depth_head.load_state_dict(state, strict=False)
-    initialized = [name for name in missing if name.startswith((ADAPTER_PREFIX, ATTENTION_PREFIX))]
+    optional_layers = ((ADAPTER_PREFIX, architecture["adapters"]), (ATTENTION_PREFIX, architecture["attention_blocks"]))
+    optional_prefixes = tuple(prefix for prefix, present in optional_layers if not present)
+    saved_blocks = architecture["attention_blocks"]
+    if saved_blocks and missing:
+        target_blocks = head_architecture(model.depth_head.state_dict())["attention_blocks"]
+        optional_prefixes += tuple(f"{ATTENTION_PREFIX}layers.{index}." for index in range(saved_blocks, target_blocks))
+    initialized = [name for name in missing if name.startswith(optional_prefixes)]
     required = [name for name in missing if name not in initialized]
     if unexpected or required:
         raise ValueError(
@@ -75,7 +82,7 @@ def load_depth_head(model: Any, path: Path, *, allow_untrained: bool = False) ->
         "sha256": sha256(path),
         "training_status": status,
         "base_fingerprint": checkpoint["base_fingerprint"],
-        "head_architecture": head_architecture(state),
+        "head_architecture": architecture,
         "initialized_layers": sorted(initialized),
         "metadata": checkpoint.get("metadata", {}),
     }
@@ -99,7 +106,7 @@ def depth_head_architecture(path: Path) -> dict[str, Any]:
     state = checkpoint.get("depth_head_state_dict") if isinstance(checkpoint, dict) else None
     if not isinstance(state, dict) or not state:
         raise ValueError(f"Not a depth-head checkpoint: {path}")
-    return head_architecture(state)
+    return _checkpoint_architecture(checkpoint, state)
 
 
 def head_architecture(state: dict[str, Any]) -> dict[str, Any]:
@@ -117,6 +124,14 @@ def head_architecture(state: dict[str, Any]) -> dict[str, Any]:
         if len(parts) > 2 and parts[0] == "attention" and parts[1] == "layers" and parts[2].isdigit():
             blocks = max(blocks, int(parts[2]) + 1)
     return {"adapters": any(name.startswith(ADAPTER_PREFIX) for name in state), "attention_blocks": blocks}
+
+
+def _checkpoint_architecture(checkpoint: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """Reject a declared optional layout that disagrees with its stored tensors."""
+    inferred = head_architecture(state)
+    if "head_architecture" in checkpoint and checkpoint["head_architecture"] != inferred:
+        raise ValueError("Depth checkpoint architecture metadata does not match its stored tensors.")
+    return inferred
 
 
 def _read_checkpoint(torch: Any, path: Path) -> Any:

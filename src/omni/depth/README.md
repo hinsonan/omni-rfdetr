@@ -182,6 +182,8 @@ values) while a checkpoint that does contain them is refused by a head without t
 
 Architecture is part of a run, not a resumable setting: `--resume` requires the flags
 to match the saved head, and changing the head means a fresh `--output` run.
+For a first augmented run, use `--variant seg-nano --depth-adapters --depth-attention 1`.
+Select the checkpoint on the training data's validation split (the default `val_loss`).
 
 ## Python API
 
