@@ -125,6 +125,28 @@ class DetectionDatasetTest(DetectionSelections, unittest.TestCase):
             (self.root / "datasets/detection/episodes-2/episodes.jsonl").read_bytes(),
         )
 
+    def test_eval_k_shot_support_is_a_prefix_of_the_published_order(self) -> None:
+        """Evaluating a 10-shot support set at k shots matches a direct k-shot build."""
+        from omni.data.fsod import _sample_shots
+        from omni.zero_shot.eval.fsod import nested_support_rows
+
+        classes = ["telescope", "wheelchair"]
+        pool = []
+        for index in range(20):
+            names = [classes[index % 2]]
+            if index % 3 == 0:
+                names.append(classes[1 - index % 2])
+            boxes = [{"class": name, "bbox": [0, 0, 1, 1], "iscrowd": 0} for name in names]
+            pool.append({"sample_id": f"img-{index:02d}", "image": {"path": f"img-{index:02d}.png"},
+                         "targets": {"detection": {"boxes": boxes}}})
+        published = _sample_shots(pool, classes, 10, 42)
+        for shots in (1, 2, 5):
+            direct = _sample_shots(pool, classes, shots, 42)
+            selected = nested_support_rows(published, classes, shots, 42)
+            for name in classes:
+                expected = {row["sample_id"] for row in direct if name in row["support_classes"]}
+                self.assertEqual({row["sample_id"] for row in selected[name]}, expected, msg=f"{name} k={shots}")
+
     def test_dry_run_writes_nothing_and_repeat_verifies(self) -> None:
         config = self.config("repeat", "fsod", shots=2)
         self.assertEqual(prepare_detection(config), 0)
