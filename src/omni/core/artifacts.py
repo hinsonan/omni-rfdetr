@@ -48,11 +48,15 @@ def write_json(path: Path, payload: Any) -> None:
     temporary = unique_temp(path)
     text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     temporary.parent.mkdir(parents=True, exist_ok=True)
-    with temporary.open("w") as stream:
-        stream.write(text)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    try:
+        with temporary.open("w") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def read_json(path: Path) -> Any:

@@ -58,8 +58,12 @@ def _draw_figure(path: Path, rows: list[dict[str, Any]], draw: Callable[..., boo
     if not draw(figure, rows):
         return False
     temporary = unique_temp(path)
-    figure.savefig(temporary, format="png", dpi=110)
-    temporary.replace(path)
+    try:
+        figure.savefig(temporary, format="png", dpi=110)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     return True
 
 

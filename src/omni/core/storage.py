@@ -276,7 +276,7 @@ def unique_temp(path: Path) -> Path:
 
 
 def atomic_copy(source: Path, destination: Path) -> None:
-    """Copy a file onto ``destination`` through a unique temporary sibling."""
+    """Copy a file to ``destination`` atomically via a temporary sibling."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = unique_temp(destination)
     try:
