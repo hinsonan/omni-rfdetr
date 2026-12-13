@@ -341,7 +341,7 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     output = resolve_run_output(args.output, args.resume)
     from omni.core.trainer import seed_all
     from omni.data.split_snapshot import SPLIT_SNAPSHOT, write_split_snapshot
-    from omni.data.teacher_cache import CacheSpec
+    from omni.data.teacher_cache import CacheSpec, record_index
     from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION
     from omni.depth.training.fill import attach_teacher, make_teacher_factory
     from omni.depth.training.imgdir import build_imgdir_datasets
@@ -372,7 +372,7 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     provenance = _images_provenance(args, root, cache, rows, spec, split_binding["digests"])
     _preflight_disk(cache, rows, args)
     size = NATIVE_RESOLUTION[args.variant]
-    _ensure_cache_index(cache, spec)
+    record_index(cache, spec)
     train_data, val_data = build_imgdir_datasets(
         rows,
         spec,
@@ -469,46 +469,6 @@ def _write_cache_stats(output: Path, train_data: Any, cache: Path, result: Any) 
     with (sessions / f"{output.name}.jsonl").open("w", encoding="utf-8") as stream:
         for failure in failures:
             stream.write(json.dumps(failure) + "\n")
-
-
-def _ensure_cache_index(cache: Path, spec: Any) -> None:
-    """Record the cache identity once so a later ``omni data cache`` can read it.
-
-    ``index.json`` has a single writer of record: this run. Counters are advisory.
-
-    Args:
-        cache: Cache directory.
-        spec: Cache identity for this run.
-
-    Raises:
-        ValueError: If the directory already holds a different image root.
-    """
-    from omni.data import teacher_cache
-    from omni.data.teacher_pins import TEACHER
-
-    existing = teacher_cache.load_index(cache)
-    recorded_root = existing.get("image_root")
-    if recorded_root and Path(recorded_root) != spec.root:
-        raise ValueError(
-            f"Cache {cache} belongs to image root {recorded_root}, not {spec.root}. "
-            "Use a different --cache or the matching images."
-        )
-    teacher_cache.update_index(
-        cache,
-        schema=3,
-        kind="omni-teacher-cache",
-        image_root=str(spec.root),
-        teacher={
-            "model": TEACHER,
-            "revision": spec.teacher_revision,
-            "code_revision": spec.code_revision,
-            "precision": spec.teacher_precision,
-            "sky_threshold": spec.sky_threshold,
-        },
-        preprocess=spec.preprocess,
-        dtype=spec.storage_dtype,
-        key_version="omni-depth-teacher-v3-root",
-    )
 
 
 def _images_provenance(

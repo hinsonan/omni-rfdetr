@@ -23,7 +23,7 @@ from omni.data import teacher_cache
 from omni.data.image_source import list_images
 from omni.data.teacher import PreparedImage, Teacher, prepare_image
 from omni.data.teacher_cache import CacheSpec
-from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION, TEACHER
+from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION
 
 #: Images prepared per pool round, as a multiple of one full batch per prepare worker.
 _PREPARE_CHUNK_FACTOR = 8
@@ -91,7 +91,7 @@ def fill_cache(
     rows = list_images(root)
     if max_images is not None:
         rows = rows[:max_images]
-    _record_index(cache, spec)
+    teacher_cache.record_index(cache, spec)
     missing = _partition(rows, spec, workers)
     summary: dict[str, Any] = {
         "total": len(rows),
@@ -125,40 +125,6 @@ def _resolve_precision(device: str, choice: str) -> str:
     if torch.device(device).type != "cuda" or not torch.cuda.is_available():
         return "fp32"
     return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
-
-
-def _record_index(cache: Path, spec: CacheSpec) -> None:
-    """Record the cache identity in ``index.json``, refusing a different image root.
-
-    Args:
-        cache: Cache root.
-        spec: Cache identity to record.
-
-    Raises:
-        ValueError: If the cache already belongs to another image root.
-    """
-    recorded = teacher_cache.load_index(cache).get("image_root")
-    if recorded and Path(recorded) != spec.root:
-        raise ValueError(
-            f"Cache {cache} belongs to image root {recorded}, not {spec.root}. "
-            "Use a different --cache or the matching images."
-        )
-    teacher_cache.update_index(
-        cache,
-        schema=3,
-        kind="omni-teacher-cache",
-        image_root=str(spec.root),
-        teacher={
-            "model": TEACHER,
-            "revision": spec.teacher_revision,
-            "code_revision": spec.code_revision,
-            "precision": spec.teacher_precision,
-            "sky_threshold": spec.sky_threshold,
-        },
-        preprocess=spec.preprocess,
-        dtype=spec.storage_dtype,
-        key_version="omni-depth-teacher-v3-root",
-    )
 
 
 def _partition(rows: list[dict[str, Any]], spec: CacheSpec, workers: int) -> list[dict[str, Any]]:
