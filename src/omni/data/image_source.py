@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import uuid
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -567,7 +568,7 @@ def _write_scan_split(
         "train_txt_sha256": document["train_txt_sha256"],
         "val_txt_sha256": document["val_txt_sha256"],
     }
-    _store_split_index(split_dir, split_index_binding(root, digests), rows)
+    _write_split_index(split_dir, split_index_binding(root, digests), rows)
 
 
 def _write_list(path: Path, relatives: Sequence[str]) -> str:
@@ -617,10 +618,13 @@ def _stat_rows(root: Path, paths: Sequence[tuple[str, str]]) -> list[dict[str, A
     rows: list[dict[str, Any] | None] = [None] * len(paths)
     workers = _worker_count(len(paths))
     chunk = len(paths) if workers == 1 else max(1, -(-len(paths) // (workers * 4)))
+    stop = threading.Event()
 
     def run(start: int) -> None:
         """Stat one contiguous chunk of paths into the shared result list."""
         for index in range(start, min(start + chunk, len(paths))):
+            if stop.is_set():
+                return
             relative, partition = paths[index]
             if relative != relative.strip() or "\n" in relative or "\r" in relative:
                 raise ValueError(f"Split list path has stray whitespace or a newline: {relative!r}")
@@ -642,11 +646,16 @@ def _stat_rows(root: Path, paths: Sequence[tuple[str, str]]) -> list[dict[str, A
         run(0)
     else:
         pool = ThreadPoolExecutor(max_workers=workers)
+        futures = []
         try:
-            futures = [pool.submit(run, start) for start in range(0, len(paths), chunk)]
+            for start in range(0, len(paths), chunk):
+                futures.append(pool.submit(run, start))
             for future in as_completed(futures):
                 future.result()
         except BaseException:
+            stop.set()
+            for future in futures:
+                future.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
             raise
         pool.shutdown(wait=True)
@@ -671,11 +680,12 @@ def _worker_count(total: int) -> int:
 def _write_split_index(
     split_dir: Path, binding: dict[str, str], rows: Sequence[dict[str, Any]]
 ) -> None:
-    """Save the stat index beside a split, ignoring a portable or read-only split.
+    """Save the stat index beside a split, ignoring a portable, read-only or unordered split.
 
-    The index is optional: rows that are not strictly ordered (for example a
-    hand-edited list naming one image twice) are left unindexed rather than
-    failing a run that would otherwise stat them.
+    The guard lives here rather than at each caller, so a scan and a rebuilt read
+    both leave a portable split untouched. The index is optional: rows that are not
+    strictly ordered (for example a hand-edited list naming one image twice) are left
+    unindexed rather than failing a run that would otherwise stat them.
 
     Args:
         split_dir: Resolved split directory.
@@ -688,19 +698,6 @@ def _write_split_index(
         return
     if manifest.get("portable") is True:
         return
-    _store_split_index(split_dir, binding, rows)
-
-
-def _store_split_index(
-    split_dir: Path, binding: dict[str, str], rows: Sequence[dict[str, Any]]
-) -> None:
-    """Write the stat index for rows that are already known to be in split order.
-
-    Args:
-        split_dir: Resolved split directory.
-        binding: Identity the index is keyed to.
-        rows: Rows in split order.
-    """
     previous: str | None = None
     for row in rows:
         sample_id = row["sample_id"]

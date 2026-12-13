@@ -109,7 +109,8 @@ omni data verify
     up until `--rescan` rewrites the split. An explicit `--split` is read-only and never gets
     a `rows.idx`, except when it names `<cache>/splits` itself. An image reached through a
     symlink must resolve inside the image root; point the scan at the linked store instead
-    of outside the root.
+    of outside the root. A non-regular file carrying an image suffix (a FIFO or socket) stops
+    the scan with a non-regular-file error instead of being skipped.
   - Zero-shot / few-shot detection: see [zero_shot/README.md](../zero_shot/README.md).
 
 ### Detection datasets (zero-shot and few-shot)

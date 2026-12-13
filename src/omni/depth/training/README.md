@@ -72,7 +72,7 @@ filled in-loop only for the missing entries.
 | Flag | Meaning |
 |---|---|
 | `--cache` | Teacher cache; defaults to the sibling `<images>.cache` |
-| `--split` | Read a named split directory (`train.txt`, `val.txt`, `manifest.json`) instead of walking the images; read-only, it never gets a `rows.idx` |
+| `--split` | Read a named split directory (`train.txt`, `val.txt`, `manifest.json`) instead of walking the images; read-only, it only gets a `rows.idx` when it is `<cache>/splits` itself |
 | `--holdout`, `--holdout-fraction` | Explicit validation paths, or the deterministic fraction (default 0.05) |
 | `--stratify-by-dir` | Draw the holdout within each top-level image directory instead of over the whole tree |
 | `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement and label grid |
@@ -111,7 +111,9 @@ sampler resolves its path under the image root and checks its size and modificat
 time against the saved row before using or filling the teacher cache. A missing image or
 a symlink that escapes the image root stops that resume. A changed stat stops a run-local
 snapshot, but a split index (`rows.idx`) instead refreshes the stat and refills that
-image's teacher label, printing a warning for the first three. Same-size edits
+image's teacher label, printing a warning for the first three. `run.json` records the stat
+digest of the rows the launch started from, so an image refreshed during training keeps its
+earlier digest there and is refreshed again on the next launch. Same-size edits
 that preserve mtime require `--verify-bytes` to detect stale teacher labels. Older runs
 and unusable snapshots fall back to the usual scan or `--split` read. Use `--rescan`
 to check the whole directory or `--verify-bytes` to keep an explicit split and refresh

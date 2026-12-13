@@ -183,6 +183,28 @@ def test_resume_reuses_split_index_when_snapshot_cannot_be_used(
     assert train_data.refreshed == 1
 
 
+def test_fresh_run_with_a_split_index_refreshes_a_changed_image(
+    command, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fresh run on a cached split adopts a changed image instead of aborting."""
+    root, holdout, output, _resume, argv, trainer = command
+    assert main([*argv, "--holdout", str(holdout), "--output", str(output)]) == 0
+    cache_split = Path(f"{root}.cache") / "splits"
+    assert (cache_split / "rows.idx").is_file()
+    (root / "train.jpg").write_bytes(b"different-size")
+
+    fresh = output.parent / "fresh-run"
+    fresh.mkdir()
+    scan = Mock(side_effect=AssertionError("unexpected image tree scan"))
+    monkeypatch.setattr(image_source, "scan_image_directory", scan)
+    assert main([*argv, "--split", str(cache_split), "--output", str(fresh)]) == 0
+    scan.assert_not_called()
+    train_data = trainer.call_args.args[1]
+    assert train_data.refreshed == 0
+    train_data.missing([0])
+    assert train_data.refreshed == 1
+
+
 def test_explicit_split_is_read_only_while_cache_split_gets_an_index(command) -> None:
     root, holdout, output, _resume, argv, _trainer = command
     split = root.parent / "explicit"

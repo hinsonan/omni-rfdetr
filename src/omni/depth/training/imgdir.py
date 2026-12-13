@@ -217,10 +217,10 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
             self._pid = pid
 
     def _source_resolver(self) -> RootResolver:
-        """Return the source resolver, building it in the process that verifies stats."""
+        """Return the source resolver, building it lazily in the verifying process."""
         self._check_process()
         if self._resolver is None:
-            self._resolver = RootResolver(self.spec.root, (row["sample_id"] for row in self.rows))
+            self._resolver = RootResolver(self.spec.root)
         return self._resolver
 
     def _verification_pool(self) -> ThreadPoolExecutor:

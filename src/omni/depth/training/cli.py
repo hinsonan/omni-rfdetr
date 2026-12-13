@@ -69,7 +69,11 @@ def add_parser(subparsers: Any) -> None:
         type=Path,
         help="Teacher cache directory; defaults to the sibling <images>.cache",
     )
-    depth.add_argument("--split", type=Path, help="Reuse a previously written split directory (train.txt/val.txt)")
+    depth.add_argument(
+        "--split",
+        type=Path,
+        help="Read a written split directory (train.txt/val.txt/manifest.json); indexed only when it is <cache>/splits",
+    )
     depth.add_argument("--holdout", type=Path, help="Newline-separated validation paths, relative to --images")
     depth.add_argument(
         "--holdout-fraction", type=float, default=None, help="Fraction held out when no --holdout is given"
@@ -586,8 +590,8 @@ def _image_rows_for_run(
     rows, source, listed, listed_digests = _rows_for(args, root, cache, seed, publish=True)
     if listed is None or listed_digests is None:
         listed, listed_digests = read_split_index(split, root, verbatim=not explicit)
-    if listed != [(row["sample_id"], row["partition"]) for row in rows]:
-        raise ValueError(f"Split lists in {split} changed while reading image rows; retry the command.")
+        if listed != [(row["sample_id"], row["partition"]) for row in rows]:
+            raise ValueError(f"Split lists in {split} changed while reading image rows; retry the command.")
     return rows, {**binding, "digests": listed_digests}, source
 
 
@@ -693,7 +697,8 @@ def _rows_for(
         except (OSError, ValueError):
             pass  # A stale or incomplete generated split is rebuilt by the scan below.
         else:
-            print(f"Reusing split {cache_split} (pass --rescan to pick up new images).", flush=True)
+            label = "Reusing split" if cached else "Reading split"
+            print(f"{label} {cache_split} (pass --rescan to pick up new images).", flush=True)
             return rows, "index" if cached else "scan", paths, digests
     rows = scan_image_directory(
         root,
