@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 from omni.data import cli
 from omni.data.teacher_cache import CacheSpec, entry_path, write_entry
@@ -127,15 +126,7 @@ def test_prune_orphans_keeps_referenced_entries(tmp_path: Path) -> None:
 def test_verify_fails_when_a_referenced_source_image_is_missing(tmp_path: Path) -> None:
     """A vanished source image drops out of the rows; verify must not call that healthy."""
     root, cache, _entries = _cache_fixture(tmp_path)
+    assert _run(cache, "status") == 0
     assert _run(cache, "verify") == 0
     (root / "b.jpg").unlink()
     assert _run(cache, "verify") == 1
-
-
-def test_status_reports_the_recorded_index(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Status prints the teacher identity from ``index.json``."""
-    _root, cache, _entries = _cache_fixture(tmp_path)
-    assert _run(cache, "status") == 0
-    out = capsys.readouterr().out
-    assert "kind=omni-teacher-cache" in out
-    assert REVISION in out

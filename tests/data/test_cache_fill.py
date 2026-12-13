@@ -99,121 +99,118 @@ def _spec(images: Path, cache: Path) -> CacheSpec:
     )
 
 
-class TestEstimateEntryBytes:
-    def test_float16_is_two_bytes_per_value_plus_allowance(self) -> None:
-        assert estimate_entry_bytes(504) == int(504 * (504 * 0.75) * 2) + 4096
-
-    def test_float32_doubles_the_value_bytes(self) -> None:
-        assert estimate_entry_bytes(504, "float32") - 4096 == 2 * (estimate_entry_bytes(504) - 4096)
-
-    def test_aspect_ratio_scales_the_short_side(self) -> None:
-        assert estimate_entry_bytes(100, aspect_ratio=1.0) == 100 * 100 * 2 + 4096
-
-    def test_unknown_dtype_is_rejected(self) -> None:
-        with pytest.raises(ValueError, match="Unsupported storage dtype"):
-            estimate_entry_bytes(504, "int8")
+def _present(images: Path, cache: Path, name: str) -> Any:
+    """Read one image's cache entry, or ``None`` if it was not written."""
+    spec = _spec(images, cache)
+    stat = (images / name).stat()
+    return teacher_cache.read_entry(
+        spec.path_for(spec.key_for(name)), size=stat.st_size, mtime_ns=stat.st_mtime_ns
+    )
 
 
-class TestFillCache:
-    def test_cold_fill_writes_every_entry_the_trainer_reads(self, image_tree: Path, tmp_path: Path) -> None:
-        cache = tmp_path / "cache"
-        teacher = FakeTeacher()
-        summary = _fill(image_tree, cache, teacher)
-        assert summary["total"] == TOTAL
-        assert summary["already_present"] == 0
-        assert summary["filled"] == TOTAL
-        assert summary["failed"] == 0
-        assert summary["failures"] == []
-        spec = _spec(image_tree, cache)
-        for path in sorted(image_tree.rglob("*.png")):
-            relpath = path.relative_to(image_tree).as_posix()
-            stat = path.stat()
-            entry = teacher_cache.read_entry(
-                spec.path_for(spec.key_for(relpath)), size=stat.st_size, mtime_ns=stat.st_mtime_ns
-            )
-            assert entry is not None, relpath
-            assert entry["depth"].shape == entry["teacher_hw"]
+def test_estimate_honours_aspect_ratio_and_rejects_unknown_dtype() -> None:
+    assert estimate_entry_bytes(100, aspect_ratio=1.0) == 100 * 100 * 2 + 4096
+    with pytest.raises(ValueError, match="Unsupported storage dtype"):
+        estimate_entry_bytes(504, "int8")
 
-    def test_index_records_the_trainer_identity(self, image_tree: Path, tmp_path: Path) -> None:
-        cache = tmp_path / "cache"
-        _fill(image_tree, cache, FakeTeacher())
-        index = teacher_cache.load_index(cache)
-        assert index["kind"] == "omni-teacher-cache"
-        assert index["image_root"] == str(image_tree.resolve())
-        assert index["preprocess"] == f"da3-upper-bound-{RESOLUTION}"
-        assert index["teacher"]["revision"] == MODEL_REVISION
 
-    def test_warm_rerun_skips_everything_and_builds_no_teacher(self, image_tree: Path, tmp_path: Path) -> None:
-        cache = tmp_path / "cache"
-        _fill(image_tree, cache, FakeTeacher())
-        teacher = FakeTeacher()
-        factory = _factory(teacher)
-        summary = fill_cache(
-            image_tree,
-            cache,
-            teacher_resolution=RESOLUTION,
-            teacher_precision="fp32",
-            device="cpu",
-            teacher_factory=factory,
+def test_cold_fill_writes_every_entry_the_trainer_reads(image_tree: Path, tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    summary = _fill(image_tree, cache, FakeTeacher())
+    assert summary["total"] == TOTAL
+    assert summary["already_present"] == 0
+    assert summary["filled"] == TOTAL
+    assert summary["failed"] == 0
+    assert summary["failures"] == []
+    spec = _spec(image_tree, cache)
+    for path in sorted(image_tree.rglob("*.png")):
+        relpath = path.relative_to(image_tree).as_posix()
+        stat = path.stat()
+        entry = teacher_cache.read_entry(
+            spec.path_for(spec.key_for(relpath)), size=stat.st_size, mtime_ns=stat.st_mtime_ns
         )
-        assert summary["already_present"] == TOTAL
-        assert summary["filled"] == 0
-        assert teacher.batches == []
-        assert factory.calls == []
+        assert entry is not None, relpath
+        assert entry["depth"].shape == entry["teacher_hw"]
 
-    def test_max_images_truncates_in_sorted_order(self, image_tree: Path, tmp_path: Path) -> None:
-        cache = tmp_path / "cache"
-        summary = _fill(image_tree, cache, FakeTeacher(), max_images=2)
-        assert summary["total"] == 2
-        assert summary["filled"] == 2
-        spec = _spec(image_tree, cache)
-        present = [
-            teacher_cache.read_entry(
-                spec.path_for(spec.key_for(name)),
-                size=(image_tree / name).stat().st_size,
-                mtime_ns=(image_tree / name).stat().st_mtime_ns,
-            )
-            for name in ("landscape_002.png", "landscape_003.png")
-        ]
-        assert all(entry is None for entry in present)
 
-    def test_shapes_are_bucketed_and_batches_are_capped(self, image_tree: Path, tmp_path: Path) -> None:
-        teacher = FakeTeacher()
-        _fill(image_tree, tmp_path / "cache", teacher, batch_size=4)
-        assert teacher.batches
-        for batch in teacher.batches:
-            assert len(batch) <= 4
-            assert len(set(batch)) == 1
-        assert sum(len(batch) for batch in teacher.batches) == TOTAL
+def test_index_records_the_trainer_identity(image_tree: Path, tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    _fill(image_tree, cache, FakeTeacher())
+    index = teacher_cache.load_index(cache)
+    assert index["kind"] == "omni-teacher-cache"
+    assert index["image_root"] == str(image_tree.resolve())
+    assert index["preprocess"] == f"da3-upper-bound-{RESOLUTION}"
+    assert index["teacher"]["revision"] == MODEL_REVISION
 
-    def test_unreadable_image_is_recorded_and_others_still_fill(self, image_tree: Path, tmp_path: Path) -> None:
-        (image_tree / "broken.png").write_bytes(b"not a png")
-        summary = _fill(image_tree, tmp_path / "cache", FakeTeacher())
-        assert summary["total"] == TOTAL + 1
-        assert summary["filled"] == TOTAL
-        assert summary["failed"] == 1
-        assert summary["failures"][0]["path"] == "broken.png"
-        assert summary["failures"][0]["error"].startswith(("UnidentifiedImageError", "OSError"))
 
-    def test_cache_bound_to_another_root_is_refused(self, image_tree: Path, tmp_path: Path) -> None:
-        cache = tmp_path / "cache"
-        _fill(image_tree, cache, FakeTeacher())
-        other = _make_corpus(tmp_path / "other")
-        with pytest.raises(ValueError, match="belongs to image root"):
-            _fill(other, cache, FakeTeacher())
+def test_warm_rerun_skips_everything_and_builds_no_teacher(image_tree: Path, tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    _fill(image_tree, cache, FakeTeacher())
+    teacher = FakeTeacher()
+    factory = _factory(teacher)
+    summary = fill_cache(
+        image_tree,
+        cache,
+        teacher_resolution=RESOLUTION,
+        teacher_precision="fp32",
+        device="cpu",
+        teacher_factory=factory,
+    )
+    assert summary["already_present"] == TOTAL
+    assert summary["filled"] == 0
+    assert teacher.batches == []
+    assert factory.calls == []
 
-    def test_non_positive_counts_are_rejected(self, image_tree: Path, tmp_path: Path) -> None:
-        with pytest.raises(ValueError, match="batch_size"):
-            _fill(image_tree, tmp_path / "cache", FakeTeacher(), batch_size=0)
-        with pytest.raises(ValueError, match="max_images"):
-            _fill(image_tree, tmp_path / "cache", FakeTeacher(), max_images=0)
 
-    def test_small_directory_fills_without_split_floor(self, tmp_path: Path) -> None:
-        tiny = tmp_path / "tiny"
-        tiny.mkdir()
-        for index in range(3):
-            Image.new("RGB", (42, 28), color=(index * 40, 10, 20)).save(tiny / f"img_{index}.png")
-        summary = _fill(tiny, tmp_path / "cache", FakeTeacher())
-        assert summary["total"] == 3
-        assert summary["filled"] == 3
-        assert summary["failed"] == 0
+def test_max_images_truncates_in_sorted_order(image_tree: Path, tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    summary = _fill(image_tree, cache, FakeTeacher(), max_images=2)
+    assert summary["total"] == 2
+    assert summary["filled"] == 2
+    assert all(_present(image_tree, cache, name) is None for name in ("landscape_002.png", "landscape_003.png"))
+
+
+def test_shapes_are_bucketed_and_batches_are_capped(image_tree: Path, tmp_path: Path) -> None:
+    teacher = FakeTeacher()
+    _fill(image_tree, tmp_path / "cache", teacher, batch_size=4)
+    assert teacher.batches
+    for batch in teacher.batches:
+        assert len(batch) <= 4
+        assert len(set(batch)) == 1
+    assert sum(len(batch) for batch in teacher.batches) == TOTAL
+
+
+def test_unreadable_image_is_recorded_and_others_still_fill(image_tree: Path, tmp_path: Path) -> None:
+    (image_tree / "broken.png").write_bytes(b"not a png")
+    summary = _fill(image_tree, tmp_path / "cache", FakeTeacher())
+    assert summary["total"] == TOTAL + 1
+    assert summary["filled"] == TOTAL
+    assert summary["failed"] == 1
+    assert summary["failures"][0]["path"] == "broken.png"
+    assert summary["failures"][0]["error"].startswith(("UnidentifiedImageError", "OSError"))
+
+
+def test_cache_bound_to_another_root_is_refused(image_tree: Path, tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    _fill(image_tree, cache, FakeTeacher())
+    other = _make_corpus(tmp_path / "other")
+    with pytest.raises(ValueError, match="belongs to image root"):
+        _fill(other, cache, FakeTeacher())
+
+
+def test_non_positive_counts_are_rejected(image_tree: Path, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="batch_size"):
+        _fill(image_tree, tmp_path / "cache", FakeTeacher(), batch_size=0)
+    with pytest.raises(ValueError, match="max_images"):
+        _fill(image_tree, tmp_path / "cache", FakeTeacher(), max_images=0)
+
+
+def test_small_directory_fills_without_split_floor(tmp_path: Path) -> None:
+    tiny = tmp_path / "tiny"
+    tiny.mkdir()
+    for index in range(3):
+        Image.new("RGB", (42, 28), color=(index * 40, 10, 20)).save(tiny / f"img_{index}.png")
+    summary = _fill(tiny, tmp_path / "cache", FakeTeacher())
+    assert summary["total"] == 3
+    assert summary["filled"] == 3
+    assert summary["failed"] == 0

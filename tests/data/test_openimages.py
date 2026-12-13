@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import tempfile
-import unittest
+import csv
+import io
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+
+import pytest
 
 from omni.core.storage import Budget, sha256
 from omni.data.openimages import fetch_openimages, openimages_rows
@@ -48,119 +50,112 @@ def _fake_download(source: Any, relative: str, budget: Budget) -> dict[str, Any]
     return {"path": relative, "bytes": path.stat().st_size, "sha256": sha256(path)}
 
 
-class OpenImagesRowsTest(unittest.TestCase):
-    def test_rows_keep_every_licence_and_drop_rotated_or_other_splits(self) -> None:
-        import csv
-        import io
+def test_rows_keep_every_licence_and_drop_rotated_or_other_splits() -> None:
+    rows = openimages_rows(csv.DictReader(io.StringIO(IMAGE_LIST)), "train")
+    assert [row["id"] for row in rows] == ["aaa", "bbb"]
+    assert rows[1]["image"]["license"] == BY_NC
+    assert rows[0]["image_key"] == "openimages-v7:aaa"
+    assert rows[0]["image"]["original_bytes"] == 11
 
-        rows = openimages_rows(csv.DictReader(io.StringIO(IMAGE_LIST)), "train")
-        self.assertEqual([row["id"] for row in rows], ["aaa", "bbb"])
-        self.assertEqual(rows[1]["image"]["license"], BY_NC)
-        self.assertEqual(rows[0]["image_key"], "openimages-v7:aaa")
-        self.assertEqual(rows[0]["image"]["original_bytes"], 11)
 
-    def test_rotation_filter_accepts_unrotated_and_unknown_angles(self) -> None:
-        import csv
-        import io
-
-        header = (
-            "ImageID,Subset,OriginalURL,OriginalLandingURL,License,AuthorProfileURL,Author,Title,"
-            "OriginalSize,OriginalMD5,Thumbnail300KURL,Rotation\n"
+def test_rotation_filter_accepts_unrotated_and_unknown_angles() -> None:
+    header = (
+        "ImageID,Subset,OriginalURL,OriginalLandingURL,License,AuthorProfileURL,Author,Title,"
+        "OriginalSize,OriginalMD5,Thumbnail300KURL,Rotation\n"
+    )
+    body = "".join(
+        f"{image_id},train,http://x,http://x,{BY},http://x,A,T,1,m,http://x,{rotation}\n"
+        for image_id, rotation in (
+            ("upright", "0.0"),
+            ("unknown", ""),
+            ("nan", "nan"),
+            ("quarter", "90.0"),
+            ("half", "180.0"),
+            ("three-quarter", "270.0"),
         )
-        body = "".join(
-            f"{image_id},train,http://x,http://x,{BY},http://x,A,T,1,m,http://x,{rotation}\n"
-            for image_id, rotation in (
-                ("upright", "0.0"),
-                ("unknown", ""),
-                ("nan", "nan"),
-                ("quarter", "90.0"),
-                ("half", "180.0"),
-                ("three-quarter", "270.0"),
-            )
-        )
-        rows = openimages_rows(csv.DictReader(io.StringIO(header + body)), "train")
-        self.assertEqual([row["id"] for row in rows], ["upright", "unknown", "nan"])
+    )
+    rows = openimages_rows(csv.DictReader(io.StringIO(header + body)), "train")
+    assert [row["id"] for row in rows] == ["upright", "unknown", "nan"]
 
 
-class OpenImagesFetchTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="omni-openimages-")
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.budget = Budget(self.root, 10_000_000, 10_000_000, 0)
-        self.writer = self.make_writer("selections/openimages")
-
-    def make_writer(self, base: str) -> SubsetWriter:
-        return SubsetWriter(self.root, base, {"sources": [], "annotations": [], "samples": []}, self.budget)
-
-    def fetch(self, count: int, required_classes: frozenset[str] = frozenset()) -> None:
-        job = FetchJob(
-            "openimages", "train", count, 42, "train", frozenset(), required_classes=required_classes
-        )
-        with patch("omni.data.openimages.download", _fake_download), patch(
-            "omni.data.openimages.fetch_images"
-        ):
-            fetch_openimages(job, self.writer)
-
-    def test_fetch_records_licences_and_raw_paths(self) -> None:
-        self.fetch(1)
-        manifest = self.writer.manifest
-        selected = manifest["samples"][0]
-        self.assertEqual(len(manifest["samples"]), 1)
-        self.assertIn(selected["id"], {"aaa", "bbb"})
-        self.assertTrue(selected["url"].startswith("https://open-images-dataset.s3.amazonaws.com/train/"))
-        self.assertTrue(selected["path"].startswith("raw/openimages/v7/train/"))
-        self.assertEqual(sum(manifest["licenses"].values()), 1)
-        self.assertEqual(set(manifest["licenses"]), {selected["image"]["license"]})
-        self.assertEqual(manifest["annotations"], [])
-        for filename in CSVS:
-            self.assertTrue((self.root / f"raw/openimages/v7/{filename}").is_file())
-
-    def test_required_classes_filter_images_and_record_the_filter(self) -> None:
-        for index, required in enumerate((frozenset({"chair"}), frozenset({"/m/02"}))):
-            with self.subTest(required=required):
-                self.writer = self.make_writer(f"selections/openimages-filter-{index}")
-                self.fetch(1, required_classes=required)
-                manifest = self.writer.manifest
-                self.assertEqual([sample["id"] for sample in manifest["samples"]], ["aaa"])
-                self.assertEqual(
-                    manifest["selection_filter"], {"required_classes": sorted(required)}
-                )
-                self.assertEqual(manifest["annotations"], [])
-
-    def test_refetch_with_a_larger_selection_reuses_metadata(self) -> None:
-        self.fetch(1)
-        first = self.writer.manifest["samples"][0]["id"]
-        self.writer = self.make_writer("selections/openimages-2")
-        self.fetch(2)
-        self.assertEqual(len(self.writer.manifest["samples"]), 2)
-        self.assertIn(first, {sample["id"] for sample in self.writer.manifest["samples"]})
-
-    def test_unknown_required_class_raises_and_tag_and_recipe_hash_classes(self) -> None:
-        from omni.data.fetch import fetch_one
-        from omni.data.subset import selection_tag
-
-        with self.assertRaisesRegex(ValueError, "Unknown Open Images class"):
-            self.fetch(1, required_classes=frozenset({"Chair", "DefinitelyNotAClass"}))
-
-        job_a = FetchJob("openimages", "train", 1, 42, "train", frozenset(), required_classes=frozenset({"Chair"}))
-        job_b = FetchJob("openimages", "train", 1, 42, "train", frozenset(), required_classes=frozenset({"Person"}))
-        job_none = FetchJob("openimages", "train", 1, 42, "train", frozenset())
-        self.assertNotEqual(selection_tag(job_a), selection_tag(job_b))
-        self.assertNotEqual(selection_tag(job_a), selection_tag(job_none))
-        self.assertIn("-cls-", selection_tag(job_a))
-
-        named_a = FetchJob(
-            "openimages", "train", 1, 42, "train", frozenset(), name="same-tag", required_classes=frozenset({"Chair"})
-        )
-        named_b = FetchJob(
-            "openimages", "train", 1, 42, "train", frozenset(), name="same-tag", required_classes=frozenset({"Person"})
-        )
-        with patch("omni.data.openimages.download", _fake_download), patch("omni.data.openimages.fetch_images"):
-            fetch_one(named_a, self.budget)
-            with self.assertRaisesRegex(ValueError, "another recipe"):
-                fetch_one(named_b, self.budget)
+@pytest.fixture
+def budget(tmp_path: Path) -> Budget:
+    return Budget(tmp_path, 10_000_000, 10_000_000, 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def _writer(root: Path, budget: Budget, base: str) -> SubsetWriter:
+    return SubsetWriter(root, base, {"sources": [], "annotations": [], "samples": []}, budget)
+
+
+def _fetch(writer: SubsetWriter, budget: Budget, count: int, required_classes: frozenset[str] = frozenset()) -> None:
+    job = FetchJob("openimages", "train", count, 42, "train", frozenset(), required_classes=required_classes)
+    with patch("omni.data.openimages.download", _fake_download), patch("omni.data.openimages.fetch_images"):
+        fetch_openimages(job, writer)
+
+
+def test_fetch_records_licences_and_raw_paths(tmp_path: Path, budget: Budget) -> None:
+    writer = _writer(tmp_path, budget, "selections/openimages")
+    _fetch(writer, budget, 1)
+    manifest = writer.manifest
+    selected = manifest["samples"][0]
+    assert len(manifest["samples"]) == 1
+    assert selected["id"] in {"aaa", "bbb"}
+    assert selected["url"].startswith("https://open-images-dataset.s3.amazonaws.com/train/")
+    assert selected["path"].startswith("raw/openimages/v7/train/")
+    assert sum(manifest["licenses"].values()) == 1
+    assert set(manifest["licenses"]) == {selected["image"]["license"]}
+    assert manifest["annotations"] == []
+    for filename in CSVS:
+        assert (tmp_path / f"raw/openimages/v7/{filename}").is_file()
+
+
+@pytest.mark.parametrize(
+    ("index", "required", "expected_id"),
+    [(0, frozenset({"chair"}), "aaa"), (1, frozenset({"/m/02"}), "aaa")],
+)
+def test_required_classes_filter_images_and_record_the_filter(
+    tmp_path: Path, budget: Budget, index: int, required: frozenset[str], expected_id: str
+) -> None:
+    writer = _writer(tmp_path, budget, f"selections/openimages-filter-{index}")
+    _fetch(writer, budget, 1, required_classes=required)
+    manifest = writer.manifest
+    assert [sample["id"] for sample in manifest["samples"]] == [expected_id]
+    assert manifest["selection_filter"] == {"required_classes": sorted(required)}
+    assert manifest["annotations"] == []
+
+
+def test_refetch_with_a_larger_selection_reuses_metadata(tmp_path: Path, budget: Budget) -> None:
+    writer = _writer(tmp_path, budget, "selections/openimages")
+    _fetch(writer, budget, 1)
+    first = writer.manifest["samples"][0]["id"]
+    writer = _writer(tmp_path, budget, "selections/openimages-2")
+    _fetch(writer, budget, 2)
+    assert len(writer.manifest["samples"]) == 2
+    assert first in {sample["id"] for sample in writer.manifest["samples"]}
+
+
+def test_unknown_required_class_raises_and_tag_and_recipe_hash_classes(tmp_path: Path, budget: Budget) -> None:
+    from omni.data.fetch import fetch_one
+    from omni.data.subset import selection_tag
+
+    writer = _writer(tmp_path, budget, "selections/openimages")
+    with pytest.raises(ValueError, match="Unknown Open Images class"):
+        _fetch(writer, budget, 1, required_classes=frozenset({"Chair", "DefinitelyNotAClass"}))
+
+    job_a = FetchJob("openimages", "train", 1, 42, "train", frozenset(), required_classes=frozenset({"Chair"}))
+    job_b = FetchJob("openimages", "train", 1, 42, "train", frozenset(), required_classes=frozenset({"Person"}))
+    job_none = FetchJob("openimages", "train", 1, 42, "train", frozenset())
+    assert selection_tag(job_a) != selection_tag(job_b)
+    assert selection_tag(job_a) != selection_tag(job_none)
+    assert "-cls-" in selection_tag(job_a)
+
+    named_a = FetchJob(
+        "openimages", "train", 1, 42, "train", frozenset(), name="same-tag", required_classes=frozenset({"Chair"})
+    )
+    named_b = FetchJob(
+        "openimages", "train", 1, 42, "train", frozenset(), name="same-tag", required_classes=frozenset({"Person"})
+    )
+    with patch("omni.data.openimages.download", _fake_download), patch("omni.data.openimages.fetch_images"):
+        fetch_one(named_a, budget)
+        with pytest.raises(ValueError, match="another recipe"):
+            fetch_one(named_b, budget)
