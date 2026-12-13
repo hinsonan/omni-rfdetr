@@ -259,22 +259,14 @@ def atomic_json(
     given, which data-root manifests need; run artifacts use ``write_json`` (fsync).
     """
     payload = json_bytes(value, sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=allow_nan)
-    if budget is None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(path, payload)
-        return
-    budget.check(len(payload))  # Old and temporary files coexist until replace.
+    if budget is not None:
+        budget.check(len(payload))  # Old and temporary files coexist until replace.
+        path = safe_path(budget.root, path.relative_to(budget.root).as_posix())
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = _unique_temp(safe_path(budget.root, path.relative_to(budget.root).as_posix()))
     previous_size = path.stat().st_size if path.exists() else 0
-    try:
-        with temporary.open("xb") as stream:
-            stream.write(payload)
-        temporary.replace(path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-    budget.spend(stored=len(payload) - previous_size)
+    atomic_write_bytes(path, payload)
+    if budget is not None:
+        budget.spend(stored=len(payload) - previous_size)
 
 
 def _unique_temp(path: Path) -> Path:
@@ -294,9 +286,13 @@ def atomic_torch(path: Path, value: Any) -> None:
     import torch
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    torch.save(value, temporary)
-    temporary.replace(path)
+    temporary = _unique_temp(path)
+    try:
+        torch.save(value, temporary)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 @dataclass
