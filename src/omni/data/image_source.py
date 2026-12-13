@@ -14,12 +14,20 @@ import os
 import sys
 import uuid
 from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, cast
 
-from omni.core.storage import RootResolver, atomic_json, safe_path, stat_worker_limit, utc_now
+from omni.core.storage import (
+    RootResolver,
+    atomic_write_bytes,
+    json_bytes,
+    safe_path,
+    sha256,
+    stat_worker_limit,
+    utc_now,
+)
 from omni.data.split_index import (
     SPLIT_INDEX,
     read_split_index_rows,
@@ -179,23 +187,33 @@ def read_split(
             digests, a listed image is absent, or a non-portable manifest was
             written for another root.
     """
-    rows, _cached = read_split_rows(split, root, write_index=write_index, use_index=use_index)
+    rows, _cached, _paths, _digests = read_split_rows(
+        split, root, write_index=write_index, use_index=use_index
+    )
     return rows
 
 
 def read_split_rows(
-    split: Path, root: Path, *, write_index: bool = True, use_index: bool = True
-) -> tuple[list[dict[str, Any]], bool]:
-    """Rebuild split rows and report whether a saved stat index supplied them.
+    split: Path,
+    root: Path,
+    *,
+    write_index: bool = True,
+    use_index: bool = True,
+    verbatim: bool = False,
+) -> tuple[list[dict[str, Any]], bool, list[tuple[str, str]], dict[str, str]]:
+    """Rebuild split rows and report where they came from, with the paths and digests read.
 
     Args:
         split: Directory containing ``manifest.json``, ``train.txt`` and ``val.txt``.
         root: Image root the manifest was written against.
         write_index: Save a rebuilt index beside the split when it was missing.
         use_index: Read the saved index when it is usable.
+        verbatim: Keep whitespace inside listed paths; use for lists written by a scan.
 
     Returns:
-        The rows and whether they came from the saved index rather than a fresh stat.
+        ``(rows, cached, paths, digests)``: the rows, whether they came from the saved
+        index rather than a fresh stat, and the validated ``(relative, partition)``
+        pairs and digests :func:`read_split_index` read from the same bytes.
 
     Raises:
         ValueError: If the manifest is missing, mismatched, the lists are stale or
@@ -203,16 +221,22 @@ def read_split_rows(
     """
     split_dir = Path(split).expanduser().resolve()
     image_root = Path(root).expanduser().resolve()
-    paths, digests = read_split_index(split_dir, image_root)
+    paths, digests = read_split_index(split_dir, image_root, verbatim=verbatim)
     binding = split_index_binding(image_root, digests)
     if use_index:
         cached = read_split_index_rows(split_dir / SPLIT_INDEX, paths, binding)
         if cached is not None:
-            return cached, True
+            return cached, True, paths, digests
+        if (split_dir / SPLIT_INDEX).is_file():
+            print(
+                f"Split index {split_dir / SPLIT_INDEX} is unusable (stale or keyed to another root); "
+                "re-statting images.",
+                file=sys.stderr,
+            )
     rows = _stat_rows(image_root, paths)
     if write_index:
         _write_split_index(split_dir, binding, rows)
-    return rows, False
+    return rows, False, paths, digests
 
 
 def read_split_index(
@@ -276,7 +300,7 @@ def write_split(
     train: Sequence[str],
     valid: Sequence[str],
     meta: dict[str, Any],
-) -> None:
+) -> dict[str, Any]:
     """Write ``train.txt``/``val.txt`` and ``manifest.json`` atomically.
 
     Args:
@@ -287,6 +311,9 @@ def write_split(
             ``holdout_fraction`` and ``holdout_file``. Record ``portable: True``
             when the partition should stay usable after the images move, as a
             published dataset's do.
+
+    Returns:
+        The manifest document written, so a caller can digest the bytes it wrote.
 
     Raises:
         ValueError: If the caller's metadata has no recordable ``image_root``.
@@ -304,7 +331,8 @@ def write_split(
     document["train_txt_sha256"] = train_digest
     document["val_txt_sha256"] = valid_digest
     document["created_utc"] = utc_now()
-    atomic_json(split_dir / "manifest.json", document)
+    atomic_write_bytes(split_dir / "manifest.json", json_bytes(document))
+    return document
 
 
 def _normalize_extensions(extensions: Sequence[str]) -> set[str]:
@@ -334,15 +362,19 @@ def _iter_images(
     with os.scandir(directory) as iterator:
         entries = sorted(iterator, key=lambda entry: entry.name)
     for entry in entries:
-        path = Path(entry.path)
         if entry.is_dir(follow_symlinks=True):
             if entry.name.endswith(".cache"):
                 continue
+            path = Path(entry.path)
             if excluded is not None and path.resolve() == excluded:
                 continue
             yield from _iter_images(path, root, suffixes, excluded, visited)
-        elif entry.is_file(follow_symlinks=True) and path.suffix.lower() in suffixes:
-            yield path.relative_to(root).as_posix()
+            continue
+        if os.path.splitext(entry.name)[1].lower() not in suffixes:
+            continue
+        if entry.is_symlink() and not entry.is_file(follow_symlinks=True):
+            continue
+        yield os.path.relpath(entry.path, root).replace(os.sep, "/")
 
 
 def _load_holdout(holdout: Path, root: Path) -> set[str]:
@@ -523,14 +555,19 @@ def _write_scan_split(
         "seed": seed,
         "holdout_fraction": holdout_fraction,
         "holdout_file": str(Path(holdout).expanduser().resolve()) if holdout is not None else None,
+        "holdout_sha256": sha256(holdout) if holdout is not None else None,
         "stratify_by_dir": bool(stratify_by_dir),
     }
     train = [row["sample_id"] for row in rows if row["partition"] == "train"]
     valid = [row["sample_id"] for row in rows if row["partition"] == "valid"]
-    write_split(split_out, train, valid, meta)
+    document = write_split(split_out, train, valid, meta)
     split_dir = Path(split_out).expanduser().resolve()
-    _paths, digests = read_split_index(split_dir, root)
-    _write_split_index(split_dir, split_index_binding(root, digests), rows)
+    digests = {
+        "manifest_sha256": hashlib.sha256(json_bytes(document)).hexdigest(),
+        "train_txt_sha256": document["train_txt_sha256"],
+        "val_txt_sha256": document["val_txt_sha256"],
+    }
+    _store_split_index(split_dir, split_index_binding(root, digests), rows)
 
 
 def _write_list(path: Path, relatives: Sequence[str]) -> str:
@@ -579,7 +616,7 @@ def _stat_rows(root: Path, paths: Sequence[tuple[str, str]]) -> list[dict[str, A
     resolver = RootResolver(root, (relative for relative, _ in paths))
     rows: list[dict[str, Any] | None] = [None] * len(paths)
     workers = _worker_count(len(paths))
-    chunk = len(paths) if workers == 1 else max(1024, len(paths) // (workers * 4) or 1)
+    chunk = len(paths) if workers == 1 else max(1, -(-len(paths) // (workers * 4)))
 
     def run(start: int) -> None:
         """Stat one contiguous chunk of paths into the shared result list."""
@@ -604,14 +641,20 @@ def _stat_rows(root: Path, paths: Sequence[tuple[str, str]]) -> list[dict[str, A
     if workers == 1:
         run(0)
     else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for _ in pool.map(run, range(0, len(paths), chunk)):
-                continue
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = [pool.submit(run, start) for start in range(0, len(paths), chunk)]
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
     return cast(list[dict[str, Any]], rows)
 
 
 def _worker_count(total: int) -> int:
-    """Clamp the configured stat worker limit to the work available.
+    """Size the stat pool to the work: one worker per 128 paths, up to the configured limit.
 
     Args:
         total: Number of paths to stat.
@@ -622,7 +665,7 @@ def _worker_count(total: int) -> int:
     Raises:
         ValueError: If ``OMNI_SCAN_THREADS`` is not a positive integer.
     """
-    return max(1, min(stat_worker_limit(), total // 1024 or 1))
+    return max(1, min(stat_worker_limit(), -(-total // 128)))
 
 
 def _write_split_index(
@@ -645,6 +688,19 @@ def _write_split_index(
         return
     if manifest.get("portable") is True:
         return
+    _store_split_index(split_dir, binding, rows)
+
+
+def _store_split_index(
+    split_dir: Path, binding: dict[str, str], rows: Sequence[dict[str, Any]]
+) -> None:
+    """Write the stat index for rows that are already known to be in split order.
+
+    Args:
+        split_dir: Resolved split directory.
+        binding: Identity the index is keyed to.
+        rows: Rows in split order.
+    """
     previous: str | None = None
     for row in rows:
         sample_id = row["sample_id"]

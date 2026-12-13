@@ -102,10 +102,14 @@ omni data verify
     The scan also writes `rows.idx` beside the split lists (`split_index.py`); later runs
     read that index instead of statting every image. It is keyed to the image root,
     manifest and both list digests, so a regenerated list, a moved root or a portable
-    manifest falls back to a fresh threaded stat. The index caches stats, not contents:
-    changed bytes are still caught by the run's first-use check or `--verify-bytes`, and
-    `--rescan` rebuilds it. An image reached through a symlink must resolve inside the
-    image root; point the scan at the linked store instead of outside the root.
+    manifest falls back to a fresh threaded stat, with a message saying so. The index caches
+    stats, not contents: changed bytes are still caught by the run's first-use check or
+    `--verify-bytes`. A default `--images` launch reuses a matching `<cache>/splits` and
+    prints its directory (`Reusing split ...`); images added since the scan are not picked
+    up until `--rescan` rewrites the split. An explicit `--split` is read-only and never gets
+    a `rows.idx`, except when it names `<cache>/splits` itself. An image reached through a
+    symlink must resolve inside the image root; point the scan at the linked store instead
+    of outside the root.
   - Zero-shot / few-shot detection: see [zero_shot/README.md](../zero_shot/README.md).
 
 ### Detection datasets (zero-shot and few-shot)

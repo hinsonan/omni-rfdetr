@@ -548,6 +548,55 @@ for argv in (["--help"], ["data", "prepare", "depth", "--help"], ["train", "dept
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(main([*argv, "--verify-bytes"]), 1)
 
+    def test_default_dry_run_reuses_the_cache_split_until_rescan(self) -> None:
+        """A matching cache split is reused without a scan; --rescan picks up new images."""
+        import re
+
+        from omni.data.image_source import scan_image_directory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "images"
+            root.mkdir()
+            for index in range(400):
+                (root / f"{index:04d}.jpg").write_bytes(b"x" * (10 + index))
+            cache = Path(directory) / "cache"
+            rows = scan_image_directory(root, split_out=cache / "splits")
+            argv = ["train", "depth", "--dry-run", "--images", str(root), "--cache", str(cache)]
+
+            def run(extra: list[str]) -> tuple[int, str]:
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    code = main([*argv, *extra])
+                return code, output.getvalue()
+
+            def counts(text: str) -> tuple[int, int]:
+                match = re.search(r"train=(\d+) val=(\d+)", text)
+                assert match is not None, text
+                return int(match.group(1)), int(match.group(2))
+
+            expected = (
+                sum(row["partition"] == "train" for row in rows),
+                sum(row["partition"] == "valid" for row in rows),
+            )
+            with patch("omni.data.image_source.scan_image_directory", side_effect=AssertionError("unexpected scan")):
+                code, text = run([])
+                self.assertEqual(code, 0)
+                self.assertIn("Reusing split", text)
+                self.assertIn("split_rows=index", text)
+                self.assertEqual(counts(text), expected)
+                (root / "new.jpg").write_bytes(b"added-later")
+                code, text = run([])
+                self.assertEqual(code, 0)
+                self.assertEqual(counts(text), expected)
+
+            code, text = run(["--rescan"])
+            self.assertEqual(code, 0)
+            self.assertNotIn("Reusing split", text)
+            train, valid = counts(text)
+            self.assertEqual(train + valid, sum(expected) + 1)
+            manifest = json.loads((cache / "splits" / "manifest.json").read_text())
+            self.assertEqual(manifest["counts"], {"train": expected[0], "valid": expected[1]})
+
     def test_images_dry_run_writes_nothing_and_validates(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "images"

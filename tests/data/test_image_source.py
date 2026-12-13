@@ -63,6 +63,16 @@ class ImageSourceTest(unittest.TestCase):
         self.assertIn(".hidden/inside.jpg", paths)
         self.assertNotIn(".cache/skip.jpg", paths)
 
+    def test_symlinks_resolve_or_are_skipped_when_dangling(self) -> None:
+        relatives = self._make_flat(200)
+        (self.images / "alias.jpg").symlink_to(self.images / relatives[0])
+        (self.images / "broken.jpg").symlink_to(self.images / "missing.jpg")
+        rows = scan_image_directory(self.images, holdout=self._holdout(relatives[:120]))
+        paths = {row["sample_id"] for row in rows}
+        self.assertIn("alias.jpg", paths)
+        self.assertNotIn("broken.jpg", paths)
+        self.assertEqual(len(rows), 201)
+
     def test_sorted_and_deterministic(self) -> None:
         relatives = self._make_flat(200)
         first = scan_image_directory(self.images, holdout=self._holdout(relatives[:120]))

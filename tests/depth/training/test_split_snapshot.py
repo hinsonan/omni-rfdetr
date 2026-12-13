@@ -141,7 +141,7 @@ def test_resume_rejects_head_layout_before_rescanning(command, monkeypatch: pyte
     trainer.assert_not_called()
 
 
-@pytest.mark.parametrize("bypass", ["legacy", "corrupt", "--rescan", "--verify-bytes", "changed-split"])
+@pytest.mark.parametrize("bypass", ["--rescan", "--verify-bytes", "changed-split"])
 def test_resume_refreshes_rows_when_snapshot_cannot_be_used(command, bypass: str) -> None:
     root, holdout, output, resume, argv, trainer = command
     argv += ["--holdout", str(holdout)]
@@ -149,11 +149,7 @@ def test_resume_refreshes_rows_when_snapshot_cannot_be_used(command, bypass: str
     original = trainer.call_args.kwargs["provenance"]["images"]["stat_sha256"]
     snapshot = output / SPLIT_SNAPSHOT
     extra = []
-    if bypass == "legacy":
-        snapshot.unlink()
-    elif bypass == "corrupt":
-        snapshot.write_text("{")
-    elif bypass == "changed-split":
+    if bypass == "changed-split":
         split = Path(f"{root}.cache") / "splits"
         (split / "train.txt").write_text("different.jpg\n")
     else:
@@ -162,6 +158,39 @@ def test_resume_refreshes_rows_when_snapshot_cannot_be_used(command, bypass: str
     assert main([*argv, "--resume", str(resume), *extra]) == 0
     assert trainer.call_args.kwargs["provenance"]["images"]["stat_sha256"] != original
     assert snapshot.is_file()
+
+
+@pytest.mark.parametrize("bypass", ["legacy", "corrupt"])
+def test_resume_reuses_split_index_when_snapshot_cannot_be_used(
+    command, monkeypatch: pytest.MonkeyPatch, bypass: str
+) -> None:
+    root, holdout, output, resume, argv, trainer = command
+    argv += ["--holdout", str(holdout)]
+    assert main([*argv, "--output", str(output)]) == 0
+    snapshot = output / SPLIT_SNAPSHOT
+    if bypass == "legacy":
+        snapshot.unlink()
+    else:
+        snapshot.write_text("{")
+    (root / "train.jpg").write_bytes(b"different-size")
+    scan = Mock(side_effect=AssertionError("unexpected image tree scan"))
+    monkeypatch.setattr(image_source, "scan_image_directory", scan)
+    assert main([*argv, "--resume", str(resume)]) == 0
+    scan.assert_not_called()
+    train_data = trainer.call_args.args[1]
+    assert train_data.refreshed == 0
+    train_data.missing([0])
+    assert train_data.refreshed == 1
+
+
+def test_explicit_split_is_read_only_while_cache_split_gets_an_index(command) -> None:
+    root, holdout, output, _resume, argv, _trainer = command
+    split = root.parent / "explicit"
+    image_source.write_split(split, ["train.jpg"], ["valid.jpg"], {"image_root": root})
+    assert main([*argv, "--split", str(split), "--output", str(output)]) == 0
+    assert not (split / "rows.idx").exists()
+    assert main([*argv, "--holdout", str(holdout), "--output", str(output)]) == 0
+    assert (Path(f"{root}.cache") / "splits" / "rows.idx").is_file()
 
 
 @pytest.mark.parametrize("change", ["changed", "missing", "outside"])

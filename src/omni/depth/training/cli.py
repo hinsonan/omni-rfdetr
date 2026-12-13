@@ -364,13 +364,18 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
         verify_bytes=bool(args.verify_bytes),
         root_is_resolved=True,
     )
-    rows, split_binding, reused_rows = _image_rows_for_run(args, root, cache, recipe.seed, output)
+    rows, split_binding, rows_source = _image_rows_for_run(args, root, cache, recipe.seed, output)
     provenance = _images_provenance(args, root, cache, rows, spec, split_binding["digests"])
     _preflight_disk(cache, rows, args)
     size = NATIVE_RESOLUTION[args.variant]
     _ensure_cache_index(cache, spec)
     train_data, val_data = build_imgdir_datasets(
-        rows, spec, image_size=size, recipe=recipe, check_source_stat=reused_rows
+        rows,
+        spec,
+        image_size=size,
+        recipe=recipe,
+        check_source_stat=rows_source != "scan",
+        refresh_source_stat=rows_source == "index",
     )
     factory = make_teacher_factory(device, teacher_device, teacher_precision)
     attach_teacher(train_data, factory)
@@ -385,7 +390,7 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
         depth_adapters=adapters,
         depth_attention=attention,
     )
-    save_snapshot = None if reused_rows else partial(
+    save_snapshot = None if rows_source != "scan" else partial(
         write_split_snapshot, output / SPLIT_SNAPSHOT, split_binding, rows, provenance["images"]["stat_sha256"]
     )
     try:
@@ -554,8 +559,13 @@ def _images_provenance(
 
 def _image_rows_for_run(
     args: argparse.Namespace, root: Path, cache: Path, seed: int, output: Path
-) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
-    """Load reusable rows or take the usual scan/explicit split path."""
+) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+    """Load reusable rows or take the usual scan/explicit split path.
+
+    Returns:
+        ``(rows, binding, source)`` where ``source`` is ``"snapshot"`` for the run-local
+        rows, ``"index"`` for a saved stat index, or ``"scan"`` for a fresh stat or scan.
+    """
     from omni.data.image_source import read_split_index
     from omni.data.split_snapshot import SPLIT_SNAPSHOT, load_split_snapshot
 
@@ -572,12 +582,13 @@ def _image_rows_for_run(
             rows = load_split_snapshot(snapshot, paths, {**binding, "digests": digests})
             if rows is not None:
                 print(f"Reusing saved split rows from {snapshot}.", flush=True)
-                return rows, {**binding, "digests": digests}, True
-    rows, cached = _rows_for(args, root, cache, seed, publish=True)
-    paths, digests = read_split_index(split, root, verbatim=not explicit)
-    if paths != [(row["sample_id"], row["partition"]) for row in rows]:
+                return rows, {**binding, "digests": digests}, "snapshot"
+    rows, source, listed, listed_digests = _rows_for(args, root, cache, seed, publish=True)
+    if listed is None or listed_digests is None:
+        listed, listed_digests = read_split_index(split, root, verbatim=not explicit)
+    if listed != [(row["sample_id"], row["partition"]) for row in rows]:
         raise ValueError(f"Split lists in {split} changed while reading image rows; retry the command.")
-    return rows, {**binding, "digests": digests}, cached
+    return rows, {**binding, "digests": listed_digests}, source
 
 
 def _split_selection(args: argparse.Namespace, seed: int, explicit: bool) -> dict[str, Any]:
@@ -598,10 +609,54 @@ def _split_selection(args: argparse.Namespace, seed: int, explicit: bool) -> dic
     }
 
 
+def _cached_split_matches(args: argparse.Namespace, root: Path, cache: Path, seed: int) -> bool:
+    """Tell whether the cache's own split was drawn from the image root and options now given.
+
+    Args:
+        args: Parsed flags carrying ``--holdout``, ``--holdout-fraction`` and ``--stratify-by-dir``.
+        root: Resolved image directory.
+        cache: Resolved cache directory.
+        seed: Recipe seed.
+
+    Returns:
+        ``True`` only when the manifest records the same root, seed, holdout, fraction and
+        stratification, and the holdout file's digest is unchanged.
+    """
+    from omni.core.storage import sha256
+
+    try:
+        manifest = json.loads((cache / "splits" / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    holdout = args.holdout.expanduser().resolve() if args.holdout is not None else None
+    expected = {
+        "kind": "omni-image-split",
+        "image_root": str(root),
+        "seed": seed,
+        "holdout_fraction": 0.05 if args.holdout_fraction is None else args.holdout_fraction,
+        "holdout_file": str(holdout) if holdout is not None else None,
+        "stratify_by_dir": bool(args.stratify_by_dir),
+    }
+    if any(manifest.get(key) != value for key, value in expected.items()):
+        return False
+    if holdout is None:
+        return True
+    try:
+        return manifest.get("holdout_sha256") == sha256(holdout)
+    except OSError:
+        return False
+
+
 def _rows_for(
     args: argparse.Namespace, root: Path, cache: Path, seed: int, *, publish: bool
-) -> tuple[list[dict[str, Any]], bool]:
-    """Load the split, reusing a written manifest unless a rescan was requested.
+) -> tuple[list[dict[str, Any]], str, list[tuple[str, str]] | None, dict[str, str] | None]:
+    """Load the split, reusing the written split unless a rescan was requested.
+
+    The cache's own split is reused when its manifest matches the options now given;
+    a new image is then not picked up until ``--rescan``. A stale or unreadable
+    generated split is rebuilt by a scan.
 
     Args:
         args: Parsed flags carrying ``--split``, ``--holdout`` and ``--rescan``.
@@ -612,15 +667,34 @@ def _rows_for(
             passes ``False`` so it stays free of side effects.
 
     Returns:
-        Index rows for both partitions and whether they came from a cached stat
-        index rather than a fresh scan or stat pass.
+        ``(rows, source, paths, digests)``: the index rows for both partitions; ``source``
+        is ``"index"`` when a saved stat index supplied them and ``"scan"`` for a fresh
+        scan or stat pass. ``paths`` and ``digests`` are the split's validated lists when
+        they were read, otherwise ``None``.
     """
     from omni.data.image_source import read_split_rows, scan_image_directory
 
+    cache_split = (cache / "splits").resolve()
+    use_index = not bool(args.verify_bytes)
     if args.split is not None and not args.rescan:
-        return read_split_rows(
-            args.split, root, write_index=publish, use_index=not bool(args.verify_bytes)
+        split = Path(args.split).expanduser().resolve()
+        rows, cached, paths, digests = read_split_rows(
+            split,
+            root,
+            write_index=publish and split == cache_split,
+            use_index=use_index,
         )
+        return rows, "index" if cached else "scan", paths, digests
+    if not args.rescan and _cached_split_matches(args, root, cache, seed):
+        try:
+            rows, cached, paths, digests = read_split_rows(
+                cache_split, root, write_index=publish, use_index=use_index, verbatim=True
+            )
+        except (OSError, ValueError):
+            pass  # A stale or incomplete generated split is rebuilt by the scan below.
+        else:
+            print(f"Reusing split {cache_split} (pass --rescan to pick up new images).", flush=True)
+            return rows, "index" if cached else "scan", paths, digests
     rows = scan_image_directory(
         root,
         holdout=args.holdout,
@@ -631,7 +705,7 @@ def _rows_for(
         strict_split=bool(args.strict_split),
         stratify_by_dir=bool(args.stratify_by_dir),
     )
-    return rows, False
+    return rows, "scan", None, None
 
 
 def _cache_path(args: argparse.Namespace, root: Path) -> Path:
@@ -845,7 +919,7 @@ def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     _validate_image_args(args)
     root = args.images.resolve()
     cache = (args.cache or Path(f"{root}.cache")).resolve()
-    rows, cached = _rows_for(args, root, cache, recipe.seed, publish=False)
+    rows, source, _paths, _digests = _rows_for(args, root, cache, recipe.seed, publish=False)
     train = sum(1 for row in rows if row["partition"] == "train")
     valid = sum(1 for row in rows if row["partition"] == "valid")
     spec = teacher_cache.CacheSpec(
@@ -860,7 +934,7 @@ def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     )
     print(f"recipe={recipe.name} variant={args.variant} native={NATIVE_RESOLUTION[args.variant]}")
     print(f"images={root} train={train} val={valid} cache={cache}")
-    _print_rows_source(args, cache, cached)
+    _print_rows_source(args, cache, source)
     print(
         f"space={recipe.space} effective_batch={recipe.effective_batch_size} "
         f"epochs={recipe.epochs} selection={recipe.selection_metric}"
@@ -875,19 +949,19 @@ def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     return 0
 
 
-def _print_rows_source(args: argparse.Namespace, cache: Path, cached: bool) -> None:
+def _print_rows_source(args: argparse.Namespace, cache: Path, source: str) -> None:
     """Report whether a dry run reused saved split stats and how old they are.
 
     Args:
         args: Parsed flags carrying ``--split`` and ``--rescan``.
         cache: Resolved cache directory.
-        cached: Whether the rows came from the split's saved stat index.
+        source: ``"index"`` when the rows came from the split's saved stat index, otherwise ``"scan"``.
     """
     from datetime import datetime, timezone
 
     from omni.data.split_index import SPLIT_INDEX
 
-    if not cached:
+    if source != "index":
         print("split_rows=fresh stat")
         return
     split = args.split if args.split is not None and not args.rescan else cache / "splits"

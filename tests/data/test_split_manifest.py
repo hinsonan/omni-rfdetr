@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import builtins
 import hashlib
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-from omni.data.image_source import read_split, scan_image_directory, write_split
+from omni.data.image_source import (
+    read_split,
+    read_split_index,
+    read_split_rows,
+    scan_image_directory,
+    write_split,
+)
 
 
 class SplitManifestTest(unittest.TestCase):
@@ -150,8 +158,33 @@ class SplitManifestTest(unittest.TestCase):
         scanned = self._scan(split_out=split)
         index = split / "rows.idx"
         index.write_bytes(b"not an index")
-        self.assertEqual(read_split(split, self.images), scanned)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(read_split(split, self.images), scanned)
+        self.assertIn("is unusable", stderr.getvalue())
         self.assertNotEqual(index.read_bytes(), b"not an index")
+
+    def test_scan_index_is_accepted_and_bound_to_the_written_manifest(self) -> None:
+        self._write(150)
+        split = self.root / "splits"
+        scanned = self._scan(split_out=split)
+        rows, cached, paths, digests = read_split_rows(split, self.images)
+        self.assertIs(cached, True)
+        self.assertEqual(rows, scanned)
+        self.assertEqual(paths, [(row["sample_id"], row["partition"]) for row in scanned])
+        self.assertEqual((paths, digests), read_split_index(split, self.images))
+        manifest_bytes = (split / "manifest.json").read_bytes()
+        self.assertEqual(digests["manifest_sha256"], hashlib.sha256(manifest_bytes).hexdigest())
+
+    def test_read_split_rows_without_index_returns_the_same_paths_and_digests(self) -> None:
+        self._write(150)
+        split = self.root / "splits"
+        scanned = self._scan(split_out=split)
+        (split / "rows.idx").unlink()
+        rows, cached, paths, digests = read_split_rows(split, self.images)
+        self.assertIs(cached, False)
+        self.assertEqual(rows, scanned)
+        self.assertEqual((paths, digests), read_split_index(split, self.images))
 
     def test_index_binding_follows_the_lists_and_root(self) -> None:
         self._write(150)
@@ -186,10 +219,11 @@ class SplitManifestTest(unittest.TestCase):
         write_split(split, ["a.jpg"], [], meta)
         first = json.loads((split / "manifest.json").read_text())["train_txt_sha256"]
         self.assertEqual(first, hashlib.sha256(b"a.jpg\n").hexdigest())
-        write_split(split, ["a.jpg", "b.jpg"], [], meta)
+        document = write_split(split, ["a.jpg", "b.jpg"], [], meta)
         second = json.loads((split / "manifest.json").read_text())["train_txt_sha256"]
         self.assertNotEqual(first, second)
         self.assertEqual(second, hashlib.sha256(b"a.jpg\nb.jpg\n").hexdigest())
+        self.assertEqual(document["train_txt_sha256"], second)
 
     def test_read_split_rejects_a_mismatched_image_root(self) -> None:
         self._write(150)
@@ -212,6 +246,18 @@ class SplitManifestTest(unittest.TestCase):
         for entry in self.images.iterdir():
             (moved / entry.name).write_bytes(entry.read_bytes())
         self.assertEqual(len(read_split(split, moved)), 150)
+
+    def test_threaded_stat_failure_names_the_missing_image(self) -> None:
+        for index in range(1500):
+            (self.images / f"img-{index:05d}.jpg").write_bytes(b"x" * 3)
+        relatives = [f"img-{index:05d}.jpg" for index in range(1500)]
+        split = self.root / "splits"
+        with patch.dict(os.environ, {"OMNI_SCAN_THREADS": "4"}):
+            scan_image_directory(self.images, holdout=self._holdout(relatives[:300]), split_out=split)
+            (split / "rows.idx").unlink()
+            (self.images / "img-00700.jpg").unlink()
+            with self.assertRaisesRegex(ValueError, "missing file: 'img-00700.jpg'"):
+                read_split(split, self.images)
 
     def test_read_split_requires_a_manifest(self) -> None:
         (self.root / "splits").mkdir()

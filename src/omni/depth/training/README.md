@@ -72,11 +72,11 @@ filled in-loop only for the missing entries.
 | Flag | Meaning |
 |---|---|
 | `--cache` | Teacher cache; defaults to the sibling `<images>.cache` |
-| `--split` | Reuse `<cache>/splits/{train,val}.txt` and skip the directory walk |
+| `--split` | Read a named split directory (`train.txt`, `val.txt`, `manifest.json`) instead of walking the images; read-only, it never gets a `rows.idx` |
 | `--holdout`, `--holdout-fraction` | Explicit validation paths, or the deterministic fraction (default 0.05) |
 | `--stratify-by-dir` | Draw the holdout within each top-level image directory instead of over the whole tree |
 | `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement and label grid |
-| `--rescan` | Bypass saved rows and `--split`; walk the image directory and rewrite `<cache>/splits` |
+| `--rescan` | Bypass saved rows, the cached split and `--split`; walk the image directory and rewrite `<cache>/splits`. The only way to pick up new images |
 | `--verify-bytes` | Bypass saved rows and check teacher-cache entries against per-image source digests |
 | `--strict-split` | Refuse train/valid images that share an exact byte size |
 | `--allow-low-disk` | Skip the cache disk preflight that refuses a cold fill which may not fit |
@@ -87,10 +87,20 @@ the digest of the image stat records. The same pass writes `rows.idx`, a binary 
 per-image size and modification time. A later launch reads that index instead of statting
 the corpus: 216k images take seconds rather than about an hour. The index is keyed to the
 image root, the manifest and both list digests, so a regenerated list, a moved root or a
-portable manifest falls back to a fresh stat. It caches stats, not contents, and it is
-never written into a portable or read-only split. A cold read stats with a bounded thread
-pool (`OMNI_SCAN_THREADS` overrides the worker count) and resolves each directory once
-instead of twice per image.
+portable manifest falls back to a fresh stat (with a message saying so). It caches stats,
+not contents, and it is never written into a portable or read-only split. A cold read stats
+with a bounded thread pool (`OMNI_SCAN_THREADS` overrides the worker count) and resolves each
+directory once instead of twice per image.
+
+A default `--images` launch reuses the cache's own split. When `<cache>/splits` was drawn from
+the same image root, seed, holdout file (with the same digest), holdout fraction and
+`--stratify-by-dir`, the launch prints `Reusing split <cache>/splits` and reads its rows
+without walking the directory. Images added since the scan are therefore not picked up on
+that path. Run with `--rescan` to walk the directory again, rewrite the split and count the
+new images; a dry run with `--rescan` reports the new count but writes nothing. A stale or
+incomplete generated split falls back to a scan automatically. An explicit `--split` is read
+only: it never gets a `rows.idx`, so a split you supply keeps exactly its three files. Only
+`<cache>/splits` itself, named explicitly, is indexed like the scan's own output.
 
 Once an `--images` run passes preflight and its provenance is accepted, it saves
 `split-rows.json` before the first epoch, so early checkpoints can reuse it. A resume with the
