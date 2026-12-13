@@ -25,6 +25,22 @@ class AtomicCopyTest(unittest.TestCase):
 
 
 class RootResolverTest(unittest.TestCase):
+    def test_pooled_warm_resolves_every_parent_directory(self) -> None:
+        relatives = []
+        for directory in range(4):
+            (self.images / f"d{directory}").mkdir()
+            for index in range(3):
+                relative = f"d{directory}/{index}.jpg"
+                (self.images / relative).write_bytes(b"x")
+                relatives.append(relative)
+        with (
+            patch("omni.core.storage._PARALLEL_WARM", 1),
+            patch.dict(os.environ, {"OMNI_SCAN_THREADS": "2"}),
+        ):
+            resolver = RootResolver(self.images, relatives)
+        for relative in relatives:
+            self.assertEqual(resolver.stat(relative).st_size, 1)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="omni-resolver-")
         self.addCleanup(self.temporary.cleanup)

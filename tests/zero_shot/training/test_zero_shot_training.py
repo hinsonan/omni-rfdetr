@@ -54,11 +54,19 @@ class _ContextProbeModel(ZeroShotProbeModel):
 
 
 def _run_step(
-    model: ZeroShotProbeModel, samples: list[dict[str, object]], accumulation: int, *, force_scale: float | None = None
+    model: ZeroShotProbeModel,
+    samples: list[dict[str, object]],
+    accumulation: int,
+    *,
+    force_scale: float | None = None,
+    device: torch.device = CPU,
+    precision: str = "fp32",
 ) -> tuple[ZeroShotHead, ModelEMA]:
     """Run one SGD step on synthetic microbatches and return raw and EMA heads."""
     recipe = zero_shot_recipe(batch_size=1, accumulation=accumulation)
+    model.to(device)
     head = ZeroShotHead(model.prompt_head)
+    head.to(device)
     optimizer = torch.optim.SGD(head.parameters(), lr=recipe.lr)
     if force_scale is not None:
         def set_scale(*_args: object, **_kwargs: object) -> None:
@@ -71,7 +79,7 @@ def _run_step(
     ema = ModelEMA(head, 0.0)
     train_epoch(
         model, samples, zero_shot_text_bank(("cat", "dog")), recipe, optimizer, scheduler,
-        ema, torch.amp.GradScaler("cuda", init_scale=128.0, enabled=False), CPU, "fp32",
+        ema, torch.amp.GradScaler("cuda", init_scale=128.0, enabled=precision == "fp16"), device, precision,
         scale=head.logit_scale,
         bias=head.logit_bias,
     )
@@ -91,6 +99,21 @@ def _fit(
     return train_zero_shot(
         model, train, valid, zero_shot_text_bank(("cat", "dog")), recipe, output, device=CPU, resume=resume
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for fp16 gradient scaling")
+def test_partial_accumulation_with_cuda_gradient_scaling() -> None:
+    torch.manual_seed(8)
+    model = ZeroShotProbeModel()
+    original = model.prompt_head.adapter[0].weight.detach().clone()
+    device = torch.device("cuda")
+    baseline, _ = _run_step(copy.deepcopy(model), [zero_shot_sample(0)], 1, device=device, precision="fp16")
+    partial, _ = _run_step(
+        copy.deepcopy(model), [zero_shot_sample(0), zero_shot_sample(0)], 4, device=device, precision="fp16"
+    )
+    assert not torch.equal(baseline.prompt_head.adapter[0].weight.detach().cpu(), original)
+    for name, value in baseline.state_dict().items():
+        torch.testing.assert_close(partial.state_dict()[name], value, atol=2e-6, rtol=2e-5)
 
 
 def test_defaults_round_trip_and_config_file_matches() -> None:

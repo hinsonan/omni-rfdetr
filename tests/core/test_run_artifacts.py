@@ -205,6 +205,10 @@ def test_prune_also_removes_flat_top_level_leftovers(tmp_path: Path) -> None:
     assert sorted(path.name for path in tmp_path.glob("epoch-*.pt")) == ["epoch-0002.pt", "epoch-0003.pt"]
 
 
+def test_empty_history_renders_no_plots(tmp_path: Path) -> None:
+    assert render_plots(tmp_path) == []
+
+
 def test_top_best_epochs_selects_best_five_for_min_and_max_metrics() -> None:
     rows = [
         {"epoch": 0, "monitored_loss": 0.9, "val_map50": 0.1},

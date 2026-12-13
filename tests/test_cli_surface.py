@@ -97,6 +97,10 @@ def test_help_exits_zero_without_importing_torch(arguments: list[str], expected:
     assert "torch_imported=False" in completed.stderr
 
 
+def test_data_list_is_model_free_and_succeeds() -> None:
+    assert main(["data", "list"]) == 0
+
+
 @pytest.mark.parametrize(("arguments", "code"), DRY_RUN_CASES, ids=_case_id)
 def test_dry_run_exits_as_documented_and_writes_nothing(tmp_path: Path, arguments: list[str], code: int) -> None:
     root = tmp_path / "root"
