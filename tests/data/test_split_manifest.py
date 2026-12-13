@@ -91,18 +91,23 @@ class SplitManifestTest(unittest.TestCase):
         self.assertEqual(manifest["val_txt_sha256"],
                          hashlib.sha256((split / "val.txt").read_bytes()).hexdigest())
 
-    def test_read_split_never_lists_and_bounds_stats_per_path(self) -> None:
+    def test_read_split_reuses_the_index_without_touching_images(self) -> None:
         relatives = self._write(150)
         split = self.root / "splits"
-        self._scan(split_out=split)
-        real_stat = os.stat
-        counts: dict[str, int] = {}
+        scanned = self._scan(split_out=split)
+        self.assertTrue((split / "rows.idx").is_file())
+        images = set(relatives)
+        real_stat, real_lstat = os.stat, os.lstat
 
-        def counted_stat(path: object, *args: object, **kwargs: object) -> object:
-            name = os.path.basename(str(path))
-            if name in set(relatives):
-                counts[name] = counts.get(name, 0) + 1
-            return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+        def guard(original: object) -> object:
+            """Reject a metadata call naming an image, delegating everything else."""
+
+            def checked(path: object, *args: object, **kwargs: object) -> object:
+                if os.path.basename(str(path)) in images:
+                    raise AssertionError(f"read_split touched image metadata: {path}")
+                return original(path, *args, **kwargs)  # type: ignore[operator]
+
+            return checked
 
         def forbidden(*args: object, **kwargs: object) -> object:
             raise AssertionError("read_split must not list the image directory")
@@ -110,14 +115,69 @@ class SplitManifestTest(unittest.TestCase):
         with (
             patch("os.listdir", forbidden),
             patch("os.scandir", forbidden),
-            patch("os.stat", counted_stat),
+            patch("os.stat", guard(real_stat)),
+            patch("os.lstat", guard(real_lstat)),
         ):
             loaded = read_split(split, self.images)
-        self.assertEqual(len(loaded), 150)
-        # One stat per image plus the symlink-safe resolution done by ``safe_path``.
-        self.assertTrue(all(count <= 3 for count in counts.values()), counts)
-        self.assertEqual(set(counts), set(relatives))
-        self.assertLessEqual(max(counts.values()), 3)
+        self.assertEqual(loaded, scanned)
+
+    def test_read_split_without_index_stats_each_image_once_and_rewrites_it(self) -> None:
+        relatives = self._write(150)
+        split = self.root / "splits"
+        scanned = self._scan(split_out=split)
+        (split / "rows.idx").unlink()
+        images = set(relatives)
+        counts: dict[str, int] = {}
+        real_lstat = os.lstat
+
+        def counted_lstat(path: object, *args: object, **kwargs: object) -> object:
+            name = os.path.basename(str(path))
+            if name in images:
+                counts[name] = counts.get(name, 0) + 1
+            return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        with patch("os.lstat", counted_lstat):
+            loaded = read_split(split, self.images)
+        self.assertEqual(loaded, scanned)
+        self.assertEqual(set(counts), images)
+        self.assertEqual(max(counts.values()), 1)
+        self.assertTrue((split / "rows.idx").is_file())
+        self.assertEqual(read_split(split, self.images), scanned)
+
+    def test_corrupt_index_falls_back_and_is_replaced(self) -> None:
+        self._write(150)
+        split = self.root / "splits"
+        scanned = self._scan(split_out=split)
+        index = split / "rows.idx"
+        index.write_bytes(b"not an index")
+        self.assertEqual(read_split(split, self.images), scanned)
+        self.assertNotEqual(index.read_bytes(), b"not an index")
+
+    def test_index_binding_follows_the_lists_and_root(self) -> None:
+        self._write(150)
+        split = self.root / "splits"
+        self._scan(split_out=split)
+        index = split / "rows.idx"
+        original = index.read_bytes()
+        (split / "train.txt").write_text("different.jpg\n")
+        with self.assertRaisesRegex(ValueError, "manifest digest"):
+            read_split(split, self.images)
+        self.assertEqual(index.read_bytes(), original)
+
+    def test_portable_split_is_read_but_never_indexed(self) -> None:
+        self._write(150)
+        split = self.root / "splits"
+        self._scan(split_out=split)
+        manifest = json.loads((split / "manifest.json").read_text())
+        manifest["portable"] = True
+        (split / "manifest.json").write_text(json.dumps(manifest))
+        moved = self.root / "moved"
+        moved.mkdir()
+        for entry in self.images.iterdir():
+            (moved / entry.name).write_bytes(entry.read_bytes())
+        before = (split / "rows.idx").read_bytes()
+        self.assertEqual(len(read_split(split, moved)), 150)
+        self.assertEqual((split / "rows.idx").read_bytes(), before)
 
     def test_tampering_with_the_train_list_changes_its_digest(self) -> None:
         split = self.root / "splits"

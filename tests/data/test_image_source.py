@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -134,6 +135,21 @@ class ImageSourceTest(unittest.TestCase):
         self.assertIn("more cross-split equal-size pairs", stderr.getvalue())
         with self.assertRaisesRegex(ValueError, "equal-size"):
             scan_image_directory(self.images, holdout=holdout, strict_split=True)
+
+    def test_threaded_rows_match_the_serial_scan(self) -> None:
+        relatives = self._make_flat(3000)
+        holdout = self._holdout(relatives[:120])
+        with patch.dict(os.environ, {"OMNI_SCAN_THREADS": "1"}):
+            serial = scan_image_directory(self.images, holdout=holdout)
+        with patch.dict(os.environ, {"OMNI_SCAN_THREADS": "4"}):
+            threaded = scan_image_directory(self.images, holdout=holdout)
+        self.assertEqual(serial, threaded)
+
+    def test_invalid_worker_count_is_rejected(self) -> None:
+        self._make_flat(1100)
+        with patch.dict(os.environ, {"OMNI_SCAN_THREADS": "zero"}):
+            with self.assertRaisesRegex(ValueError, "OMNI_SCAN_THREADS"):
+                scan_image_directory(self.images, holdout_fraction=0.5)
 
     def test_scan_never_opens_an_image(self) -> None:
         self._make_flat(200)

@@ -14,11 +14,12 @@ import re
 import shutil
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from stat import S_ISLNK
 from typing import IO, Any
 
 #: Streaming copy size for hashing and extraction.
@@ -27,13 +28,109 @@ CHUNK = 1024 * 1024
 
 def safe_path(root: Path, relative: str) -> Path:
     """Reject absolute/traversal paths and symlinks escaping the selected root."""
-    posix = PurePosixPath(relative)
-    if posix.is_absolute() or ".." in posix.parts or "\\" in relative or not posix.parts:
-        raise ValueError(f"Unsafe relative path: {relative!r}")
-    target = root.joinpath(*posix.parts)
+    target = root.joinpath(*_relative_parts(relative))
     if not target.resolve().is_relative_to(root.resolve()):
         raise ValueError(f"Path escapes its root: {relative!r}")
     return target
+
+
+class RootResolver:
+    """Stat many relative paths under one root with one resolve per directory.
+
+    A split list is already validated lexically, so resolving the target is only
+    needed when the final name is a symlink. The parent directory is resolved once
+    and cached, which turns a cold split read from two ``resolve`` calls per image
+    into one ``lstat`` and a handful of directory resolutions.
+    """
+
+    def __init__(self, root: Path, relatives: Iterable[str] | None = None) -> None:
+        """Pin the root and optionally pre-resolve every parent in ``relatives``.
+
+        Args:
+            root: Root every relative path is measured from.
+            relatives: Paths whose parent directories should be cached up front.
+        """
+        self.root = Path(root).expanduser().resolve()
+        self._parents: dict[str, Path] = {}
+        self._lock = threading.Lock()
+        if relatives is not None:
+            self.warm(relatives)
+
+    def warm(self, relatives: Iterable[str]) -> None:
+        """Resolve and cache each distinct parent directory under the root.
+
+        Args:
+            relatives: Relative posix paths whose parents should be cached.
+        """
+        for key in {_parent_key(relative) for relative in relatives}:
+            self._parent(key)
+
+    def stat(self, relative: str) -> os.stat_result:
+        """Stat one file under the root, following only a contained symlink.
+
+        Args:
+            relative: Relative posix path below :attr:`root`.
+
+        Returns:
+            The file's ``os.stat_result``.
+
+        Raises:
+            ValueError: If the path is unsafe or a symlink escapes the root.
+            OSError: If the file or one of its parent directories is missing.
+        """
+        parts = _relative_parts(relative)
+        parent = self._parent(_join_parts(parts[:-1]))
+        target = os.path.join(str(parent), parts[-1])
+        info = os.lstat(target)
+        if S_ISLNK(info.st_mode):
+            resolved = Path(target).resolve(strict=True)
+            if not resolved.is_relative_to(self.root):
+                raise ValueError(f"Path escapes its root: {relative!r}")
+            info = os.stat(resolved)
+        return info
+
+    def _parent(self, key: str) -> Path:
+        """Return the cached, resolved parent directory for one parent key."""
+        cached = self._parents.get(key)
+        if cached is not None:
+            return cached
+        with self._lock:
+            cached = self._parents.get(key)
+            if cached is None:
+                directory = self.root.joinpath(*PurePosixPath(key).parts) if key else self.root
+                resolved = directory.resolve()
+                if not resolved.is_relative_to(self.root):
+                    raise ValueError(f"Path escapes its root: {key!r}")
+                self._parents[key] = cached = resolved
+        return cached
+
+
+def _relative_parts(relative: str) -> tuple[str, ...]:
+    """Validate a relative posix path and return its parts.
+
+    Args:
+        relative: Path text from a split list or a caller.
+
+    Returns:
+        The validated parts, never empty.
+
+    Raises:
+        ValueError: If the path is empty, absolute, traversing or uses a backslash.
+    """
+    posix = PurePosixPath(relative)
+    if posix.is_absolute() or ".." in posix.parts or "\\" in relative or not posix.parts:
+        raise ValueError(f"Unsafe relative path: {relative!r}")
+    return posix.parts
+
+
+def _join_parts(parts: tuple[str, ...]) -> str:
+    """Join validated path parts back to the relative text used as a cache key."""
+    return "/".join(parts)
+
+
+def _parent_key(relative: str) -> str:
+    """Return the validated parent directory text of one relative path."""
+    return _join_parts(_relative_parts(relative)[:-1])
 
 
 def hash_file(path: Path, algorithm: str = "sha256") -> str:

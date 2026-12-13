@@ -83,7 +83,14 @@ filled in-loop only for the missing entries.
 
 The scan writes `<cache>/splits/{train.txt,val.txt,manifest.json}` from a single pass, so
 the partition is auditable and reproducible. `run.json` records the two list digests and
-the digest of the image stat records.
+the digest of the image stat records. The same pass writes `rows.idx`, a binary index of
+per-image size and modification time. A later launch reads that index instead of statting
+the corpus: 216k images take seconds rather than about an hour. The index is keyed to the
+image root, the manifest and both list digests, so a regenerated list, a moved root or a
+portable manifest falls back to a fresh stat. It caches stats, not contents, and it is
+never written into a portable or read-only split. A cold read stats with a bounded thread
+pool (`OMNI_SCAN_THREADS` overrides the worker count) and resolves each directory once
+instead of twice per image.
 
 Once an `--images` run passes preflight and its provenance is accepted, it saves
 `split-rows.json` before the first epoch, so early checkpoints can reuse it. A resume with the
@@ -96,8 +103,9 @@ changed stat, or symlink that escapes the image root stops that resume. Same-siz
 that preserve mtime require `--verify-bytes` to detect stale teacher labels. Older runs
 and unusable snapshots fall back to the usual scan or `--split` read. Use `--rescan`
 to check the whole directory or `--verify-bytes` to keep an explicit split and refresh
-its source stats; the normal resume provenance check still applies. A dry run always
-reads fresh source stats.
+its source stats; both bypass the index and rewrite it from current stats. A dry run
+writes nothing, and still reads the index for an explicit `--split` unless
+`--verify-bytes` asks for fresh stats.
 
 The cache is keyed on the resolved image root, the relative path, the teacher revision and
 code revision, the teacher precision, the sky threshold, the preprocessing identity and

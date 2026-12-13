@@ -7,14 +7,17 @@ own a CUDA context and must not mutate the cache. Filling is the batch sampler's
 
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from stat import S_ISREG
 from typing import Any
 
 import torch
 from torch.utils.data import Dataset
 
+from omni.core.storage import RootResolver
 from omni.data import teacher_cache
 from omni.data.teacher import PreparedImage, Teacher, prepare_image
 from omni.data.teacher_cache import CacheSpec
@@ -123,6 +126,12 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         self._keys = [spec.key_for(row["sample_id"]) for row in self.rows]
         self._sizes = [int(row["image"]["size"]) for row in self.rows]
         self._mtimes = [int(row["image"]["mtime_ns"]) for row in self.rows]
+        self._resolver = RootResolver(spec.root, (row["sample_id"] for row in self.rows))
+        self._verify_pool = (
+            ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+            if check_source_stat
+            else None
+        )
 
     def __len__(self) -> int:
         """Number of samples in this split."""
@@ -157,11 +166,13 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
             The subset that needs a teacher call, in input order.
         """
         out: list[int] = []
+        if self._check_source_stat:
+            pending = [index for index in indices if index not in self._verified]
+            if pending:
+                self._verify_source_stats(pending)
         for index in indices:
             if index in self._verified:
                 continue
-            if self._check_source_stat:
-                self._verify_source_stat(index)
             entry = teacher_cache.read_entry(
                 self.spec.path_for(self._keys[index]),
                 size=self._sizes[index],
@@ -178,17 +189,34 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
             self._verified.add(index)
         return out
 
+    def _verify_source_stats(self, indices: Sequence[int]) -> None:
+        """Verify the saved stats of one batch in parallel on the resolver pool.
+
+        Args:
+            indices: Unverified dataset indices from the current batch.
+
+        Raises:
+            ValueError: If any source is missing, changed or resolves outside the root.
+        """
+        if self._verify_pool is None or len(indices) < 2:
+            for index in indices:
+                self._verify_source_stat(index)
+            return
+        for _ in self._verify_pool.map(self._verify_source_stat, indices):
+            continue
+
     def _verify_source_stat(self, index: int) -> None:
         """Reject a missing or changed snapshot source before it can reuse a label."""
         relative = self._relpath(index)
         message = f"Snapshot source {relative!r} changed or is missing; retry with --rescan to recheck the split."
         try:
-            target = (self.spec.root / relative).resolve(strict=True)
-            if not target.is_relative_to(self.spec.root):
-                raise ValueError(f"Snapshot source {relative!r} resolves outside image root {self.spec.root}.")
-            current = target.stat()
-        except (OSError, RuntimeError) as error:
+            current = self._resolver.stat(relative)
+        except OSError as error:
             raise ValueError(message) from error
+        except ValueError as error:
+            raise ValueError(
+                f"Snapshot source {relative!r} resolves outside image root {self.spec.root}."
+            ) from error
         if not S_ISREG(current.st_mode) or (current.st_size, current.st_mtime_ns) != (
             self._sizes[index], self._mtimes[index]
         ):

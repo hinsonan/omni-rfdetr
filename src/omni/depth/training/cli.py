@@ -569,11 +569,11 @@ def _image_rows_for_run(
             if rows is not None:
                 print(f"Reusing saved split rows from {snapshot}.", flush=True)
                 return rows, {**binding, "digests": digests}, True
-    rows = _rows_for(args, root, cache, seed, publish=True)
+    rows, cached = _rows_for(args, root, cache, seed, publish=True)
     paths, digests = read_split_index(split, root, verbatim=not explicit)
     if paths != [(row["sample_id"], row["partition"]) for row in rows]:
         raise ValueError(f"Split lists in {split} changed while reading image rows; retry the command.")
-    return rows, {**binding, "digests": digests}, False
+    return rows, {**binding, "digests": digests}, cached
 
 
 def _split_selection(args: argparse.Namespace, seed: int, explicit: bool) -> dict[str, Any]:
@@ -596,7 +596,7 @@ def _split_selection(args: argparse.Namespace, seed: int, explicit: bool) -> dic
 
 def _rows_for(
     args: argparse.Namespace, root: Path, cache: Path, seed: int, *, publish: bool
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     """Load the split, reusing a written manifest unless a rescan was requested.
 
     Args:
@@ -604,17 +604,20 @@ def _rows_for(
         root: Resolved image directory.
         cache: Resolved cache directory.
         seed: Recipe seed.
-        publish: Whether the scan may write the split lists. A dry run passes
-            ``False`` so it stays free of side effects.
+        publish: Whether the broader run may write split artifacts. A dry run
+            passes ``False`` so it stays free of side effects.
 
     Returns:
-        Index rows for both partitions.
+        Index rows for both partitions and whether they came from a cached stat
+        index rather than a fresh scan or stat pass.
     """
-    from omni.data.image_source import read_split, scan_image_directory
+    from omni.data.image_source import read_split_rows, scan_image_directory
 
     if args.split is not None and not args.rescan:
-        return read_split(args.split, root)
-    return scan_image_directory(
+        return read_split_rows(
+            args.split, root, write_index=publish, use_index=not bool(args.verify_bytes)
+        )
+    rows = scan_image_directory(
         root,
         holdout=args.holdout,
         holdout_fraction=0.05 if args.holdout_fraction is None else args.holdout_fraction,
@@ -624,6 +627,7 @@ def _rows_for(
         strict_split=bool(args.strict_split),
         stratify_by_dir=bool(args.stratify_by_dir),
     )
+    return rows, False
 
 
 def _cache_path(args: argparse.Namespace, root: Path) -> Path:
@@ -837,7 +841,7 @@ def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     _validate_image_args(args)
     root = args.images.resolve()
     cache = (args.cache or Path(f"{root}.cache")).resolve()
-    rows = _rows_for(args, root, cache, recipe.seed, publish=False)
+    rows, _cached = _rows_for(args, root, cache, recipe.seed, publish=False)
     train = sum(1 for row in rows if row["partition"] == "train")
     valid = sum(1 for row in rows if row["partition"] == "valid")
     spec = teacher_cache.CacheSpec(
