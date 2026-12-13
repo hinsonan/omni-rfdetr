@@ -84,17 +84,15 @@ def test_adapters_and_attention_start_as_the_identity() -> None:
         assert torch.equal(plain(grids, (64, 64)), augmented(grids, (64, 64)))
 
 
-def test_adapters_and_attention_receive_gradients() -> None:
+@pytest.mark.parametrize("attribute", ["adapters", "attention"])
+def test_adapters_and_attention_receive_gradients(attribute: str) -> None:
     """Only the optional layers are trainable additions to the frozen feature path."""
     head = _head(adapters=True, attention_blocks=1)
     out = head(_features(8), (64, 64))
     out.mean().backward()
-    adapter_grads = [parameter.grad for parameter in head.adapters.parameters() if parameter.grad is not None]
-    assert adapter_grads and all(torch.isfinite(grad).all() for grad in adapter_grads)
-    assert any(grad.count_nonzero() for grad in adapter_grads)
-    attention_grads = [parameter.grad for parameter in head.attention.parameters() if parameter.grad is not None]
-    assert attention_grads and all(torch.isfinite(grad).all() for grad in attention_grads)
-    assert any(grad.count_nonzero() for grad in attention_grads)
+    grads = [parameter.grad for parameter in getattr(head, attribute).parameters() if parameter.grad is not None]
+    assert grads and all(torch.isfinite(grad).all() for grad in grads)
+    assert any(grad.count_nonzero() for grad in grads)
 
 
 def test_optional_layers_train_at_adapter_rate_in_first_stage() -> None:

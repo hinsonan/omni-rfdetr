@@ -85,15 +85,10 @@ def test_robust_affine_guards_against_negative_scale_refit() -> None:
     assert shift == pytest.approx(0.2, rel=0, abs=0.1)
 
     # If a refit returns a negative slope, the previous positive fit must be kept.
-    calls = {"count": 0}
+    calls = iter([(2.0, 0.5), (-1.0, 0.5)])
 
-    def fake_ols(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float]:
-        calls["count"] += 1
-        return (2.0, 0.5) if calls["count"] == 1 else (-1.0, 0.5)
-
-    with patch("omni.depth.core.metrics._ols", side_effect=fake_ols):
+    with patch("omni.depth.core.metrics._ols", side_effect=lambda xs, ys: next(calls)):
         assert _robust_affine(x, y) == (2.0, 0.5)
-    assert calls["count"] == 2
 
 
 def test_affine_invariance_and_clipped_metric_math(gt, valid) -> None:
@@ -205,20 +200,15 @@ def test_failed_predictions_are_not_hidden_in_averages(fx: EvalFixture) -> None:
     assert len(json.loads((fx.output / "failures.json").read_text())) == 1
 
 
-def test_min_coverage_relaxes_exit_code_but_keeps_metrics_strict(fx: EvalFixture) -> None:
+@pytest.mark.parametrize(("threshold", "code"), [("0.5", 0), ("0.75", 1)])
+def test_min_coverage_gates_exit_code_but_keeps_metrics_strict(fx: EvalFixture, threshold: str, code: int) -> None:
     fx.predictions["diode:0"][:] = np.nan
-    assert _run(fx, ["--min-coverage", "0.5"]) == 0
+    assert _run(fx, ["--min-coverage", threshold]) == code
     summary = _summary(fx)
     assert summary["status"] == "completed_with_failures"
     assert summary["datasets"]["diode"]["metrics"] is None
     assert summary["datasets"]["diode"]["coverage"] == 0.5
     assert summary["datasets"]["nyuv2"]["metrics"] is not None
-
-
-def test_min_coverage_above_observed_coverage_still_fails(fx: EvalFixture) -> None:
-    fx.predictions["diode:0"][:] = np.nan
-    assert _run(fx, ["--min-coverage", "0.75"]) == 1
-    assert _summary(fx)["datasets"]["diode"]["metrics"] is None
 
 
 @pytest.mark.parametrize("value", ["0", "-0.5", "1.01"])

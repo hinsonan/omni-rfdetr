@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import pickle
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -199,9 +198,9 @@ def test_helpers_are_rebuilt_in_a_forked_process(image_tree) -> None:
     train, _valid = _build(rows, _spec(images, cache), image_size=64, check_source_stat=True)
     try:
         assert train.missing(list(range(4))) == list(range(4))
+        parent_pool = train._verify_pool  # noqa: SLF001
         with mock.patch.object(imgdir.os, "getpid", return_value=os.getpid() + 1):
-            with mock.patch.object(imgdir, "ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pool:
-                assert train.missing(list(range(4))) == list(range(4))
-        assert pool.call_count == 1
+            assert train.missing(list(range(4))) == list(range(4))
+        assert train._verify_pool is not parent_pool  # noqa: SLF001
     finally:
         train.close()
