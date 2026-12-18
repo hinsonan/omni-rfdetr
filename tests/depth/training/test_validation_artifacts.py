@@ -407,3 +407,28 @@ def test_render_plots_creates_validation_metrics_and_epoch_snapshots(tmp_path: P
     names = {path.name for path in render_plots(no_validation)}
     assert "validation_metrics.png" not in names
     assert not (no_validation / "validation").exists()
+
+
+def test_diagnostics_plot_excludes_raw_count_series() -> None:
+    """The diagnostics figure plots only interpretable errors and accuracies."""
+    from matplotlib.figure import Figure
+
+    from omni.core.plots import _diagnostics
+
+    row = {
+        "epoch": 0,
+        "diagnostics": {
+            "abs_rel": 0.2,
+            "delta1": 0.8,
+            "ordinal_combined_pair_accuracy": 0.7,
+            "ordinal_combined_pairs": 4096.0,
+            "visited": 4.0,
+            "images": 4.0,
+            "failures": 0.0,
+        },
+    }
+    figure = Figure()
+    assert _diagnostics(figure, [row])
+    labels = {line.get_label() for axis in figure.axes for line in axis.get_lines()}
+    assert {"abs_rel", "delta1", "ordinal_combined_pair_accuracy"} <= labels
+    assert not labels & {"visited", "images", "failures", "ordinal_combined_pairs"}

@@ -282,8 +282,24 @@ def _memory(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     )
 
 
+_DIAGNOSTIC_ERROR_KEYS = ("abs_rel", "sq_rel", "rmse_log", "log10")
+_DIAGNOSTIC_ACCURACY_KEYS = (
+    "delta1",
+    "delta2",
+    "delta3",
+    "ordinal_global_pair_accuracy",
+    "ordinal_local_pair_accuracy",
+    "ordinal_combined_pair_accuracy",
+)
+
+
 def _diagnostics(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
-    """Teacher-label diagnostics recorded on the validation split.
+    """Plot compact dense-error and accuracy diagnostics without count series.
+
+    Validation diagnostics contain many raw counts (pair counts, rejected near
+    ties, visited images) whose magnitudes would swamp the metric curves in a
+    single legend. This legacy diagnostics figure keeps only the interpretable
+    error and accuracy metrics; the full breakdown lives in ``validation_metrics``.
 
     Args:
         figure: Figure to draw on.
@@ -292,9 +308,27 @@ def _diagnostics(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     Returns:
         Whether any diagnostic series was drawn.
     """
-    return _single_axis(
-        figure, _part_series(rows, "diagnostics"), "validation teacher-label diagnostics", "value"
-    )
+    errors: dict[str, Series] = {}
+    for key in _DIAGNOSTIC_ERROR_KEYS:
+        points = _diagnostic_series(rows, key)
+        if points:
+            errors[key] = points
+    accuracies: dict[str, Series] = {}
+    for key in _DIAGNOSTIC_ACCURACY_KEYS:
+        points = _diagnostic_series(rows, key)
+        if points:
+            accuracies[key] = points
+    if not errors and not accuracies:
+        return False
+    figure.set_size_inches(12.0, 4.8)
+    drawn = False
+    if errors:
+        left = figure.add_subplot(1, 2, 1)
+        drawn = _lines(left, errors, "dense error diagnostics", "value") or drawn
+    if accuracies:
+        right = figure.add_subplot(1, 2, 2)
+        drawn = _lines(right, accuracies, "accuracy diagnostics", "accuracy") or drawn
+    return drawn
 
 
 def _metric(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
