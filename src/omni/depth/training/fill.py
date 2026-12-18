@@ -138,6 +138,11 @@ class FillBatchSampler(Sampler[list[int]]):
         """Number of batches this sampler will yield, ignoring empty leftovers."""
         return (len(self.base) + self.batch_size - 1) // self.batch_size
 
+    @property
+    def skipped_indices(self) -> list[int]:
+        """Dataset indices this sampler dropped because they could not be labelled."""
+        return sorted(self._skip)
+
     def __iter__(self) -> Iterator[list[int]]:
         """Yield fitted batches, filling the cache for each before yielding it."""
         chunk: list[int] = []

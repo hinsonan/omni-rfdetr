@@ -64,6 +64,8 @@ def probe_recipe(**changes: Any) -> DepthRecipe:
         "lr": 1e-2,
         "lr_preserve": 1e-2,
         "val_diagnostics": 2,
+        "validation_macro_min_images": 1,
+        "selection_metric": "val_loss",
         "patience": 5,
     }
     payload.update(changes)

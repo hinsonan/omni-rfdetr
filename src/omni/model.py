@@ -21,6 +21,7 @@ from torch.nn import functional as F  # noqa: N812
 from torchvision.ops import batched_nms  # type: ignore[import-untyped]
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
+from omni.depth.encoder import EncoderAdapters, depth_encoder_features
 from omni.depth.head import DA_V2_CHANNELS, DepthHead
 from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead, PromptSupport, encode_siglip_text, fingerprint
 
@@ -42,6 +43,18 @@ class OmniRFDETR(nn.Module):
         depth_pretrained: bool = True,
         depth_adapters: bool = False,
         depth_attention: int = 0,
+        depth_rgb_refiner: bool = True,
+        depth_rgb_pyramid: int = 4,
+        depth_attention_dim: int | None = None,
+        depth_attention_rope: bool = True,
+        depth_cross_stage: bool = True,
+        depth_film: bool = True,
+        depth_encoder_adapters: bool = False,
+        depth_encoder_lora_rank: int = 16,
+        depth_encoder_adapter_rank: int = 32,
+        depth_encoder_residual_adapters: bool = True,
+        depth_encoder_layers: Sequence[int] | None = None,
+        depth_encoder_checkpointing: bool = False,
         prompts: bool = False,
     ) -> None:
         """Load frozen Seg weights; optionally attach a trainable DA-V2 Small decoder.
@@ -50,9 +63,14 @@ class OmniRFDETR(nn.Module):
         initializes its decoder randomly instead of downloading DA-V2 Small.
         Neither option loads a depth head trained on RF-DETR features.
         ``depth_adapters``/``depth_attention`` add depth-only capacity that starts as the
-        identity, so both work on every variant and disturb no trained decoder.
-        ``prompts=True`` adds raw visual matching and a random SigLIP-space adapter;
-        it does not load a pretrained open-vocabulary detector.
+        identity, so both work on every variant and disturb no trained decoder. The
+        depth-only RGB refiner/pyramid and scene upgrades are likewise identity at
+        initialization; ``depth_attention_dim`` optionally shrinks the scene tokens.
+        ``depth_encoder_adapters`` adds zero-initialized depth-only LoRA/residual
+        deltas over the frozen encoder on a side stream; the detector/segmentation
+        path keeps reading the original frozen weights. ``prompts=True`` adds raw
+        visual matching and a random SigLIP-space adapter; it does not load a
+        pretrained open-vocabulary detector.
         """
         super().__init__()
         # Seg models already contain trained box/class AND mask heads. Use their
@@ -95,6 +113,28 @@ class OmniRFDETR(nn.Module):
         # Freezing stops parameter gradients; eval() separately disables training-time
         # behavior, including extra query groups and dropout.
         self.base.requires_grad_(False)
+        if not depth and (
+            depth_encoder_adapters
+            or depth_encoder_layers is not None
+            or depth_encoder_lora_rank != 16
+            or depth_encoder_adapter_rank != 32
+            or not depth_encoder_residual_adapters
+            or depth_encoder_checkpointing
+        ):
+            raise ValueError("Depth encoder adapter options require depth=True.")
+        if depth_encoder_lora_rank < 1 or depth_encoder_adapter_rank < 1:
+            raise ValueError("Depth encoder adapter ranks must be positive.")
+        encoder_adapters = None
+        if depth and depth_encoder_adapters:
+            backbone_module: Any = self.base.backbone[0]
+            encoder_adapters = EncoderAdapters.from_encoder(
+                backbone_module.encoder,
+                lora_rank=depth_encoder_lora_rank,
+                adapter_rank=depth_encoder_adapter_rank,
+                residual_adapters=depth_encoder_residual_adapters,
+                layers=depth_encoder_layers,
+            )
+        self.depth_encoder_checkpointing = bool(depth_encoder_checkpointing)
         # Every supported variant exposes four same-width encoder maps on one spatial
         # grid; the grid differs across sizes, which the DPT decoder accepts as is.
         # Read the width from the encoder rather than assuming one, so the depth-only
@@ -105,6 +145,13 @@ class OmniRFDETR(nn.Module):
                 adapters=depth_adapters,
                 attention_blocks=depth_attention,
                 channels=_encoder_channels(self.base),
+                rgb_refiner=depth_rgb_refiner,
+                rgb_pyramid_levels=depth_rgb_pyramid,
+                attention_dim=depth_attention_dim,
+                attention_rope=depth_attention_rope,
+                cross_stage=depth_cross_stage,
+                film=depth_film,
+                encoder_adapters=encoder_adapters,
             )
             if depth
             else None
@@ -130,6 +177,18 @@ class OmniRFDETR(nn.Module):
         depth_pretrained: bool = True,
         depth_adapters: bool = False,
         depth_attention: int = 0,
+        depth_rgb_refiner: bool = True,
+        depth_rgb_pyramid: int = 4,
+        depth_attention_dim: int | None = None,
+        depth_attention_rope: bool = True,
+        depth_cross_stage: bool = True,
+        depth_film: bool = True,
+        depth_encoder_adapters: bool = False,
+        depth_encoder_lora_rank: int = 16,
+        depth_encoder_adapter_rank: int = 32,
+        depth_encoder_residual_adapters: bool = True,
+        depth_encoder_layers: Sequence[int] | None = None,
+        depth_encoder_checkpointing: bool = False,
         prompts: bool = False,
     ) -> "OmniRFDETR":
         """Download/cache an official Seg checkpoint, or load compatible local base weights."""
@@ -142,6 +201,18 @@ class OmniRFDETR(nn.Module):
             depth_pretrained=depth_pretrained,
             depth_adapters=depth_adapters,
             depth_attention=depth_attention,
+            depth_rgb_refiner=depth_rgb_refiner,
+            depth_rgb_pyramid=depth_rgb_pyramid,
+            depth_attention_dim=depth_attention_dim,
+            depth_attention_rope=depth_attention_rope,
+            depth_cross_stage=depth_cross_stage,
+            depth_film=depth_film,
+            depth_encoder_adapters=depth_encoder_adapters,
+            depth_encoder_lora_rank=depth_encoder_lora_rank,
+            depth_encoder_adapter_rank=depth_encoder_adapter_rank,
+            depth_encoder_residual_adapters=depth_encoder_residual_adapters,
+            depth_encoder_layers=depth_encoder_layers,
+            depth_encoder_checkpointing=depth_encoder_checkpointing,
             prompts=prompts,
         )
 
@@ -377,12 +448,36 @@ class OmniRFDETR(nn.Module):
         size = self.config.resolution
         if images.ndim != 4 or images.shape[1:] != (3, size, size):
             raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
-        out, raw_features = self._frozen_forward(images, tasks)
-        if "depth" in tasks:
-            assert self.depth_head is not None
-            # Deliberately outside no_grad(): frozen encoder features are constants,
-            # but decoder parameters must receive gradients during head training.
-            out["pred_depth"] = self.depth_head(raw_features, (size, size))
+        adapting = (
+            "depth" in tasks
+            and self.depth_head is not None
+            and self.depth_head.encoder_adapters is not None
+        )
+        if adapting:
+            assert self.depth_head is not None and self.depth_head.encoder_adapters is not None
+            detector_tasks = bool(tasks & {"det", "seg", "prompt_det", "prompt_seg"})
+            if detector_tasks:
+                # Detector/segmentation always read the unmodified frozen encoder.
+                out, raw_features = self._frozen_forward(images, tasks)
+            else:
+                out, raw_features = {}, []
+            backbone: Any = self.base.backbone[0]
+            # Deliberately outside no_grad(): adapter deltas train on the side stream
+            # while the frozen base parameters stay untouched.
+            adapted = depth_encoder_features(
+                backbone.encoder,
+                images,
+                self.depth_head.encoder_adapters,
+                checkpoint=self.depth_encoder_checkpointing,
+            )
+            out["pred_depth"] = self.depth_head(adapted, (size, size), rgb=images)
+        else:
+            out, raw_features = self._frozen_forward(images, tasks)
+            if "depth" in tasks:
+                assert self.depth_head is not None
+                # Deliberately outside no_grad(): frozen encoder features are constants,
+                # but decoder parameters must receive gradients during head training.
+                out["pred_depth"] = self.depth_head(raw_features, (size, size), rgb=images)
         if prompting:
             assert self.prompt_head is not None and support is not None
             center, extent = out["pred_boxes"].chunk(2, dim=-1)

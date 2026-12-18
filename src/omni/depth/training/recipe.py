@@ -18,7 +18,7 @@ from omni.core.runtime import NATIVE_RESOLUTION
 __all__ = ["NATIVE_RESOLUTION", "DepthRecipe"]
 
 SCHEMA = 1
-SELECTION_METRICS = frozenset({"val_loss", "val_abs_rel", "val_delta1"})
+SELECTION_METRICS = frozenset({"val_loss", "val_abs_rel", "val_delta1", "val_abs_rel_macro"})
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,9 @@ class DepthRecipe:
     # Input augmentation; `photometric` jitters only when enabled.
     seed: int = 42
     horizontal_flip: float = 0.5
-    crop_prob: float = 0.5
+    # Production training is full-frame by default; cropping is retained only so
+    # earlier recipes and crop-baseline experiments can be reproduced explicitly.
+    crop_prob: float = 0.0
     crop_scale: tuple[float, float] = (0.5, 1.0)
     crop_ratio: tuple[float, float] = (0.75, 1.33)
     photometric: bool = True
@@ -60,23 +62,48 @@ class DepthRecipe:
     # `gradient_weight` follows the Depth Anything V2 ratio of 1:2 against SSI.
     space: Literal["inverse", "depth"] = "inverse"
     ssi_trim: float = 0.2
+    local_ssi_weight: float = 0.5
+    local_ssi_patches: int = 8
+    local_ssi_min_coverage: float = 0.5
+    local_ssi_spread_floor: float = 0.05
     gradient_weight: float = 2.0
     gradient_scales: int = 4
-    ranking_weight: float = 0.1
-    ranking_pairs: int = 2048
-    ranking_temperature: float = 1.0
-    ranking_local_fraction: float = 0.5
+    gradient_loss: Literal["l1", "huber", "charbonnier"] = "l1"
+    gradient_huber_delta: float = 0.1
+    gradient_trim: float = 0.0
+    ranking_weight: float = 0.5
+    ranking_pairs: int = 4096
+    ranking_temperature: float = 0.3
+    ranking_margin: float = 0.05
+    ranking_local_fraction: float = 0.35
+    ranking_global_fraction: float = 0.5
+    ranking_hard_fraction: float = 0.0
+    ranking_global_min_bin_gap: int = 4
+    ranking_global_gap_factor: float = 0.05
+    ranking_local_gap_factor: float = 0.02
+    ranking_local_radius: int = 4
     stride_weight: float = 0.25
     order_penalty: float = 0.1
     negative_weight: float = 1.0
+    sky_weight: float = 0.0
+    sky_relative_depth: float = 0.25
     mask_erode_px: int = 0
+    min_source_valid_fraction: float = 0.0
     # Staging and bookkeeping. `adapt_only_epochs` trains adapter projections only.
     # `selection_metric` picks the best epoch; non-loss metrics need diagnostics.
+    # `val_diagnostics` is None for full validation, 0 to disable, or a smoke-test cap.
     adapt_only_epochs: int = 0
     patience: int = 5
     min_valid_pixels: int = 16
-    val_diagnostics: int = 512
-    selection_metric: Literal["val_loss", "val_abs_rel", "val_delta1"] = "val_loss"
+    val_diagnostics: int | None = None
+    validation_macro_min_images: int = 100
+    ordinal_global_pairs: int = 512
+    ordinal_local_pairs: int = 512
+    ordinal_local_radius: int = 4
+    ordinal_global_gap_factor: float = 0.05
+    ordinal_local_gap_factor: float = 0.02
+    selection_guard_tolerance: float = 0.002
+    selection_metric: Literal["val_loss", "val_abs_rel", "val_delta1", "val_abs_rel_macro"] = "val_abs_rel_macro"
     limit_samples: int | None = None
     limit_batches: int | None = None
 
@@ -107,15 +134,42 @@ class DepthRecipe:
             self.saturation,
             self.hue,
             self.ssi_trim,
+            self.local_ssi_weight,
+            self.local_ssi_min_coverage,
+            self.local_ssi_spread_floor,
             self.gradient_weight,
+            self.gradient_huber_delta,
+            self.gradient_trim,
             self.ranking_weight,
             self.ranking_temperature,
+            self.ranking_margin,
+            self.ranking_global_fraction,
             self.ranking_local_fraction,
+            self.ranking_hard_fraction,
+            self.ranking_global_gap_factor,
+            self.ranking_local_gap_factor,
             self.stride_weight,
             self.order_penalty,
+            self.sky_weight,
+            self.sky_relative_depth,
+            self.min_source_valid_fraction,
+            self.ordinal_global_gap_factor,
+            self.ordinal_local_gap_factor,
+            self.selection_guard_tolerance,
+            self.negative_weight,
         )
+        if any(isinstance(value, bool) for value in numeric):
+            raise ValueError("Recipe scalar values must be numeric, not booleans.")
+        if not isinstance(self.photometric, bool):
+            raise ValueError("photometric must be a boolean.")
         if not all(math.isfinite(value) for value in numeric):
             raise ValueError("Recipe scalar values must be finite.")
+        for name in ("epochs", "batch_size", "accumulation", "workers", "adapt_only_epochs", "patience"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an integer.")
+        if isinstance(self.selection_guard_tolerance, bool):
+            raise ValueError("selection_guard_tolerance must be numeric, not a boolean.")
         if not isinstance(self.name, str) or not self.name:
             raise ValueError("Recipe name must be a non-empty string.")
         if not 0 <= self.warmup_fraction <= 0.5 or not 0 <= self.ema_decay < 1:
@@ -153,35 +207,104 @@ class DepthRecipe:
             raise ValueError("adapt_only_epochs must be >= 0 and patience >= 1.")
         if self.selection_metric not in SELECTION_METRICS:
             raise ValueError(f"selection_metric must be one of {sorted(SELECTION_METRICS)}.")
-        if self.selection_metric != "val_loss" and self.val_diagnostics < 1:
-            raise ValueError(f"selection_metric {self.selection_metric!r} requires val_diagnostics > 0.")
+        if self.selection_metric != "val_loss" and self.val_diagnostics == 0:
+            raise ValueError(f"selection_metric {self.selection_metric!r} requires val_diagnostics to be enabled.")
+        if self.val_diagnostics is not None and (
+            isinstance(self.val_diagnostics, bool)
+            or not isinstance(self.val_diagnostics, int)
+            or self.val_diagnostics < 0
+        ):
+            raise ValueError("val_diagnostics must be None (full validation), 0 (disabled) or a positive cap.")
+        if isinstance(self.validation_macro_min_images, bool) or self.validation_macro_min_images < 1:
+            raise ValueError("validation_macro_min_images must be a positive integer.")
+        if isinstance(self.selection_guard_tolerance, bool) or self.selection_guard_tolerance < 0:
+            raise ValueError("selection_guard_tolerance must be nonnegative.")
 
     def _validate_loss(self) -> None:
-        """Check the alignment space and every loss weight, trim fraction and pair count.
+        """Check the alignment space and delegate loss-field validation.
 
         Raises:
             ValueError: If a loss field is outside its documented range.
         """
         if self.space not in {"inverse", "depth"}:
             raise ValueError("space must be 'inverse' or 'depth'.")
+        self._validate_loss_weights()
+        self._validate_loss_shapes()
+        self._validate_ranking_fields()
+        self._validate_sky_and_masks()
+
+    def _validate_loss_weights(self) -> None:
+        """Reject negative loss weights and out-of-range trim fractions."""
         if not 0 <= self.ssi_trim < 0.9:
             raise ValueError("ssi_trim must be in [0, 0.9).")
-        if any(value < 0 for value in (self.gradient_weight, self.ranking_weight, self.stride_weight)):
+        if any(
+            value < 0
+            for value in (
+                self.gradient_weight,
+                self.local_ssi_weight,
+                self.ranking_weight,
+                self.stride_weight,
+                self.sky_weight,
+            )
+        ):
             raise ValueError("Loss weights must be nonnegative.")
         if self.order_penalty < 0:
             raise ValueError("order_penalty must be nonnegative.")
         if not math.isfinite(self.negative_weight) or self.negative_weight < 0:
             raise ValueError("negative_weight must be finite and nonnegative.")
+        if not 0 <= self.gradient_trim < 0.9:
+            raise ValueError("gradient_trim must be in [0, 0.9).")
+        if self.gradient_huber_delta <= 0:
+            raise ValueError("gradient_huber_delta must be positive.")
+        if not 0 < self.local_ssi_min_coverage <= 1:
+            raise ValueError("local_ssi_min_coverage must be in (0, 1].")
+        if not 0 <= self.local_ssi_spread_floor <= 1:
+            raise ValueError("local_ssi_spread_floor must be in [0, 1].")
+
+    def _validate_loss_shapes(self) -> None:
+        """Validate counts, mask options and gradient loss mode."""
         if isinstance(self.mask_erode_px, bool) or not isinstance(self.mask_erode_px, int) or self.mask_erode_px < 0:
             raise ValueError("mask_erode_px must be an integer >= 0.")
+        for name in ("gradient_scales", "ranking_pairs", "min_valid_pixels"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an integer.")
         if self.gradient_scales < 1 or self.ranking_pairs < 1 or not self.ranking_temperature > 0:
             raise ValueError("gradient_scales and ranking_pairs must be positive; ranking_temperature > 0.")
-        if not 0 <= self.ranking_local_fraction <= 1:
-            raise ValueError("ranking_local_fraction must be in [0, 1].")
+        for name in (
+            "local_ssi_patches",
+            "ranking_global_min_bin_gap",
+            "ranking_local_radius",
+            "ordinal_global_pairs",
+            "ordinal_local_pairs",
+            "ordinal_local_radius",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer.")
+        if self.gradient_loss not in {"l1", "huber", "charbonnier"}:
+            raise ValueError("gradient_loss must be 'l1', 'huber' or 'charbonnier'.")
+
+    def _validate_ranking_fields(self) -> None:
+        """Validate ranking mixture fractions, gap factors and margin."""
+        if self.ranking_margin < 0:
+            raise ValueError("ranking_margin must be nonnegative.")
+        fractions = (self.ranking_local_fraction, self.ranking_global_fraction, self.ranking_hard_fraction)
+        if any(not 0 <= value <= 1 for value in fractions) or sum(fractions) > 1.0 + 1e-9:
+            raise ValueError("ranking local/global/hard fractions must be in [0, 1] and sum to at most 1.")
+        if self.ranking_global_gap_factor < 0 or self.ranking_local_gap_factor < 0:
+            raise ValueError("ranking gap factors must be nonnegative.")
+        if self.ordinal_global_gap_factor < 0 or self.ordinal_local_gap_factor < 0:
+            raise ValueError("ordinal gap factors must be nonnegative.")
+
+    def _validate_sky_and_masks(self) -> None:
+        """Validate sky settings, source-coverage filter and pixel floor."""
+        if not 0 < self.sky_relative_depth <= 1:
+            raise ValueError("sky_relative_depth must be in (0, 1].")
+        if not 0 <= self.min_source_valid_fraction < 1:
+            raise ValueError("min_source_valid_fraction must be in [0, 1).")
         if self.min_valid_pixels < 16:
             raise ValueError("min_valid_pixels must be at least 16, matching the evaluator floor.")
-        if self.val_diagnostics < 0:
-            raise ValueError("val_diagnostics must be nonnegative (0 disables metric diagnostics).")
 
     def _validate_limits(self) -> None:
         """Allow the sample and batch caps to be omitted but not set below one.
@@ -191,8 +314,10 @@ class DepthRecipe:
         """
         for name in ("limit_samples", "limit_batches"):
             value = getattr(self, name)
-            if value is not None and value < 1:
-                raise ValueError(f"{name} must be positive or omitted.")
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer or omitted.")
 
     @property
     def effective_batch_size(self) -> int:
@@ -216,8 +341,13 @@ class DepthRecipe:
             raw = values[key]
             if not isinstance(raw, (list, tuple)) or len(raw) != 2:
                 raise ValueError(f"{key} must be a 2-element sequence.")
+            if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in raw):
+                raise ValueError(f"{key} values must be numeric, not booleans.")
             values[key] = (float(raw[0]), float(raw[1]))
-        return cls(**values)
+        try:
+            return cls(**values)
+        except TypeError as error:
+            raise ValueError(f"Recipe field has an invalid type: {error}") from error
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> DepthRecipe:

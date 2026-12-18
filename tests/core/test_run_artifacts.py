@@ -323,7 +323,8 @@ def test_depth_rows_render_loss_parts_rates_supervision_and_diagnostics(tmp_path
     _write_history(tmp_path, [_history_row(epoch) for epoch in range(3)])
     names = {path.name for path in render_plots(tmp_path)}
     assert {"loss.png", "loss_parts.png", "learning_rate.png", "supervision.png"} <= names
-    assert {"timing.png", "diagnostics.png"} <= names
+    assert {"timing.png", "diagnostics.png", "validation_metrics.png"} <= names
+    assert (tmp_path / "validation" / "epoch-0000" / "metrics.png").is_file()
     assert "memory.png" not in names
     assert "metric.png" not in names
     for name in names:
@@ -340,6 +341,8 @@ def test_gpu_memory_and_zero_shot_metric_render_only_when_recorded(tmp_path: Pat
     names = {path.name for path in render_plots(tmp_path)}
     assert {"metric.png", "timing.png", "memory.png"} <= names
     assert "diagnostics.png" not in names
+    assert "validation_metrics.png" not in names
+    assert not (tmp_path / "validation").exists()
 
 
 def test_worker_renders_every_committed_epoch_or_supersedes_it(tmp_path: Path) -> None:

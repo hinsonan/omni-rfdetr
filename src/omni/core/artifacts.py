@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import shlex
@@ -490,7 +491,15 @@ def top_best_epochs(
     for row in history:
         if "epoch" not in row or metric not in row:
             continue
-        by_epoch[int(row["epoch"])] = float(row[metric])
+        value = row[metric]
+        if isinstance(value, bool) or value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            by_epoch[int(row["epoch"])] = number
     ranked = sorted(by_epoch.items(), key=lambda item: item[1], reverse=higher_is_better)
     return {epoch for epoch, _ in ranked[:keep_best]}
 

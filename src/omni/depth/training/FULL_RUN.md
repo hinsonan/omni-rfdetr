@@ -58,9 +58,9 @@ What the run does:
   manifest recording the seed, fraction and list digests;
 - finds every cache entry fresh, so the epoch loop is student work plus disk reads (the
   in-loop fill remains as a fallback for genuine misses);
-- selects `best_model.pt` by `--selection-metric` (`val_loss` by default, or the
-  evaluator-aligned `val_abs_rel` / `val_delta1` on the same holdout) — never on a
-  benchmark.
+- selects `best_model.pt` by `--selection-metric` (`val_abs_rel_macro` by default, or
+  `val_loss` / `val_abs_rel` / `val_delta1` on the same holdout, scored on full validation
+  with per-source and ordinal reports) — never on a benchmark.
 
 `omni train depth --images ... --dry-run` reports `estimated_cache_gb` against
 `free_disk_gb` and refuses a cold fill that would run out of space; `--allow-low-disk`

@@ -49,7 +49,7 @@ collection is involved in that path; see
 |---|---|
 | `../cli.py` | Top-level `omni` dispatch |
 | `training/cli.py`, `eval/cli.py` | `omni train` / `omni eval`; detect commands delegate to `omni.zero_shot.cli` |
-| `head.py` | Trainable depth head: DA-V2 Small DPT, optional depth-only adapters and scene attention |
+| `head.py`, `encoder.py` | Trainable depth head (DA-V2 Small DPT + optional RGB refiner/pyramid, RoPE scene attention, cross-stage mixer, FiLM) and depth-only encoder side-stream adapters |
 | `core/` | Checkpoints, metrics, diagnostics, depth array contracts |
 | `training/` | Recipe, losses, optimizer, dataset, epochs, training run, `configs/da-adapt.yaml` |
 | `eval/` | Preflight, predictors, run, reports, previews, teacher-gap compare |
@@ -123,13 +123,19 @@ which has no dry run.
 | `--split`, `--holdout`, `--holdout-fraction`, `--rescan` | Reuse the cache's written split, force validation paths, draw the holdout fraction (default 0.05), or rescan |
 | `--stratify-by-dir` | Draw the holdout within each top-level image directory rather than over the whole tree |
 | `--teacher-device`, `--teacher-precision`, `--teacher-resolution` | Teacher placement, precision and label grid for `--images` runs |
-| `--selection-metric`, `--allow-low-disk` | Choose `val_loss` (default), `val_abs_rel` or `val_delta1`; skip the cache disk preflight |
+| `--selection-metric`, `--allow-low-disk` | Choose `val_abs_rel_macro` (default), `val_loss`, `val_abs_rel` or `val_delta1`; skip the cache disk preflight |
 | `--output` | New run directory (or the resumed one) |
 | `--resume` | Continue from `training_state.pt` |
 | `--config` | Recipe YAML; the built-in defaults mirror `training/configs/da-adapt.yaml` |
 | `--variant` | Seg variant; sets the native square size |
 | `--depth-adapters` | Add one residual adapter per encoder stage between the frozen encoder and the DPT decoder |
 | `--depth-attention` | Add N zero-initialized transformer blocks over the deepest encoder stage |
+| `--depth-rgb-refiner/--no-depth-rgb-refiner` | Enable/disable the RGB-guided residual refiner (default enabled) |
+| `--depth-rgb-pyramid` | RGB side-pyramid levels 0–4 (default 4) |
+| `--depth-attention-dim`, `--depth-attention-rope/--no-depth-attention-rope` | Optional reduced attention width and 2D RoPE for SceneAttention (RoPE default enabled) |
+| `--depth-cross-stage/--no-depth-cross-stage`, `--depth-film/--no-depth-film` | Cross-stage channel mixer and global-token FiLM on fused decoder maps (default enabled) |
+| `--depth-encoder-adapters/--no-depth-encoder-adapters` | Run a depth-only side stream through frozen encoder blocks with mergeable low-rank adapters |
+| `--depth-encoder-lora-rank`, `--depth-encoder-adapter-rank`, `--depth-encoder-residual-adapters/--no-depth-encoder-residual-adapters`, `--depth-encoder-layers`, `--depth-encoder-checkpointing` | Encoder-adapter ranks, affine residual adapters, selected block indices and activation checkpointing |
 | `--space` | `inverse` (default) or `depth` objective |
 | `--limit-samples`, `--limit-batches` | Deterministic smoke limits |
 | `--dry-run` | Validate metadata and recipe only |
@@ -143,7 +149,7 @@ Outputs: `recipe.json`, `history.jsonl`, and under `checkpoints/`: `best_model/`
 | `--benchmarks` | Any of `da2k`, `diode`, `nyuv2`, `kitti` |
 | `--manifest` | Explicit manifests when a benchmark has several selections |
 | `--collection` | Pinned held-out bundle from a collection |
-| `--checkpoint` | Omni depth-head checkpoint; its adapters/attention layout is read from the stored tensors |
+| `--checkpoint` | Omni depth-head checkpoint; its RGB/scene/attention and encoder-adapter layout is reconstructed from stored architecture metadata |
 | `--depth-adapters`, `--depth-attention` | Layout for a head with no checkpoint; optional when `--checkpoint` already records it |
 | `--model` | `omni` or `da3` teacher |
 | `--kitti-crop` | `none` (default, Eigen-652 ground truth), `garg` or `eigen` crop |
@@ -164,26 +170,31 @@ also requires that paired coverage to reach the threshold before `passed` can be
 ## Depth-only layers
 
 `omni.depth.head.DepthHead` is the trainable part of the model: a transferred
-Depth Anything V2 Small DPT decoder on four frozen RF-DETR encoder maps. Two optional
-modules give the depth branch its own capacity while the shared encoder stays frozen:
+Depth Anything V2 Small DPT decoder on four frozen RF-DETR encoder maps. Optional
+depth-only capacity keeps the shared detector/segmentation base untouched:
 
 - `FeatureAdapter` — one residual conv adapter per stage, re-targeting the encoder
   features to the distribution the decoder was trained on. A stage wider than DA-V2's
   384 channels gets a 1x1 skip projection, so the head also works for a wider encoder.
-- `SceneAttention` — pre-norm transformer blocks over the deepest stage's spatial
-  tokens, for whole-image reasoning. Token attention carries no positional table, so
-  one stack serves every variant grid, from `seg-nano` (26x26) to `seg-2xlarge` (64x64).
+- `RGBResidualRefiner` and `RGBSidePyramid` — tiny RGB-conditioned residual and
+  multi-scale side branches around the decoder, for boundaries and fine structure.
+- `SceneAttention` (with 2D RoPE), `CrossStageMixer` and `GlobalFiLM` — pre-norm
+  transformer blocks over the deepest stage with 2D rotary position and cross-stage
+  channel context, plus a global-token FiLM modulation of the fused decoder maps.
+- `EncoderAdapters` (`omni.depth.encoder`) — optional depth-only side stream through the
+  frozen windowed DINOv2 blocks: zero-initialized mergeable low-rank deltas on
+  q/k/v/o and MLP projections plus affine residual bottleneck adapters. The detector
+  and segmentation path always runs the original encoder weights.
 
-Both are the identity at initialization: the adapter's residual projection and the
-attention block's output projections start at zero, so attaching them to a trained
-head reproduces its predictions bit for bit until they train. That is also why an
-older checkpoint without these tensors still loads (the layers keep their initialized
-values) while a checkpoint that does contain them is refused by a head without them.
-
-Architecture is part of a run, not a resumable setting: `--resume` requires the flags
-to match the saved head, and changing the head means a fresh `--output` run.
-For a first augmented run, use `--variant seg-nano --depth-adapters --depth-attention 1`.
-Select the checkpoint on the training data's validation split (the default `val_loss`).
+The zero-initialized additions are the identity at initialization, so enabling them on
+an untrained or augmented head does not disturb predictions until they train. Resume
+validation requires the saved head architecture (including zero-parameter RoPE and
+encoder-adapter layers) to match the requested flags; changing the head means a fresh
+`--output` run. New head layers and encoder adapters were added for fresh training, and
+old depth checkpoints are not guaranteed to load or reproduce predictions under them.
+Select the checkpoint on the training data's validation split (default
+`val_abs_rel_macro`, full validation every epoch, with per-source/ordinal reports and
+selection guard).
 
 ## Python API
 
@@ -207,7 +218,7 @@ depth-only view used by the trainer.
 
 - Held-out NYUv2, KITTI, DA-2K and DIODE images never train or select a checkpoint.
 - Datasets and manifests are immutable; existing outputs are never overwritten.
-- Checkpoint selection uses an EMA validation objective on training data only — a collection's `valid` split, or the directory holdout written by `omni train depth --images`. The objective is `val_loss` by default; `val_abs_rel` and `val_delta1` are evaluator-aligned diagnostics on that same split. Never a held-out benchmark.
+- Checkpoint selection uses an EMA validation objective on training data only — a collection's `valid` split, or the directory holdout written by `omni train depth --images`. The default objective is `val_abs_rel_macro`, the source-macro aligned inverse-depth `abs_rel` from full validation; `val_loss`, `val_abs_rel` and `val_delta1` remain selectable, with a tolerance guard on aggregate `val_abs_rel` and combined ordinal pair accuracy. Never a held-out benchmark.
 - Evaluation failures are explicit; primary metrics are `null` unless every selected image succeeds.
 - Evaluation runs record protocol, code and runtime provenance; training runs record identity, code and environment provenance in `run.json`. Both record the launching command and, for training, the resolved CLI arguments, so a run can be replayed and audited without guessing.
 - `omni --help` and every subcommand help are model-free.
@@ -215,7 +226,12 @@ depth-only view used by the trainer.
 ## Known limitations
 
 - Trainer, resume and teacher-gap comparison are experimental. See [training/README.md](training/README.md#limitations).
-- `--depth-attention` costs quadratic time in the stage grid, and its blocks hold no
-  learned positional bias, so spatial context comes only from the encoder maps.
+- `--depth-attention` costs quadratic time in the stage grid; 2D RoPE supplies positional
+  structure, but a stack with `--no-depth-attention-rope` has no learned relative bias.
+- Encoder side-stream adapters differ from the frozen encoder starting at the first
+  adapted block; joint detector/segmentation + depth serving can share only blocks before
+  that point unless early adapters are pruned or merged overrides are used.
+- `--images` teacher-cache entries do not store sky masks, so sky supervision
+  (`sky_weight > 0`) currently requires collection labels carrying `sky_mask`.
 - `omni train depth --dry-run` checks metadata and, with `--images`, scans the directory (writing
   nothing). Use `omni data prepare depth --dry-run` or `omni data verify` for full data preflight.

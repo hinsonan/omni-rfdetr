@@ -107,7 +107,16 @@ def test_training_run_writes_expected_files_and_keys(tmp_path: Path) -> None:
         output,
         device=torch.device("cpu"),
     )
-    assert _names(output) == {"recipe.json", "history.jsonl", "run.json", "checkpoints", "jobs", "reports", "plots"}
+    assert _names(output) == {
+        "recipe.json",
+        "history.jsonl",
+        "run.json",
+        "checkpoints",
+        "jobs",
+        "reports",
+        "plots",
+        "validation",
+    }
     assert _names(output / "checkpoints") == {"best_model", "training_state.pt", "epoch-0000"}
     assert _names(output / "checkpoints" / "best_model") == {"best_model.pt", "depth_head.pt"}
     assert _names(output / "checkpoints" / "epoch-0000") == {"epoch-0000.pt", "state-0000.pt", "depth_head.pt"}

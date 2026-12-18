@@ -20,6 +20,9 @@ Series = list[tuple[float, float]]
 def render_plots(output: Path) -> list[Path]:
     """Render every available training figure into ``plots/``.
 
+    Also regenerates missing per-epoch validation metric snapshots under
+    ``validation/epoch-NNNN/metrics.png`` using history up to each epoch.
+
     Args:
         output: Run directory holding ``history.jsonl``.
 
@@ -36,6 +39,7 @@ def render_plots(output: Path) -> list[Path]:
         path = directory / f"{name}.png"
         if _draw_figure(path, rows, draw):
             written.append(path)
+    written.extend(_render_validation_snapshots(output, rows))
     return written
 
 
@@ -117,6 +121,20 @@ def _finite(value: Any) -> bool:
         ``True`` for finite ints and floats; ``False`` for bools, None and non-finite values.
     """
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _as_float(value: Any) -> float | None:
+    """Convert a finite numeric history value to float, or return ``None``.
+
+    Args:
+        value: Any history value.
+
+    Returns:
+        The finite float value, or ``None`` for missing, bool or non-finite values.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
 
 
 def _lines(axis: Any, series: dict[str, Series], title: str, ylabel: str) -> bool:
@@ -292,6 +310,376 @@ def _metric(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     return _single_axis(figure, {"validation mAP50": _series(rows, "val_map50")}, "base validation mAP50", "mAP50")
 
 
+_DENSE_KEYS = ("abs_rel", "sq_rel", "rmse", "rmse_log", "log10", "delta1", "delta2", "delta3")
+
+
+def _validation_metrics(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
+    """Multi-panel full-history validation metrics figure.
+
+    Args:
+        figure: Figure to draw on.
+        rows: History rows.
+
+    Returns:
+        Whether any validation series was drawn.
+    """
+    return _draw_validation_panels(figure, rows, "validation metrics")
+
+
+def _draw_validation_panels(figure: Any, rows: Sequence[dict[str, Any]], title: str) -> bool:
+    """Draw dense, ordinal, per-source and coverage panels from history rows.
+
+    Args:
+        figure: Figure to draw on.
+        rows: History rows up to the snapshot epoch.
+        title: Figure title prefix.
+
+    Returns:
+        Whether any validation series was drawn.
+    """
+    if not _has_validation_series(rows):
+        return False
+    figure.set_size_inches(13.0, 11.0)
+    best_epoch, latest_epoch = _validation_marks(rows)
+    label = _selection_label(rows, best_epoch)
+    figure.suptitle(f"{title} | {label}" if label else title, fontsize=12)
+    grid = figure.add_gridspec(4, 1, height_ratios=[1.0, 1.1, 1.1, 0.9])
+    top = grid[0].subgridspec(1, 5)
+    middle = grid[1].subgridspec(1, 2)
+    sources = grid[2].subgridspec(1, 3)
+    bottom = grid[3].subgridspec(1, 1)
+    drawn = False
+    for column, key in enumerate(("abs_rel", "sq_rel", "rmse", "rmse_log", "log10")):
+        axis = figure.add_subplot(top[0, column])
+        if _plot_panel(axis, {key: _diagnostic_series(rows, key)}, key, "error" if column == 0 else ""):
+            drawn = True
+            _mark_validation_epochs(axis, best_epoch, latest_epoch, label=column == 0)
+    delta_axis = figure.add_subplot(middle[0, 0])
+    delta_series = {f"delta{i}": _diagnostic_series(rows, f"delta{i}") for i in (1, 2, 3)}
+    if _plot_panel(delta_axis, delta_series, "delta accuracies", "accuracy", ylim=(0.0, 1.0)):
+        drawn = True
+        _mark_validation_epochs(delta_axis, best_epoch, latest_epoch, label=True)
+    ordinal_axis = figure.add_subplot(middle[0, 1])
+    ordinal_series = {
+        "global": _diagnostic_series(rows, "ordinal_global_pair_accuracy"),
+        "local": _diagnostic_series(rows, "ordinal_local_pair_accuracy"),
+        "combined": _diagnostic_series(rows, "ordinal_combined_pair_accuracy"),
+    }
+    if _plot_panel(ordinal_axis, ordinal_series, "ordinal pair accuracy", "accuracy", ylim=(0.0, 1.0)):
+        drawn = True
+        _mark_validation_epochs(ordinal_axis, best_epoch, latest_epoch, label=True)
+    source_panels = (
+        ("per-source abs_rel", "dense", "abs_rel"),
+        ("per-source delta1", "dense", "delta1"),
+        ("per-source pair accuracy", "ordinal", "combined_pair_accuracy"),
+    )
+    for column, (panel_title, section, key) in enumerate(source_panels):
+        axis = figure.add_subplot(sources[0, column])
+        if _plot_panel(axis, _source_series(rows, section, key), panel_title, "value"):
+            drawn = True
+            _mark_validation_epochs(axis, best_epoch, latest_epoch, label=column == 0)
+        else:
+            axis.text(0.5, 0.5, "no per-source series", ha="center", va="center", transform=axis.transAxes)
+            axis.set_title(panel_title)
+            axis.set_axis_off()
+    counts_axis = figure.add_subplot(bottom[0, 0])
+    counts = {
+        "evaluated/scored": _count_series(rows, "images", "val_images"),
+        "skipped": _count_series(rows, "skipped", "val_skipped"),
+        "failures": _diagnostic_series(rows, "failures"),
+    }
+    count_drawn = _plot_panel(counts_axis, counts, "validation image counts", "images", ylim_bottom=0.0)
+    if count_drawn:
+        drawn = True
+        _mark_validation_epochs(counts_axis, best_epoch, latest_epoch, label=True)
+        if not counts["failures"]:
+            counts_axis.text(
+                0.5,
+                0.85,
+                "failures: not recorded",
+                ha="center",
+                va="center",
+                transform=counts_axis.transAxes,
+            )
+    return drawn
+
+
+def _has_validation_series(rows: Sequence[dict[str, Any]]) -> bool:
+    """Whether history rows contain any plottable validation metric series.
+
+    Args:
+        rows: History rows.
+
+    Returns:
+        ``True`` when at least one dense, macro or ordinal diagnostic value exists.
+    """
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        diagnostics = row.get("diagnostics")
+        if isinstance(diagnostics, dict):
+            keys = list(_DENSE_KEYS) + [f"{key}_macro" for key in _DENSE_KEYS]
+            keys += [
+                "ordinal_global_pair_accuracy",
+                "ordinal_local_pair_accuracy",
+                "ordinal_combined_pair_accuracy",
+            ]
+            if any(_finite(diagnostics.get(key)) for key in keys):
+                return True
+        if isinstance(row.get("validation_sources"), dict) and row["validation_sources"]:
+            return True
+    return False
+
+
+def _diagnostic_series(rows: Sequence[dict[str, Any]], key: str) -> Series:
+    """Collect finite ``(epoch, value)`` pairs from nested ``diagnostics`` rows.
+
+    Args:
+        rows: History rows.
+        key: Diagnostic key inside the ``diagnostics`` mapping.
+
+    Returns:
+        Points in epoch order; rows without a finite value are skipped.
+    """
+    points: Series = []
+    for row in rows:
+        diagnostics = row.get("diagnostics")
+        if not isinstance(diagnostics, dict):
+            continue
+        value = _as_float(diagnostics.get(key))
+        epoch = _as_float(row.get("epoch"))
+        if value is not None and epoch is not None:
+            points.append((epoch + 1.0, value))
+    return points
+
+
+def _count_series(rows: Sequence[dict[str, Any]], diagnostic_key: str, fallback_key: str) -> Series:
+    """Collect a count series from diagnostics with a top-level fallback key.
+
+    Args:
+        rows: History rows.
+        diagnostic_key: Count key inside ``diagnostics``.
+        fallback_key: Top-level fallback key such as ``val_images``.
+
+    Returns:
+        Points in epoch order with zero values preserved.
+    """
+    points: Series = []
+    for row in rows:
+        epoch = _as_float(row.get("epoch"))
+        if epoch is None:
+            continue
+        diagnostics = row.get("diagnostics")
+        value = _as_float(diagnostics.get(diagnostic_key)) if isinstance(diagnostics, dict) else None
+        if value is None:
+            value = _as_float(row.get(fallback_key))
+        if value is not None:
+            points.append((epoch + 1.0, value))
+    return points
+
+
+def _source_series(rows: Sequence[dict[str, Any]], section: str, key: str) -> dict[str, Series]:
+    """Collect per-source metric series from ``validation_sources`` history rows.
+
+    Args:
+        rows: History rows.
+        section: Per-source block name, ``"dense"`` or ``"ordinal"``.
+        key: Metric key inside that block.
+
+    Returns:
+        Points keyed by source name.
+    """
+    result: dict[str, Series] = {}
+    for row in rows:
+        epoch = _as_float(row.get("epoch"))
+        if epoch is None:
+            continue
+        sources = row.get("validation_sources")
+        if not isinstance(sources, dict):
+            continue
+        for source, stats in sources.items():
+            if not isinstance(stats, dict):
+                continue
+            block = stats.get(section)
+            if not isinstance(block, dict):
+                continue
+            value = _as_float(block.get(key))
+            if value is not None:
+                result.setdefault(str(source), []).append((epoch + 1.0, value))
+    return result
+
+
+def _plot_panel(
+    axis: Any,
+    series: dict[str, Series],
+    title: str,
+    ylabel: str,
+    *,
+    ylim: tuple[float, float] | None = None,
+    ylim_bottom: float | None = None,
+) -> bool:
+    """Plot named series on one axis with a shared legend and optional y-limits.
+
+    Args:
+        axis: Matplotlib axes.
+        series: Points keyed by label.
+        title: Axis title.
+        ylabel: Y-axis label.
+        ylim: Optional explicit y-axis limits.
+        ylim_bottom: Optional lower y-axis bound when no explicit limits are given.
+
+    Returns:
+        ``True`` when at least one non-empty series was drawn.
+    """
+    drawn = False
+    for label, points in series.items():
+        if not points:
+            continue
+        axis.plot([x for x, _ in points], [y for _, y in points], marker="o", markersize=3, label=label)
+        drawn = True
+    if not drawn:
+        return False
+    axis.set_title(title)
+    axis.set_xlabel("epoch")
+    if ylabel:
+        axis.set_ylabel(ylabel)
+    if ylim is not None:
+        axis.set_ylim(*ylim)
+    elif ylim_bottom is not None:
+        axis.set_ylim(bottom=ylim_bottom)
+    axis.grid(True, alpha=0.3)
+    axis.legend(fontsize="small")
+    return True
+
+
+def _validation_marks(rows: Sequence[dict[str, Any]]) -> tuple[int | None, int | None]:
+    """Find the selected best epoch and newest epoch recorded in history rows.
+
+    Args:
+        rows: History rows.
+
+    Returns:
+        ``(best_epoch, latest_epoch)`` as zero-based indices, either possibly ``None``.
+    """
+    epochs = [int(row["epoch"]) for row in rows if "epoch" in row]
+    if not epochs:
+        return None, None
+    latest = max(epochs)
+    best: int | None = None
+    for row in reversed(rows):
+        if "epoch" in row and _finite(row.get("best_epoch")):
+            best = int(float(row["best_epoch"]))
+            break
+    if best is None:
+        improved = [int(row["epoch"]) for row in rows if row.get("improved") and "epoch" in row]
+        best = improved[-1] if improved else None
+    return best, latest
+
+
+def _selection_label(rows: Sequence[dict[str, Any]], best_epoch: int | None) -> str:
+    """Format the selection metric name and value at the selected best epoch.
+
+    Args:
+        rows: History rows.
+        best_epoch: Zero-based selected best epoch, or ``None``.
+
+    Returns:
+        A label like ``selection=val_abs_rel_macro=0.123 @ epoch 4``, or ``""``.
+    """
+    if not rows:
+        return ""
+    metric = rows[-1].get("selection_metric")
+    if not isinstance(metric, str) or not metric:
+        return ""
+    value: Any = None
+    if best_epoch is not None:
+        for row in rows:
+            if "epoch" in row and int(row["epoch"]) == best_epoch:
+                value = row.get(metric)
+                if not _finite(value):
+                    value = row.get("monitored_loss")
+                break
+    number = _as_float(value)
+    if number is not None and best_epoch is not None:
+        return f"selection={metric}={number:.6g} @ epoch {best_epoch + 1}"
+    if best_epoch is not None:
+        return f"selection={metric} @ epoch {best_epoch + 1}"
+    return f"selection={metric}"
+
+
+def _mark_validation_epochs(
+    axis: Any, best_epoch: int | None, latest_epoch: int | None, *, label: bool
+) -> None:
+    """Mark selected best and latest epochs on one validation axis.
+
+    Args:
+        axis: Matplotlib axes.
+        best_epoch: Zero-based selected best epoch, or ``None``.
+        latest_epoch: Zero-based latest epoch, or ``None``.
+        label: Whether to attach legend labels and refresh the legend.
+    """
+    if best_epoch is not None:
+        axis.axvline(
+            float(best_epoch) + 1.0,
+            color="#2ca02c",
+            linestyle="--",
+            linewidth=1.0,
+            label="best" if label else None,
+        )
+    if latest_epoch is not None:
+        axis.axvline(
+            float(latest_epoch) + 1.0,
+            color="#7f7f7f",
+            linestyle=":",
+            linewidth=1.0,
+            label="latest" if label else None,
+        )
+    if label:
+        axis.legend(fontsize="small")
+
+
+def _render_validation_snapshots(output: Path, rows: list[dict[str, Any]]) -> list[Path]:
+    """Regenerate missing per-epoch validation metric snapshot figures.
+
+    Args:
+        output: Run directory.
+        rows: Full history rows.
+
+    Returns:
+        Snapshot paths written.
+    """
+    epochs = sorted({int(row["epoch"]) for row in rows if "epoch" in row})
+    written: list[Path] = []
+    for epoch in epochs:
+        subset = [row for row in rows if "epoch" in row and int(row["epoch"]) <= epoch]
+        if not _has_validation_series(subset):
+            continue
+        path = output / "validation" / f"epoch-{epoch:04d}" / "metrics.png"
+        if path.is_file():
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if _draw_figure(path, subset, _snapshot_drawer(epoch)):
+            written.append(path)
+    return written
+
+
+def _snapshot_drawer(epoch: int) -> Callable[[Any, list[dict[str, Any]]], bool]:
+    """Build the draw callable for one epoch's validation snapshot figure.
+
+    Args:
+        epoch: Zero-based epoch index used in the title.
+
+    Returns:
+        Callable accepted by ``_draw_figure``.
+    """
+
+    def draw(figure: Any, rows: list[dict[str, Any]]) -> bool:
+        """Draw the snapshot panels for the bound epoch."""
+        return _draw_validation_panels(figure, rows, f"validation epoch {epoch + 1} metrics")
+
+    return draw
+
+
 _FIGURES: tuple[tuple[str, Callable[..., bool]], ...] = (
     ("loss", _loss),
     ("loss_parts", _loss_parts),
@@ -301,4 +689,5 @@ _FIGURES: tuple[tuple[str, Callable[..., bool]], ...] = (
     ("memory", _memory),
     ("diagnostics", _diagnostics),
     ("metric", _metric),
+    ("validation_metrics", _validation_metrics),
 )

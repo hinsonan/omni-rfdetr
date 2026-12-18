@@ -73,6 +73,7 @@ def _load_omni(
 
     dtype = _autocast_dtype(precision)
     adapters, attention = config.depth_adapters, config.depth_attention
+    head_options: dict[str, Any] = {}
     if config.checkpoint:
         # The stored tensors describe the head better than a flag does: an adapter
         # checkpoint cannot load into a plain head, and vice versa.
@@ -86,6 +87,31 @@ def _load_omni(
                 "ask for another layout; drop the flags to follow the checkpoint."
             )
         adapters, attention = bool(stored["adapters"]), int(stored["attention_blocks"])
+        stored_encoders = stored.get("encoder_adapters")
+        encoder_options: dict[str, Any] = {"depth_encoder_adapters": stored_encoders is not None}
+        if isinstance(stored_encoders, dict):
+            layers = stored_encoders.get("layers")
+            encoder_options.update(
+                {
+                    "depth_encoder_lora_rank": int(stored_encoders.get("lora_rank", 16)),
+                    "depth_encoder_adapter_rank": int(stored_encoders.get("adapter_rank", 32)),
+                    "depth_encoder_residual_adapters": bool(stored_encoders.get("residual_adapters", True)),
+                    "depth_encoder_layers": [int(index) for index in layers] if layers is not None else None,
+                }
+            )
+        head_options = {
+            "depth_rgb_refiner": bool(stored.get("rgb_refiner", True)),
+            "depth_rgb_pyramid": int(stored.get("rgb_pyramid_levels", 4)),
+            "depth_attention_dim": (
+                int(stored["attention_dim"])
+                if attention > 0 and int(stored.get("attention_dim", 0)) > 0
+                else None
+            ),
+            "depth_attention_rope": bool(stored.get("attention_use_rope", True)),
+            "depth_cross_stage": bool(stored.get("cross_stage", True)),
+            "depth_film": bool(stored.get("film", True)),
+            **encoder_options,
+        }
     model = OmniRFDETR(
         config.variant,
         weights=config.base_weights,
@@ -94,6 +120,7 @@ def _load_omni(
         depth_pretrained=not (config.random_head or config.checkpoint),
         depth_adapters=adapters,
         depth_attention=attention,
+        **head_options,
     )
     metadata: dict[str, Any] = (
         load_depth_head(model, config.checkpoint, allow_untrained=config.allow_untrained)

@@ -375,6 +375,7 @@ class ImageDirDataset(Dataset[dict[str, Any]]):
         )
         depth, valid = self._depth_target(entry, crop, flip)
         return {
+            "index": index,
             "sample_id": row["sample_id"],
             "partition": row["partition"],
             "image": image,

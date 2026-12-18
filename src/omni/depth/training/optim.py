@@ -15,13 +15,32 @@ from torch import nn
 from torch.nn import Parameter
 
 from omni.core.optim import decay_parameter
-from omni.depth.head import ADAPTER_PREFIX, ATTENTION_PREFIX
+from omni.depth.head import (
+    ADAPTER_PREFIX,
+    ATTENTION_PREFIX,
+    CROSS_STAGE_PREFIX,
+    ENCODER_ADAPTER_PREFIX,
+    FILM_PREFIX,
+    PYRAMID_PREFIX,
+    REFINER_PREFIX,
+)
 from omni.depth.training.recipe import DepthRecipe
+
+#: Prefixes of depth-only layers trained at the adapter learning rate first.
+OPTIONAL_PREFIXES = (
+    ADAPTER_PREFIX,
+    ATTENTION_PREFIX,
+    CROSS_STAGE_PREFIX,
+    ENCODER_ADAPTER_PREFIX,
+    FILM_PREFIX,
+    PYRAMID_PREFIX,
+    REFINER_PREFIX,
+)
 
 
 def adapter_parameter(name: str) -> bool:
     """Whether a parameter belongs to the depth-only layers or DPT input projections."""
-    return name.startswith((ADAPTER_PREFIX, ATTENTION_PREFIX)) or _input_projection(name)
+    return name.startswith(OPTIONAL_PREFIXES) or _input_projection(name)
 
 
 def parameter_groups(module: nn.Module, recipe: DepthRecipe) -> list[dict[str, Any]]:
@@ -84,7 +103,7 @@ def set_adaptation_stage(module: nn.Module, epoch: int, recipe: DepthRecipe) -> 
 def adamw(module: nn.Module, recipe: DepthRecipe) -> torch.optim.AdamW:
     """Build AdamW over the discriminative depth-head parameter groups."""
     optimizer = torch.optim.AdamW(parameter_groups(module, recipe))
-    if any(name.startswith((ADAPTER_PREFIX, ATTENTION_PREFIX)) for name, _ in module.named_parameters()):
+    if any(name.startswith(OPTIONAL_PREFIXES) for name, _ in module.named_parameters()):
         legacy = _parameter_groups(module, recipe, _input_projection)
         optimizer.register_load_state_dict_pre_hook(_restore_groups(legacy))
     return optimizer

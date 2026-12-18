@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import math
+import os
 import random
-from collections.abc import Iterable, Iterator, Sequence, Sized
+from collections import deque
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, cast
@@ -19,6 +22,12 @@ from tqdm.auto import tqdm  # type: ignore[import-untyped]
 from omni.core.optim import ModelEMA, WarmupCosine, trainable
 from omni.core.trainer import BatchPlan, require_finite, seed_worker, set_base_eval
 from omni.depth.core.diagnostics import DiagnosticSample
+from omni.depth.core.validation import (
+    sample_seed,
+    score_validation_image,
+    summarize_validation_records,
+    validation_record,
+)
 from omni.depth.training.fill import batch_sampler_for
 from omni.depth.training.losses import LossResult, adaptation_loss
 from omni.depth.training.recipe import DepthRecipe
@@ -39,6 +48,9 @@ class EpochSummary:
     loss_parts: dict[str, float]
     samples: list[DiagnosticSample] = field(default_factory=list)
     source_losses: dict[str, dict[str, float]] = field(default_factory=dict)
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+    records: list[dict[str, Any]] = field(default_factory=list)
+    failures: list[dict[str, Any]] = field(default_factory=list)
 
 
 def plan_epoch(data: Any, recipe: DepthRecipe, epochs: int = 1, *, apply_limit: bool = True) -> BatchPlan:
@@ -72,6 +84,10 @@ class BatchOutput:
     upsampled: Tensor
     native: Tensor
     result: LossResult
+    sky: Tensor | None = None
+    skip_reasons: list[str | None] = field(default_factory=list)
+
+
 def train_epoch(
     model: nn.Module,
     head: nn.Module,
@@ -172,7 +188,7 @@ def validate_epoch(
     precision: str,
     epoch: int,
     *,
-    diagnostics: int = 0,
+    diagnostics: int | None = None,
 ) -> EpochSummary:
     del head  # Validation runs the EMA shadow installed by the caller.
     model.train(False)
@@ -187,6 +203,8 @@ def validate_epoch(
         else min(plan.samples, val_recipe.limit_batches * val_recipe.batch_size)
     )
     selected = _diagnostic_indices(planned_samples, diagnostics)
+    metrics_enabled = diagnostics is None or diagnostics > 0
+    collect_samples = diagnostics is not None and diagnostics > 0
     total_loss = 0.0
     total_images = 0
     skipped = 0
@@ -195,42 +213,87 @@ def validate_epoch(
     samples: list[DiagnosticSample] = []
     source_totals: dict[str, float] = {}
     source_counts: dict[str, int] = {}
+    records_by_index: dict[int, dict[str, Any]] = {}
+    pending: deque[tuple[int, Future[dict[str, Any]], str, str, int, float]] = deque()
+    workers = min(8, os.cpu_count() or 1)
+    executor = ThreadPoolExecutor(max_workers=workers) if metrics_enabled and selected else None
+    pending_limit = max(workers * 2, 2)
     progress = _progress(loader, data, val_recipe, epoch, train=False)
-    for batch_index, batch in enumerate(progress):
-        if val_recipe.limit_batches is not None and batch_index >= val_recipe.limit_batches:
-            break
-        output = _forward_batch(
-            model,
-            batch,
-            val_recipe,
-            device,
-            precision,
-            train=False,
-            photometric_generator=None,
-            ranking_generator=ranking_generator,
-        )
-        skipped += output.result.skipped
-        if output.result.supervised:
-            require_finite(output.result.total, "validation loss")
-            total_loss += float(output.result.total.detach()) * output.result.supervised
-            total_images += output.result.supervised
-            for key, value in output.result.parts.items():
-                part_totals[key] = part_totals.get(key, 0.0) + value * output.result.supervised
-            for source, (loss_sum, count) in _batch_source_losses(batch, output, val_recipe, device).items():
-                source_totals[source] = source_totals.get(source, 0.0) + loss_sum
-                source_counts[source] = source_counts.get(source, 0) + count
-            _collect_diagnostics(samples, selected, seen_index, output)
-        seen_index += len(batch)
-        _set_postfix(progress, total_loss, total_images, skipped)
+    try:
+        for batch_index, batch in enumerate(progress):
+            if val_recipe.limit_batches is not None and batch_index >= val_recipe.limit_batches:
+                break
+            output = _forward_batch(
+                model,
+                batch,
+                val_recipe,
+                device,
+                precision,
+                train=False,
+                photometric_generator=None,
+                ranking_generator=ranking_generator,
+            )
+            skipped += output.result.skipped
+            if output.result.supervised:
+                require_finite(output.result.total, "validation loss")
+                total_loss += float(output.result.total.detach()) * output.result.supervised
+                total_images += output.result.supervised
+                for key, value in output.result.parts.items():
+                    part_totals[key] = part_totals.get(key, 0.0) + value * output.result.supervised
+                for source, (loss_sum, count) in _batch_source_losses(batch, output, val_recipe, device).items():
+                    source_totals[source] = source_totals.get(source, 0.0) + loss_sum
+                    source_counts[source] = source_counts.get(source, 0) + count
+            if metrics_enabled and selected:
+                _score_validation_batch(
+                    batch,
+                    output,
+                    selected,
+                    seen_index,
+                    val_recipe,
+                    samples,
+                    records_by_index,
+                    pending,
+                    executor,
+                    pending_limit,
+                    collect_samples,
+                )
+            seen_index += len(batch)
+            _set_postfix(progress, total_loss, total_images, skipped)
+        while pending:
+            _drain_validation_future(pending, records_by_index)
+        if metrics_enabled and selected:
+            _record_unlabelled_validation(loader, data, selected, records_by_index)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+    records = [records_by_index[index] for index in sorted(records_by_index)]
+    failures = [
+        {
+            "sample_id": record["sample_id"],
+            "source": record["source"],
+            "status": record["status"],
+            "reason": record["reason"],
+        }
+        for record in records
+        if record.get("status") != "ok"
+    ]
+    validation_summary = (
+        summarize_validation_records(records, macro_min_images=val_recipe.validation_macro_min_images)
+        if metrics_enabled and records
+        else {}
+    )
     summary = _summarize(total_loss, total_images, skipped, part_totals, samples)
     summary.source_losses = {
         source: {"loss": source_totals[source] / count, "images": float(count)}
         for source, count in source_counts.items()
     }
+    summary.diagnostics = validation_summary
+    summary.records = records
+    summary.failures = failures
     return summary
 
 
-def _source_of(sample: dict[str, Any]) -> str:
+def _source_of(sample: Mapping[str, Any]) -> str:
     """Tag one sample with its source: explicit ``source``, else its top-level directory.
 
     Args:
@@ -281,6 +344,7 @@ def _batch_source_losses(
             recipe,
             native=output.native[picked],
             generator=generator,
+            sky=None if output.sky is None else output.sky[picked],
         )
         if result.supervised:
             require_finite(result.total, "validation loss")
@@ -288,48 +352,165 @@ def _batch_source_losses(
     return losses
 
 
-def _diagnostic_indices(total_samples: int, count: int) -> set[int]:
-    """Select evenly strided sample indices across the full validation set.
+def _score_validation_batch(
+    batch: list[dict[str, Any]],
+    output: BatchOutput,
+    selected: set[int],
+    start_index: int,
+    recipe: DepthRecipe,
+    samples: list[DiagnosticSample],
+    records: dict[int, dict[str, Any]],
+    pending: deque[tuple[int, Future[dict[str, Any]], str, str, int, float]],
+    executor: ThreadPoolExecutor | None,
+    pending_limit: int,
+    collect_samples: bool,
+) -> None:
+    """Queue numpy scoring for selected validation images without retaining maps.
+
+    Args:
+        batch: Samples in the same order as the output tensors.
+        output: Forward batch tensors and per-image skip reasons.
+        selected: Dataset indices chosen for diagnostics.
+        start_index: Dataset index of the first item in the batch.
+        recipe: Validation recipe with ordinal settings and seed.
+        samples: Legacy sample accumulator filled only for batch sample requests.
+        records: Mapping updated with completed per-image records.
+        pending: Bounded in-flight future queue.
+        executor: CPU worker pool, or ``None`` when scoring is disabled.
+        pending_limit: Maximum in-flight futures before draining the oldest.
+        collect_samples: Whether to retain the selected arrays for legacy callers.
+    """
+    for offset in range(int(output.upsampled.shape[0])):
+        sample = batch[offset] if offset < len(batch) else {}
+        index = int(sample.get("index", start_index + offset))
+        if index not in selected:
+            continue
+        raw_id = sample.get("sample_id")
+        sample_id = str(raw_id) if raw_id is not None and str(raw_id) != "" else str(index)
+        source = _source_of(sample)
+        prediction = output.upsampled[offset].detach().float().cpu().numpy()
+        target = output.target[offset].detach().float().cpu().numpy()
+        valid = output.valid[offset].detach().bool().cpu().numpy()
+        valid_pixels = int(valid.sum())
+        total_pixels = int(target.size) if target.ndim > 0 else 0
+        valid_fraction = valid_pixels / total_pixels if total_pixels else 0.0
+        reason = output.skip_reasons[offset] if offset < len(output.skip_reasons) else None
+        if reason == "low_valid_fraction":
+            depth = sample.get("targets", {}).get("depth", {}) if isinstance(sample, Mapping) else {}
+            recorded = depth.get("source_valid_fraction") if isinstance(depth, Mapping) else None
+            if isinstance(recorded, (int, float)) and not isinstance(recorded, bool):
+                valid_fraction = float(recorded)
+                valid_pixels = int(round(valid_fraction * total_pixels))
+        if reason is not None:
+            records[index] = validation_record(
+                sample_id,
+                source,
+                valid_pixels=valid_pixels,
+                valid_fraction=valid_fraction,
+                status="skipped",
+                reason=reason,
+            )
+            continue
+        if collect_samples:
+            samples.append(DiagnosticSample(prediction, target, valid))
+        if executor is None:
+            continue
+        seed = sample_seed(str(raw_id) if raw_id is not None else None, index, recipe.seed)
+        future = executor.submit(
+            score_validation_image,
+            prediction,
+            target,
+            valid,
+            sample_id=sample_id,
+            source=source,
+            seed=seed,
+            global_pairs=recipe.ordinal_global_pairs,
+            local_pairs=recipe.ordinal_local_pairs,
+            local_radius=recipe.ordinal_local_radius,
+            global_gap_factor=recipe.ordinal_global_gap_factor,
+            local_gap_factor=recipe.ordinal_local_gap_factor,
+        )
+        pending.append((index, future, sample_id, source, valid_pixels, valid_fraction))
+        while len(pending) >= pending_limit:
+            _drain_validation_future(pending, records)
+
+
+def _record_unlabelled_validation(
+    loader: Any, data: Any, selected: set[int], records: dict[int, dict[str, Any]]
+) -> None:
+    """Record validation images the cache-fill sampler dropped without yielding a batch.
+
+    Args:
+        loader: Validation data loader whose batch sampler may expose skipped indices.
+        data: Validation dataset, possibly exposing ``rows`` metadata.
+        selected: Dataset indices chosen for diagnostics.
+        records: Per-image record mapping updated in place.
+    """
+    sampler = getattr(loader, "batch_sampler", None)
+    skipped = getattr(sampler, "skipped_indices", None)
+    if not isinstance(skipped, (list, tuple, set)):
+        return
+    rows = getattr(data, "rows", None)
+    for index in sorted({int(item) for item in skipped}):
+        if index not in selected or index in records:
+            continue
+        row = rows[index] if isinstance(rows, list) and 0 <= index < len(rows) else {}
+        raw_id = row.get("sample_id") if isinstance(row, Mapping) else None
+        sample_id = str(raw_id) if raw_id is not None and str(raw_id) != "" else str(index)
+        source = _source_of(row) if isinstance(row, Mapping) else "root"
+        records[index] = validation_record(
+            sample_id,
+            source,
+            valid_pixels=0,
+            valid_fraction=0.0,
+            status="failed",
+            reason="unlabelled_image",
+        )
+
+
+def _drain_validation_future(
+    pending: deque[tuple[int, Future[dict[str, Any]], str, str, int, float]],
+    records: dict[int, dict[str, Any]],
+) -> None:
+    """Resolve the oldest queued scoring future, recording unexpected errors.
+
+    Args:
+        pending: In-flight future queue; the oldest entry is removed.
+        records: Mapping updated with the finished per-image record.
+    """
+    index, future, sample_id, source, valid_pixels, valid_fraction = pending.popleft()
+    try:
+        records[index] = future.result()
+    except Exception as error:  # noqa: BLE001 - one bad image must not abort validation
+        records[index] = validation_record(
+            sample_id,
+            source,
+            valid_pixels=valid_pixels,
+            valid_fraction=valid_fraction,
+            status="failed",
+            reason=f"{type(error).__name__}: {error}",
+        )
+
+
+def _diagnostic_indices(total_samples: int, count: int | None) -> set[int]:
+    """Select validation sample indices for full, disabled or strided diagnostics.
 
     Args:
         total_samples: Number of validation samples visited during the pass.
-        count: Maximum number of diagnostic samples to retain.
+        count: ``None`` for every image, ``0`` to disable, or a positive cap.
 
     Returns:
         Set of zero-based sample indices to capture.
     """
-    if count <= 0 or total_samples <= 0:
+    if total_samples <= 0:
+        return set()
+    if count is None:
+        return set(range(total_samples))
+    if count <= 0:
         return set()
     if count >= total_samples:
         return set(range(total_samples))
     return {int(index * total_samples / count) for index in range(count)}
-
-
-def _collect_diagnostics(
-    samples: list[DiagnosticSample],
-    selected: set[int],
-    start_index: int,
-    output: BatchOutput,
-) -> None:
-    """Append diagnostic samples whose dataset index was selected by striding.
-
-    Args:
-        samples: Accumulator list updated in place.
-        selected: Zero-based sample indices chosen for diagnostics.
-        start_index: Dataset index of the first item in ``output``.
-        output: Forward batch tensors.
-    """
-    if not selected:
-        return
-    for offset in range(output.upsampled.shape[0]):
-        if start_index + offset in selected:
-            samples.append(
-                DiagnosticSample(
-                    output.upsampled[offset].detach().float().cpu().numpy(),
-                    output.target[offset].detach().float().cpu().numpy(),
-                    output.valid[offset].detach().bool().cpu().numpy(),
-                )
-            )
 
 
 def _forward_batch(
@@ -362,6 +543,8 @@ def _forward_batch(
         Predictions, targets, masks and the computed loss result for the batch.
     """
     images, target, valid = _stack(batch, device)
+    low_fraction = _apply_min_source_valid_fraction(batch, valid, recipe)
+    sky = _stack_sky(batch, device)
     if train and recipe.photometric and photometric_generator is not None:
         images = _photometric(images, recipe, photometric_generator)
     normalized = _normalize(images, model.means, model.stds)
@@ -375,8 +558,121 @@ def _forward_batch(
         if native.shape[-2:] != target.shape[-2:]
         else native
     )
-    result = adaptation_loss(upsampled, target, valid, recipe, native=native, generator=ranking_generator)
-    return BatchOutput(target=target, valid=valid, upsampled=upsampled, native=native, result=result)
+    result = adaptation_loss(
+        upsampled, target, valid, recipe, native=native, generator=ranking_generator, sky=sky
+    )
+    skip_reasons = [] if train else _batch_skip_reasons(valid, recipe, low_fraction, sky)
+    return BatchOutput(
+        target=target,
+        valid=valid,
+        upsampled=upsampled,
+        native=native,
+        result=result,
+        sky=sky,
+        skip_reasons=skip_reasons,
+    )
+
+
+def _apply_min_source_valid_fraction(batch: list[dict[str, Any]], valid: Tensor, recipe: DepthRecipe) -> list[bool]:
+    """Zero masks for images whose recorded source valid fraction is below the threshold.
+
+    Args:
+        batch: Collated samples with optional ``targets.depth.source_valid_fraction``.
+        valid: ``[B,H,W]`` boolean validity mask updated in place.
+        recipe: Recipe holding ``min_source_valid_fraction``.
+
+    Returns:
+        Per-image flags marking masks zeroed by the minimum fraction rule.
+    """
+    low = [False] * int(valid.shape[0])
+    for index, sample in enumerate(batch):
+        targets = sample.get("targets") if isinstance(sample, Mapping) else None
+        depth = targets.get("depth") if isinstance(targets, Mapping) else None
+        fraction = depth.get("source_valid_fraction") if isinstance(depth, Mapping) else None
+        if fraction is None:
+            continue
+        if float(fraction) < recipe.min_source_valid_fraction:
+            valid[index] = False
+            low[index] = True
+    return low
+
+
+def _stack_sky(batch: list[dict[str, Any]], device: torch.device) -> Tensor | None:
+    """Stack optional boolean sky masks, treating missing masks as all-false.
+
+    Mixing labelled and unlabelled samples in one batch must not silently change
+    sky handling for the labelled images, so a sample without ``sky_mask`` gets an
+    all-false mask whenever another sample in the batch provides one.
+
+    Args:
+        batch: Collated samples with optional ``targets.depth.sky_mask``.
+        device: Device the stacked mask is moved to.
+
+    Returns:
+        ``[B,H,W]`` boolean sky mask, or ``None`` when no sample carries one.
+    """
+    raw: list[Any] = []
+    shape: tuple[int, ...] | None = None
+    for sample in batch:
+        targets = sample.get("targets") if isinstance(sample, Mapping) else None
+        depth = targets.get("depth") if isinstance(targets, Mapping) else None
+        mask = depth.get("sky_mask") if isinstance(depth, Mapping) else None
+        if mask is not None:
+            tensor = torch.as_tensor(mask).bool()
+            shape = tuple(tensor.shape)
+            raw.append(tensor)
+        else:
+            raw.append(None)
+    if shape is None:
+        return None
+    masks = [
+        torch.zeros(shape, dtype=torch.bool, device=device) if item is None else item.to(device)
+        for item in raw
+    ]
+    return torch.stack(masks)
+
+
+def _batch_skip_reasons(
+    valid: Tensor, recipe: DepthRecipe, low_fraction: Sequence[bool], sky: Tensor | None = None
+) -> list[str | None]:
+    """Classify each image's loss skip reason from its effective validity mask.
+
+    Args:
+        valid: ``[B,H,W]`` boolean validity mask after source-fraction filtering.
+        recipe: Recipe supplying erosion radius and minimum valid pixels.
+        low_fraction: Per-image flags for the minimum source fraction rule.
+        sky: Optional ``[B,H,W]`` sky mask excluded from global normalization.
+
+    Returns:
+        Per-image ``"low_valid_fraction"``, ``"insufficient_valid_pixels"`` or ``None``.
+    """
+    usable = _erode_valid(valid, recipe.mask_erode_px) if recipe.mask_erode_px > 0 else valid
+    reasons: list[str | None] = []
+    for index in range(int(valid.shape[0])):
+        if index < len(low_fraction) and low_fraction[index]:
+            reasons.append("low_valid_fraction")
+            continue
+        non_sky = usable[index] if sky is None else usable[index] & ~sky[index]
+        if int(usable[index].sum()) < recipe.min_valid_pixels or int(non_sky.sum()) < recipe.min_valid_pixels:
+            reasons.append("insufficient_valid_pixels")
+        else:
+            reasons.append(None)
+    return reasons
+
+
+def _erode_valid(valid: Tensor, radius: int) -> Tensor:
+    """Erode a batch of validity masks by ``radius`` pixels matching the loss.
+
+    Args:
+        valid: ``[B,H,W]`` boolean validity mask.
+        radius: Erosion radius in pixels.
+
+    Returns:
+        The eroded boolean mask with the same shape.
+    """
+    invalid = (~valid).float()[:, None, :, :]
+    grown = F.max_pool2d(invalid, kernel_size=2 * radius + 1, stride=1, padding=radius)
+    return ~grown.bool()[:, 0]
 
 
 def _opt_step(
