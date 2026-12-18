@@ -296,8 +296,14 @@ def test_negative_weight_scales_total_but_not_raw_term(target, valid) -> None:
 
 
 def test_zero_negative_weight_removes_negative_from_total(target, valid) -> None:
-    zero = adaptation_loss(2.0 * target - 1.0, target, valid, DepthRecipe(**NO_ORDER).replace(negative_weight=0.0))
-    expected = zero.parts["ssi"] + DepthRecipe().gradient_weight * zero.parts["gradient"]
+    prediction = 2.0 * target - 1.0 + 0.1 * torch.sin(target * 2.0)
+    recipe = DepthRecipe(**NO_ORDER).replace(negative_weight=0.0)
+    zero = adaptation_loss(prediction, target, valid, recipe)
+    expected = (
+        zero.parts["ssi"]
+        + recipe.local_ssi_weight * zero.parts["local_ssi"]
+        + recipe.gradient_weight * zero.parts["gradient"]
+    )
     assert float(zero.total) == pytest.approx(expected, rel=0, abs=5e-6)
 
 

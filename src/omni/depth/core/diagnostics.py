@@ -14,6 +14,9 @@ from numpy.typing import NDArray
 
 from omni.depth.core.metrics import MIN_VALID_PIXELS, EvaluationError, aligned_metrics
 
+#: Dense evaluator-style metrics reported for every scored validation image.
+DENSE_KEYS = ("abs_rel", "sq_rel", "rmse", "rmse_log", "log10", "delta1", "delta2", "delta3")
+
 
 @dataclass(frozen=True)
 class DiagnosticSample:
@@ -24,14 +27,15 @@ class DiagnosticSample:
     valid: NDArray[np.bool_]
 
 
-def image_diagnostics(sample: DiagnosticSample) -> dict[str, float] | None:
-    """Evaluator-style metrics for one validation image, or ``None`` when it cannot be scored.
+def dense_diagnostics(sample: DiagnosticSample) -> tuple[dict[str, float] | None, str | None]:
+    """Evaluator-style metrics and an explicit failure reason for one image.
 
     Args:
         sample: Prediction, teacher inverse-depth target and validity mask.
 
     Returns:
-        Per-image metric values, or ``None`` when the mask is too small or the fit fails.
+        ``(metrics, None)`` when scored, else ``(None, reason)`` naming why the
+        image could not be scored; failures are never silently averaged away.
     """
     inverse = np.asarray(sample.prediction, dtype=np.float64)
     # ``sample.target`` stores inverse depth; ``aligned_metrics`` expects metric
@@ -39,7 +43,7 @@ def image_diagnostics(sample: DiagnosticSample) -> dict[str, float] | None:
     target_inverse = np.asarray(sample.target, dtype=np.float64)
     mask = np.asarray(sample.valid, dtype=bool) & np.isfinite(target_inverse) & (target_inverse > 0)
     if int(mask.sum()) < MIN_VALID_PIXELS:
-        return None
+        return None, "insufficient_valid_pixels"
     pseudo_depth = 1.0 / np.clip(target_inverse, 1e-6, None)
     valid_depth = pseudo_depth[mask]
     valid_min = float(valid_depth.min())
@@ -52,16 +56,29 @@ def image_diagnostics(sample: DiagnosticSample) -> dict[str, float] | None:
     if low >= valid_min:
         low = valid_min * 0.5
     if low <= 0.0:
-        return None
+        return None, "invalid_depth_range"
 
     high = min(valid_max * 1.5, median_depth * 50.0)
     if high <= valid_min or float(np.mean(valid_depth > high)) > 0.05:
         high = valid_max * 1.5
     try:
         metrics, _, _ = aligned_metrics(inverse, pseudo_depth, mask, (low, high))
-    except EvaluationError:
-        return None
-    return {key: float(value) for key, value in metrics.items()}
+    except EvaluationError as error:
+        return None, error.code
+    return {key: float(value) for key, value in metrics.items()}, None
+
+
+def image_diagnostics(sample: DiagnosticSample) -> dict[str, float] | None:
+    """Evaluator-style metrics for one validation image, or ``None`` when it cannot be scored.
+
+    Args:
+        sample: Prediction, teacher inverse-depth target and validity mask.
+
+    Returns:
+        Per-image metric values, or ``None`` when the mask is too small or the fit fails.
+    """
+    metrics, _ = dense_diagnostics(sample)
+    return metrics
 
 
 def pseudo_label_diagnostics(samples: Sequence[DiagnosticSample]) -> dict[str, float]:

@@ -312,6 +312,7 @@ def save_training_state(
     best_loss: float,
     best_epoch: int,
     scaler: torch.amp.GradScaler | None = None,
+    architecture: dict[str, Any] | None = None,
 ) -> None:
     """Write the resumable state: head, EMA, optimizer, schedule, scaler and RNG.
 
@@ -323,9 +324,11 @@ def save_training_state(
         optimizer: Optimizer whose moments are saved.
         scheduler: Warmup/cosine schedule position.
         epoch: Zero-based index of the epoch just finished.
-        best_loss: Best validation loss so far.
-        best_epoch: Zero-based epoch of the best validation loss.
+        best_loss: Best validation objective so far.
+        best_epoch: Zero-based epoch of the best validation objective.
         scaler: FP16 gradient scaler; its state is saved only when it is enabled.
+        architecture: Optional JSON-safe head architecture declaration, including
+            zero-parameter settings such as attention RoPE for resume validation.
     """
     payload = {
         "schema": 1,
@@ -333,6 +336,7 @@ def save_training_state(
         "best_loss": best_loss,
         "best_epoch": best_epoch,
         "recipe": recipe.to_dict(),
+        "architecture": dict(architecture) if architecture is not None else None,
         "head": {name: value.detach().cpu().clone() for name, value in head.state_dict().items()},
         "ema": ema.state_dict(),
         "ema_updates": ema.num_updates,

@@ -99,6 +99,77 @@ def add_parser(subparsers: Any) -> None:
         help="Depth-only scene-attention blocks over the deepest encoder stage",
     )
     depth.add_argument(
+        "--depth-rgb-refiner",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Add the depth-only RGB/Sobel residual refiner before the DPT output layer",
+    )
+    depth.add_argument(
+        "--depth-rgb-pyramid",
+        type=int,
+        default=4,
+        help="Finest RGB side-pyramid neck levels to augment (0 disables; at most 4)",
+    )
+    depth.add_argument(
+        "--depth-attention-dim",
+        type=int,
+        default=None,
+        help="Internal width of scene-attention tokens; defaults to the 384-channel stage width",
+    )
+    depth.add_argument(
+        "--depth-attention-rope",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use zero-parameter 2D rotary positions in scene attention",
+    )
+    depth.add_argument(
+        "--depth-cross-stage",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mix all four encoder stages into the deepest stage with a zero-init residual",
+    )
+    depth.add_argument(
+        "--depth-film",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply zero-initialized global-token FiLM modulation to fused DPT maps",
+    )
+    depth.add_argument(
+        "--depth-encoder-adapters",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Add depth-only LoRA/residual deltas over the frozen encoder on a separate side stream",
+    )
+    depth.add_argument(
+        "--depth-encoder-lora-rank",
+        type=int,
+        default=16,
+        help="Rank of depth-only encoder q/k/v/o and MLP low-rank deltas",
+    )
+    depth.add_argument(
+        "--depth-encoder-adapter-rank",
+        type=int,
+        default=32,
+        help="Rank of depth-only encoder residual input bottlenecks",
+    )
+    depth.add_argument(
+        "--depth-encoder-residual-adapters",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include residual bottleneck adapters before encoder attention and MLP",
+    )
+    depth.add_argument(
+        "--depth-encoder-layers",
+        default=None,
+        help="Comma-separated encoder block indices to adapt; defaults to every block",
+    )
+    depth.add_argument(
+        "--depth-encoder-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use activation checkpointing on adapted encoder side-stream blocks",
+    )
+    depth.add_argument(
         "--teacher-device", default=None, help="CUDA device for the DA3 teacher; defaults to the training device"
     )
     depth.add_argument(
@@ -118,7 +189,7 @@ def add_parser(subparsers: Any) -> None:
         help="Draw the validation split within each top-level image directory",
     )
     depth.add_argument(
-        "--selection-metric", choices=("val_loss", "val_abs_rel", "val_delta1"), default=None,
+        "--selection-metric", choices=("val_loss", "val_abs_rel", "val_delta1", "val_abs_rel_macro"), default=None,
         help="Metric that picks the best epoch; defaults to the recipe value",
     )
     depth.add_argument(
@@ -165,14 +236,15 @@ def run(args: argparse.Namespace) -> int:
             seed=recipe.seed,
         )
         adapters, attention = _depth_layout(args)
+        options = _head_options(args)
+        options["depth_adapters"], options["depth_attention"] = adapters, attention
         model = OmniRFDETR(
             args.variant,
             weights=args.base_weights,
             device=device,
             depth=True,
             depth_pretrained=not args.random_head,
-            depth_adapters=adapters,
-            depth_attention=attention,
+            **options,
         )
         result = train_depth(
             model,
@@ -183,7 +255,7 @@ def run(args: argparse.Namespace) -> int:
             device=device,
             precision=precision,
             resume=args.resume,
-            provenance=_provenance(collection, args.variant),
+            provenance=_provenance(collection, args.variant, options),
             depth_pretrained=not args.random_head,
             **artifact_options(args),
         )
@@ -254,12 +326,79 @@ def _device_precision(args: argparse.Namespace, purpose: str = "depth training")
     return resolve_device_precision(args.device, args.precision, purpose=purpose)
 
 
+def _head_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Collect the model constructor's depth-head layout options from parsed flags.
+
+    Args:
+        args: Parsed ``omni train depth`` flags; missing optional flags use defaults.
+
+    Returns:
+        Keyword arguments for :class:`omni.model.OmniRFDETR`'s depth head.
+    """
+    attention_dim = getattr(args, "depth_attention_dim", None)
+    pyramid = int(getattr(args, "depth_rgb_pyramid", 4))
+    attention = int(getattr(args, "depth_attention", 0))
+    if not 0 <= pyramid <= 4:
+        raise ValueError("--depth-rgb-pyramid must be between 0 and 4.")
+    if attention < 0:
+        raise ValueError("--depth-attention must be zero or positive.")
+    if attention_dim is not None and int(attention_dim) <= 0:
+        raise ValueError("--depth-attention-dim must be positive.")
+    lora_rank = int(getattr(args, "depth_encoder_lora_rank", 16))
+    adapter_rank = int(getattr(args, "depth_encoder_adapter_rank", 32))
+    if lora_rank < 1 or adapter_rank < 1:
+        raise ValueError("--depth-encoder-lora-rank and --depth-encoder-adapter-rank must be positive.")
+    return {
+        "depth_adapters": bool(getattr(args, "depth_adapters", False)),
+        "depth_attention": attention,
+        "depth_rgb_refiner": bool(getattr(args, "depth_rgb_refiner", True)),
+        "depth_rgb_pyramid": pyramid,
+        "depth_attention_dim": None if attention_dim is None else int(attention_dim),
+        "depth_attention_rope": bool(getattr(args, "depth_attention_rope", True)),
+        "depth_cross_stage": bool(getattr(args, "depth_cross_stage", True)),
+        "depth_film": bool(getattr(args, "depth_film", True)),
+        "depth_encoder_adapters": bool(getattr(args, "depth_encoder_adapters", False)),
+        "depth_encoder_lora_rank": lora_rank,
+        "depth_encoder_adapter_rank": adapter_rank,
+        "depth_encoder_residual_adapters": bool(getattr(args, "depth_encoder_residual_adapters", True)),
+        "depth_encoder_layers": _parse_encoder_layers(getattr(args, "depth_encoder_layers", None)),
+        "depth_encoder_checkpointing": bool(getattr(args, "depth_encoder_checkpointing", False)),
+    }
+
+
+def _parse_encoder_layers(value: str | None) -> list[int] | None:
+    """Parse the comma-separated encoder layer selection flag.
+
+    Args:
+        value: Raw flag string, or ``None`` to adapt every block.
+
+    Returns:
+        The selected block indices in input order, or ``None`` when omitted.
+
+    Raises:
+        ValueError: If the list is malformed, negative or contains duplicates.
+    """
+    if value is None:
+        return None
+    parts = [part.strip() for part in str(value).split(",")]
+    if not parts or any(not part for part in parts):
+        raise ValueError("--depth-encoder-layers must be a nonempty comma-separated list of block indices.")
+    try:
+        layers = [int(part) for part in parts]
+    except ValueError as error:
+        raise ValueError("--depth-encoder-layers must contain integers.") from error
+    if any(layer < 0 for layer in layers):
+        raise ValueError("--depth-encoder-layers indices must be nonnegative.")
+    if len(set(layers)) != len(layers):
+        raise ValueError("--depth-encoder-layers indices must be unique.")
+    return sorted(layers)
+
+
 def _depth_layout(args: argparse.Namespace) -> tuple[bool, int]:
     """Resolve the depth-only layers, requiring a resumed run's saved head to match.
 
     Args:
-        args: Parsed flags carrying ``--resume``, ``--depth-adapters`` and
-            ``--depth-attention``.
+        args: Parsed flags carrying ``--resume`` and the depth-head layout options.
 
     Returns:
         ``(adapters, attention_blocks)`` for the model about to be built.
@@ -268,35 +407,96 @@ def _depth_layout(args: argparse.Namespace) -> tuple[bool, int]:
         ValueError: If the resumed head was built with another layout; architecture is
             part of a run's optimizer state, so it cannot change mid-run.
     """
-    requested = (bool(args.depth_adapters), int(args.depth_attention))
+    requested = _head_options(args)
+    adapters = bool(requested["depth_adapters"])
+    attention = int(requested["depth_attention"])
     if args.resume is None:
-        return requested
+        return adapters, attention
     from omni.core.run_state import load_training_state, resume_state_path
     from omni.depth.core.checkpoint import head_architecture
 
     path = resume_state_path(args.resume)
     if not path.is_file():
-        return requested
-    stored = head_architecture(load_training_state(path).get("head", {}))
-    saved = (bool(stored["adapters"]), int(stored["attention_blocks"]))
-    if saved != requested:
+        return adapters, attention
+    payload = load_training_state(path)
+    declared = payload.get("architecture")
+    stored = dict(declared) if isinstance(declared, dict) else head_architecture(payload.get("head", {}))
+    requested_dim = 384 if requested["depth_attention_dim"] is None else int(requested["depth_attention_dim"])
+    mismatches = []
+    if bool(stored.get("adapters", False)) != adapters:
+        mismatches.append(f"adapters={stored.get('adapters', False)}")
+    if int(stored.get("attention_blocks", 0)) != attention:
+        mismatches.append(f"attention_blocks={stored.get('attention_blocks', 0)}")
+    if attention and int(stored.get("attention_dim", 0)) != int(requested_dim):
+        mismatches.append(f"attention_dim={stored.get('attention_dim', 0)}")
+    if attention and "attention_use_rope" in stored:
+        if bool(stored.get("attention_use_rope")) != requested["depth_attention_rope"]:
+            mismatches.append(f"attention_use_rope={stored.get('attention_use_rope')}")
+    if bool(stored.get("rgb_refiner", False)) != requested["depth_rgb_refiner"]:
+        mismatches.append(f"rgb_refiner={stored.get('rgb_refiner', False)}")
+    if int(stored.get("rgb_pyramid_levels", 0)) != requested["depth_rgb_pyramid"]:
+        mismatches.append(f"rgb_pyramid_levels={stored.get('rgb_pyramid_levels', 0)}")
+    if bool(stored.get("cross_stage", False)) != requested["depth_cross_stage"]:
+        mismatches.append(f"cross_stage={stored.get('cross_stage', False)}")
+    if bool(stored.get("film", False)) != requested["depth_film"]:
+        mismatches.append(f"film={stored.get('film', False)}")
+    mismatches.extend(_encoder_layout_mismatches(stored.get("encoder_adapters"), requested))
+    if mismatches:
         raise ValueError(
-            f"The resumed run's head has adapters={saved[0]} attention_blocks={saved[1]}; pass matching "
-            "--depth-adapters/--depth-attention, or start a fresh --output to change the depth head."
+            f"The resumed run's head has {', '.join(mismatches)}; pass matching depth-head flags, "
+            "or start a fresh --output to change the depth head."
         )
-    return requested
+    return adapters, attention
 
 
-def _provenance(collection: Path, variant: str) -> dict[str, Any]:
+def _encoder_layout_mismatches(stored: Any, requested: dict[str, Any]) -> list[str]:
+    """Compare saved encoder-adapter metadata with the requested CLI layout.
+
+    Args:
+        stored: Saved ``encoder_adapters`` architecture entry, or ``None``.
+        requested: Resolved head options from ``_head_options``.
+
+    Returns:
+        Human-readable mismatch descriptions; empty when layouts agree.
+    """
+    if not requested["depth_encoder_adapters"]:
+        return [] if stored is None else ["encoder_adapters=present"]
+    if not isinstance(stored, dict):
+        return ["encoder_adapters=absent"]
+    mismatches: list[str] = []
+    for key in ("lora_rank", "adapter_rank"):
+        requested_value = int(requested[f"depth_encoder_{key}"])
+        stored_value = int(stored.get(key, -1))
+        if stored_value != requested_value:
+            mismatches.append(f"encoder_adapters.{key}={stored.get(key)}")
+    if bool(stored.get("residual_adapters", True)) != requested["depth_encoder_residual_adapters"]:
+        mismatches.append(f"encoder_adapters.residual_adapters={stored.get('residual_adapters')}")
+    stored_layers = sorted(int(index) for index in stored.get("layers", []))
+    requested_layers = requested["depth_encoder_layers"]
+    if requested_layers is None:
+        stored_blocks = stored.get("blocks")
+        blocks = int(stored_blocks) if isinstance(stored_blocks, int) and stored_blocks > 0 else 12
+        expected_layers = list(range(blocks))
+    else:
+        expected_layers = sorted(int(index) for index in requested_layers)
+    if stored_layers != expected_layers:
+        mismatches.append(f"encoder_adapters.layers={stored_layers}")
+    return mismatches
+
+
+def _provenance(
+    collection: Path, variant: str, head: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Collect the identity recorded with a run.
 
     Args:
         collection: Resolved ``collection.json`` to read the index names from.
         variant: Native-resolution variant being trained.
+        head: Resolved depth-head layout options recorded for auditability.
 
     Returns:
         Collection path, counts and index names, the corpora and terms the labels
-        came from, plus variant and runtime versions.
+        came from, plus variant, head layout and runtime versions.
     """
     import torch
 
@@ -317,6 +517,7 @@ def _provenance(collection: Path, variant: str) -> dict[str, Any]:
             "recipe": payload.get("depth_recipe"),
         },
         "variant": variant,
+        "head": head or {},
         "python": platform.python_version(),
         "torch": str(torch.__version__),
     }
@@ -352,6 +553,8 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     teacher_device = _device_or_none(args.teacher_device)
     teacher_precision = _teacher_precision(args, teacher_device or device)
     adapters, attention = _depth_layout(args)
+    options = _head_options(args)
+    options["depth_adapters"], options["depth_attention"] = adapters, attention
     seed_all(recipe.seed)
     root = args.images.resolve()
     if not root.is_dir():
@@ -369,7 +572,7 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
         root_is_resolved=True,
     )
     rows, split_binding, rows_source = _image_rows_for_run(args, root, cache, recipe.seed, output)
-    provenance = _images_provenance(args, root, cache, rows, spec, split_binding["digests"])
+    provenance = _images_provenance(args, root, cache, rows, spec, split_binding["digests"], options)
     _preflight_disk(cache, rows, args)
     size = NATIVE_RESOLUTION[args.variant]
     record_index(cache, spec)
@@ -391,8 +594,7 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
         device=device,
         depth=True,
         depth_pretrained=not args.random_head,
-        depth_adapters=adapters,
-        depth_attention=attention,
+        **options,
     )
     save_snapshot = None if rows_source != "scan" else partial(
         write_split_snapshot, output / SPLIT_SNAPSHOT, split_binding, rows, provenance["images"]["stat_sha256"]
@@ -478,6 +680,7 @@ def _images_provenance(
     rows: list[dict[str, Any]],
     spec: Any,
     split_digests: dict[str, str],
+    head: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Describe a directory run well enough to reproduce its split and cache.
 
@@ -488,6 +691,7 @@ def _images_provenance(
         rows: Scanned rows for both splits.
         spec: Cache identity used for this run.
         split_digests: Digests verified against the active split files.
+        head: Resolved depth-head layout options recorded for auditability.
 
     Returns:
         A provenance mapping that ``run_identity`` digests on resume.
@@ -516,6 +720,7 @@ def _images_provenance(
             },
         },
         "variant": args.variant,
+        "head": head or {},
         "python": platform.python_version(),
         "torch": str(torch.__version__),
     }

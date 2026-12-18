@@ -44,8 +44,11 @@ omni eval depth --root "$OMNI_DATA_HOME" --collection pilot-v3 --benchmarks nyuv
 
 ## Training
 
-The RF-DETR encoder is frozen. Only the transferred DPT decoder trains, and the
-checkpoint stores only that head.
+The RF-DETR encoder base is always frozen; detector and segmentation outputs stay
+bit-identical. Depth training optimizes the transferred DPT decoder plus its optional
+depth-only head layers (RGB refiner, RGB side pyramid, scene attention/cross-stage/FiLM)
+and, when enabled, depth-only encoder side-stream adapters. The checkpoint stores the
+depth head and its optional encoder adapters, never a base copy.
 
 ### Two data sources
 
@@ -150,7 +153,7 @@ flowchart TD
 Per epoch:
 - By default (`adapt_only_epochs: 0`) the full decoder trains from epoch 0. Raise it to train only the adapter projections for the first N epochs.
 - Validation uses EMA weights. `best_model.pt` keeps the best EMA state.
-- Selection is on `selection_metric`: `val_loss` by default, or the evaluator-aligned `val_abs_rel` / `val_delta1` computed on the same validation split. Every mode is stored minimized (`val_delta1` as `1 - delta1`) so patience and best-epoch bookkeeping share one direction. Held-out benchmarks never select.
+- Selection is on one fixed `selection_metric`, `val_abs_rel_macro` by default (source-macro aligned inverse-depth `abs_rel`); `val_loss`, `val_abs_rel` and `val_delta1` remain available. Every mode is stored minimized (`val_delta1` as `1 - delta1`) so patience and best-epoch bookkeeping share one direction. A selection guard rejects an improvement that regresses aggregate `val_abs_rel` or combined ordinal pair accuracy by more than `selection_guard_tolerance`; rejected epochs are recorded in history and artifacts. Held-out benchmarks never select.
 - The base fingerprint is checked before and after the run.
 
 ### Data contract
@@ -167,27 +170,34 @@ Per epoch:
 
 - Native square sizes: `seg-nano` 312, `seg-small` 384, `seg-medium` 432, `seg-large` 504, `seg-xlarge` 624, `seg-2xlarge` 768.
 - Extra depth-only images are in `train`. Validation and checkpoint selection use only `valid`.
-- Validation loss is also grouped by source: a sample's explicit `source`, else its top-level directory, else `root`. Those per-source means are written to `history.jsonl` as `val_sources`.
+- Validation loss is also grouped by source: a sample's explicit `source`, else its top-level directory, else `root`. Those per-source means are written to `history.jsonl` as `val_sources`; full per-source dense/ordinal summaries are written under `validation_sources` and `validation/epoch-NNNN/metrics.json`.
+- Collection labels may carry optional `sky_mask`; it is cropped, resized and flipped with the depth label. `--images` cache entries do not store a sky mask, so sky supervision requires collection labels that contain `sky_mask`.
+- If any sample in a batch carries `sky_mask`, missing samples in that batch are treated as all-false rather than disabling sky handling for the whole batch.
 
 ### Loss
 
 Defaults are in [configs/da-adapt.yaml](configs/da-adapt.yaml).
 The optional [configs/da-adapt-v2.yaml](configs/da-adapt-v2.yaml) recipe targets ordinal ordering (DA-2K), SSI overfitting, and long-epoch EMA stability; select it with `--config`.
 
-- **Trimmed SSI L1** on inverse depth: prediction and target are each normalized to zero median and unit mean absolute deviation on valid pixels (differentiable), so the loss is affine-invariant without a detached fit. The largest 20% residuals are dropped; validation keeps every pixel.
-- **Multi-scale gradient matching** on a masked 2×2-average pyramid over the normalized maps, 4 levels, weight 2.0. Pooled cells are kept only where all four source pixels are valid, so a high-frequency edge is averaged rather than aliased by strided subsampling.
-- **Sampled ordinal ranking**: half local neighbors, half uniform pairs on the normalized maps, weight 0.1. Uses teacher labels, not DA-2K pairs.
+- **Trimmed global SSI L1** on inverse depth: prediction and target are each normalized to zero median and unit mean absolute deviation on valid (non-sky) pixels, so the loss is affine-invariant without a detached fit. The largest 20% residuals are dropped; validation keeps every pixel.
+- **Local-patch SSI**, weight `0.5`: deterministic near-square patch grid (about 8 tiles) normalized per patch, keeping patches that clear `local_ssi_min_coverage` and a target-spread floor of `0.05 × global MAD`.
+- **Multi-scale gradient matching** on a masked 2×2-average pyramid over the normalized maps, up to 4 levels, weight 2.0. Supports `l1`, `huber` (`gradient_huber_delta`) or `charbonnier` residuals and optional `gradient_trim`. Pooled cells are kept only where all four source pixels are valid.
+- **Sampled ordinal ranking**, weight `0.5`, 4096 pairs, temperature `0.3`, margin `0.05`: default mixture is 35% local pairs within Chebyshev radius 4, 50% global quantile-bin pairs separated by at least 4 bins, and the remaining 15% uniform pairs; optional hard pair fraction defaults to 0. Uses teacher labels, not DA-2K pairs.
 - **Positive-scale guard**: hinge when the prediction/target correlation drops below 0.1, plus a variance floor for constant maps.
-- **Native-grid term**, weight 0.25, when the head output and target resolutions differ. The DPT head now predicts at the dataset resolution, so this term is inactive by default.
-- Images with fewer than 16 valid pixels are skipped and counted.
+- **Optional sky term**, off by default (`sky_weight: 0.0`, start ~0.1 if enabled): when a `sky_mask` is present, global median/MAD normalization excludes sky and sky pixels are supervised toward a far target `5th-percentile-valid-depth × sky_relative_depth` normalized in the same space.
+- **Negative-depth and penalty terms**: `negative_weight: 1.0`, `order_penalty: 0.1`.
+- **Native-grid term**, weight 0.25, when the head output and target resolutions differ, using the same terms minus ranking and penalty.
+- `mask_erode_px` optionally erodes the supervised validity mask; `min_source_valid_fraction` skips images whose recorded label valid fraction is below the threshold.
+- Images with fewer than 16 valid (and non-sky) pixels are skipped and counted.
 - `space: inverse` (default) matches labels and evaluation. `space: depth` is a different objective.
+- Total: `ssi + local_ssi_weight·local_ssi + gradient_weight·gradient + negative_weight·negative + order_penalty·penalty + ranking_weight·ranking + sky_weight·sky`, plus `stride_weight·native` when present.
 
 ### Optimizer and schedule
 
-- Adapter projections (`reassemble`, `neck.convs`) use `lr` (2e-4). Transferred fusion/head weights use `lr_preserve` (4e-5).
+- Depth-only layers (`reassemble`/`neck.convs`, RGB refiner/pyramid, scene attention/cross-stage/FiLM, encoder side-stream adapters) use `lr` (2e-4). Transferred fusion/head weights use `lr_preserve` (4e-5).
 - No weight decay on biases or normalization parameters.
 - Warmup and cosine decay per optimizer step. Gradient clipping after accumulation.
-- EMA decay is a ceiling: the step-based ramp `min(decay, (1+n)/(10+n))` reaches 0.995 after roughly 1,790 optimizer steps, or 0.999 after roughly 8,990 with v2. Effective batch is `batch_size × accumulation` (default 16).
+- EMA decay is a ceiling: the step-based ramp `min(decay, (1+n)/(10+n))` reaches 0.995 after roughly 1,790 optimizer steps, 0.999 after roughly 8,990 with v2, or 0.9995 after roughly 18,000 with v3. Effective batch is `batch_size × accumulation` (default 16).
 - Gradient accumulation weights each microbatch by its supervised image count, so it matches a single batch over the window.
 - CUDA FP16 uses a gradient scaler. A skipped overflow skips that optimizer, EMA and scheduler step. BF16 needs no scaler. CPU is FP32 only.
 
@@ -199,13 +209,17 @@ The recipe is a starting point, not a tuned optimum. Variant, device and precisi
 |---|---|
 | Run | `epochs` 20, `batch_size` 4, `accumulation` 4, `workers` 2, `grad_clip` 1.0, `seed` 42 |
 | Optimizer | `lr` 2e-4, `lr_preserve` 4e-5, `weight_decay` 0.01, `warmup_fraction` 0.05, `min_lr` 1e-6, `ema_decay` 0.995 |
-| Augmentation (train only) | `horizontal_flip` 0.5, `crop_prob` 0.5 with `crop_scale` 0.5–1.0 and `crop_ratio` 0.75–1.33 (depth and masks cropped with the RGB), `photometric: true`, brightness/contrast/saturation 0.2, hue 0.02 |
-| Loss | `space` inverse, `ssi_trim` 0.2, `gradient_weight` 2.0, `gradient_scales` 4, `ranking_weight` 0.1, `ranking_pairs` 2048, `ranking_temperature` 1.0, `ranking_local_fraction` 0.5, `stride_weight` 0.25, `order_penalty` 0.1, `negative_weight` 1.0, `mask_erode_px` 0 |
-| Schedule and validation | `adapt_only_epochs` 0, `patience` 5, `min_valid_pixels` 16, `val_diagnostics` 512 (0 disables), `selection_metric` `val_loss` |
+| Augmentation (train only) | `horizontal_flip` 0.5, full-frame default `crop_prob` 0.0 (`crop_scale` 0.5–1.0, `crop_ratio` 0.75–1.33 when a crop baseline is requested), `photometric: true`, brightness/contrast/saturation 0.2, hue 0.02 |
+| Loss | `space` inverse, `ssi_trim` 0.2, `local_ssi_weight` 0.5 (`local_ssi_patches` 8, `local_ssi_min_coverage` 0.5, `local_ssi_spread_floor` 0.05), `gradient_weight` 2.0, `gradient_scales` 4, `gradient_loss` l1 (`gradient_huber_delta` 0.1, `gradient_trim` 0), `ranking_weight` 0.5, `ranking_pairs` 4096, `ranking_temperature` 0.3, `ranking_margin` 0.05, `ranking_local_fraction` 0.35, `ranking_global_fraction` 0.5, `ranking_hard_fraction` 0.0, `ranking_local_radius` 4, `stride_weight` 0.25, `order_penalty` 0.1, `negative_weight` 1.0, `sky_weight` 0.0, `mask_erode_px` 0, `min_source_valid_fraction` 0 |
+| Schedule and validation | `adapt_only_epochs` 0, `patience` 5, `min_valid_pixels` 16, `val_diagnostics` full validation by default (`0` disables, positive values cap for smoke tests), `selection_metric` `val_abs_rel_macro`, `selection_guard_tolerance` 0.002, `validation_macro_min_images` 100 |
 
 Notes:
 - The CLI seeds Python, NumPy and Torch before the model is built, so `--seed` also fixes the initial weights of a `--random-head` run.
-- `val_diagnostics` samples the validation split by even stride and reports evaluator-aligned teacher agreement (`abs_rel`, `delta1`, …) plus a failure rate. It drives selection when `selection_metric` is `val_abs_rel` or `val_delta1`; it never reads a held-out benchmark.
+- Full validation reports inverse-depth teacher-agreement dense metrics (`abs_rel`, `sq_rel`, `rmse`, `rmse_log`, `log10`, `delta1/2/3`) after robust positive-scale affine alignment, deterministic global/local ordinal pair accuracy, per-source means, aggregate and source-macro means, and explicit skipped/failed counts. It never reads a held-out benchmark.
+- Dense validation metrics stay in aligned inverse-depth units (not the metric-depth held-out evaluator space); aligned pixels that are nonpositive fail explicitly as `nonpositive_aligned_depth`.
+- `da-adapt-v2.yaml` retains legacy loss switches (`local_ssi_weight: 0`, no global/hard ranking fractions, legacy local gap `0.001`) to reproduce the historical loss; both `da-adapt.yaml` and `da-adapt-v2.yaml` use full validation and `val_abs_rel_macro` selection.
+- The optional `da-adapt-v3.yaml` is the 30-epoch, `ema_decay: 0.9995` main-budget recipe.
+- New RGB/scene head layers and encoder adapters are constructed by default in the model/CLI. For a baseline ablation pass `--no-depth-rgb-refiner --depth-rgb-pyramid 0 --no-depth-cross-stage --no-depth-film`, and `--depth-encoder-adapters` only when targeting the encoder side-stream; the resolved head layout is recorded in `run.json` provenance and checkpoints.
 
 ## Outputs
 
@@ -213,25 +227,28 @@ Notes:
 |---|---|
 | `checkpoints/best_model/best_model.pt`, `checkpoints/best_model/depth_head.pt` | The best checkpoint saved twice as separate identical wrapped payloads (schema/kind/fingerprint + `depth_head_state_dict`), both inside the `best_model/` directory |
 | `checkpoints/training_state.pt` | Latest raw head, EMA, optimizer, schedule, FP16 scaler, Python/NumPy/CPU/CUDA RNG state |
-| `history.jsonl` | Per-epoch losses, per-source validation losses, selection metric and objective, diagnostic failure rate, loss parts, stage, counts, learning rates, timing, peak GPU memory |
+| `history.jsonl` | Per-epoch losses, per-source validation losses, full-validation dense/ordinal diagnostics and macro values, selection metric/objective/guard result, validation artifact paths, loss parts, stage, counts, learning rates, timing, peak GPU memory |
+| `validation/epoch-NNNN/metrics.json` | Full-validation aggregate, source-macro, per-source dense/ordinal metrics, coverage/failures, loss parts, guard/objective, checkpoint path+sha256, recipe and head architecture |
+| `validation/epoch-NNNN/per_image.jsonl`, `failures.json` | One row per validation image (dense/ordinal/valid counts/status) and explicit failed/skipped image ids with reasons |
+| `validation/epoch-NNNN/metrics.png`, `plots/validation_metrics.png` | Per-epoch validation metric snapshot and multi-panel running history plot (dense errors, threshold/ordinal accuracy, per-source metrics, coverage/failures, selected best/latest epochs and selection metric) |
+| `validation/latest.json` | Pointer to the newest committed epoch validation metrics; text validation artifacts are kept when model checkpoints are pruned |
 | `recipe.json` | Resolved hyperparameters |
 | `run.json` | Provenance written at start: the launching command (`argv`, shell-quoted `line`, `cwd`), the resolved CLI arguments, git commit and dirty flag, identity hashes, hardware and versions. Updated at the end with status and final/best epoch |
 | `checkpoints/epoch-NNNN/` | One directory per epoch, holding the EMA head (`epoch-NNNN.pt`), its task-named copy (`depth_head.pt`) and the resumable snapshot (`state-NNNN.pt`). Newest `--keep-checkpoints` (default 5) epoch directories are kept, plus the best epoch (`--keep-best`, default 1), which is also saved to `checkpoints/best_model/best_model.pt` and `checkpoints/best_model/depth_head.pt`. All model files live under `checkpoints/`; earlier flat/grouped layouts are still recognized on resume and pruned by the same rule |
 | `jobs/epoch-NNNN.json` | Commit records written after each epoch's checkpoint and history row are on disk |
 | `jobs/final.json` | Final commit record written when the run finishes |
-| `plots/*.png` | Loss, loss parts, learning rate, supervision, timing, memory, diagnostics; regenerated by the background worker |
+| `plots/*.png` | Loss, loss parts, learning rate, supervision, timing, memory, diagnostics and `validation_metrics`; regenerated by the background worker |
 | `reports/epoch-NNNN/status.json` | Plot status per epoch: `done`, `skipped` (superseded by a newer epoch) or `failed` with the reason |
 | `cache-stats.json` | `--images` runs only: cache path, fill counters, failure count, best epoch and loss |
 | `split-rows.json` | `--images` runs only: source stat pairs bound to the split files for reuse on resume |
 
 - Plots and reports are produced by a CPU-only worker process that reads only `history.jsonl` and `jobs/`. It never imports torch or uses the GPU. Training continues if it fails; `--no-report` disables it.
-- Metrics use torchmetrics inside the synchronous validation pass, on CPU-side values. Zero-shot validation mAP50 selects checkpoints; mAP50-95 is logged but not used for selection. Depth diagnostics come from `omni.metrics.depth.DepthDiagnostics`, which matches `pseudo_label_diagnostics` exactly.
+- Validation scoring runs per-image NumPy metrics in a bounded CPU thread pool during the pass (no retained full-validation prediction arrays); JSON/JSONL artifacts are written synchronously with the checkpoint commit, while plots are best-effort from the CPU report worker. Zero-shot validation mAP50 selects checkpoints; mAP50-95 is logged but not used for selection. The legacy `omni.metrics.depth.DepthDiagnostics` wrapper remains available for evaluator-style metric-depth diagnostics.
 - Resume checks collection, variant and precision; `--allow-mismatch` can relax collection and precision differences, and the override is recorded in `run.json`.
 - Existing run directories are never overwritten.
 - Checkpoints record collection hashes, variant, Python and torch versions, and that benchmarks were not used.
 - `history.jsonl` epoch fields are zero-based. Console epochs are one-based.
-- Loss parts are raw per-image means. They do not add to the total without the recipe weights.
-- Total: `ssi + gradient_weight·gradient + ranking_weight·ranking + order_penalty·penalty + negative_weight·negative`, plus `stride_weight·native` when present.
+- Loss parts are raw per-image means (except `native`, averaged over images with a native term). They do not add to the total without the recipe weights.
 
 ## Resume (experimental)
 
@@ -245,8 +262,9 @@ omni train depth --root "$OMNI_DATA_HOME" --collection pilot-v3 \
 
 - Checks the collection identity, variant, precision and recipe against `best_model.pt`. `--allow-mismatch` can relax collection and precision differences and is recorded in `run.json`.
 - Restores optimizer, scheduler, EMA, RNG and FP16 scaler state.
-- On `--resume`, `--epochs`, `--patience` and `--selection-metric` can be adjusted. Changing `selection_metric` re-selects `best_model.pt` from the saved history; changing `--epochs` recomputes the cosine schedule and can change the learning rate abruptly.
-- The recipe gained `selection_metric`, `negative_weight` and `mask_erode_px`, and `val_diagnostics` defaulted to 64 before this revision. A run started under the old recipe will fail the identity check on resume; `--allow-mismatch` records the difference and proceeds.
+- On `--resume`, `--epochs`, `--patience` and `--selection-metric` can be adjusted. Changing `selection_metric` re-selects `best_model.pt` from saved history, skipping guard-rejected rows; changing `--epochs` recomputes the cosine schedule and can change the learning rate abruptly.
+- Rollback/resume removes stale `validation/epoch-NNNN/` artifacts at or beyond the resumed epoch and updates `validation/latest.json`; if a crash occurred after writing validation artifacts but before history/state commit, re-running that epoch atomically replaces its uncommitted artifact set.
+- Resume layout validation reads the saved head architecture declaration (including zero-parameter RoPE, attention dim, RGB/scene flags, and encoder adapter blocks/ranks/layers) from `training_state.pt`. Old runs without that architecture declaration fall back to tensor inference and may require matching flags explicitly.
 - `--resume` and `--output` must name the same directory.
 
 ## Held-out evaluation

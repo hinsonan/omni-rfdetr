@@ -274,10 +274,12 @@ def test_resume_selection_metric_recomputes_best_and_patience_from_history(tmp_p
     assert (active["selection_metric"], active["patience"], active["epochs"]) == ("val_loss", 2, 20)
 
 
-@pytest.mark.parametrize("metric", ["val_loss", "val_abs_rel", "val_delta1"])
+@pytest.mark.parametrize("metric", ["val_loss", "val_abs_rel", "val_delta1", "val_abs_rel_macro"])
 def test_selection_metric_picks_best_epoch_and_logs_sources(tmp_path: Path, metric: str) -> None:
     output = tmp_path / "run"
-    recipe = probe_recipe(epochs=3, selection_metric=metric, val_diagnostics=4)
+    recipe = probe_recipe(
+        epochs=3, selection_metric=metric, val_diagnostics=4, validation_macro_min_images=1
+    )
     result = train_depth(
         ProbeModel(), [_tagged(index) for index in range(6)], [_tagged(index) for index in range(4)], recipe,
         output, device=CPU,
@@ -292,6 +294,7 @@ def test_selection_metric_picks_best_epoch_and_logs_sources(tmp_path: Path, metr
             "val_loss": row["val_loss"],
             "val_abs_rel": row["diagnostics"]["abs_rel"],
             "val_delta1": 1.0 - row["diagnostics"]["delta1"],
+            "val_abs_rel_macro": row["diagnostics"]["abs_rel_macro"],
         }[metric]
         assert row["monitored_loss"] == pytest.approx(expected, rel=0, abs=5e-7)
         assert set(row["val_sources"]) == {"coco", "trans"}
@@ -302,7 +305,12 @@ def test_selection_metric_picks_best_epoch_and_logs_sources(tmp_path: Path, metr
 
 @pytest.mark.parametrize(
     ("metric", "expected"),
-    [("val_loss", (0.5, False)), ("val_abs_rel", (float("inf"), False)), ("val_delta1", (float("-inf"), True))],
+    [
+        ("val_loss", (0.5, False)),
+        ("val_abs_rel", (float("inf"), False)),
+        ("val_delta1", (float("-inf"), True)),
+        ("val_abs_rel_macro", (float("inf"), False)),
+    ],
 )
 def test_monitored_value_without_scored_images_cannot_win(metric: str, expected: tuple) -> None:
     summary = EpochSummary(loss=0.5, images=1, skipped=0, loss_parts={})

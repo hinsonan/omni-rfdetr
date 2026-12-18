@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 import torch
 from PIL import Image, ImageOps
+from torch.nn import functional as F  # noqa: N812
 from torch.utils.data import Dataset
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
@@ -221,6 +222,7 @@ class OmniDataset(Dataset[dict[str, Any]]):
         if "depth" in self.tasks:
             targets["depth"] = self._depth_target(row, width, height, hw, flip, crop)
         return {
+            "index": index,
             "sample_id": row["sample_id"],
             "source": row["source"],
             "partition": row["partition"],
@@ -369,6 +371,11 @@ class OmniDataset(Dataset[dict[str, Any]]):
                 raise ValueError("Invalid depth/mask dtype.")
             inverse = torch.from_numpy(arrays["inverse_depth"].astype(np.float32))
             valid = torch.from_numpy(arrays["valid_mask"].copy())
+            sky: torch.Tensor | None = None
+            if "sky_mask" in arrays.files:
+                sky = torch.from_numpy(arrays["sky_mask"].copy())
+                if sky.dtype != torch.bool or sky.shape != inverse.shape:
+                    raise ValueError("Invalid sky_mask dtype/shape in depth label.")
             if (
                 arrays["original_wh"].tolist() != [width, height]
                 or list(inverse.shape) != reference["label_hw"]
@@ -382,18 +389,44 @@ class OmniDataset(Dataset[dict[str, Any]]):
             top, left, crop_h, crop_w = pixel_crop(crop, int(inverse.shape[0]), int(inverse.shape[1]))
             inverse = inverse[top : top + crop_h, left : left + crop_w]
             valid = valid[top : top + crop_h, left : left + crop_w]
+            if sky is not None:
+                sky = sky[top : top + crop_h, left : left + crop_w]
         inverse, valid = masked_resize(inverse, valid, hw)
+        if sky is not None and tuple(sky.shape) != hw:
+            sky = _resize_sky_mask(sky, hw)
         valid = valid & torch.isfinite(inverse) & (inverse > 0)
         inverse = torch.where(valid, inverse, 0)
         if flip:
             inverse, valid = inverse.flip(-1), valid.flip(-1)
-        return {
+            if sky is not None:
+                sky = sky.flip(-1)
+        result = {
             "inverse_depth": inverse,
             "valid_mask": valid,
             "kind": reference["kind"],
             "supervision": reference["supervision"],
             "source_valid_fraction": reference["valid_fraction"],
         }
+        if sky is not None:
+            result["sky_mask"] = sky
+        return result
+
+
+def _resize_sky_mask(sky: torch.Tensor, hw: tuple[int, int]) -> torch.Tensor:
+    """Resize a binary sky mask to the output geometry with bilinear thresholding.
+
+    Args:
+        sky: Boolean ``[H,W]`` sky mask.
+        hw: Output ``(height,width)``.
+
+    Returns:
+        Boolean ``[H,W]`` sky mask at ``hw``.
+    """
+    downsampling = hw[0] < sky.shape[0] or hw[1] < sky.shape[1]
+    weights = F.interpolate(
+        sky.float()[None, None], size=hw, mode="bilinear", align_corners=False, antialias=downsampling
+    )[0, 0]
+    return weights >= 0.5
 
 
 def _validate_options(
