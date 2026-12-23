@@ -73,39 +73,9 @@ def _coco_selection(
     return manifest
 
 
-def test_zsd_writes_base_novel_classes_and_dataset(sel: DetectionSelections) -> None:
-    assert prepare_detection(sel.config("zsd", "zsd")) == 0
-    output = sel.root / "datasets/detection/zsd"
-    assert {path.name for path in output.iterdir()} == {
-        "dataset.json", "classes.json", "DATACARD.md", "train.jsonl", "valid.jsonl", "test.jsonl",
-        "train", "valid", "test", "_omni_assets.json",
-    }
-    dataset = json.loads((output / "dataset.json").read_text())
-    assert dataset["protocol"] == "zsd"
-    assert dataset["counts"] == {"train": 1, "valid": 1, "test": 5}
-    assert dataset["sources"]["base"]["selection"] == "coco/base"
-    assert dataset["sources"]["novel"]["selection"] == "openimages/novel"
-    assert "classes.json" in dataset["files"]
-
-    classes = json.loads((output / "classes.json").read_text())
-    assert classes["novel"] == ["telescope", "wheelchair"]
-    assert "furniture" in classes["excluded"]
-    assert "car" in classes["base"]
-
-    base_rows = sel.rows(output / "train.jsonl") + sel.rows(output / "valid.jsonl")
-    novel_rows = sel.rows(output / "test.jsonl")
-    assert len(base_rows) == 2
-    assert len(novel_rows) == 5
-    assert {row["partition"] for row in base_rows} == {"train", "valid"}
-    assert {row["partition"] for row in novel_rows} == {"test"}
-    assert all(box["class"] in classes["base"] for row in base_rows for box in row["targets"]["detection"]["boxes"])
-    assert all(box["class"] in classes["novel"] for row in novel_rows for box in row["targets"]["detection"]["boxes"])
-    assert base_rows[0]["image"]["width"] == 8
-    assert base_rows[0]["image"]["height"] == 6
-    person = next(row for row in base_rows if row["source"]["image_id"] == 1)
-    assert person["targets"]["detection"]["boxes"][0]["bbox"] == [1.0, 1.0, 3.0, 4.0]
-    # The same zsd layout must pass the data verifier once published.
-    assert main(["data", "verify", "--root", str(sel.root)]) == 0
+def test_zsd_protocol_is_rejected(sel: DetectionSelections) -> None:
+    with pytest.raises(ValueError, match="omni data prepare lvis"):
+        prepare_detection(sel.config("zsd", "zsd"))
 
 
 def test_fsod_samples_exact_shots_and_disjoint_query(sel: DetectionSelections) -> None:
@@ -200,17 +170,18 @@ def test_dry_run_writes_nothing_and_repeat_verifies(sel: DetectionSelections) ->
 def test_insufficient_shots_and_name_conflict_are_errors(sel: DetectionSelections) -> None:
     with pytest.raises(ValueError, match="Not enough images"):
         prepare_detection(sel.config("too-few", "fsod", shots=5))
-    assert prepare_detection(sel.config("same", "zsd")) == 0
+    assert prepare_detection(sel.config("same", "fsod", shots=2)) == 0
     with pytest.raises(ValueError, match="already exists"):
         prepare_detection(sel.config("same", "fsod", shots=2))
 
 
 def test_cli_dispatches_detection_prepare(sel: DetectionSelections) -> None:
     assert main([
-        "data", "prepare", "detection", "--root", str(sel.root), "--protocol", "zsd", "--name", "cli-zsd",
-        "--base-selection", "coco/base", "--novel-selection", "openimages/novel", "--min-instances", "2",
+        "data", "prepare", "detection", "--root", str(sel.root), "--protocol", "fsod", "--name", "cli-fsod",
+        "--base-selection", "coco/base", "--novel-selection", "openimages/novel",
+        "--min-instances", "2", "--shots", "2",
     ]) == 0
-    assert (sel.root / "datasets/detection/cli-zsd/dataset.json").is_file()
+    assert (sel.root / "datasets/detection/cli-fsod/dataset.json").is_file()
 
 
 def test_train_valid_categories_exclude_novel_and_preserve_oi_flags_and_clamp_boxes(sel: DetectionSelections) -> None:
@@ -226,7 +197,7 @@ def test_train_valid_categories_exclude_novel_and_preserve_oi_flags_and_clamp_bo
     manifest["sources"][0] = manifest_asset_record(sel.root, boxes_path)
     sel.novel_manifest.write_text(json.dumps(manifest))
 
-    assert prepare_detection(sel.config("flags-clamp", "zsd")) == 0
+    assert prepare_detection(sel.config("flags-clamp", "fsod", shots=2)) == 0
     output = sel.root / "datasets/detection/flags-clamp"
     classes = json.loads((output / "classes.json").read_text())
     for split in ("train", "valid"):
@@ -257,10 +228,10 @@ def test_strict_zsd_excludes_base_images_with_novel_boxes(sel: DetectionSelectio
         role="train",
     )
     config = replace(
-        sel.config("strict-zsd", "zsd", shots=5), base_manifest=base_manifest, novel_manifest=sel.novel_manifest
+        sel.config("strict-fsod", "fsod", shots=2), base_manifest=base_manifest, novel_manifest=sel.novel_manifest
     )
     assert prepare_detection(config) == 0
-    output = sel.root / "datasets/detection/strict-zsd"
+    output = sel.root / "datasets/detection/strict-fsod"
     base_ids = {
         row["source"]["image_id"] for split in ("train", "valid") for row in sel.rows(output / f"{split}.jsonl")
     }
