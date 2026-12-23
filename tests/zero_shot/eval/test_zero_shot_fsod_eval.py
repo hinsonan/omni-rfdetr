@@ -13,7 +13,7 @@ import torch
 from factories import FEW_SHOT_FEATURE_KEY, StubFewShotModel, fake_build_text_bank
 from PIL import Image
 
-from omni.data.fsod import support_order_key
+from omni.data.detection.zeroshot import support_order_key
 from omni.zero_shot.eval.common import ZeroShotEvalConfig
 from omni.zero_shot.eval.fsod import (
     _check_disjoint,

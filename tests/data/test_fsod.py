@@ -12,7 +12,7 @@ from factories import BOX_HEADER, BOX_ROWS, DetectionSelections, manifest_asset_
 from PIL import Image
 
 from omni import main
-from omni.data.fsod import prepare_detection
+from omni.data.detection.zeroshot import prepare_detection
 from omni.zero_shot.eval.fsod import nested_support_rows
 
 
@@ -161,7 +161,7 @@ def test_fsod_episodes_are_optional_and_deterministic(sel: DetectionSelections) 
 
 def test_eval_k_shot_support_is_a_prefix_of_the_published_order() -> None:
     """Evaluating a 10-shot support set at k shots matches a direct k-shot build."""
-    from omni.data.fsod import _sample_shots
+    from omni.data.detection.zeroshot import _sample_shots
 
     classes = ["telescope", "wheelchair"]
     pool = []

@@ -18,7 +18,7 @@ from factories import (
     zero_shot_text_bank,
 )
 
-from omni.data.fsod import prepare_detection
+from omni.data.detection.zeroshot import prepare_detection
 from omni.zero_shot.cli import _detect_inputs
 from omni.zero_shot.eval.common import ZeroShotEvalConfig
 from omni.zero_shot.eval.eval import evaluate_detection

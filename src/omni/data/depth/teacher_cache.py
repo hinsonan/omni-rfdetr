@@ -33,7 +33,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from omni.core.storage import atomic_write_bytes
-from omni.data.teacher_pins import TEACHER
+from omni.data.depth.label_config import TEACHER
 
 DEFAULT_PREPROCESS = "da3-upper-bound-504"
 

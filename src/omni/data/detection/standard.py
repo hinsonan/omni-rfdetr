@@ -23,9 +23,9 @@ from PIL import Image
 
 from omni.core.paths import resolve_selection
 from omni.core.storage import json_bytes, verify_record
-from omni.data.collection_rows import read_manifest
 from omni.data.layout import publish_layout
 from omni.data.sources import OPENIMAGES_BOXES, OPENIMAGES_CLASSES, TEST, TRAIN, VALID
+from omni.data.subset import read_manifest
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:

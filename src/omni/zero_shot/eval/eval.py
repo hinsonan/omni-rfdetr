@@ -21,8 +21,8 @@ from PIL import Image
 from omni.core.artifacts import command_state, write_json
 from omni.core.paths import resolve_dataset
 from omni.core.storage import sha256
+from omni.data.detection.readers import read_published_classes, read_published_partition, validate_published_splits
 from omni.zero_shot.core.checkpoint import load_zero_shot_head
-from omni.zero_shot.core.index import read_published_classes, read_published_partition, validate_published_splits
 from omni.zero_shot.eval.common import (
     ZeroShotEvalConfig,
     benchmark_block,

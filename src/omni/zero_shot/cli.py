@@ -18,7 +18,7 @@ from omni.core.artifacts import best_head_path
 from omni.core.cli import add_artifact_arguments, artifact_options
 from omni.core.paths import resolve_dataset, resolve_run_output
 from omni.core.runtime import NATIVE_RESOLUTION, resolve_device_precision
-from omni.zero_shot.core.index import read_published_classes, validate_published_splits
+from omni.data.detection.readers import read_published_classes, validate_published_splits
 from omni.zero_shot.eval.common import ZeroShotEvalConfig
 
 if TYPE_CHECKING:

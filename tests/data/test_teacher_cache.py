@@ -11,7 +11,7 @@ from unittest import mock
 import numpy as np
 import pytest
 
-from omni.data.teacher_cache import (
+from omni.data.depth.teacher_cache import (
     CacheSpec,
     cache_key,
     entry_path,
@@ -231,7 +231,7 @@ def test_held_lock_raises_and_is_not_stolen(tmp_path: Path) -> None:
     cache.mkdir()
     lock = cache / "index.json.lock"
     lock.write_bytes(b"someone-else")
-    with mock.patch("omni.data.teacher_cache._LOCK_TIMEOUT_SECONDS", 0.1):
+    with mock.patch("omni.data.depth.teacher_cache._LOCK_TIMEOUT_SECONDS", 0.1):
         with pytest.raises(RuntimeError):
             update_index(cache, phase="scan")
     assert lock.exists()
@@ -240,7 +240,7 @@ def test_held_lock_raises_and_is_not_stolen(tmp_path: Path) -> None:
 
 def test_lock_is_released_when_the_write_fails(tmp_path: Path) -> None:
     cache = tmp_path / "cache"
-    with mock.patch("omni.data.teacher_cache._write_index", side_effect=ValueError("boom")):
+    with mock.patch("omni.data.depth.teacher_cache._write_index", side_effect=ValueError("boom")):
         with pytest.raises(ValueError):
             update_index(cache, phase="scan")
     assert not (cache / "index.json.lock").exists()

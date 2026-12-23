@@ -31,7 +31,7 @@ from torch.utils.data import DataLoader
 
 from omni import main
 from omni.core.storage import json_bytes
-from omni.data.collection import CollectionConfig, prepare_collection
+from omni.data.depth.collection import CollectionConfig, prepare_collection
 from omni.depth.training.dataset import OmniDataset
 
 requires_pycocotools = pytest.mark.skipif(
@@ -71,8 +71,8 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 def _fake_labelling() -> Iterator[None]:
     """Swap the DA3 teacher and image preparation for CPU fakes."""
     with (
-        patch("omni.data.label_session.Teacher", FakeTeacher),
-        patch("omni.data.label_session._prepare_row", fake_prepare),
+        patch("omni.data.depth.label_session.Teacher", FakeTeacher),
+        patch("omni.data.depth.label_session._prepare_row", fake_prepare),
     ):
         yield
 
@@ -111,7 +111,7 @@ def test_published_index_has_one_line_per_row(fx: CollectionFixture) -> None:
 
 
 def test_extra_partition_trains_beyond_coco(fx: CollectionFixture) -> None:
-    from omni.data.pseudo_labels import LabelConfig, generate_labels
+    from omni.data.depth.pseudo_labels import LabelConfig, generate_labels
     from omni.depth.training.build import build_datasets, verify_datasets
 
     extra = add_openimages(fx.root, fx.paths["depth"])
@@ -131,7 +131,7 @@ def test_extra_partition_trains_beyond_coco(fx: CollectionFixture) -> None:
 
 
 def test_depth_training_dataset_and_preparation_api(fx: CollectionFixture) -> None:
-    from omni.data.pseudo_labels import LabelConfig, generate_labels
+    from omni.data.depth.pseudo_labels import LabelConfig, generate_labels
     from omni.depth.training.build import build_datasets, verify_datasets
 
     labels = LabelConfig(root=fx.root, manifests=(fx.paths["train"], fx.paths["val"]), dry_run=True)
@@ -166,8 +166,8 @@ def test_prepare_resolves_a_named_label_set(fx: CollectionFixture) -> None:
 
 
 def test_auto_label_prepare_builds_and_reuses_a_complete_label_set(fx: CollectionFixture) -> None:
-    from omni.data.label_config import LabelConfig
-    from omni.data.prepare import prepare_depth
+    from omni.data.depth.label_config import LabelConfig
+    from omni.data.depth.prepare import prepare_depth
 
     command = [
         "data", "prepare", "depth", "--root", str(fx.root), "--name", "auto",
@@ -185,7 +185,7 @@ def test_auto_label_prepare_builds_and_reuses_a_complete_label_set(fx: Collectio
     assert json.loads((labels / "manifest.json").read_text())["status"] == "complete"
     cache_before = {path.name: path.read_bytes() for path in (labels / "manifest.json", labels / "recipe.json")}
     with patch(
-        "omni.data.label_session.Teacher",
+        "omni.data.depth.label_session.Teacher",
         side_effect=AssertionError("a complete label set must be reused"),
     ):
         assert main([
@@ -460,7 +460,7 @@ def test_reproducible_flips_and_portable_paths(fx: CollectionFixture) -> None:
 
 
 def test_pinned_held_out_bundle_stays_out_of_training(fx: CollectionFixture) -> None:
-    from omni.data.pseudo_labels import LabelConfig, generate_labels
+    from omni.data.depth.pseudo_labels import LabelConfig, generate_labels
 
     image_path = fx.root / "raw/da2k/528f83c/image.png"
     image_path.parent.mkdir(parents=True)

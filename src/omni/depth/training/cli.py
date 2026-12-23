@@ -541,9 +541,9 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     _validate_image_args(args)
     output = resolve_run_output(args.output, args.resume)
     from omni.core.trainer import seed_all
-    from omni.data.split_snapshot import SPLIT_SNAPSHOT, write_split_snapshot
-    from omni.data.teacher_cache import CacheSpec, record_index
-    from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION
+    from omni.data.depth.label_config import CODE_REVISION, MODEL_REVISION
+    from omni.data.depth.splits import SPLIT_SNAPSHOT, write_split_snapshot
+    from omni.data.depth.teacher_cache import CacheSpec, record_index
     from omni.depth.training.fill import attach_teacher, make_teacher_factory
     from omni.depth.training.imgdir import build_imgdir_datasets
     from omni.depth.training.train import train_depth
@@ -698,7 +698,7 @@ def _images_provenance(
     """
     import torch
 
-    from omni.data.split_snapshot import image_stat_digest
+    from omni.data.depth.splits import image_stat_digest
 
     return {
         "images": {
@@ -735,8 +735,8 @@ def _image_rows_for_run(
         ``(rows, binding, source)`` where ``source`` is ``"snapshot"`` for the run-local
         rows, ``"index"`` for a saved stat index, or ``"scan"`` for a fresh stat or scan.
     """
-    from omni.data.image_source import read_split_index
-    from omni.data.split_snapshot import SPLIT_SNAPSHOT, load_split_snapshot
+    from omni.data.depth.image_source import read_split_index
+    from omni.data.depth.splits import SPLIT_SNAPSHOT, load_split_snapshot
 
     explicit = args.split is not None and not args.rescan
     split = (args.split if explicit else cache / "splits").expanduser().resolve()
@@ -841,7 +841,7 @@ def _rows_for(
         scan or stat pass. ``paths`` and ``digests`` are the split's validated lists when
         they were read, otherwise ``None``.
     """
-    from omni.data.image_source import read_split_rows, scan_image_directory
+    from omni.data.depth.image_source import read_split_rows, scan_image_directory
 
     cache_split = (cache / "splits").resolve()
     use_index = not bool(args.verify_bytes)
@@ -986,7 +986,7 @@ def _estimated_cache_bytes(missing_count: int, teacher_resolution: int, storage_
     Returns:
         Estimated bytes; ``0`` when nothing is missing.
     """
-    from omni.data.teacher_cache import estimate_entry_bytes
+    from omni.data.depth.teacher_cache import estimate_entry_bytes
 
     return missing_count * estimate_entry_bytes(teacher_resolution, storage_dtype)
 
@@ -1083,8 +1083,8 @@ def _dry_run_image_path(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     Returns:
         ``0`` once the split is valid.
     """
-    from omni.data import teacher_cache
-    from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION
+    from omni.data.depth import teacher_cache
+    from omni.data.depth.label_config import CODE_REVISION, MODEL_REVISION
 
     _validate_image_args(args)
     root = args.images.resolve()
@@ -1129,7 +1129,7 @@ def _print_rows_source(args: argparse.Namespace, cache: Path, source: str) -> No
     """
     from datetime import datetime, timezone
 
-    from omni.data.split_index import SPLIT_INDEX
+    from omni.data.depth.splits import SPLIT_INDEX
 
     if source != "index":
         print("split_rows=fresh stat")

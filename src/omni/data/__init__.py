@@ -11,16 +11,16 @@ from typing import Any
 
 #: Public name -> module that defines it. Keep in sync with ``__all__``.
 _LAZY_EXPORTS = {
-    "CollectionConfig": "collection",
+    "CollectionConfig": "depth.collection",
     "DatasetSpec": "sources",
     "FetchConfig": "fetch",
     "FetchJob": "subset",
-    "LabelConfig": "label_config",
+    "LabelConfig": "depth.label_config",
     "Source": "sources",
     # ``fetch`` is both the module name and its public function.
     "fetch": "fetch",
-    "generate_labels": "pseudo_labels",
-    "prepare_collection": "collection",
+    "generate_labels": "depth.pseudo_labels",
+    "prepare_collection": "depth.collection",
 }
 
 __all__ = sorted(_LAZY_EXPORTS)

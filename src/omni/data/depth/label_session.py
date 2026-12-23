@@ -23,8 +23,8 @@ from omni.core.storage import (
     safe_path,
     sha256,
 )
-from omni.data.label_config import LabelConfig
-from omni.data.teacher import PreparedImage, Teacher, prepare_image
+from omni.data.depth.label_config import LabelConfig
+from omni.data.depth.teacher import PreparedImage, Teacher, prepare_image
 
 #: Upper bound applied before float16 cast so near-foreground inverse depth never overflows to inf.
 _FLOAT16_MAX_SAFE = 65000.0

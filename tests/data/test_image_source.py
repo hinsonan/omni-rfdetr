@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from omni.data.image_source import scan_image_directory
+from omni.data.depth.image_source import scan_image_directory
 
 
 @pytest.fixture

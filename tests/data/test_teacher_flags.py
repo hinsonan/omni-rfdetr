@@ -7,7 +7,7 @@ import pytest
 import torch
 from PIL import Image
 
-from omni.data.teacher import Teacher, prepare_image
+from omni.data.depth.teacher import Teacher, prepare_image
 
 
 def _bare_teacher() -> Teacher:

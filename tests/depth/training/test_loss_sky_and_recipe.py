@@ -7,7 +7,7 @@ import pytest
 import torch
 from factories import make_collection_root, manifest_asset_record, pattern, write_json
 
-from omni.data.collection import CollectionConfig, prepare_collection
+from omni.data.depth.collection import CollectionConfig, prepare_collection
 from omni.depth.training.build import build_datasets
 from omni.depth.training.losses import adaptation_loss
 from omni.depth.training.recipe import DepthRecipe

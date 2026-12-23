@@ -10,10 +10,10 @@ import pytest
 import torch
 from PIL import Image
 
-from omni.data import teacher_cache
-from omni.data.cache_fill import fill_cache
-from omni.data.teacher_cache import CacheSpec, estimate_entry_bytes
-from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION
+from omni.data.depth import teacher_cache
+from omni.data.depth.cache_fill import fill_cache
+from omni.data.depth.label_config import CODE_REVISION, MODEL_REVISION
+from omni.data.depth.teacher_cache import CacheSpec, estimate_entry_bytes
 
 RESOLUTION = 308
 LANDSCAPE_COUNT = 120

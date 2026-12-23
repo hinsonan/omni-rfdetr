@@ -478,6 +478,7 @@ def _targets(
     targets: list[Tensor] = []
     unmatched = 0
     matched = 0
+    federated_batch = batch.get("federated")
     for index in range(boxes.shape[0]):
         target, stats = match_queries(
             boxes[index],
@@ -487,10 +488,24 @@ def _targets(
             match_iou=recipe.match_iou,
             ignore_iou=recipe.ignore_iou,
         )
+        federated = federated_batch[index] if federated_batch is not None else None
+        if isinstance(federated, dict):
+            _apply_federated_ignore(target, federated, num_classes)
         targets.append(target)
         unmatched += stats["unmatched_gt"]
         matched += stats["matched_queries"]
     return torch.stack(targets), {"unmatched_gt": unmatched, "matched_queries": matched}
+
+
+def _apply_federated_ignore(target: Tensor, federated: dict[str, list[int]], num_classes: int) -> None:
+    """Mask unknown and non-exhaustive LVIS classes to ignore (-1) on unmatched queries."""
+    verified_neg = set(federated.get("negative", ())) - set(federated.get("not_exhaustive", ()))
+    ignore_cols = [col for col in range(num_classes) if col not in verified_neg]
+    if not ignore_cols:
+        return
+    cols = torch.tensor(ignore_cols, dtype=torch.long, device=target.device)
+    sub = target[:, cols]
+    target[:, cols] = torch.where(sub == 0.0, torch.full_like(sub, -1.0), sub)
 
 
 def _collect_detections(

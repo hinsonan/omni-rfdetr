@@ -19,9 +19,9 @@ import torch
 from torch.utils.data import Dataset
 
 from omni.core.storage import RootResolver, stat_worker_limit
-from omni.data import teacher_cache
-from omni.data.teacher import PreparedImage, Teacher, prepare_image
-from omni.data.teacher_cache import CacheSpec
+from omni.data.depth import teacher_cache
+from omni.data.depth.teacher import PreparedImage, Teacher, prepare_image
+from omni.data.depth.teacher_cache import CacheSpec
 from omni.depth.training.geometry import (
     Crop,
     apply_geometry,
@@ -54,7 +54,7 @@ def build_imgdir_datasets(
     """Construct paired train/validation views over one scanned image directory.
 
     Args:
-        rows: Index rows from :func:`omni.data.image_source.scan_image_directory`.
+        rows: Index rows from :func:`omni.data.depth.image_source.scan_image_directory`.
         spec: Cache identity and location.
         image_size: Square student input side for the chosen variant.
         recipe: Depth recipe supplying augmentation and seed settings.

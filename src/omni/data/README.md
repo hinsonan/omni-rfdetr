@@ -25,29 +25,15 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 |---|---|
 | `sources.py` | URLs, versions, licences, selection profiles, split names; raw-file catalog (one verified record per raw file) |
 | `transfer.py` | Resumable downloads, byte ranges, receipts, budgets |
-| `subset.py` | `FetchJob`, `SubsetWriter`, selection names, deterministic sampling |
+| `subset.py` | `FetchJob`, `SubsetWriter`, `read_manifest`, selection names, deterministic sampling |
 | `fetch.py` | Per-dataset fetchers (COCO, LVIS, DA-2K, DIODE, NYUv2, KITTI, Open Images) and dispatch |
 | `openimages.py` | Open Images V7 RGB images and boxable CSVs |
 | `diode.py`, `nyuv2.py`, `kitti.py` | Benchmark inventories and extraction |
-| `teacher.py` | Pinned DA3MONO-LARGE preprocessing, inference, provenance |
-| `teacher_pins.py` | Pinned teacher model/revision/code identity (torch-free, shared by labels and the in-training cache) |
-| `pseudo_labels.py` | Label recipe, manifest, `generate_labels` |
-| `label_config.py` | `LabelConfig` recipe (kept torch-free so dry runs never import models) |
-| `label_session.py` | Resumable label scan, batching, checkpoints |
-| `teacher_cache.py` | Content-addressed in-training teacher cache (`CacheSpec`, entry IO, `index.json`, coverage/verify) behind `omni train depth --images` and `omni data cache` |
-| `cache_fill.py` | Batched, threaded prefill of that cache for an image directory (`omni data cache fill`) |
-| `image_source.py` | Torch-free image-directory scan: deterministic train/valid partition (flat or stratified by directory), split lists and manifest, threaded stat rows |
-| `split_index.py` | Binary `rows.idx` beside a split: per-image size/mtime so a launch reads rows instead of statting the corpus |
-| `prepare.py` | Depth selections; chains `--auto-label` before collection build |
-| `collection.py`, `collection_rows.py` | Joins COCO annotations, labels and held-out manifests |
 | `annotation_export.py` | Streaming filtered COCO annotation documents for published splits |
-| `detection.py` | `DetectionConfig` recipe; normalized native detection boxes |
-| `standard.py` | Supervised COCO-format split datasets |
 | `layout.py` | Atomic publication with integrity receipts |
 | `datacard.py` | `DATACARD.md` generation for depth, detection and standard datasets, from the recorded metadata |
-| `taxonomy.py` | Open Images to COCO synonyms, blocklist, class split |
-| `fsod.py` | Zero-shot (`zsd`) and few-shot (`fsod`) detection datasets |
-| `leakage.py` | Held-out registry and leakage audit |
+| `depth/` | Depth data preparation: DA3 teacher, pseudo-labels, teacher cache, image-dir splits, depth collections. See [depth/README.md](depth/README.md). |
+| `detection/` | Detection data preparation: standard COCO, zero-shot/few-shot, OV-LVIS v1 (`omni data prepare lvis`), leakage audits, verified readers. See [detection/README.md](detection/README.md). |
 | `viewer/` | Read-only Gradio browser for published depth/detection datasets (`omni data view`) |
 | `cli.py` | `omni data` subcommands |
 

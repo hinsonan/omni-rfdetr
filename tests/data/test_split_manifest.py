@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from omni.data.image_source import (
+from omni.data.depth.image_source import (
     read_split,
     read_split_index,
     read_split_rows,
