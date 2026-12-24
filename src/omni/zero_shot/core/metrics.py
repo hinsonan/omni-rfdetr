@@ -97,7 +97,9 @@ def iou_matrix(boxes_a: Tensor, boxes_b: Tensor) -> Tensor:
     return torch.where(union > 0, intersection / union, torch.zeros_like(intersection))
 
 
-def average_precision(scores: Tensor, matched: Tensor, num_gt: int, iou: float) -> float:
+def average_precision(
+    scores: Tensor, matched: Tensor, num_gt: int, iou: float, *, recall_levels: Tensor | None = None
+) -> float:
     """Return 101-point interpolated average precision for one class and threshold.
 
     Args:
@@ -105,6 +107,7 @@ def average_precision(scores: Tensor, matched: Tensor, num_gt: int, iou: float) 
         matched: Boolean true-positive flags aligned with ``scores``.
         num_gt: Number of ground-truth boxes for this class.
         iou: IoU threshold that produced ``matched``, validated for the record.
+        recall_levels: Optional interpolation grid; defaults to 101 equally spaced levels.
 
     Returns:
         The interpolated AP in ``[0, 1]``, or ``0.0`` when there is nothing to score.
@@ -123,7 +126,8 @@ def average_precision(scores: Tensor, matched: Tensor, num_gt: int, iou: float) 
     recall = true_positives / float(num_gt)
     precision = true_positives / (true_positives + false_positives).clamp_min(1.0)
     envelope = torch.flip(torch.cummax(torch.flip(precision, dims=(0,)), dim=0).values, dims=(0,))
-    recall_levels = torch.linspace(0.0, 1.0, 101, dtype=torch.float64)
+    if recall_levels is None:
+        recall_levels = torch.linspace(0.0, 1.0, 101, dtype=torch.float64)
     indices = torch.searchsorted(recall, recall_levels)
     clipped = indices.clamp_max(recall.numel() - 1)
     values = torch.where(

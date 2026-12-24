@@ -479,7 +479,7 @@ def _add_eval_detect_parser(commands: Any) -> None:
     )
     detect.add_argument("--dataset", type=Path, required=True, help="Dataset name, directory or dataset.json")
     detect.add_argument(
-        "--checkpoint", type=Path, required=True, help="Schema-1 zero-shot detection-head checkpoint"
+        "--checkpoint", type=Path, required=True, help="Trained zero-shot detection-head checkpoint"
     )
     detect.add_argument(
         "--output", type=Path, required=True, help="New output directory; never overwrite existing runs"
@@ -510,7 +510,7 @@ def _add_eval_detect_parser(commands: Any) -> None:
         help="Minimum calibrated probability (or cosine score when uncalibrated)",
     )
     detect.add_argument("--nms-iou", type=float, default=0.5)
-    detect.add_argument("--top-k", type=int, default=100)
+    detect.add_argument("--top-k", type=int, default=100, help="Detection cap (LVIS ZSD always uses 300)")
     detect.add_argument("--previews", type=int, default=24, help="Detection preview panels; zero disables")
     detect.add_argument("--limit-samples", type=int)
     detect.add_argument("--dry-run", action="store_true", help="Validate dataset paths; no model or output writes")

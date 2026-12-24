@@ -152,14 +152,14 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 | Flag | Meaning |
 |---|---|
 | `--mode {zsd,fsod,standard}` | Partition and class bank to score |
-| `--generalized` | Base ∪ novel bank for `zsd`; needs a fully annotated COCO novel test (see limitations) |
+| `--generalized` | Base ∪ novel bank for `zsd`; requires a test split that retains base annotations |
 | `--alpha` | Text weight in `alpha·text + (1-alpha)·visual` |
 | `--shots` | Few-shot counts reported as one curve |
 | `--support-aggregate {per_image,per_box}` | How support boxes become a prototype |
 | `--visual-space {siglip2,raw}` | Embedding space for FSOD visual prototypes |
 | `--base-bias` | Additive calibration offset for base classes in generalized ZSD |
 | `--threshold` | Minimum calibrated probability, or cosine score when the bank is uncalibrated |
-| `--nms-iou`, `--top-k` | Class-aware NMS and cap |
+| `--nms-iou`, `--top-k` | Class-aware NMS and cap (LVIS ZSD always uses 300 per image) |
 | `--previews` | Preview panels; `0` disables |
 | `--dry-run` | Validate and rehash; writes nothing |
 
@@ -309,6 +309,17 @@ Evaluation writes `summary.json`, `protocol.json`, `run.json`, `per_image.jsonl`
 
 The macro average includes only classes with at least one GT box. Classes with no GT are `null`, never zero.
 
+OV-LVIS v1 `--mode zsd` scores federated box AP locally using the bundled LVIS
+annotation JSON; it does not need the `lvis` package. Use `--generalized` on a
+dataset prepared with `omni data prepare lvis --generalized`.
+Compare `benchmarks.generalized.APr` (rare-class **box AP**) against papers using
+the full LVIS v1 validation split and the combined vocabulary. LVIS blocks report
+federated `AP`, `AP50`, `AP75`, `APr`, `APc` and `APf` as fractions, with `-1`
+for frequency groups without evaluable ground truth. `mAP50` and `mAP50_95` are
+aliases for federated `AP50` and `AP`. The separate `benchmarks.novel` block scores
+the rare-only vocabulary. Sample-limited runs and runs with image failures are
+partial evaluations.
+
 ## Notebooks
 
 In the top-level `notebooks/` directory:
@@ -326,7 +337,7 @@ In the top-level `notebooks/` directory:
 - Open Images boxes are partial. Positive-only novel metrics penalize unlabeled instances and are not exhaustive COCO AP. Generalized evaluation is rejected for these test sets. Base images may contain unlabeled novel objects.
 - COCO's train-derived class map cannot support upstream RF-DETR novel evaluation. Use Omni's evaluator.
 - Known novel-class boxes in base selections are counted in `dataset.json` (`known_novel_boxes_in_base`) and dropped from base targets. Validation warns when the count is nonzero. Not a closed-world guarantee, even at zero.
-- Generalized evaluation needs base boxes on COCO novel test images and no crowd boxes. Omni's AP does not model crowd ignore regions, so no mode on crowd data should be treated as official COCO AP.
+- Outside LVIS, generalized evaluation needs base boxes on COCO novel test images. Omni's generic AP does not model crowd ignore regions and is not official COCO AP.
 - Validation is a base-class holdout from the same selection. It can contain near-duplicates. Use a separate COCO dev selection for stricter selection when available.
 - The CLI seeds Python, NumPy and Torch before it builds the randomly initialized adapter, so `--seed` fixes the initial weights.
 - Resume checks the recipe, variant, precision, base fingerprint and saved text-bank embeddings. It restores RNG and gradient-scaler state but cannot verify the original split. Use identical data and settings. Experimental.

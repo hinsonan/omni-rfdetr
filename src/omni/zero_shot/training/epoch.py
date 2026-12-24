@@ -16,7 +16,6 @@ import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -235,12 +234,7 @@ def validate_epoch(
     started = time.perf_counter()
     bias_value: Tensor | float = 0.0 if bias is None else bias
     det_threshold = 0.001 if scale is not None else 0.0
-    use_lvis = (
-        lvis_gt_path is not None
-        and lvis_gt_path.is_file()
-        and bool(source_category_ids)
-        and find_spec("lvis") is not None
-    )
+    use_lvis = lvis_gt_path is not None and lvis_gt_path.is_file() and bool(source_category_ids)
     top_k = LVIS_MAX_DETS if use_lvis else 100
     lvis_predictions: list[dict[str, Any]] = []
     text_embeddings = text.embeddings.to(device).float()
@@ -286,7 +280,12 @@ def validate_epoch(
             source_category_ids=source_category_ids,
             max_dets=LVIS_MAX_DETS,
         )
-        metrics = evaluate_lvis_boxes(lvis_gt_path, lvis_results, max_dets=LVIS_MAX_DETS)
+        metrics = evaluate_lvis_boxes(
+            lvis_gt_path,
+            lvis_results,
+            image_ids=[pred["image_id"] for pred in lvis_predictions],
+            category_ids=[source_category_ids[name] for name in classes],
+        )
         map50 = metrics["AP50"]
         map50_95 = metrics["AP"]
     else:

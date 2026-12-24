@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -35,6 +35,7 @@ from omni.zero_shot.eval.common import (
     sample_id,
     write_preview,
 )
+from omni.zero_shot.eval.lvis import LVIS_MAX_DETS, evaluate_lvis_boxes, to_lvis_results
 
 if TYPE_CHECKING:
     from omni.prompts import PromptSupport
@@ -363,19 +364,20 @@ def score_rows(
     records: list[dict[str, Any]] = []
     for row in rows:
         image_path = Path(root) / str(row["image"]["path"])
-        result = detect_open_vocab(
-            model,
-            image_path,
-            banks,
-            alpha=alpha,
-            threshold=threshold,
-            nms_iou=nms_iou,
-            top_k=top_k,
-            logit_scale=logit_scale,
-            logit_bias=logit_bias,
-            class_bias=class_bias,
-            calibrate_blend=calibrate_blend,
-        )
+        with torch.no_grad():
+            result = detect_open_vocab(
+                model,
+                image_path,
+                banks,
+                alpha=alpha,
+                threshold=threshold,
+                nms_iou=nms_iou,
+                top_k=top_k,
+                logit_scale=logit_scale,
+                logit_bias=logit_bias,
+                class_bias=class_bias,
+                calibrate_blend=calibrate_blend,
+            )
         detections.append(
             {
                 "boxes": result["boxes"],
@@ -543,8 +545,11 @@ def _dry_run(config: ZeroShotEvalConfig, *, preflight: bool = False) -> int:
     document = json.loads(config.dataset.read_text())
     validated_rows = validate_published_splits(config.dataset, document)
     if config.generalized and not document.get("annotation_coverage", {}).get("generalized_test", False):
-        raise ValueError("Generalized evaluation requires a COCO test selection that carries base-class annotations.")
+        raise ValueError("Generalized evaluation requires a test split that carries base-class annotations.")
     classes = read_published_classes(config.dataset, document)
+    lvis = _lvis_test(config, document, classes)
+    if lvis is not None:
+        print(f"metrics: LVIS federated box AP (max_dets={LVIS_MAX_DETS})")
     partitions = _partition_names(document)
     required = _required_partitions(config.mode)
     missing = [name for name in required if name not in partitions]
@@ -635,28 +640,37 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
     Returns:
         ``0`` when every benchmark completed, otherwise ``1``.
     """
+    document = json.loads(config.dataset.read_text())
+    coverage = document.get("annotation_coverage") or {}
+    classes = read_published_classes(config.dataset, document)
+    lvis = _lvis_test(config, document, classes)
+    if lvis is not None:
+        config = replace(config, top_k=LVIS_MAX_DETS)
+    elif config.mode == "zsd" and not config.generalized and coverage.get("generalized_test"):
+        print(
+            "warning: this test pool keeps base-class annotations; a novel-only bank scores "
+            "those objects as background. Use --generalized for base+novel metrics.",
+            file=sys.stderr,
+        )
     from omni.core.runtime import resolve_device_precision
     from omni.model import OmniRFDETR
 
     device, precision = resolve_device_precision(config.device, config.precision, purpose="detection evaluation")
     model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
     checkpoint = load_zero_shot_head(model, config.checkpoint)
-    document = json.loads(config.dataset.read_text())
-    coverage = document.get("annotation_coverage") or {}
-    if config.mode == "zsd" and not config.generalized and coverage.get("generalized_test"):
-        print(
-            "warning: this test pool keeps base-class annotations; a novel-only bank scores "
-            "those objects as background. Use --generalized for base+novel metrics.",
-            file=sys.stderr,
-        )
-    classes = read_published_classes(config.dataset, document)
     jobs = _jobs(config, model, classes, checkpoint, device)
     protocol = _protocol(config, checkpoint)
+    if lvis is not None:
+        protocol.update(
+            metric="lvis-federated-bbox",
+            annotations_sha256=sha256(lvis.annotations),
+            limit_samples=config.limit_samples,
+        )
     output = config.output
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "protocol.json", protocol)
     write_json(output / "run.json", _run_document(config, document, checkpoint, device, precision))
-    benchmarks, failures = _score_jobs(config, model, jobs, checkpoint, output)
+    benchmarks, failures = _score_jobs(config, model, jobs, checkpoint, output, lvis=lvis)
     status = "complete" if not failures else ("failed" if not benchmarks else "completed_with_failures")
     summary = {
         "schema": 1,
@@ -670,14 +684,39 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
     }
     write_json(output / "summary.json", summary)
     write_json(output / "failures.json", failures)
-    primary = next(iter(benchmarks), None)
-    if primary is not None:
-        print(f"{config.mode}: {benchmarks[primary]['mAP50']:.4f}")
-        for name, block in benchmarks.items():
-            if name != primary:
-                print(f"{config.mode} {name}: {block['mAP50']:.4f}")
+    for index, (name, block) in enumerate(benchmarks.items()):
+        if lvis is not None:
+            scores = " ".join(f"{key}={block[key]:.4f}" for key in ("AP", "APr", "APc", "APf") if block[key] >= 0)
+            print(f"{config.mode} {name} LVIS Box: {scores or 'no scored categories'}")
+        else:
+            label = config.mode if index == 0 else f"{config.mode} {name}"
+            print(f"{label}: {block['mAP50']:.4f}")
     print(f"Summary: {output / 'summary.json'}")
     return 0 if not failures else 1
+
+
+@dataclass(frozen=True)
+class _LvisTest:
+    annotations: Path
+    source_category_ids: dict[str, int]
+
+
+def _lvis_test(config: ZeroShotEvalConfig, document: dict[str, Any], classes: dict[str, Any]) -> _LvisTest | None:
+    """Resolve the published official LVIS test annotations and category mapping."""
+    coverage = document.get("annotation_coverage") or {}
+    if config.mode != "zsd" or coverage.get("scheme") != "lvis-federated":
+        return None
+    asset = coverage.get("annotation_assets", {}).get("test")
+    if not isinstance(asset, str):
+        raise ValueError("LVIS evaluation requires the test annotation asset in dataset.json.")
+    path = (config.dataset.parent / asset).resolve()
+    if not path.is_relative_to(config.dataset.parent) or not path.is_file():
+        raise ValueError(f"Missing or unsafe LVIS test annotation asset: {asset}")
+    source_ids = classes.get("source_category_ids")
+    names = [str(name) for key in _required_classes(config, classes) for name in classes[key]]
+    if not isinstance(source_ids, dict) or any(type(source_ids.get(name)) is not int for name in names):
+        raise ValueError("LVIS evaluation requires official category IDs for every scored class in classes.json.")
+    return _LvisTest(path, {name: source_ids[name] for name in names})
 
 
 @dataclass(frozen=True)
@@ -770,6 +809,8 @@ def _score_jobs(
     jobs: Sequence[_BenchmarkJob],
     checkpoint: dict[str, Any],
     output: Path,
+    *,
+    lvis: _LvisTest | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     """Score every job, streaming per-image records and previews.
 
@@ -783,6 +824,7 @@ def _score_jobs(
         jobs: Benchmarks to score, in report order.
         checkpoint: Loaded checkpoint metadata supplying calibration scalars.
         output: Fresh run directory receiving ``per_image.jsonl`` and previews.
+        lvis: Official annotations and category IDs for LVIS jobs.
 
     Returns:
         Per-benchmark metric blocks keyed by benchmark name, and failure records.
@@ -796,8 +838,11 @@ def _score_jobs(
         for job in jobs:
             detections: list[dict[str, Any]] = []
             ground_truth: list[dict[str, Any]] = []
+            image_ids: list[int] = []
             for index, row in enumerate(job.rows):
                 try:
+                    if lvis is not None:
+                        image_id = int(row["source"]["image_id"])
                     row_detections, row_truth, row_records = score_rows(
                         model,
                         [row],
@@ -821,6 +866,8 @@ def _score_jobs(
                         }
                     )
                     continue
+                if lvis is not None:
+                    image_ids.append(image_id)
                 detections.extend(row_detections)
                 ground_truth.extend(row_truth)
                 for record in row_records:
@@ -835,13 +882,53 @@ def _score_jobs(
                     )
                     previews -= 1
             stream.flush()
-            if job.rows and not detections:
-                continue
-            block = benchmark_block(summarize(detections, ground_truth, job.classes))
-            if job.base_classes and job.novel_classes:
-                block.update(_generalized_metrics(block["per_class_ap50"], job.base_classes, job.novel_classes))
-            benchmarks[job.name] = block
+            if detections or not job.rows:
+                benchmarks[job.name] = _score_benchmark(job, detections, ground_truth, image_ids, lvis)
     return benchmarks, failures
+
+
+def _score_benchmark(
+    job: _BenchmarkJob,
+    detections: list[dict[str, Any]],
+    ground_truth: list[dict[str, Any]],
+    image_ids: list[int],
+    lvis: _LvisTest | None,
+) -> dict[str, Any]:
+    """Summarize a benchmark using its dataset's annotation protocol."""
+    if lvis is None:
+        block = benchmark_block(summarize(detections, ground_truth, job.classes))
+        if job.base_classes and job.novel_classes:
+            block.update(_generalized_metrics(block["per_class_ap50"], job.base_classes, job.novel_classes))
+        return block
+    metrics = evaluate_lvis_boxes(
+        lvis.annotations,
+        _lvis_results(detections, image_ids, job.classes, lvis.source_category_ids),
+        image_ids=image_ids,
+        category_ids=[lvis.source_category_ids[name] for name in job.classes],
+    )
+    return {
+        **metrics,
+        "mAP50": metrics["AP50"],
+        "mAP50_95": metrics["AP"],
+        "num_images": len(image_ids),
+        "num_gt": sum(len(item["labels"]) for item in ground_truth),
+        "num_detections": sum(len(item["labels"]) for item in detections),
+    }
+
+
+def _lvis_results(
+    detections: list[dict[str, Any]], image_ids: list[int], classes: tuple[str, ...], source_ids: dict[str, int]
+) -> Iterator[dict[str, Any]]:
+    """Stream detections in image order using official LVIS IDs and pixel xywh boxes."""
+    order = {name: index for index, name in enumerate(classes)}
+    for image_id, det in zip(image_ids, detections, strict=True):
+        prediction = {
+            "image_id": image_id,
+            "boxes": det["boxes"].tolist(),
+            "scores": det["scores"].tolist(),
+            "labels": [order[name] for name in det["labels"]],
+        }
+        yield from to_lvis_results([prediction], class_names=classes, source_category_ids=source_ids)
 
 
 def _generalized_metrics(
