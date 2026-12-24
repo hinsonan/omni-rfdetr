@@ -24,15 +24,15 @@ from omni.core.storage import (
     utc_now,
     write_lock,
 )
-from omni.data.label_config import LabelConfig
-from omni.data.label_session import LabelSession, bytes_per_pixel, shard_of
-from omni.data.sources import GB
-from omni.data.teacher import (
+from omni.data.depth.label_config import LabelConfig
+from omni.data.depth.label_session import LabelSession, bytes_per_pixel, shard_of
+from omni.data.depth.teacher import (
     CODE_REVISION,
     MODEL_REVISION,
     TEACHER,
     download_teacher_files,
 )
+from omni.data.sources import GB
 
 #: Hex characters of the recipe hash used in the output directory name.
 RECIPE_HASH_PREFIX = 16

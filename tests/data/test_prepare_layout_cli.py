@@ -11,7 +11,7 @@ from pathlib import Path
 from factories import coco_selection, make_collection_root
 
 from omni import main
-from omni.data.collection import CollectionConfig, prepare_collection
+from omni.data.depth.collection import CollectionConfig, prepare_collection
 
 
 def test_prepare_help_is_model_free_for_all_kinds() -> None:

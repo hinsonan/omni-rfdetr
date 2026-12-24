@@ -336,6 +336,52 @@ def test_generalized_reports_base_novel_harmonic_mean_and_uses_checkpoint_templa
     assert protocol["base_bias"] == -0.5
 
 
+def test_lvis_zsd_scores_official_ids_with_joint_cap_and_scored_images(tmp_path: Path) -> None:
+    dataset = _published_dataset(tmp_path)
+    doc_path = dataset / "dataset.json"
+    doc = json.loads(doc_path.read_text())
+    doc["annotation_coverage"] = {
+        "scheme": "lvis-federated",
+        "generalized_test": True,
+        "annotation_assets": {"test": "lvis.json"},
+    }
+    annotations = dataset / "lvis.json"
+    annotations.write_text("{}")
+    classes = dataset / "classes.json"
+    classes.write_text(json.dumps({
+        "base": ["person"], "novel": ["cat"], "source_category_ids": {"person": 17, "cat": 42},
+    }))
+    test = dataset / "test.jsonl"
+    row = json.loads(test.read_text())
+    row["source"] = {"image_id": 392}
+    test.write_text(json.dumps(row) + "\n")
+    for path in (classes, test):
+        doc["files"][path.name] = _file_record(path)
+    doc_path.write_text(json.dumps(doc))
+    config = _config(tmp_path, doc_path, tmp_path / "runs/eval/lvis", generalized=True, limit_samples=1)
+    model = _StubModel(torch.tensor([[0.0, 0.0, 0.2, 0.2]]), torch.stack([_one_hot(1)]))
+    calls = []
+
+    def official(path, results, *, image_ids, category_ids):
+        """Record the LVIS scoring inputs and return distinguishable box metrics."""
+        assert path == annotations
+        calls.append((image_ids, category_ids, list(results)))
+        return {"AP": 0.4, "AP50": 0.6, "AP75": 0.3, "APr": 0.5, "APc": 0.2, "APf": 0.4}
+
+    with patch("omni.zero_shot.eval.eval.evaluate_lvis_boxes", official):
+        assert _evaluate(config, model, _payload(config.checkpoint)) == 0
+
+    assert [(images, cats) for images, cats, _ in calls] == [([392], [42]), ([392], [17, 42])]
+    assert calls[1][2][0] == {
+        "image_id": 392, "category_id": 42, "bbox": [0.0, 0.0, 20.0, 10.0], "score": pytest.approx(0.942, abs=0.001),
+    }
+    summary = json.loads((config.output / "summary.json").read_text())
+    assert summary["protocol"]["metric"] == "lvis-federated-bbox"
+    assert summary["protocol"]["top_k"] == 300
+    assert summary["benchmarks"]["generalized"]["APr"] == 0.5
+    assert summary["benchmarks"]["generalized"]["mAP50"] == 0.6
+
+
 def test_dry_run_verifies_paths_without_creating_output(tmp_path: Path) -> None:
     dataset_dir = _published_dataset(tmp_path)
     config = _config(tmp_path, dataset_dir / "dataset.json", tmp_path / "runs/eval/demo", dry_run=True)

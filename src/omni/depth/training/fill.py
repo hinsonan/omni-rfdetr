@@ -13,7 +13,7 @@ from typing import Any
 
 from torch.utils.data import Sampler
 
-from omni.data.teacher import Teacher
+from omni.data.depth.teacher import Teacher
 
 
 class TeacherFactory:

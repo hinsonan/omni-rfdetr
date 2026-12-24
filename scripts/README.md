@@ -8,8 +8,8 @@ fill it in-loop.
 | Script | What it does |
 |---|---|
 | `download_depth_full.sh` | Fetch the four held-out benchmarks and the full COCO train split into `$OMNI_DATA_HOME/raw` |
-| `download_zero_shot_full.sh` | Fetch the zero-shot detection corpus (COCO base + bounded Open Images novel set) and publish it |
 | `upload_depth.py` | Pack an image directory and its teacher cache into tar shards and push them to the Hub |
+| `upload_dataset.py` | Pack any formatted Omni dataset (all splits, e.g. OV-LVIS / ZSD / COCO) into tar shards with a partial per-split HF viewer preview |
 | `stage_batch.py` | Turn completed selection manifests into `images/<source>/...` plus `provenance.jsonl` for an addition |
 | `qa_batch.py` | Drop duplicates, benchmark leaks and unusable images from a staged batch before it is packed |
 | `extract_dataset.py` | Consumer side: verify the shard digests and unpack a repository |

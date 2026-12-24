@@ -12,8 +12,8 @@ import torch
 from factories import ProbeModel
 
 from omni import main
-from omni.data import image_source
-from omni.data.split_snapshot import SPLIT_SNAPSHOT
+from omni.data.depth import image_source
+from omni.data.depth.splits import SPLIT_SNAPSHOT
 from omni.depth.training import cli
 from omni.depth.training.epoch import EpochSummary
 from omni.depth.training.train import train_depth

@@ -22,7 +22,7 @@ from typing import Any
 
 from omni.core.paths import resolve_label_set
 from omni.core.storage import json_bytes, safe_path, verify_record
-from omni.data.collection_rows import (
+from omni.data.depth.collection_rows import (
     LOW_COVERAGE_FRACTION,
     MAX_LISTED_EXACT_DUPLICATES,
     extra_report,

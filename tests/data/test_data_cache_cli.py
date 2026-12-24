@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from omni.data import cli
-from omni.data.teacher_cache import CacheSpec, entry_path, write_entry
+from omni.data.depth.teacher_cache import CacheSpec, entry_path, write_entry
 
 REVISION = "rev-1234567890ab"
 CODE_REVISION = "code-v1"

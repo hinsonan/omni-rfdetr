@@ -13,9 +13,9 @@ import torch
 from PIL import Image
 from torch.utils.data import RandomSampler
 
-from omni.data import teacher_cache
-from omni.data.image_source import scan_image_directory
-from omni.data.teacher_cache import CacheSpec
+from omni.data.depth import teacher_cache
+from omni.data.depth.image_source import scan_image_directory
+from omni.data.depth.teacher_cache import CacheSpec
 from omni.depth.training import imgdir
 from omni.depth.training.fill import FillBatchSampler, attach_teacher, estimate_coverage
 from omni.depth.training.imgdir import build_imgdir_datasets

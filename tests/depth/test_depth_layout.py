@@ -24,9 +24,9 @@ from factories import (
 )
 
 from omni import main
-from omni.data.collection import CollectionConfig, prepare_collection
-from omni.data.label_config import LabelConfig
-from omni.data.pseudo_labels import generate_labels
+from omni.data.depth.collection import CollectionConfig, prepare_collection
+from omni.data.depth.label_config import LabelConfig
+from omni.data.depth.pseudo_labels import generate_labels
 from omni.depth.eval.config import EvalConfig
 from omni.depth.eval.run import _resolve_collection
 from omni.depth.training.build import DepthDataset, build_datasets, verify_datasets
@@ -120,11 +120,11 @@ def test_auto_label_dry_run_and_reuse(tmp_path: Path) -> None:
     assert main([*command, "--dry-run"]) == 0
     assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     with (
-        patch("omni.data.label_session.Teacher", FakeTeacher),
-        patch("omni.data.label_session._prepare_row", fake_prepare),
+        patch("omni.data.depth.label_session.Teacher", FakeTeacher),
+        patch("omni.data.depth.label_session._prepare_row", fake_prepare),
     ):
         assert main(command) == 0
-    with patch("omni.data.label_session.Teacher", side_effect=AssertionError("no inference")):
+    with patch("omni.data.depth.label_session.Teacher", side_effect=AssertionError("no inference")):
         assert main([
             "data", "prepare", "depth", "--root", str(tmp_path), "--name", "reuse", *selections,
             "--label-set", "auto", "--storage", "copy",
@@ -206,8 +206,8 @@ def test_auto_label_resumes_incomplete_cache(tmp_path: Path) -> None:
         device="cpu", process_res=28, label_size=4,
     )
     with (
-        patch("omni.data.label_session.Teacher", FakeTeacher),
-        patch("omni.data.label_session._prepare_row", fake_prepare),
+        patch("omni.data.depth.label_session.Teacher", FakeTeacher),
+        patch("omni.data.depth.label_session._prepare_row", fake_prepare),
     ):
         assert generate_labels(options) == 0
     manifest_path = tmp_path / "labels/depth/resume/manifest.json"
@@ -218,7 +218,7 @@ def test_auto_label_resumes_incomplete_cache(tmp_path: Path) -> None:
         "data", "prepare", "depth", "--root", str(tmp_path), "--name", "resume", *_selections(fixture),
         "--auto-label", "--process-res", "28", "--label-size", "4", "--device", "cpu",
     ]
-    with patch("omni.data.label_session.Teacher", side_effect=AssertionError("all labels cached")):
+    with patch("omni.data.depth.label_session.Teacher", side_effect=AssertionError("all labels cached")):
         assert main(command) == 0
     assert json.loads(manifest_path.read_text())["status"] == "complete"
 

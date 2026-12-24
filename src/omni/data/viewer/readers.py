@@ -16,8 +16,8 @@ import numpy as np
 from numpy.typing import NDArray
 
 from omni.core.storage import safe_path
-from omni.data.leakage import read_jsonl
-from omni.zero_shot.core.index import read_published_classes, read_published_partition
+from omni.data.detection.leakage import read_jsonl
+from omni.data.detection.readers import read_published_classes, read_published_partition
 
 DEPTH_SPLITS = ("train", "valid", "val", "test", "extra")
 DETECTION_SPLITS = ("train", "valid", "test", "support", "query")

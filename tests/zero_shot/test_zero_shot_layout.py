@@ -18,7 +18,7 @@ from factories import (
     zero_shot_text_bank,
 )
 
-from omni.data.fsod import prepare_detection
+from omni.data.detection.zeroshot import prepare_detection
 from omni.zero_shot.cli import _detect_inputs
 from omni.zero_shot.eval.common import ZeroShotEvalConfig
 from omni.zero_shot.eval.eval import evaluate_detection
@@ -67,7 +67,7 @@ def test_published_fsod_is_standalone_and_indexes_agree(
 
 
 def test_split_determinism_symlinks_and_dry_run(selections: DetectionSelections) -> None:
-    config = selections.config("first", "zsd")
+    config = selections.config("first", "fsod", shots=2)
     assert prepare_detection(replace(config, name="dry", dry_run=True)) == 0
     assert not (selections.root / "datasets").exists()
     assert prepare_detection(config) == 0
@@ -87,29 +87,27 @@ def test_reject_class_overlap_and_duplicate_bytes(selections: DetectionSelection
     split = selections.root / "classes.json"
     split.write_text(json.dumps({"base": ["car"], "novel": ["Automobile"]}))
     with pytest.raises(ValueError, match="disjoint"):
-        prepare_detection(replace(selections.config("classes", "zsd"), class_split=split))
+        prepare_detection(replace(selections.config("classes", "fsod", shots=2), class_split=split))
     manifest = json.loads(selections.novel_manifest.read_text())
     base = json.loads(selections.base_manifest.read_text())
     manifest["samples"][0]["assets"] = base["samples"][0]["assets"]
     selections.novel_manifest.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="bytes"):
-        prepare_detection(selections.config("bytes", "zsd"))
+        prepare_detection(selections.config("bytes", "fsod", shots=2))
 
 
-def test_optional_novel_and_explicit_validation(selections: DetectionSelections) -> None:
+def test_explicit_validation_and_fraction_exclusivity(selections: DetectionSelections) -> None:
     manifest = json.loads(selections.base_manifest.read_text())
     base = selections.base_manifest.parent / "train-manifest.json"
     valid = selections.base_manifest.parent / "valid-manifest.json"
     base.write_text(json.dumps({**manifest, "samples": manifest["samples"][:1]}))
     valid.write_text(json.dumps({**manifest, "samples": manifest["samples"][1:]}))
-    config = replace(selections.config("explicit", "zsd"), base_manifest=base, val_manifest=valid,
-                     novel_manifest=None)
+    config = replace(selections.config("explicit", "fsod", shots=2), base_manifest=base, val_manifest=valid)
     assert prepare_detection(config) == 0
     output = selections.root / "datasets/detection/explicit"
     document, _, train, validation = _detect_inputs(output / "dataset.json")
     assert len(train) == len(validation) == 1
-    assert set(document["splits"]) == {"train", "valid"}
-    assert not (output / "test").exists()
+    assert {"train", "valid"}.issubset(set(document["splits"]))
     with pytest.raises(ValueError, match="or --val-fraction"):
         prepare_detection(replace(config, name="invalid", val_fraction=0.2))
 

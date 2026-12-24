@@ -16,10 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from omni.core.storage import Budget, verify_record
-from omni.data.collection_rows import read_manifest
+from omni.data.detection.taxonomy import DEFAULT_SYNONYMS, canonical_name
 from omni.data.sources import OPENIMAGES_BOXES, OPENIMAGES_CLASSES
-from omni.data.subset import generated_json, generated_jsonl
-from omni.data.taxonomy import DEFAULT_SYNONYMS, canonical_name
+from omni.data.subset import generated_json, generated_jsonl, read_manifest
 
 
 @dataclass(frozen=True)

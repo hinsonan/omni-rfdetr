@@ -18,7 +18,7 @@ from omni.core.artifacts import best_head_path
 from omni.core.cli import add_artifact_arguments, artifact_options
 from omni.core.paths import resolve_dataset, resolve_run_output
 from omni.core.runtime import NATIVE_RESOLUTION, resolve_device_precision
-from omni.zero_shot.core.index import read_published_classes, validate_published_splits
+from omni.data.detection.readers import read_published_classes, validate_published_splits
 from omni.zero_shot.eval.common import ZeroShotEvalConfig
 
 if TYPE_CHECKING:
@@ -163,6 +163,7 @@ def run_train(args: argparse.Namespace) -> int:
             device=device,
         )
         root = dataset.parent
+        source_category_ids = classes.get("source_category_ids")
         train_data = DetectionDataset(
             train_rows,
             base_classes,
@@ -171,6 +172,7 @@ def run_train(args: argparse.Namespace) -> int:
             stds=model.stds,
             root=root,
             augment=True,
+            source_category_ids=source_category_ids,
         )
         val_data = DetectionDataset(
             val_rows,
@@ -179,7 +181,10 @@ def run_train(args: argparse.Namespace) -> int:
             means=model.means,
             stds=model.stds,
             root=root,
+            source_category_ids=source_category_ids,
         )
+        val_ann_rel = document.get("annotation_coverage", {}).get("annotation_assets", {}).get("valid")
+        lvis_val_annotations = (root / val_ann_rel) if isinstance(val_ann_rel, str) else None
         result = train_zero_shot(
             model,
             train_data,
@@ -191,6 +196,8 @@ def run_train(args: argparse.Namespace) -> int:
             precision=precision,
             resume=args.resume,
             provenance=_detect_provenance(args, dataset, document, classes, text),
+            lvis_val_annotations=lvis_val_annotations,
+            source_category_ids=source_category_ids,
             **artifact_options(args),
         )
         print(f"Best base-val mAP50 {result['best_val_map50']:.4f} at epoch {result['best_epoch'] + 1}.")
@@ -472,7 +479,7 @@ def _add_eval_detect_parser(commands: Any) -> None:
     )
     detect.add_argument("--dataset", type=Path, required=True, help="Dataset name, directory or dataset.json")
     detect.add_argument(
-        "--checkpoint", type=Path, required=True, help="Schema-1 zero-shot detection-head checkpoint"
+        "--checkpoint", type=Path, required=True, help="Trained zero-shot detection-head checkpoint"
     )
     detect.add_argument(
         "--output", type=Path, required=True, help="New output directory; never overwrite existing runs"
@@ -503,7 +510,7 @@ def _add_eval_detect_parser(commands: Any) -> None:
         help="Minimum calibrated probability (or cosine score when uncalibrated)",
     )
     detect.add_argument("--nms-iou", type=float, default=0.5)
-    detect.add_argument("--top-k", type=int, default=100)
+    detect.add_argument("--top-k", type=int, default=100, help="Detection cap (LVIS ZSD always uses 300)")
     detect.add_argument("--previews", type=int, default=24, help="Detection preview panels; zero disables")
     detect.add_argument("--limit-samples", type=int)
     detect.add_argument("--dry-run", action="store_true", help="Validate dataset paths; no model or output writes")

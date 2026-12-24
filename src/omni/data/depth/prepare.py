@@ -18,11 +18,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from omni.core.paths import label_set_dir, resolve_label_set, resolve_selection
-from omni.data.collection import CollectionConfig
-from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION, TEACHER
+from omni.data.depth.collection import CollectionConfig
+from omni.data.depth.label_config import CODE_REVISION, MODEL_REVISION, TEACHER
 
 if TYPE_CHECKING:
-    from omni.data.label_config import LabelConfig
+    from omni.data.depth.label_config import LabelConfig
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -95,7 +95,7 @@ def run_prepare(args: argparse.Namespace) -> int:
         storage=args.storage, dry_run=args.dry_run, val_fraction=args.val_fraction, seed=args.seed,
         dedupe_exact=args.dedupe_exact,
     )
-    from omni.data.label_config import LabelConfig
+    from omni.data.depth.label_config import LabelConfig
 
     options = LabelConfig(
         root=root, manifests=(), name=args.label_set or args.name, dry_run=args.dry_run,
@@ -169,7 +169,7 @@ def _check_label_options(options: LabelConfig) -> None:
 def _dry_run(config: CollectionConfig, *, report: bool = True) -> int:
     """Check eligible selection identities and assets without writing or loading DA3."""
     from omni.core.storage import verify_record
-    from omni.data.collection_rows import read_manifest
+    from omni.data.depth.collection_rows import read_manifest
 
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", config.name):
         raise ValueError("--name must be 1-80 letters/digits/hyphens/underscores.")
@@ -206,7 +206,7 @@ def _dry_run(config: CollectionConfig, *, report: bool = True) -> int:
         if count < 1 or count >= total:
             raise ValueError("--val-fraction must leave nonempty train and valid splits.")
     if config.eval_manifests:
-        from omni.data.collection import pin_evaluation
+        from omni.data.depth.collection import pin_evaluation
 
         sources = [read_manifest(config.root, path)[0] for path in config.eval_manifests]
         pin_evaluation(
@@ -304,7 +304,7 @@ def prepare_depth(config: CollectionConfig, *, auto_label: bool, label_options: 
         )
     if auto_label:
         label_config = _label_config(config, root, label_set, label_options)
-        from omni.data.pseudo_labels import generate_labels
+        from omni.data.depth.pseudo_labels import generate_labels
 
         if label_options.dry_run:
             return generate_labels(label_config)
@@ -359,7 +359,7 @@ def _recipe_matches(root: Path, label_set: str, label_config: LabelConfig) -> bo
         the same inputs, teacher and label settings.
     """
     from omni.core.runtime import library_versions, resolve_device_precision
-    from omni.data.collection_rows import SKIPPED_SUPERVISION
+    from omni.data.depth.collection_rows import SKIPPED_SUPERVISION
 
     directory = label_set_dir(root, "depth", label_set)
     manifest_path, recipe_path = directory / "manifest.json", directory / "recipe.json"
@@ -420,7 +420,7 @@ def _prepare(
     Returns:
         The process exit status from ``prepare_collection``.
     """
-    from omni.data.collection import prepare_collection
+    from omni.data.depth.collection import prepare_collection
 
     resolved = replace(config, root=root, depth_manifest=depth_manifest, label_set=label_set)
     return prepare_collection(resolved)

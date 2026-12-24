@@ -19,6 +19,7 @@ from omni.core.storage import (
     atomic_write_bytes,
     cached_file,
     extract_stream,
+    file_record,
     json_bytes,
     safe_path,
     write_receipt,
@@ -458,5 +459,43 @@ def sample_grouped_rows(
             "no silent substitution."
         )
     return eligible if count is None else eligible[:count]
+
+
+#: Manifest status for an image the teacher found entirely sky/invalid.
+SKIPPED_SUPERVISION = "skipped_empty_supervision"
+
+
+def read_manifest(root: Path, path: Path, *, allow_skipped: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Load a completed manifest and its integrity record.
+
+    Every input manifest must live under the data root so the relative asset
+    paths it records stay meaningful.
+
+    Args:
+        root: Data root that must contain ``path``.
+        path: Manifest file to read.
+        allow_skipped: Accept ``skipped_empty_supervision`` samples, which depth
+            labelling writes when the teacher finds no valid non-sky pixels. Such
+            samples still have to be excluded from rows by the caller.
+
+    Returns:
+        A tuple of the parsed manifest and its on-disk record.
+
+    Raises:
+        ValueError: If the manifest is outside ``root``, is not a complete
+            schema-1 manifest, has no samples, or holds a disallowed status.
+    """
+    path = path.expanduser().resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("All input manifests must be inside --root.")
+    with path.open("r", encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    if manifest.get("schema") != 1 or manifest.get("status") != "complete":
+        raise ValueError(f"Expected a complete schema-1 manifest: {path}")
+    allowed = {"complete", SKIPPED_SUPERVISION} if allow_skipped else {"complete"}
+    if not manifest.get("samples") or any(s.get("status") not in allowed for s in manifest["samples"]):
+        raise ValueError(f"Empty/incomplete source samples: {path}")
+    return manifest, file_record(root, path)
+
 
 

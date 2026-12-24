@@ -13,9 +13,10 @@ from __future__ import annotations
 import math
 import random
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -31,6 +32,7 @@ from omni.metrics.detection import detection_map
 from omni.zero_shot.core.dataset import collate
 from omni.zero_shot.core.matching import match_queries
 from omni.zero_shot.core.text import TextBank
+from omni.zero_shot.eval.lvis import LVIS_MAX_DETS, evaluate_lvis_boxes, to_lvis_results
 from omni.zero_shot.training.losses import (
     focal_alignment_loss,
     prototype_alignment_loss,
@@ -57,6 +59,9 @@ class EpochSummary:
     seconds: float = 0.0
     map50: float = 0.0
     map50_95: float = 0.0
+    ap75: float | None = None
+    apc: float | None = None
+    apf: float | None = None
     images: int = 0
 
 
@@ -137,15 +142,16 @@ def train_epoch(
     steps = 0
     pending = 0
     avg_positives: float | None = None
+    text_embeddings = text.embeddings.to(device).float()
     progress = _progress(loader, data, recipe, epoch, train=True)
     for batch_index, batch in enumerate(progress):
         if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
             break
         images = batch["image"].to(device)
-        boxes, scores, feature_map = _query_embeddings(model, images, text, device, precision)
+        boxes, scores, feature_map = _query_embeddings(model, images, text_embeddings, device, precision)
         targets, stats = _targets(boxes, batch, len(text.names), recipe, device)
         combined_scores, combined_targets = _with_gt_supervision(
-            model, scores, targets, feature_map, batch, text, device, precision
+            model, scores, targets, feature_map, batch, text_embeddings, device, precision
         )
         normalizer, avg_positives = _batch_normalizer(combined_targets, images.shape[0], avg_positives)
         result = focal_alignment_loss(
@@ -192,6 +198,8 @@ def validate_epoch(
     *,
     scale: Tensor | None = None,
     bias: Tensor | float | None = None,
+    lvis_gt_path: Path | None = None,
+    source_category_ids: dict[str, int] | None = None,
 ) -> EpochSummary:
     """Score the installed adapter on the held-out base split.
 
@@ -229,13 +237,18 @@ def validate_epoch(
     started = time.perf_counter()
     bias_value: Tensor | float = 0.0 if bias is None else bias
     det_threshold = 0.001 if scale is not None else 0.0
+    use_lvis = lvis_gt_path is not None and lvis_gt_path.is_file() and bool(source_category_ids)
+    top_k = LVIS_MAX_DETS if use_lvis else 100
+    class_to_index = {name: idx for idx, name in enumerate(classes)}
+    lvis_predictions: list[dict[str, Any]] = []
+    text_embeddings = text.embeddings.to(device).float()
     with torch.no_grad():
         progress = _progress(loader, data, recipe, 0, train=False)
         for batch_index, batch in enumerate(progress):
             if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
                 break
             image_tensor = batch["image"].to(device)
-            boxes, scores, _ = _query_embeddings(model, image_tensor, text, device, precision)
+            boxes, scores, _ = _query_embeddings(model, image_tensor, text_embeddings, device, precision)
             targets, stats = _targets(boxes, batch, len(classes), recipe, device)
             scaled = scores if scale is None else scale.exp() * scores
             result = focal_alignment_loss(
@@ -250,6 +263,7 @@ def validate_epoch(
             unmatched += stats["unmatched_gt"]
             matched += stats["matched_queries"]
             det_scores = torch.sigmoid(scaled + bias_value) if scale is not None else scores
+            prev_len = len(detections)
             _collect_detections(
                 boxes,
                 det_scores,
@@ -258,17 +272,47 @@ def validate_epoch(
                 detections,
                 ground_truth,
                 threshold=det_threshold,
+                top_k=top_k,
             )
+            if use_lvis:
+                _append_lvis_predictions(detections[prev_len:], batch, class_to_index, lvis_predictions)
             _set_postfix(progress, total_loss, images, unmatched)
-    coco = detection_map(detections, ground_truth, classes)
+    ap75: float | None = None
+    apc: float | None = None
+    apf: float | None = None
+    if use_lvis and lvis_gt_path is not None and source_category_ids is not None and lvis_predictions:
+        lvis_results = to_lvis_results(
+            lvis_predictions,
+            class_names=classes,
+            source_category_ids=source_category_ids,
+            max_dets=LVIS_MAX_DETS,
+        )
+        metrics = evaluate_lvis_boxes(
+            lvis_gt_path,
+            lvis_results,
+            image_ids=[pred["image_id"] for pred in lvis_predictions],
+            category_ids=[source_category_ids[name] for name in classes],
+        )
+        map50 = metrics["AP50"]
+        map50_95 = metrics["AP"]
+        ap75 = metrics["AP75"] if metrics["AP75"] >= 0.0 else None
+        apc = metrics["APc"] if metrics["APc"] >= 0.0 else None
+        apf = metrics["APf"] if metrics["APf"] >= 0.0 else None
+    else:
+        coco = detection_map(detections, ground_truth, classes)
+        map50 = coco["mAP50"]
+        map50_95 = coco["mAP50_95"]
     return EpochSummary(
         loss=total_loss / images if images else float("nan"),
         samples=images,
         unmatched_gt=unmatched,
         matched_queries=matched,
         seconds=time.perf_counter() - started,
-        map50=coco["mAP50"],
-        map50_95=coco["mAP50_95"],
+        map50=map50,
+        map50_95=map50_95,
+        ap75=ap75,
+        apc=apc,
+        apf=apf,
         images=images,
     )
 
@@ -329,7 +373,7 @@ def _prompt_head(model: nn.Module) -> nn.Module:
 def _query_embeddings(
     model: nn.Module,
     images: Tensor,
-    text: TextBank,
+    text_embeddings: Tensor,
     device: torch.device,
     precision: str,
 ) -> tuple[Tensor, Tensor, Tensor | None]:
@@ -338,7 +382,7 @@ def _query_embeddings(
     Args:
         model: Detector with query encoding and a trainable ``prompt_head``.
         images: Normalized ``[B,3,S,S]`` batch.
-        text: Frozen class bank supplying ``[classes, 768]`` embeddings.
+        text_embeddings: Frozen ``[classes, 768]`` float32 embeddings on ``device``.
         device: Device the batch and autocast context use.
         precision: Requested arithmetic mode; autocast runs on CUDA only.
 
@@ -351,11 +395,10 @@ def _query_embeddings(
     pooled = pooled.reshape(images.shape[0], num_queries, -1)
     query_ctx = queries.reshape(images.shape[0], num_queries, -1) if queries is not None else None
     enabled, dtype = _amp(device, precision)
-    embeddings = text.embeddings.to(device).float()
     head = _prompt_head(model)
     with torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled):
         adapted = head(pooled, queries=query_ctx) if query_ctx is not None else head(pooled)
-    scores = F.normalize(adapted.float(), dim=-1) @ embeddings.T
+    scores = F.normalize(adapted.float(), dim=-1) @ text_embeddings.T
     return boxes, scores.float(), feature_map
 
 
@@ -365,7 +408,7 @@ def _with_gt_supervision(
     targets: Tensor,
     feature_map: Tensor | None,
     batch: dict[str, Any],
-    text: TextBank,
+    text_embeddings: Tensor,
     device: torch.device,
     precision: str,
 ) -> tuple[Tensor, Tensor]:
@@ -376,8 +419,8 @@ def _with_gt_supervision(
         scores: ``[B,Q,C]`` query cosine scores.
         targets: ``[B,Q,C]`` query focal targets.
         feature_map: Optional ``[B,384,Hf,Wf]`` encoder map from the frozen backbone.
-        batch: Collated batch holding per-image GT ``boxes`` and ``labels``.
-        text: Frozen class bank.
+        batch: Collated batch holding per-image GT ``boxes``, ``labels``, and optional ``federated``.
+        text_embeddings: Frozen ``[classes, 768]`` float32 embeddings on ``device``.
         device: Training device.
         precision: Requested arithmetic mode.
 
@@ -397,14 +440,22 @@ def _with_gt_supervision(
         return scores, targets
     gt_pooled = pool_fn(feature_map, gt_boxes)
     enabled, dtype = _amp(device, precision)
-    embeddings = text.embeddings.to(device).float()
     with torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled):
         gt_adapted = _prompt_head(model)(gt_pooled)
-    gt_scores = F.normalize(gt_adapted.float(), dim=-1) @ embeddings.T
-    num_classes = len(text.names)
+    gt_scores = F.normalize(gt_adapted.float(), dim=-1) @ text_embeddings.T
+    num_classes = int(text_embeddings.shape[0])
     flat_labels = torch.cat(gt_labels, dim=0).long()
     gt_targets = gt_scores.new_zeros((total_gt, num_classes), dtype=torch.float32)
     gt_targets[torch.arange(total_gt, device=device), flat_labels] = 1.0
+    federated_batch = batch.get("federated")
+    if federated_batch is not None:
+        offset = 0
+        for index, boxes_item in enumerate(gt_boxes):
+            count = len(boxes_item)
+            federated = federated_batch[index]
+            if count > 0 and isinstance(federated, dict):
+                _apply_federated_ignore(gt_targets[offset : offset + count], federated, num_classes)
+            offset += count
     return (
         torch.cat((scores.reshape(-1, num_classes), gt_scores.float()), dim=0),
         torch.cat((targets.reshape(-1, num_classes), gt_targets), dim=0),
@@ -478,6 +529,7 @@ def _targets(
     targets: list[Tensor] = []
     unmatched = 0
     matched = 0
+    federated_batch = batch.get("federated")
     for index in range(boxes.shape[0]):
         target, stats = match_queries(
             boxes[index],
@@ -487,10 +539,51 @@ def _targets(
             match_iou=recipe.match_iou,
             ignore_iou=recipe.ignore_iou,
         )
+        federated = federated_batch[index] if federated_batch is not None else None
+        if isinstance(federated, dict):
+            _apply_federated_ignore(target, federated, num_classes)
         targets.append(target)
         unmatched += stats["unmatched_gt"]
         matched += stats["matched_queries"]
     return torch.stack(targets), {"unmatched_gt": unmatched, "matched_queries": matched}
+
+
+def _append_lvis_predictions(
+    batch_detections: Sequence[dict[str, Any]],
+    batch: dict[str, Any],
+    class_to_index: Mapping[str, int],
+    output: list[dict[str, Any]],
+) -> None:
+    """Convert normalized batch detections to pixel-space LVIS prediction records."""
+    image_ids = batch.get("image_ids") or [None] * len(batch_detections)
+    image_whs = batch.get("image_wh") or [None] * len(batch_detections)
+    for det, image_id, wh in zip(batch_detections, image_ids, image_whs, strict=True):
+        if image_id is None or wh is None:
+            continue
+        width, height = float(wh[0]), float(wh[1])
+        boxes_xyxy = [
+            [float(b[0]) * width, float(b[1]) * height, float(b[2]) * width, float(b[3]) * height]
+            for b in det["boxes"].tolist()
+        ]
+        output.append(
+            {
+                "image_id": int(image_id),
+                "boxes": boxes_xyxy,
+                "scores": [float(s) for s in det["scores"].tolist()],
+                "labels": [class_to_index[str(name)] for name in det["labels"]],
+            }
+        )
+
+
+def _apply_federated_ignore(target: Tensor, federated: dict[str, list[int]], num_classes: int) -> None:
+    """Mask unknown and non-exhaustive LVIS classes to ignore (-1) on unmatched queries."""
+    verified_neg = set(federated.get("negative", ())) - set(federated.get("not_exhaustive", ()))
+    ignore_cols = [col for col in range(num_classes) if col not in verified_neg]
+    if not ignore_cols:
+        return
+    cols = torch.tensor(ignore_cols, dtype=torch.long, device=target.device)
+    sub = target[:, cols]
+    target[:, cols] = torch.where(sub == 0.0, torch.full_like(sub, -1.0), sub)
 
 
 def _collect_detections(

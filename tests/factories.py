@@ -18,8 +18,8 @@ from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
 from omni.core.storage import file_record
-from omni.data.detection import DetectionConfig
-from omni.data.teacher import PreparedImage
+from omni.data.depth.teacher import PreparedImage
+from omni.data.detection.labels import DetectionConfig
 from omni.depth.training.recipe import DepthRecipe
 from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead, PromptSupport
 from omni.zero_shot.core.text import TextBank

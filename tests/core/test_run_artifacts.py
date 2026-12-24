@@ -333,13 +333,41 @@ def test_depth_rows_render_loss_parts_rates_supervision_and_diagnostics(tmp_path
 
 def test_gpu_memory_and_zero_shot_metric_render_only_when_recorded(tmp_path: Path) -> None:
     rows = [
-        {"epoch": epoch, "train_loss": 1.0, "val_map50": 0.1 * epoch, "seconds": 2.0,
-         "peak_gpu_allocated_mb": 1000.0 + epoch, "peak_gpu_reserved_mb": 1200.0}
+        {
+            "epoch": epoch,
+            "train_loss": 1.0 - 0.1 * epoch,
+            "val_loss": 1.2 - 0.1 * epoch,
+            "val_map50": 0.1 * (epoch + 1),
+            "val_map50_95": 0.06 * (epoch + 1),
+            "val_ap75": 0.05 * (epoch + 1),
+            "val_apc": 0.04 * (epoch + 1),
+            "val_apf": 0.08 * (epoch + 1),
+            "lr": 1e-3,
+            "ema_temperature": 14.0 + epoch,
+            "ema_logit_bias": -4.6 + 0.1 * epoch,
+            "train_match_rate": 0.7 + 0.05 * epoch,
+            "val_match_rate": 0.65 + 0.05 * epoch,
+            "unmatched_gt": 20 - epoch,
+            "val_unmatched_gt": 10 - epoch,
+            "improved": True,
+            "seconds": 2.0,
+            "peak_gpu_allocated_mb": 1000.0 + epoch,
+            "peak_gpu_reserved_mb": 1200.0,
+        }
         for epoch in range(2)
     ]
     _write_history(tmp_path, rows)
     names = {path.name for path in render_plots(tmp_path)}
-    assert {"metric.png", "timing.png", "memory.png"} <= names
+    assert {
+        "loss.png",
+        "metric.png",
+        "lvis_base_ap.png",
+        "calibration.png",
+        "matching.png",
+        "learning_rate.png",
+        "timing.png",
+        "memory.png",
+    } <= names
     assert "diagnostics.png" not in names
     assert "validation_metrics.png" not in names
     assert not (tmp_path / "validation").exists()

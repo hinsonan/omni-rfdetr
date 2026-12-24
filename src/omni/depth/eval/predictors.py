@@ -8,7 +8,7 @@ from typing import Any
 
 from omni.core.runtime import resolve_device_precision, runtime_metadata
 from omni.core.storage import sha256
-from omni.data.teacher import Teacher, prepare_image
+from omni.data.depth.teacher import Teacher, prepare_image
 from omni.depth.core.checkpoint import load_depth_head
 from omni.depth.core.metrics import EvaluationError
 from omni.depth.eval.config import EvalConfig

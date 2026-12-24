@@ -10,7 +10,7 @@ import pytest
 from factories import coco_selection, image_bytes, write_file
 
 from omni.core.storage import file_record
-from omni.data import standard
+from omni.data.detection import standard
 from omni.data.sources import OPENIMAGES_BOXES, OPENIMAGES_CLASSES
 
 
@@ -128,7 +128,7 @@ def test_standard_import_does_not_import_torch() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; import omni.data.standard; assert 'torch' not in sys.modules",
+            "import sys; import omni.data.detection.standard; assert 'torch' not in sys.modules",
         ],
         check=False,
         capture_output=True,

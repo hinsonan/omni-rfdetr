@@ -1,9 +1,19 @@
-"""Frozen configuration for DA3 pseudo-label generation."""
+"""Frozen configuration and pinned teacher identity for DA3 pseudo-label generation.
+
+Kept torch-free so dry runs and cache-key computation never import torch or DA3.
+Changing any teacher pin invalidates cached teacher maps, which is intended: a
+label produced by another revision is not interchangeable.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+
+TEACHER = "depth-anything/DA3MONO-LARGE"
+MODEL_REVISION = "f465978e618db8cc79c83b8bbf24964857db1875"
+CODE_REVISION = "3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
+INSTALL_SOURCE = f"git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@{CODE_REVISION}"
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from omni.data.leakage import HeldOut, audit_detection, load_held_out
+from omni.data.detection.leakage import HeldOut, audit_detection, load_held_out
 
 
 def _image(path: Path, seed: int) -> str:

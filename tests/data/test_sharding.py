@@ -20,10 +20,10 @@ import torch
 from factories import FakeTeacher, fake_prepare
 
 from omni.core.storage import Budget, extract_stream, sha256
-from omni.data.label_config import LabelConfig
-from omni.data.label_session import LabelSession, shard_of
-from omni.data.pseudo_labels import _child_command, generate_labels
-from omni.data.teacher import PreparedImage
+from omni.data.depth.label_config import LabelConfig
+from omni.data.depth.label_session import LabelSession, shard_of
+from omni.data.depth.pseudo_labels import _child_command, generate_labels
+from omni.data.depth.teacher import PreparedImage
 
 BASE = "labels/depth/test"
 SOURCE = "omni-depth-labels:test"
@@ -104,8 +104,8 @@ def _write_label(root: Path, key: str, budget: Budget) -> None:
 def _fake_labelling() -> Iterator[None]:
     """Swap the DA3 teacher and image preparation for CPU fakes."""
     with (
-        patch("omni.data.label_session.Teacher", FakeTeacher),
-        patch("omni.data.label_session._prepare_row", fake_prepare),
+        patch("omni.data.depth.label_session.Teacher", FakeTeacher),
+        patch("omni.data.depth.label_session._prepare_row", fake_prepare),
     ):
         yield
 
@@ -113,7 +113,7 @@ def _fake_labelling() -> Iterator[None]:
 def test_prepare_row_keeps_the_label_row_and_reads_the_image(tmp_path: Path) -> None:
     from PIL import Image
 
-    from omni.data.label_session import _prepare_row
+    from omni.data.depth.label_session import _prepare_row
 
     path = tmp_path / "images/a.png"
     path.parent.mkdir(parents=True)
@@ -150,10 +150,10 @@ def test_merge_refuses_while_labels_are_missing(tmp_path: Path) -> None:
 
 def test_merge_publishes_one_manifest_with_part_provenance(tmp_path: Path) -> None:
     from omni.core.artifacts import code_fingerprint
-    from omni.data import label_session as ls_mod
-    from omni.data import pseudo_labels as pl_mod
-    from omni.data import teacher as t_mod
-    from omni.data.pseudo_labels import _label_recipe
+    from omni.data.depth import label_session as ls_mod
+    from omni.data.depth import pseudo_labels as pl_mod
+    from omni.data.depth import teacher as t_mod
+    from omni.data.depth.pseudo_labels import _label_recipe
 
     config = LabelConfig(root=tmp_path, manifests=(), label_size=4)
     rows = _rows(tmp_path, ["k1", "k2"])
@@ -275,9 +275,9 @@ def test_children_run_before_the_merge_gate(tmp_path: Path) -> None:
         assert devices == (0, 1)
 
     with (
-        patch("omni.data.pseudo_labels.resolve_device_precision", return_value=(torch.device("cuda"), "fp32")),
-        patch("omni.data.pseudo_labels._launch", new=fake_launch),
-        patch("omni.data.pseudo_labels.download_teacher_files"),
+        patch("omni.data.depth.pseudo_labels.resolve_device_precision", return_value=(torch.device("cuda"), "fp32")),
+        patch("omni.data.depth.pseudo_labels._launch", new=fake_launch),
+        patch("omni.data.depth.pseudo_labels.download_teacher_files"),
         pytest.raises(ValueError, match="images still lack labels"),
     ):
         generate_labels(config)
@@ -288,7 +288,7 @@ def test_children_run_before_the_merge_gate(tmp_path: Path) -> None:
 def test_prepare_image_keeps_raw_orientation_on_exif_rotate(tmp_path: Path) -> None:
     from PIL import Image
 
-    from omni.data.teacher import prepare_image
+    from omni.data.depth.teacher import prepare_image
 
     path = tmp_path / "images/rot.jpg"
     path.parent.mkdir(parents=True)
@@ -304,7 +304,7 @@ def test_prepare_image_keeps_raw_orientation_on_exif_rotate(tmp_path: Path) -> N
 
 
 def test_save_clamps_fp16_preserves_sky_mask_and_handles_all_sky(tmp_path: Path) -> None:
-    from omni.data.label_session import _save
+    from omni.data.depth.label_session import _save
 
     rows = _rows(tmp_path, ["k_near", "k_sky"])
     budget = Budget(tmp_path, 0, 100_000_000, 0)
@@ -338,8 +338,8 @@ def test_save_clamps_fp16_preserves_sky_mask_and_handles_all_sky(tmp_path: Path)
 
 
 def test_collection_accepts_but_excludes_skipped_depth_samples(tmp_path: Path) -> None:
-    from omni.data.collection import _load_depth
-    from omni.data.collection_rows import read_manifest
+    from omni.data.depth.collection import _load_depth
+    from omni.data.depth.collection_rows import read_manifest
 
     path = tmp_path / BASE / "manifest.json"
     path.parent.mkdir(parents=True)

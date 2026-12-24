@@ -24,12 +24,12 @@ from omni.core.storage import (
     json_bytes,
     verify_record,
 )
-from omni.data.collection_rows import read_manifest
-from omni.data.detection import DetectionConfig, detection_labels
-from omni.data.leakage import load_held_out
+from omni.data.detection.labels import DetectionConfig, detection_labels
+from omni.data.detection.leakage import load_held_out
+from omni.data.detection.standard import clamp_edge
+from omni.data.detection.taxonomy import DEFAULT_SYNONYMS, build_class_split, canonical_name
 from omni.data.sources import TEST, TRAIN, VALID
-from omni.data.standard import clamp_edge
-from omni.data.taxonomy import DEFAULT_SYNONYMS, build_class_split, canonical_name
+from omni.data.subset import read_manifest
 
 #: Detection datasets index metadata only; generated files never hit a real cap.
 _UNLIMITED_STORAGE = 1 << 62
@@ -37,7 +37,7 @@ _UNLIMITED_STORAGE = 1 << 62
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Register detection dataset preparation flags on a task parser."""
-    parser.add_argument("--protocol", choices=("zsd", "fsod"), default="zsd")
+    parser.add_argument("--protocol", choices=("fsod",), default="fsod")
     parser.add_argument("--base-selection", required=True)
     parser.add_argument("--val-selection", help="Separate base validation selection")
     parser.add_argument("--novel-selection", help="Optional novel test selection")
@@ -74,8 +74,10 @@ def prepare_detection(config: DetectionConfig) -> int:
 
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", config.name):
         raise ValueError("--name must be 1-80 letters/digits/hyphens/underscores.")
-    if config.protocol not in {"zsd", "fsod"}:
-        raise ValueError("Detection protocol must be zsd or fsod.")
+    if config.protocol != "fsod":
+        raise ValueError(
+            "Detection protocol must be fsod; use `omni data prepare lvis` for zero-shot detection."
+        )
     if config.protocol == "fsod" and config.novel_manifest is None:
         raise ValueError("Few-shot preparation requires --novel-selection.")
     if config.val_manifest is not None and config.val_fraction is not None:

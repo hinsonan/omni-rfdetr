@@ -29,7 +29,7 @@ from omni.core.storage import (
     stat_worker_limit,
     utc_now,
 )
-from omni.data.split_index import (
+from omni.data.depth.splits import (
     SPLIT_INDEX,
     read_split_index_rows,
     split_index_binding,

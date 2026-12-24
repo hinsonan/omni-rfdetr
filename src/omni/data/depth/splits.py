@@ -1,11 +1,9 @@
-"""Binary stat index saved beside an image split's lists.
+"""Binary stat indexes and run-local stat snapshots for image splits.
 
-A split is ``train.txt``, ``val.txt`` and ``manifest.json``; the index adds the
-``size`` and ``mtime_ns`` of every listed image so a launch can rebuild its rows
-without one metadata call per file. It is keyed to the split's own digests, so a
-regenerated list, a moved root or a portable manifest mounted elsewhere falls back
-to re-statting. The index caches stats, not contents: changed bytes are still
-caught by the caller's first-use check or ``--verify-bytes``.
+A split is ``train.txt``, ``val.txt`` and ``manifest.json``; the binary index
+(``rows.idx``) and run-local snapshot (``split-rows.json``) cache ``size`` and
+``mtime_ns`` for every listed image so a launch can rebuild its rows without
+one metadata call per file.
 """
 
 from __future__ import annotations
@@ -19,11 +17,13 @@ from typing import Any
 
 from omni.core.storage import atomic_write_bytes
 
-#: File name of the index inside a split directory.
+#: File name of the binary index inside a split directory.
 SPLIT_INDEX = "rows.idx"
+#: File name of the run-local stat snapshot.
+SPLIT_SNAPSHOT = "split-rows.json"
 #: On-disk schema version written by :func:`write_split_index`.
 INDEX_VERSION = 1
-#: Magic bytes identifying the file, so a stray JSON file is rejected cheaply.
+#: Magic bytes identifying ``rows.idx``, so a stray JSON file is rejected cheaply.
 MAGIC = b"OMNIDX01"
 #: Header layout: magic, version, flags, row count.
 _HEADER = struct.Struct("<8sIIQ")
@@ -43,7 +43,7 @@ def split_index_binding(root: Path, digests: Mapping[str, str]) -> dict[str, str
 
     Args:
         root: Image root the split lists were written against.
-        digests: Manifest and list digests from :func:`omni.data.image_source.read_split_index`.
+        digests: Manifest and list digests from :func:`omni.data.depth.image_source.read_split_index`.
 
     Returns:
         A JSON-serializable binding stored in the index header.
@@ -131,6 +131,58 @@ def read_split_index_rows(
         }
         for (relative, partition), size, mtime in zip(paths, sizes, mtimes, strict=True)
     ]
+
+
+def load_split_snapshot(
+    path: Path, paths: list[tuple[str, str]], binding: dict[str, Any]
+) -> list[dict[str, Any]] | None:
+    """Restore rows in split-list order, or return ``None`` for an unusable snapshot.
+
+    The caller supplies the current split and selection binding. No image files
+    are opened or statted here.
+    """
+    try:
+        snapshot = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 1 or snapshot.get("binding") != binding:
+        return None
+    stats = snapshot.get("stats")
+    if not isinstance(stats, list) or len(stats) != len(paths):
+        return None
+    rows = []
+    for (relative, partition), pair in zip(paths, stats, strict=True):
+        if not isinstance(pair, list) or len(pair) != 2 or any(type(value) is not int for value in pair):
+            return None
+        size, mtime_ns = pair
+        rows.append({
+            "sample_id": relative,
+            "partition": partition,
+            "image": {"path": relative, "size": size, "mtime_ns": mtime_ns},
+        })
+    if image_stat_digest(rows) != snapshot.get("stat_sha256"):
+        return None
+    return rows
+
+
+def write_split_snapshot(path: Path, binding: dict[str, Any], rows: list[dict[str, Any]], stat_sha256: str) -> None:
+    """Atomically save the stat pairs of rows already ordered by the split index."""
+    payload = {
+        "version": 1,
+        "binding": binding,
+        "stat_sha256": stat_sha256,
+        "stats": [[row["image"]["size"], row["image"]["mtime_ns"]] for row in rows],
+    }
+    atomic_write_bytes(path, json.dumps(payload, separators=(",", ":")).encode())
+
+
+def image_stat_digest(rows: list[dict[str, Any]]) -> str:
+    """Hash ordered image path, size and mtime triples in the run provenance format."""
+    digest = hashlib.sha256()
+    for row in rows:
+        image = row["image"]
+        digest.update(f"{row['sample_id']}\t{image['size']}\t{image['mtime_ns']}\n".encode())
+    return digest.hexdigest()
 
 
 def _binding_digest(binding: Mapping[str, Any]) -> bytes:

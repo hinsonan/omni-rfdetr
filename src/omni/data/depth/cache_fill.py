@@ -19,11 +19,11 @@ from typing import Any
 import torch
 from numpy.typing import NDArray
 
-from omni.data import teacher_cache
-from omni.data.image_source import list_images
-from omni.data.teacher import PreparedImage, Teacher, prepare_image
-from omni.data.teacher_cache import CacheSpec
-from omni.data.teacher_pins import CODE_REVISION, MODEL_REVISION
+from omni.data.depth import teacher_cache
+from omni.data.depth.image_source import list_images
+from omni.data.depth.label_config import CODE_REVISION, MODEL_REVISION
+from omni.data.depth.teacher import PreparedImage, Teacher, prepare_image
+from omni.data.depth.teacher_cache import CacheSpec
 
 #: Images prepared per pool round, as a multiple of one full batch per prepare worker.
 _PREPARE_CHUNK_FACTOR = 8

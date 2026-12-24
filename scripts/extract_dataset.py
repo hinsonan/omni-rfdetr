@@ -68,8 +68,8 @@ def _load_manifest(path: Path) -> dict:
         manifest = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise SystemExit(f"Cannot read {path}: {error}") from error
-    if manifest.get("kind") != "omni-depth-shards" or manifest.get("schema") != 1:
-        raise SystemExit(f"{path} is not an omni-depth-shards manifest (schema 1).")
+    if manifest.get("kind") not in {"omni-depth-shards", "omni-dataset-shards"} or manifest.get("schema") != 1:
+        raise SystemExit(f"{path} is not a supported Omni shard manifest (schema 1).")
     if not manifest.get("shards"):
         raise SystemExit(f"{path} lists no shards.")
     return manifest

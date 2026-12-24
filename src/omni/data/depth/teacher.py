@@ -15,7 +15,7 @@ from torch import Tensor
 from torch.nn import functional as F  # noqa: N812
 
 from omni.core.storage import safe_path, sha256
-from omni.data.teacher_pins import CODE_REVISION, INSTALL_SOURCE, MODEL_REVISION, TEACHER
+from omni.data.depth.label_config import CODE_REVISION, INSTALL_SOURCE, MODEL_REVISION, TEACHER
 
 __all__ = [
     "CODE_REVISION",

@@ -19,8 +19,8 @@ from torch import nn
 
 from omni import main
 from omni.core.optim import ModelEMA, WarmupCosine
-from omni.data.collection import CollectionConfig, prepare_collection
-from omni.data.image_source import scan_image_directory
+from omni.data.depth.collection import CollectionConfig, prepare_collection
+from omni.data.depth.image_source import scan_image_directory
 from omni.depth.core.checkpoint import load_depth_head
 from omni.depth.training.build import build_datasets
 from omni.depth.training.cli import _device_precision, _estimated_cache_bytes, _preflight_disk, _recipe, add_parser
@@ -467,7 +467,7 @@ def test_default_dry_run_reuses_the_cache_split_until_rescan(
         return code, capsys.readouterr().out
 
     expected = (sum(row["partition"] == "train" for row in rows), sum(row["partition"] == "valid" for row in rows))
-    with patch("omni.data.image_source.scan_image_directory", side_effect=AssertionError("unexpected scan")):
+    with patch("omni.data.depth.image_source.scan_image_directory", side_effect=AssertionError("unexpected scan")):
         code, text = run([])
         assert code == 0
         assert _counts(text) == expected

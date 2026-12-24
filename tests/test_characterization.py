@@ -14,7 +14,7 @@ import torch
 from factories import ProbeModel, make_collection_root, make_eval_root, probe_recipe, run_stub_fetch, sample
 
 from omni import main
-from omni.data.collection import CollectionConfig, prepare_collection
+from omni.data.depth.collection import CollectionConfig, prepare_collection
 from omni.depth.training.train import train_depth
 
 HISTORY_KEYS = {

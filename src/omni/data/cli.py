@@ -22,7 +22,7 @@ from typing import Any
 from omni.core.paths import resolve_selection
 from omni.core.storage import safe_path, sha256
 from omni.data import sources
-from omni.data.prepare import device_list
+from omni.data.depth.prepare import device_list
 
 #: Images fetched when ``--max-images``/``--full`` are omitted for one dataset.
 DEFAULT_MAX_IMAGES = 100
@@ -56,13 +56,13 @@ def run(args: argparse.Namespace) -> int:
             result: int = module.run_prepare(args)
             return result
         if args.data_command == "label-depth":
-            from omni.data.pseudo_labels import generate_labels
+            from omni.data.depth.pseudo_labels import generate_labels
 
             return generate_labels(_label_config(args))
         if args.data_command == "list":
             return _list_datasets()
         if args.data_command == "audit":
-            from omni.data.leakage import run_audit
+            from omni.data.detection.leakage import run_audit
 
             return run_audit(
                 args.root.expanduser().resolve(),
@@ -549,7 +549,7 @@ def _cache_fill(args: argparse.Namespace) -> int:
     Returns:
         ``0`` when every image is present or was filled, ``1`` when any failed.
     """
-    from omni.data.cache_fill import fill_cache
+    from omni.data.depth.cache_fill import fill_cache
 
     images = args.images.expanduser().resolve()
     cache = (args.cache.expanduser() if args.cache else Path(f"{images}.cache")).resolve()
@@ -585,7 +585,7 @@ def _cache_command(args: argparse.Namespace) -> int:
     Returns:
         Process exit status.
     """
-    from omni.data import teacher_cache
+    from omni.data.depth import teacher_cache
 
     if args.cache_command == "fill":
         return _cache_fill(args)
@@ -618,7 +618,7 @@ def _cache_verify(cache: Path, index: dict[str, Any]) -> int:
     Returns:
         ``0`` when every referenced entry is present and fresh, else ``1``.
     """
-    from omni.data import teacher_cache
+    from omni.data.depth import teacher_cache
 
     spec = _cache_spec(cache, index)
     rows = _cache_rows(cache, spec)
@@ -686,7 +686,7 @@ def _cache_spec(cache: Path, index: dict[str, Any]) -> Any:
     Raises:
         ValueError: If the directory is not an Omni teacher cache.
     """
-    from omni.data.teacher_cache import CacheSpec
+    from omni.data.depth.teacher_cache import CacheSpec
 
     teacher = index.get("teacher") or {}
     if index.get("kind") != "omni-teacher-cache" or not teacher.get("revision"):
@@ -1164,7 +1164,7 @@ def _label_config(args: argparse.Namespace) -> Any:
     Returns:
         The immutable config handed to ``generate_labels``.
     """
-    from omni.data.label_config import LabelConfig
+    from omni.data.depth.label_config import LabelConfig
 
     return LabelConfig(
         root=args.root,
@@ -1193,9 +1193,10 @@ def _label_config(args: argparse.Namespace) -> Any:
 
 
 _PREPARE_MODULES = {
-    "standard": "omni.data.standard",
-    "depth": "omni.data.prepare",
-    "detection": "omni.data.fsod",
+    "standard": "omni.data.detection.standard",
+    "depth": "omni.data.depth.prepare",
+    "detection": "omni.data.detection.zeroshot",
+    "lvis": "omni.data.detection.lvis",
 }
 
 

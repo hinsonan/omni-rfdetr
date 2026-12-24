@@ -91,6 +91,8 @@ def train_zero_shot(
     report: bool = True,
     allow_mismatch: bool = False,
     arguments: dict[str, Any] | None = None,
+    lvis_val_annotations: Path | None = None,
+    source_category_ids: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Adapt ``model.prompt_head`` and return the run summary.
 
@@ -159,7 +161,18 @@ def train_zero_shot(
     plan = plan_epoch(train_data, recipe, recipe.epochs)
     reporter = ReportWorker(run.output) if report else None
     publisher = EpochPublisher(run.output, keep_checkpoints=keep_checkpoints, reporter=reporter)
-    objects = _build_training(head, recipe, plan, device, precision, run, publisher, keep_best)
+    objects = _build_training(
+        head,
+        recipe,
+        plan,
+        device,
+        precision,
+        run,
+        publisher,
+        keep_best,
+        lvis_val_annotations=lvis_val_annotations,
+        source_category_ids=source_category_ids,
+    )
     status = "failed"
     if reporter is not None:
         reporter.start()
@@ -277,6 +290,8 @@ class _TrainingObjects:
     scaler: torch.amp.GradScaler
     publisher: EpochPublisher
     keep_best: int
+    lvis_val_annotations: Path | None = None
+    source_category_ids: dict[str, int] | None = None
 
 
 def _build_training(
@@ -288,6 +303,9 @@ def _build_training(
     run: RunState,
     publisher: EpochPublisher,
     keep_best: int,
+    *,
+    lvis_val_annotations: Path | None = None,
+    source_category_ids: dict[str, int] | None = None,
 ) -> _TrainingObjects:
     """Build the optimizer, schedule, EMA and scaler, restoring them when resuming.
 
@@ -322,7 +340,16 @@ def _build_training(
         if scaler.is_enabled() and run.state.get("scaler"):
             scaler.load_state_dict(run.state["scaler"])
         restore_rng(run.state)
-    return _TrainingObjects(optimizer, scheduler, ema, scaler, publisher, keep_best)
+    return _TrainingObjects(
+        optimizer,
+        scheduler,
+        ema,
+        scaler,
+        publisher,
+        keep_best,
+        lvis_val_annotations=lvis_val_annotations,
+        source_category_ids=source_category_ids,
+    )
 
 
 def _adamw(head: nn.Module, recipe: ZeroShotRecipe) -> torch.optim.AdamW:
@@ -471,7 +498,7 @@ def _run_epoch(
         atomic_torch(best_task_head_path(run.output, DETECTION_HEAD), payload)
     atomic_torch(checkpoint_path(run.output, epoch), payload)
     atomic_torch(epoch_task_head_path(run.output, epoch, DETECTION_HEAD), payload)
-    row = _epoch_row(run, train_stats, validation, objects.optimizer, epoch, improved, started)
+    row = _epoch_row(run, train_stats, validation, objects.optimizer, objects.ema, epoch, improved, started)
     row.update(memory)
     save_training_state(
         run.output,
@@ -554,6 +581,8 @@ def _train_and_validate(
             precision,
             scale=logit_scale_parameter(head),
             bias=_logit_bias(head),
+            lvis_gt_path=objects.lvis_val_annotations,
+            source_category_ids=objects.source_category_ids,
         )
     if not math.isfinite(validation.loss):
         raise ValueError("Validation produced no supervised images; refusing to fall back to training loss.")
@@ -613,6 +642,7 @@ def _epoch_row(
     train_stats: EpochSummary,
     validation: EpochSummary,
     optimizer: torch.optim.Optimizer,
+    ema: ModelEMA,
     epoch: int,
     improved: bool,
     started: float,
@@ -624,6 +654,7 @@ def _epoch_row(
         train_stats: Training summary for the epoch.
         validation: Validation summary for the epoch.
         optimizer: Source of the reported learning rate.
+        ema: EMA shadow supplying calibrated temperature and bias values.
         epoch: Zero-based index of the epoch.
         improved: Whether validation mAP50 beat the run best.
         started: ``time.perf_counter`` reading taken before the epoch began.
@@ -631,15 +662,29 @@ def _epoch_row(
     Returns:
         The row appended to ``history.jsonl``.
     """
+    ema_logit_scale = float(ema.shadow["logit_scale"].item())
+    ema_logit_bias = float(ema.shadow["logit_bias"].item())
     return {
         "epoch": epoch,
         "train_loss": train_stats.loss,
         "val_map50": validation.map50,
         "val_map50_95": validation.map50_95,
+        "val_ap75": validation.ap75,
+        "val_apc": validation.apc,
+        "val_apf": validation.apf,
         "val_loss": validation.loss,
         "lr": _group_learning_rate(optimizer),
+        "ema_logit_scale": ema_logit_scale,
+        "ema_temperature": math.exp(ema_logit_scale),
+        "ema_logit_bias": ema_logit_bias,
         "unmatched_gt": train_stats.unmatched_gt,
         "matched_queries": train_stats.matched_queries,
+        "val_unmatched_gt": validation.unmatched_gt,
+        "val_matched_queries": validation.matched_queries,
+        "train_match_rate": _match_rate(train_stats.matched_queries, train_stats.unmatched_gt),
+        "val_match_rate": _match_rate(validation.matched_queries, validation.unmatched_gt),
+        "train_seconds": train_stats.seconds,
+        "val_seconds": validation.seconds,
         "seconds": time.perf_counter() - started,
         "best_val_map50": -run.best,
         "best_epoch": run.best_epoch,
@@ -647,6 +692,20 @@ def _epoch_row(
         "steps": train_stats.steps,
         "images": validation.images,
     }
+
+
+def _match_rate(matched: int, unmatched: int) -> float | None:
+    """Compute the fraction of ground-truth boxes matched to a query.
+
+    Args:
+        matched: Number of matched queries in the pass.
+        unmatched: Number of unmatched ground-truth boxes in the pass.
+
+    Returns:
+        Match rate in ``[0, 1]``, or ``None`` when no ground-truth boxes existed.
+    """
+    total = matched + unmatched
+    return matched / total if total > 0 else None
 
 
 def _group_learning_rate(optimizer: torch.optim.Optimizer) -> float:
