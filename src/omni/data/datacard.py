@@ -401,7 +401,24 @@ def _detection_commands(
     """
     sources = document.get("sources", {})
     split_recipe = document.get("split_recipe", {})
-    protocol = str(document.get("protocol", "zsd"))
+    protocol = str(document.get("protocol", "fsod"))
+    if protocol == "zsd" and sources.get("train", {}).get("selection"):
+        cmd = [
+            "omni data prepare lvis",
+            '--root "$OMNI_DATA_HOME"',
+            f"--name {shlex.quote(name)}",
+            f"--train-selection {shlex.quote(sources['train']['selection'])}",
+        ]
+        if sources.get("valid", {}).get("selection"):
+            cmd.append(f"--val-selection {shlex.quote(sources['valid']['selection'])}")
+        elif split_recipe.get("val_fraction") is not None:
+            cmd.append(f"--val-fraction {split_recipe['val_fraction']}")
+        if sources.get("eval", {}).get("selection"):
+            cmd.append(f"--eval-selection {shlex.quote(sources['eval']['selection'])}")
+        if document.get("annotation_coverage", {}).get("generalized_test"):
+            cmd.append("--generalized")
+        cmd.append(f"--seed {document.get('seed', 42)} --storage {document.get('storage', 'symlink')}")
+        return [" \\\n  ".join(cmd)]
     cmd = [
         "omni data prepare detection",
         '--root "$OMNI_DATA_HOME"',

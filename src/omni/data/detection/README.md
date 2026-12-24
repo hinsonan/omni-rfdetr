@@ -8,7 +8,7 @@ verified dataset readers.
 
 - `labels.py`: Normalized detection box extraction for COCO and Open Images.
 - `standard.py`: Supervised COCO-format dataset builder (`omni data prepare standard`).
-- `zeroshot.py`: Zero-shot and few-shot detection builder (`omni data prepare detection`).
+- `zeroshot.py`: Few-shot detection builder (`omni data prepare detection --protocol fsod`).
 - `lvis.py`: OV-LVIS v1 federated zero-shot builder (`omni data prepare lvis`).
 - `leakage.py`: Split-overlap, digest, and held-out leakage checks (`omni data audit`).
 - `taxonomy.py`: Open Images / COCO synonym canonicalization and class-split helpers.

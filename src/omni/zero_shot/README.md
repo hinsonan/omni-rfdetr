@@ -66,10 +66,9 @@ Build a detection dataset first (see [data README](../data/README.md#detection-d
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 
-omni data prepare detection --root "$OMNI_DATA_HOME" --protocol zsd --name oi-coco-zsd \
-  --base-selection  coco/train-3500-seed42 \
-  --novel-selection openimages/train-5000-seed42 \
-  --min-instances 20 --val-fraction 0.1 --seed 42
+omni data prepare lvis --root "$OMNI_DATA_HOME" --name lvis-v1-ovd \
+  --train-selection lvis/v1-train-full --val-fraction 0.02 --seed 42 \
+  --eval-selection lvis/v1-val-full --generalized
 
 omni data prepare detection --root "$OMNI_DATA_HOME" --protocol fsod --name oi-coco-10shot --shots 10 \
   --base-selection  coco/train-3500-seed42 \

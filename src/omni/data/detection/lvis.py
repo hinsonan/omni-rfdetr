@@ -116,7 +116,8 @@ def build_lvis_classes(categories: list[dict[str, Any]]) -> dict[str, Any]:
     for category in sorted(categories, key=lambda item: int(item["id"])):
         name = str(category["name"]).strip()
         source_id = int(category["id"])
-        freq = str(category.get("frequency", "")).strip().lower()
+        raw_freq = str(category.get("frequency", "")).strip().lower()
+        freq = {"f": "frequent", "c": "common", "r": "rare"}.get(raw_freq, raw_freq)
         if not name or name in source_category_ids:
             raise ValueError(f"Duplicate or empty LVIS category name: {name!r}")
         if source_id in seen_ids:
@@ -288,6 +289,12 @@ def prepare_lvis(config: LvisConfig) -> Path:
     if not test_rows:
         raise ValueError("LVIS eval selection has no images.")
 
+    test_digests = {row["image"]["sha256"] for row in test_rows}
+    train_rows = [row for row in train_rows if row["image"]["sha256"] not in test_digests]
+    valid_rows = [row for row in valid_rows if row["image"]["sha256"] not in test_digests]
+    if not train_rows or not valid_rows:
+        raise ValueError("LVIS train/valid split is empty after removing test-duplicate image bytes.")
+
     partitions = {TRAIN: train_rows, VALID: valid_rows, TEST: test_rows}
     _check_leakage(partitions, novel_set, config.held_out)
 
@@ -354,7 +361,20 @@ def _load_lvis_selection(
     manifest, receipt = read_manifest(root, manifest_path)
     if manifest.get("dataset") != "lvis":
         raise ValueError(f"Expected an LVIS selection manifest, got {manifest.get('dataset')!r}: {manifest_path}")
-    annotation_record = manifest.get("annotations")
+    annotations_field = manifest.get("annotations")
+    if isinstance(annotations_field, list):
+        annotation_record = next(
+            (
+                item
+                for item in annotations_field
+                if isinstance(item, dict) and str(item.get("path", "")).endswith("annotations.json")
+            ),
+            annotations_field[0] if annotations_field and isinstance(annotations_field[0], dict) else None,
+        )
+    elif isinstance(annotations_field, dict):
+        annotation_record = annotations_field
+    else:
+        annotation_record = None
     if not isinstance(annotation_record, dict):
         raise ValueError(f"LVIS selection manifest is missing annotations record: {manifest_path}")
     annotation_path = verify_record(root, annotation_record, checked)
@@ -386,11 +406,21 @@ def _build_rows(
     known_novel_boxes = 0
     skipped = 0
     for sample in manifest["samples"]:
-        image_id = int(sample["image_id"])
+        raw_id = sample.get("image_id", sample.get("id"))
+        if raw_id is None:
+            raise ValueError(f"Sample is missing id/image_id: {sample.get('image_key')!r}")
+        image_id = int(raw_id)
         image_meta = images_by_id.get(image_id)
         if image_meta is None:
             raise ValueError(f"Sample image_id {image_id} missing from LVIS annotations.")
-        rgb_record = sample["assets"]["rgb"]
+        assets = sample["assets"]
+        if isinstance(assets, dict):
+            rgb_record = assets["rgb"]
+        else:
+            rgb_record = next(
+                (item for item in assets if isinstance(item, dict) and item.get("kind") == "rgb"),
+                assets[0],
+            )
         rgb_path = verify_record(root, rgb_record, checked)
         with Image.open(rgb_path) as image:
             width, height = image.size
@@ -456,13 +486,20 @@ def _build_rows(
 def _split_train_valid(
     rows: list[dict[str, Any]], fraction: float, seed: int
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Deterministically partition base-positive rows into train and valid by image."""
-    ordered = sorted(rows, key=lambda row: hashlib.sha256(f"{seed}:{row['sample_id']}".encode()).digest())
-    val_count = max(1, round(len(ordered) * fraction))
-    if val_count >= len(ordered):
-        raise ValueError(f"Validation fraction {fraction} leaves no training images from {len(ordered)} rows.")
-    valid = [{**row, "partition": VALID} for row in ordered[:val_count]]
-    train = [{**row, "partition": TRAIN} for row in ordered[val_count:]]
+    """Deterministically partition base-positive rows into train and valid grouped by image bytes."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(str(row["image"]["sha256"]), []).append(row)
+    ordered_digests = sorted(groups, key=lambda digest: hashlib.sha256(f"{seed}:{digest}".encode()).digest())
+    target_val = max(1, round(len(rows) * fraction))
+    valid: list[dict[str, Any]] = []
+    train: list[dict[str, Any]] = []
+    for digest in ordered_digests:
+        bucket = valid if len(valid) < target_val else train
+        partition = VALID if bucket is valid else TRAIN
+        bucket.extend({**row, "partition": partition} for row in groups[digest])
+    if not train or not valid:
+        raise ValueError(f"Validation fraction {fraction} leaves an empty split from {len(rows)} rows.")
     return train, valid
 
 
@@ -480,10 +517,10 @@ def _check_leakage(
             digest = row["image"]["sha256"]
             if key in seen_keys:
                 raise ValueError(f"Image key {key!r} appears in both {seen_keys[key]} and {split}.")
-            if digest in seen_digests:
+            if digest in seen_digests and seen_digests[digest] != split:
                 raise ValueError(f"Image bytes {digest[:12]} appear in both {seen_digests[digest]} and {split}.")
             seen_keys[key] = split
-            seen_digests[digest] = split
+            seen_digests.setdefault(digest, split)
             if split in {TRAIN, VALID}:
                 for box in row["targets"]["detection"]["boxes"]:
                     if box["class"] in novel_set:

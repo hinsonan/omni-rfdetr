@@ -111,10 +111,12 @@ omni data prepare standard --name coco-detection \
 omni data fetch openimages --split train --role train --max-images 2000 --seed 42 \
   --name train-novel-2000-seed42 --require-classes novel-classes.txt --accept-terms
 
-# Zero-shot and few-shot share boxes; only the shot count differs.
-omni data prepare detection --protocol zsd --name oi-coco-zsd \
-  --base-selection coco/train-train-3500-seed42 \
-  --novel-selection openimages/train-novel-2000-seed42 --min-instances 20
+# Zero-shot detection uses official OV-LVIS v1 (866 base / 337 rare novel).
+omni data prepare lvis --name lvis-v1-ovd \
+  --train-selection lvis/v1-train-full --val-fraction 0.02 --seed 42 \
+  --eval-selection lvis/v1-val-full --generalized --storage symlink
+
+# Few-shot detection uses K support images per novel class.
 omni data prepare detection --protocol fsod --name oi-coco-5shot --shots 5 --seed 42 \
   --base-selection coco/train-train-3500-seed42 \
   --novel-selection openimages/train-novel-2000-seed42 --min-instances 20
@@ -133,12 +135,12 @@ omni data prepare detection --protocol fsod --name oi-coco-5shot --shots 5 --see
 - Ids match per dataset, so a COCO id never matches an Open Images id.
 
 ```bash
-omni data prepare detection --protocol zsd --name oi-coco-zsd \
+omni data prepare detection --protocol fsod --name oi-coco-5shot --shots 5 \
   --base-selection coco/train-train-3500-seed42 \
   --novel-selection openimages/train-novel-2000-seed42 \
   --held-out registry/held-out.json
 
-omni data audit --name oi-coco-zsd --held-out registry/held-out.json
+omni data audit --name oi-coco-5shot --held-out registry/held-out.json
 ```
 
 `omni data audit` recomputes checks from the published `train`, `valid` and `test`
