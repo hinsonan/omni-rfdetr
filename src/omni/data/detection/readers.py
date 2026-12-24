@@ -205,6 +205,7 @@ def _validate_rows(
     Raises:
         ValueError: If images or classes are inconsistent or overlap.
     """
+    split_hashes: set[str] = set()
     for row in rows:
         key, image = str(row["sample_id"]), row["image"]
         digest = str(image["sha256"])
@@ -221,7 +222,8 @@ def _validate_rows(
             if name in {"train", "valid"} and label not in base:
                 raise ValueError(f"Novel class leaked into {name}: {label}")
         keys.add(key)
-        hashes.add(digest)
+        split_hashes.add(digest)
+    hashes.update(split_hashes)
 
 
 def _asset_path(dataset: Path, split: str, path: Path, storage: str, allowed_root: Path) -> Path:

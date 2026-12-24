@@ -720,8 +720,9 @@ def _lvis_test(config: ZeroShotEvalConfig, document: dict[str, Any], classes: di
     asset = coverage.get("annotation_assets", {}).get("test")
     if not isinstance(asset, str):
         raise ValueError("LVIS evaluation requires the test annotation asset in dataset.json.")
-    path = (config.dataset.parent / asset).resolve()
-    if not path.is_relative_to(config.dataset.parent) or not path.is_file():
+    dataset_root = config.dataset.parent.resolve()
+    path = (dataset_root / asset).resolve()
+    if not path.is_relative_to(dataset_root) or not path.is_file():
         raise ValueError(f"Missing or unsafe LVIS test annotation asset: {asset}")
     source_ids = classes.get("source_category_ids")
     names = [str(name) for key in _required_classes(config, classes) for name in classes[key]]
