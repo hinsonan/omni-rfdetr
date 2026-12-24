@@ -163,6 +163,7 @@ def run_train(args: argparse.Namespace) -> int:
             device=device,
         )
         root = dataset.parent
+        source_category_ids = classes.get("source_category_ids")
         train_data = DetectionDataset(
             train_rows,
             base_classes,
@@ -171,6 +172,7 @@ def run_train(args: argparse.Namespace) -> int:
             stds=model.stds,
             root=root,
             augment=True,
+            source_category_ids=source_category_ids,
         )
         val_data = DetectionDataset(
             val_rows,
@@ -179,7 +181,10 @@ def run_train(args: argparse.Namespace) -> int:
             means=model.means,
             stds=model.stds,
             root=root,
+            source_category_ids=source_category_ids,
         )
+        val_ann_rel = document.get("annotation_coverage", {}).get("annotation_assets", {}).get("valid")
+        lvis_val_annotations = (root / val_ann_rel) if isinstance(val_ann_rel, str) else None
         result = train_zero_shot(
             model,
             train_data,
@@ -191,6 +196,8 @@ def run_train(args: argparse.Namespace) -> int:
             precision=precision,
             resume=args.resume,
             provenance=_detect_provenance(args, dataset, document, classes, text),
+            lvis_val_annotations=lvis_val_annotations,
+            source_category_ids=source_category_ids,
             **artifact_options(args),
         )
         print(f"Best base-val mAP50 {result['best_val_map50']:.4f} at epoch {result['best_epoch'] + 1}.")

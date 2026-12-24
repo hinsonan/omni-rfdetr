@@ -90,6 +90,8 @@ class DetectionDataset(Dataset[dict[str, Any]]):
             "boxes": boxes,
             "labels": labels,
             "image_key": image_key(row),
+            "image_id": row.get("source", {}).get("image_id"),
+            "image_wh": (int(row["image"]["width"]), int(row["image"]["height"])),
             "federated": self._federated(row),
         }
 
@@ -158,5 +160,7 @@ def collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "boxes": [item["boxes"] for item in batch],
         "labels": [item["labels"] for item in batch],
         "image_keys": [item["image_key"] for item in batch],
+        "image_ids": [item.get("image_id") for item in batch],
+        "image_wh": [item.get("image_wh") for item in batch],
         "federated": [item.get("federated") for item in batch],
     }

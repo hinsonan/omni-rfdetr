@@ -91,6 +91,8 @@ def train_zero_shot(
     report: bool = True,
     allow_mismatch: bool = False,
     arguments: dict[str, Any] | None = None,
+    lvis_val_annotations: Path | None = None,
+    source_category_ids: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Adapt ``model.prompt_head`` and return the run summary.
 
@@ -159,7 +161,18 @@ def train_zero_shot(
     plan = plan_epoch(train_data, recipe, recipe.epochs)
     reporter = ReportWorker(run.output) if report else None
     publisher = EpochPublisher(run.output, keep_checkpoints=keep_checkpoints, reporter=reporter)
-    objects = _build_training(head, recipe, plan, device, precision, run, publisher, keep_best)
+    objects = _build_training(
+        head,
+        recipe,
+        plan,
+        device,
+        precision,
+        run,
+        publisher,
+        keep_best,
+        lvis_val_annotations=lvis_val_annotations,
+        source_category_ids=source_category_ids,
+    )
     status = "failed"
     if reporter is not None:
         reporter.start()
@@ -277,6 +290,8 @@ class _TrainingObjects:
     scaler: torch.amp.GradScaler
     publisher: EpochPublisher
     keep_best: int
+    lvis_val_annotations: Path | None = None
+    source_category_ids: dict[str, int] | None = None
 
 
 def _build_training(
@@ -288,6 +303,9 @@ def _build_training(
     run: RunState,
     publisher: EpochPublisher,
     keep_best: int,
+    *,
+    lvis_val_annotations: Path | None = None,
+    source_category_ids: dict[str, int] | None = None,
 ) -> _TrainingObjects:
     """Build the optimizer, schedule, EMA and scaler, restoring them when resuming.
 
@@ -322,7 +340,16 @@ def _build_training(
         if scaler.is_enabled() and run.state.get("scaler"):
             scaler.load_state_dict(run.state["scaler"])
         restore_rng(run.state)
-    return _TrainingObjects(optimizer, scheduler, ema, scaler, publisher, keep_best)
+    return _TrainingObjects(
+        optimizer,
+        scheduler,
+        ema,
+        scaler,
+        publisher,
+        keep_best,
+        lvis_val_annotations=lvis_val_annotations,
+        source_category_ids=source_category_ids,
+    )
 
 
 def _adamw(head: nn.Module, recipe: ZeroShotRecipe) -> torch.optim.AdamW:
@@ -554,6 +581,8 @@ def _train_and_validate(
             precision,
             scale=logit_scale_parameter(head),
             bias=_logit_bias(head),
+            lvis_gt_path=objects.lvis_val_annotations,
+            source_category_ids=objects.source_category_ids,
         )
     if not math.isfinite(validation.loss):
         raise ValueError("Validation produced no supervised images; refusing to fall back to training loss.")
