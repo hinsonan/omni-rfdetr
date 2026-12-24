@@ -4,6 +4,12 @@ Detection data preparation: supervised COCO-format datasets, zero-shot /
 few-shot detection datasets, OV-LVIS v1 federated datasets, leakage audits, and
 verified dataset readers.
 
+## Contents
+
+- [Modules](#modules)
+- [OV-LVIS v1 workflow](#ov-lvis-v1-workflow)
+- [Dependency rules](#dependency-rules)
+
 ## Modules
 
 - `labels.py`: Normalized detection box extraction for COCO and Open Images.

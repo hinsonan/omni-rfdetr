@@ -19,6 +19,30 @@ raw/ -> selections/ -> labels/ -> datasets/ -> runs/
 - Assets are relative symlinks by default. `--storage copy` makes physical copies.
 - Importing `omni.data` never imports torch, OpenCV, h5py or scipy.
 
+## Contents
+
+- [Modules](#modules)
+- [Quick start](#quick-start)
+  - [Detection datasets (zero-shot and few-shot)](#detection-datasets-zero-shot-and-few-shot)
+    - [Leakage checks](#leakage-checks)
+- [CLI reference](#cli-reference)
+  - [Dataset viewer](#dataset-viewer)
+- [Outputs](#outputs)
+- [Dataset formats for training](#dataset-formats-for-training)
+- [Safety rules](#safety-rules)
+- [Recipe identity](#recipe-identity)
+- [Downloads](#downloads)
+  - [NYUv2 and KITTI](#nyuv2-and-kitti)
+  - [Profiles, budgets and resume](#profiles-budgets-and-resume)
+  - [Parallel multi-dataset downloads](#parallel-multi-dataset-downloads)
+- [DA3 pseudo-labels](#da3-pseudo-labels)
+- [Depth dataset](#depth-dataset)
+  - [Open Images as an extra corpus](#open-images-as-an-extra-corpus)
+- [Scaling out](#scaling-out)
+- [Held-out depth suite](#held-out-depth-suite)
+- [PyTorch loader](#pytorch-loader)
+- [Tests](#tests)
+
 ## Modules
 
 | Module | Responsibility |

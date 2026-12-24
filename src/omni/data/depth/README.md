@@ -4,6 +4,11 @@ Depth data preparation: DA3 teacher pseudo-labeling, content-addressed teacher
 caching, image-directory split indexing, and immutable depth collection
 publication.
 
+## Contents
+
+- [Modules](#modules)
+- [Dependency rules](#dependency-rules)
+
 ## Modules
 
 - `label_config.py`: Torch-free `LabelConfig` recipe and pinned DA3 teacher
