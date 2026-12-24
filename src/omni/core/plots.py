@@ -332,7 +332,7 @@ def _diagnostics(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
 
 
 def _metric(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
-    """Base-validation mAP50 for zero-shot runs.
+    """Base-validation AP curves for zero-shot runs.
 
     Args:
         figure: Figure to draw on.
@@ -341,7 +341,88 @@ def _metric(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
     Returns:
         Whether a metric series was drawn.
     """
-    return _single_axis(figure, {"validation mAP50": _series(rows, "val_map50")}, "base validation mAP50", "mAP50")
+    axis = figure.add_subplot(1, 1, 1)
+    series = {
+        "AP50": _series(rows, "val_map50"),
+        "AP (50:95)": _series(rows, "val_map50_95"),
+        "AP75": _series(rows, "val_ap75"),
+    }
+    drawn = _lines(axis, series, "base validation AP", "AP")
+    best = [row for row in rows if row.get("improved")]
+    if drawn and best:
+        axis.axvline(float(best[-1]["epoch"]) + 1.0, color="grey", linestyle=":", label="best")
+        axis.legend(fontsize="small")
+    return drawn
+
+
+def _lvis_base_ap(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
+    """Frequent and common base-class AP breakdown for LVIS zero-shot runs.
+
+    Args:
+        figure: Figure to draw on.
+        rows: History rows.
+
+    Returns:
+        Whether any LVIS frequency-bucket AP series was drawn.
+    """
+    apf = _series(rows, "val_apf")
+    apc = _series(rows, "val_apc")
+    if not apf and not apc:
+        return False
+    axis = figure.add_subplot(1, 1, 1)
+    series = {"APf (frequent)": apf, "APc (common)": apc, "AP (all base)": _series(rows, "val_map50_95")}
+    drawn = _lines(axis, series, "LVIS base validation AP by frequency", "AP")
+    best = [row for row in rows if row.get("improved")]
+    if drawn and best:
+        axis.axvline(float(best[-1]["epoch"]) + 1.0, color="grey", linestyle=":", label="best")
+        axis.legend(fontsize="small")
+    return drawn
+
+
+def _calibration(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
+    """EMA logit temperature and bias dynamics for zero-shot runs.
+
+    Args:
+        figure: Figure to draw on.
+        rows: History rows.
+
+    Returns:
+        Whether any calibration series was drawn.
+    """
+    temperature = _series(rows, "ema_temperature")
+    bias = _series(rows, "ema_logit_bias")
+    if not temperature and not bias:
+        return False
+    figure.set_size_inches(11.0, 4.5)
+    left = figure.add_subplot(1, 2, 1)
+    right = figure.add_subplot(1, 2, 2)
+    drawn_left = _lines(left, {"exp(logit_scale)": temperature}, "EMA logit temperature", "temperature")
+    drawn_right = _lines(right, {"logit_bias": bias}, "EMA logit bias", "bias")
+    return drawn_left or drawn_right
+
+
+def _matching(figure: Any, rows: Sequence[dict[str, Any]]) -> bool:
+    """Query-to-GT match rate and unmatched GT counts for zero-shot runs.
+
+    Args:
+        figure: Figure to draw on.
+        rows: History rows.
+
+    Returns:
+        Whether any matching diagnostic series was drawn.
+    """
+    rates = {"train": _series(rows, "train_match_rate"), "validation": _series(rows, "val_match_rate")}
+    unmatched = {"train": _series(rows, "unmatched_gt"), "validation": _series(rows, "val_unmatched_gt")}
+    if not any(rates.values()) and not any(unmatched.values()):
+        return False
+    figure.set_size_inches(11.0, 4.5)
+    left = figure.add_subplot(1, 2, 1)
+    right = figure.add_subplot(1, 2, 2)
+    drawn_left = _lines(left, rates, "query-to-GT match rate", "recall")
+    if drawn_left:
+        left.set_ylim(0.0, 1.0)
+    drawn_right = _lines(right, unmatched, "unmatched GT boxes", "boxes")
+    return drawn_left or drawn_right
 
 
 _DENSE_KEYS = ("abs_rel", "sq_rel", "rmse", "rmse_log", "log10", "delta1", "delta2", "delta3")
@@ -723,5 +804,8 @@ _FIGURES: tuple[tuple[str, Callable[..., bool]], ...] = (
     ("memory", _memory),
     ("diagnostics", _diagnostics),
     ("metric", _metric),
+    ("lvis_base_ap", _lvis_base_ap),
+    ("calibration", _calibration),
+    ("matching", _matching),
     ("validation_metrics", _validation_metrics),
 )

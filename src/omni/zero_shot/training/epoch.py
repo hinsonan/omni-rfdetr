@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import random
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -59,6 +59,9 @@ class EpochSummary:
     seconds: float = 0.0
     map50: float = 0.0
     map50_95: float = 0.0
+    ap75: float | None = None
+    apc: float | None = None
+    apf: float | None = None
     images: int = 0
 
 
@@ -236,6 +239,7 @@ def validate_epoch(
     det_threshold = 0.001 if scale is not None else 0.0
     use_lvis = lvis_gt_path is not None and lvis_gt_path.is_file() and bool(source_category_ids)
     top_k = LVIS_MAX_DETS if use_lvis else 100
+    class_to_index = {name: idx for idx, name in enumerate(classes)}
     lvis_predictions: list[dict[str, Any]] = []
     text_embeddings = text.embeddings.to(device).float()
     with torch.no_grad():
@@ -271,8 +275,11 @@ def validate_epoch(
                 top_k=top_k,
             )
             if use_lvis:
-                _append_lvis_predictions(detections[prev_len:], batch, lvis_predictions)
+                _append_lvis_predictions(detections[prev_len:], batch, class_to_index, lvis_predictions)
             _set_postfix(progress, total_loss, images, unmatched)
+    ap75: float | None = None
+    apc: float | None = None
+    apf: float | None = None
     if use_lvis and lvis_gt_path is not None and source_category_ids is not None and lvis_predictions:
         lvis_results = to_lvis_results(
             lvis_predictions,
@@ -288,6 +295,9 @@ def validate_epoch(
         )
         map50 = metrics["AP50"]
         map50_95 = metrics["AP"]
+        ap75 = metrics["AP75"] if metrics["AP75"] >= 0.0 else None
+        apc = metrics["APc"] if metrics["APc"] >= 0.0 else None
+        apf = metrics["APf"] if metrics["APf"] >= 0.0 else None
     else:
         coco = detection_map(detections, ground_truth, classes)
         map50 = coco["mAP50"]
@@ -300,6 +310,9 @@ def validate_epoch(
         seconds=time.perf_counter() - started,
         map50=map50,
         map50_95=map50_95,
+        ap75=ap75,
+        apc=apc,
+        apf=apf,
         images=images,
     )
 
@@ -538,6 +551,7 @@ def _targets(
 def _append_lvis_predictions(
     batch_detections: Sequence[dict[str, Any]],
     batch: dict[str, Any],
+    class_to_index: Mapping[str, int],
     output: list[dict[str, Any]],
 ) -> None:
     """Convert normalized batch detections to pixel-space LVIS prediction records."""
@@ -556,7 +570,7 @@ def _append_lvis_predictions(
                 "image_id": int(image_id),
                 "boxes": boxes_xyxy,
                 "scores": [float(s) for s in det["scores"].tolist()],
-                "labels": [int(c) for c in det["labels"].tolist()],
+                "labels": [class_to_index[str(name)] for name in det["labels"]],
             }
         )
 

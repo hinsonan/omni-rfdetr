@@ -498,7 +498,7 @@ def _run_epoch(
         atomic_torch(best_task_head_path(run.output, DETECTION_HEAD), payload)
     atomic_torch(checkpoint_path(run.output, epoch), payload)
     atomic_torch(epoch_task_head_path(run.output, epoch, DETECTION_HEAD), payload)
-    row = _epoch_row(run, train_stats, validation, objects.optimizer, epoch, improved, started)
+    row = _epoch_row(run, train_stats, validation, objects.optimizer, objects.ema, epoch, improved, started)
     row.update(memory)
     save_training_state(
         run.output,
@@ -642,6 +642,7 @@ def _epoch_row(
     train_stats: EpochSummary,
     validation: EpochSummary,
     optimizer: torch.optim.Optimizer,
+    ema: ModelEMA,
     epoch: int,
     improved: bool,
     started: float,
@@ -653,6 +654,7 @@ def _epoch_row(
         train_stats: Training summary for the epoch.
         validation: Validation summary for the epoch.
         optimizer: Source of the reported learning rate.
+        ema: EMA shadow supplying calibrated temperature and bias values.
         epoch: Zero-based index of the epoch.
         improved: Whether validation mAP50 beat the run best.
         started: ``time.perf_counter`` reading taken before the epoch began.
@@ -660,15 +662,29 @@ def _epoch_row(
     Returns:
         The row appended to ``history.jsonl``.
     """
+    ema_logit_scale = float(ema.shadow["logit_scale"].item())
+    ema_logit_bias = float(ema.shadow["logit_bias"].item())
     return {
         "epoch": epoch,
         "train_loss": train_stats.loss,
         "val_map50": validation.map50,
         "val_map50_95": validation.map50_95,
+        "val_ap75": validation.ap75,
+        "val_apc": validation.apc,
+        "val_apf": validation.apf,
         "val_loss": validation.loss,
         "lr": _group_learning_rate(optimizer),
+        "ema_logit_scale": ema_logit_scale,
+        "ema_temperature": math.exp(ema_logit_scale),
+        "ema_logit_bias": ema_logit_bias,
         "unmatched_gt": train_stats.unmatched_gt,
         "matched_queries": train_stats.matched_queries,
+        "val_unmatched_gt": validation.unmatched_gt,
+        "val_matched_queries": validation.matched_queries,
+        "train_match_rate": _match_rate(train_stats.matched_queries, train_stats.unmatched_gt),
+        "val_match_rate": _match_rate(validation.matched_queries, validation.unmatched_gt),
+        "train_seconds": train_stats.seconds,
+        "val_seconds": validation.seconds,
         "seconds": time.perf_counter() - started,
         "best_val_map50": -run.best,
         "best_epoch": run.best_epoch,
@@ -676,6 +692,20 @@ def _epoch_row(
         "steps": train_stats.steps,
         "images": validation.images,
     }
+
+
+def _match_rate(matched: int, unmatched: int) -> float | None:
+    """Compute the fraction of ground-truth boxes matched to a query.
+
+    Args:
+        matched: Number of matched queries in the pass.
+        unmatched: Number of unmatched ground-truth boxes in the pass.
+
+    Returns:
+        Match rate in ``[0, 1]``, or ``None`` when no ground-truth boxes existed.
+    """
+    total = matched + unmatched
+    return matched / total if total > 0 else None
 
 
 def _group_learning_rate(optimizer: torch.optim.Optimizer) -> float:

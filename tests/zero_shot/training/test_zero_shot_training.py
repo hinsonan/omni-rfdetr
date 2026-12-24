@@ -319,3 +319,51 @@ def test_resume_restores_ema_updates_and_context_gt_supervision(tmp_path: Path) 
     _fit(model, output, data, data, replace(recipe, epochs=2), resume=output)
     state2 = torch.load(output / "checkpoints" / "training_state.pt", map_location="cpu", weights_only=True)
     assert state2["ema_updates"] == 4
+
+
+def test_lvis_validation_scores_and_records_frequency_metrics(tmp_path: Path) -> None:
+    lvis_gt = tmp_path / "lvis_valid.json"
+    lvis_gt.write_text(
+        json.dumps(
+            {
+                "images": [
+                    {"id": 101, "neg_category_ids": [2], "not_exhaustive_category_ids": []},
+                    {"id": 102, "neg_category_ids": [1], "not_exhaustive_category_ids": []},
+                ],
+                "categories": [
+                    {"id": 1, "name": "cat", "frequency": "f"},
+                    {"id": 2, "name": "dog", "frequency": "c"},
+                ],
+                "annotations": [
+                    {"id": 1, "image_id": 101, "category_id": 1, "bbox": [10.0, 10.0, 30.0, 30.0], "area": 900.0},
+                    {"id": 2, "image_id": 102, "category_id": 2, "bbox": [50.0, 50.0, 30.0, 30.0], "area": 900.0},
+                ],
+            }
+        )
+    )
+    samples = []
+    for index, image_id in enumerate((101, 102)):
+        sample = zero_shot_sample(index)
+        sample["image_id"] = image_id
+        sample["image_wh"] = (100, 100)
+        samples.append(sample)
+    output = tmp_path / "lvis-run"
+    train_zero_shot(
+        ZeroShotProbeModel(),
+        samples,
+        samples,
+        zero_shot_text_bank(("cat", "dog")),
+        zero_shot_recipe(),
+        output,
+        device=torch.device("cpu"),
+        report=False,
+        lvis_val_annotations=lvis_gt,
+        source_category_ids={"cat": 1, "dog": 2},
+    )
+    row = json.loads((output / "history.jsonl").read_text().splitlines()[0])
+    assert 0.0 <= row["val_map50"] <= 1.0
+    assert 0.0 <= row["val_ap75"] <= 1.0
+    assert 0.0 <= row["val_apc"] <= 1.0
+    assert 0.0 <= row["val_apf"] <= 1.0
+    assert row["ema_temperature"] > 0.0
+    assert "val_match_rate" in row

@@ -48,6 +48,8 @@ DEFAULT_EVAL_TEMPLATE = "a photo of a {class}"
 def encode_image_queries(
     model: Any,
     image: Image.Image | str | Path,
+    *,
+    precision: str = "fp32",
 ) -> tuple[tuple[int, int], Any, Any, Any]:
     """Run one frozen forward and return image size, boxes, adapted and raw embeddings.
 
@@ -55,6 +57,8 @@ def encode_image_queries(
         model: Prompt-enabled detector exposing ``prepare_image``, ``prompt_head``
             and ``encode_queries_with_context`` (or ``encode_queries``).
         image: PIL image or local path accepted by ``model.prepare_image``.
+        precision: Arithmetic mode (``fp32``, ``fp16`` or ``bf16``); enables CUDA
+            autocast for ``fp16``/``bf16`` while returning float32 outputs.
 
     Returns:
         ``(image_size, boxes, adapted_embeddings, raw_embeddings)`` where
@@ -65,20 +69,24 @@ def encode_image_queries(
     Raises:
         ValueError: If the encoder does not return a single-image batch.
     """
+    import torch
     from torch.nn import functional as F  # noqa: N812
 
     pil_image, tensor = model.prepare_image(image)
+    use_autocast = tensor.device.type == "cuda" and precision in {"fp16", "bf16"}
+    dtype = torch.bfloat16 if precision == "bf16" else torch.float16
     context_encoder = getattr(model, "encode_queries_with_context", None)
-    if callable(context_encoder):
-        boxes, pooled, queries, _ = context_encoder(tensor.unsqueeze(0))
-    else:
-        boxes, pooled = model.encode_queries(tensor.unsqueeze(0))
-        queries = None
-    if boxes.shape[0] != 1:
-        raise ValueError("detect_open_vocab scores exactly one image per call.")
+    with torch.autocast(device_type=tensor.device.type, dtype=dtype, enabled=use_autocast):
+        if callable(context_encoder):
+            boxes, pooled, queries, _ = context_encoder(tensor.unsqueeze(0))
+        else:
+            boxes, pooled = model.encode_queries(tensor.unsqueeze(0))
+            queries = None
+        if boxes.shape[0] != 1:
+            raise ValueError("detect_open_vocab scores exactly one image per call.")
+        adapted = model.prompt_head(pooled, queries=queries) if queries is not None else model.prompt_head(pooled)
     boxes = boxes[0].float()
     raw_embeddings = F.normalize(pooled.float(), dim=-1)
-    adapted = model.prompt_head(pooled, queries=queries) if queries is not None else model.prompt_head(pooled)
     adapted_embeddings = F.normalize(adapted.float(), dim=-1)
     return pil_image.size, boxes, adapted_embeddings, raw_embeddings
 
@@ -261,6 +269,7 @@ def detect_open_vocab(
     logit_bias: float | None = None,
     class_bias: Any | None = None,
     calibrate_blend: bool = False,
+    precision: str = "fp32",
 ) -> dict[str, Any]:
     """Score one image against one bank or a blended text/visual pair.
 
@@ -296,7 +305,7 @@ def detect_open_vocab(
         raise ValueError("Provide at least one prompt bank.")
     if not 0 <= alpha <= 1:
         raise ValueError("alpha must lie in [0, 1].")
-    image_size, boxes, adapted_embeddings, raw_embeddings = encode_image_queries(model, image)
+    image_size, boxes, adapted_embeddings, raw_embeddings = encode_image_queries(model, image, precision=precision)
     scores, labels = score_banks(
         adapted_embeddings,
         raw_embeddings,
@@ -333,6 +342,7 @@ def score_rows(
     class_bias: Any | None = None,
     calibrate_blend: bool = False,
     keep: Sequence[str] | None = None,
+    precision: str = "fp32",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Score a partition and return aligned detections, ground truth and records.
 
@@ -377,6 +387,7 @@ def score_rows(
                 logit_bias=logit_bias,
                 class_bias=class_bias,
                 calibrate_blend=calibrate_blend,
+                precision=precision,
             )
         detections.append(
             {
@@ -670,7 +681,7 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "protocol.json", protocol)
     write_json(output / "run.json", _run_document(config, document, checkpoint, device, precision))
-    benchmarks, failures = _score_jobs(config, model, jobs, checkpoint, output, lvis=lvis)
+    benchmarks, failures = _score_jobs(config, model, jobs, checkpoint, output, precision=precision, lvis=lvis)
     status = "complete" if not failures else ("failed" if not benchmarks else "completed_with_failures")
     summary = {
         "schema": 1,
@@ -810,81 +821,126 @@ def _score_jobs(
     checkpoint: dict[str, Any],
     output: Path,
     *,
+    precision: str = "fp32",
     lvis: _LvisTest | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     """Score every job, streaming per-image records and previews.
 
-    A failing image is recorded in ``failures`` rather than aborting the rest
-    of the benchmark, so one unreadable image cannot hide other results. A
+    Jobs that share the same row list (such as ``novel`` and ``generalized`` in
+    ``--mode zsd --generalized``) share one ``encode_image_queries`` forward per
+    image. A failing image is recorded in ``failures`` rather than aborting the
+    rest of the benchmark, so one unreadable image cannot hide other results. A
     benchmark with no successful image is omitted from the summary.
 
     Args:
         config: Validated evaluation config.
-        model: Prompt-enabled detector accepted by ``score_rows``.
+        model: Prompt-enabled detector accepted by ``encode_image_queries``.
         jobs: Benchmarks to score, in report order.
         checkpoint: Loaded checkpoint metadata supplying calibration scalars.
         output: Fresh run directory receiving ``per_image.jsonl`` and previews.
+        precision: Resolved arithmetic precision for ``encode_image_queries``.
         lvis: Official annotations and category IDs for LVIS jobs.
 
     Returns:
         Per-benchmark metric blocks keyed by benchmark name, and failure records.
     """
+    import torch
+
     logit_scale = float(checkpoint["logit_scale"])
     logit_bias = float(checkpoint["logit_bias"])
     benchmarks: dict[str, dict[str, Any]] = {}
     failures: list[dict[str, Any]] = []
-    previews = config.previews
+    previews_left = config.previews
+    shared_rows = len(jobs) > 1 and all(job.rows is jobs[0].rows for job in jobs[1:])
+    groups: list[Sequence[_BenchmarkJob]] = [jobs] if shared_rows else [[job] for job in jobs]
     with (output / "per_image.jsonl").open("x") as stream:
-        for job in jobs:
-            detections: list[dict[str, Any]] = []
-            ground_truth: list[dict[str, Any]] = []
-            image_ids: list[int] = []
-            for index, row in enumerate(job.rows):
+        for group in groups:
+            detections: dict[str, list[dict[str, Any]]] = {job.name: [] for job in group}
+            ground_truth: dict[str, list[dict[str, Any]]] = {job.name: [] for job in group}
+            image_ids: dict[str, list[int]] = {job.name: [] for job in group}
+            for index, row in enumerate(group[0].rows):
+                image_path = config.dataset.parent / str(row["image"]["path"])
                 try:
-                    if lvis is not None:
-                        image_id = int(row["source"]["image_id"])
-                    row_detections, row_truth, row_records = score_rows(
-                        model,
-                        [row],
-                        job.banks,
-                        alpha=config.alpha,
-                        threshold=config.threshold,
-                        nms_iou=config.nms_iou,
-                        top_k=config.top_k,
-                        root=config.dataset.parent,
-                        logit_scale=logit_scale,
-                        logit_bias=logit_bias,
-                        class_bias=job.class_bias,
-                        keep=job.classes,
-                    )
+                    image_id = int(row["source"]["image_id"]) if lvis is not None else None
+                    with torch.no_grad():
+                        encoded = encode_image_queries(model, image_path, precision=precision)
                 except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
-                    failures.append(
-                        {
-                            "benchmark": job.name,
-                            "sample_id": sample_id(row),
-                            "error": str(error),
-                        }
-                    )
+                    for job in group:
+                        failures.append({"benchmark": job.name, "sample_id": sample_id(row), "error": str(error)})
                     continue
-                if lvis is not None:
-                    image_ids.append(image_id)
-                detections.extend(row_detections)
-                ground_truth.extend(row_truth)
-                for record in row_records:
+                for job in group:
+                    try:
+                        det, truth, record = _decode_job_image(
+                            row,
+                            encoded,
+                            job,
+                            config,
+                            logit_scale=logit_scale,
+                            logit_bias=logit_bias,
+                        )
+                    except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
+                        failures.append({"benchmark": job.name, "sample_id": sample_id(row), "error": str(error)})
+                        continue
+                    if image_id is not None:
+                        image_ids[job.name].append(image_id)
+                    detections[job.name].append(det)
+                    ground_truth[job.name].append(truth)
                     stream.write(json.dumps({"benchmark": job.name, **record}, sort_keys=True, allow_nan=False) + "\n")
-                if previews > 0:
-                    image_path = config.dataset.parent / str(row["image"]["path"])
-                    write_preview(
-                        output / "previews" / f"{job.name}-{index:04d}.jpg",
-                        image_path,
-                        row_truth[0],
-                        row_detections[0],
-                    )
-                    previews -= 1
+                    if previews_left > 0:
+                        write_preview(output / "previews" / f"{job.name}-{index:04d}.jpg", image_path, truth, det)
+                        previews_left -= 1
             stream.flush()
-            if detections or not job.rows:
-                benchmarks[job.name] = _score_benchmark(job, detections, ground_truth, image_ids, lvis)
+            for job in group:
+                if detections[job.name] or not job.rows:
+                    benchmarks[job.name] = _score_benchmark(
+                        job, detections[job.name], ground_truth[job.name], image_ids[job.name], lvis
+                    )
     return benchmarks, failures
+
+
+def _decode_job_image(
+    row: dict[str, Any],
+    encoded: tuple[tuple[int, int], Any, Any, Any],
+    job: _BenchmarkJob,
+    config: ZeroShotEvalConfig,
+    *,
+    logit_scale: float,
+    logit_bias: float,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Score one encoded image against a single benchmark job's prompt banks.
+
+    Args:
+        row: Dataset row carrying ground-truth targets and metadata.
+        encoded: ``(image_size, boxes, adapted_embeddings, raw_embeddings)`` from
+            ``encode_image_queries``.
+        job: Benchmark job defining prompt banks, class filter and optional bias.
+        config: Evaluation thresholds and NMS/cap settings.
+        logit_scale: Checkpoint log-temperature.
+        logit_bias: Checkpoint logit bias.
+
+    Returns:
+        Detection mapping, ground-truth mapping, and compact per-image record.
+    """
+    import torch
+
+    image_size, boxes, adapted_embeddings, raw_embeddings = encoded
+    with torch.no_grad():
+        scores, labels = score_banks(adapted_embeddings, raw_embeddings, job.banks, alpha=config.alpha)
+        result = decode_query_scores(
+            boxes,
+            image_size,
+            scores,
+            labels,
+            threshold=config.threshold,
+            nms_iou=config.nms_iou,
+            top_k=config.top_k,
+            logit_scale=logit_scale,
+            logit_bias=logit_bias,
+            class_bias=job.class_bias,
+        )
+    det = {"boxes": result["boxes"], "scores": result["scores"], "labels": result["label_names"]}
+    truth = row_ground_truth(row, torch, keep=job.classes)
+    return det, truth, image_record(row, result)
 
 
 def _score_benchmark(
