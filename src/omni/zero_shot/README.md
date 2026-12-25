@@ -334,6 +334,9 @@ partial evaluations.
 - [Decoder adapter placement plan](../../../docs/zero-shot-decoder-adapter-placement-plan.md):
   plan for keeping rank 64 and adding residual adapters at more decoder-layer
   sites or layer subsets.
+- [Decoder LoRA + prompt-head result](../../../docs/zero-shot-lora-prompt-head-result.md):
+  5-epoch combined run. Generalized AP 16.18, novel AP 14.83; combined result
+  needs isolated ablations before attribution.
 - [Proposal sidecar negative results](../../../docs/zero-shot-proposal-sidecar-negative-results.md):
   rejected sidecar experiments.
 
