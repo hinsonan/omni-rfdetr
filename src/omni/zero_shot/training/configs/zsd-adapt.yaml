@@ -36,3 +36,5 @@ shots: 5
 # ZSD-only decoder residual adapters (disabled by default).
 decoder_adapter: false
 decoder_adapter_rank: 64
+decoder_adapter_sites: layer
+decoder_adapter_layers: all

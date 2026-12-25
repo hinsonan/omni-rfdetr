@@ -60,6 +60,8 @@ _DETECT_RECIPE_FLAGS = (
     "mixup_alpha",
     "decoder_adapter",
     "decoder_adapter_rank",
+    "decoder_adapter_sites",
+    "decoder_adapter_layers",
     "patience",
     "proto_weight",
     "ways",
@@ -133,6 +135,14 @@ def _add_train_detect_parser(commands: Any) -> None:
         help="Enable ZSD-only residual adapters on the frozen decoder side stream",
     )
     detect.add_argument("--decoder-adapter-rank", type=int)
+    detect.add_argument(
+        "--decoder-adapter-sites",
+        help="Comma-separated decoder sites: layer, self_attn, cross_attn, ffn, sublayers or all",
+    )
+    detect.add_argument(
+        "--decoder-adapter-layers",
+        help="Decoder layer selector: all, firstN, lastN or comma-separated zero-based indices",
+    )
     detect.add_argument("--patience", type=int)
     detect.add_argument("--proto-weight", type=float, help="Reserved episodic loss weight; keep zero")
     detect.add_argument("--ways", type=int)

@@ -31,17 +31,20 @@ Verified on `seg-nano` (`TransformerDecoderLayer.forward_post`, 4 layers,
 | Site key | Module to hook | Tensor adapted | Where it acts |
 |---|---|---|---|
 | `layer` (existing) | `decoder.layers[i]` | layer output | after `norm3` |
-| `self_attn` | `decoder.layers[i].self_attn.out_proj` | self-attention output | before residual1 + `norm1` |
-| `cross_attn` | `decoder.layers[i].cross_attn.output_proj` | deformable cross-attention output | before residual2 + `norm2` |
+| `self_attn` | `decoder.layers[i].self_attn` | first tuple element (attention output) | before residual1 + `norm1` |
+| `cross_attn` | `decoder.layers[i].cross_attn` | deformable cross-attention output | before residual2 + `norm2` |
 | `ffn` | `decoder.layers[i].linear2` | FFN output | before residual3 + `norm3` |
 
 All four tensors have the decoder width (`256` for nano), so the same rank-64
-residual adapter can be reused at every site. Hooking the branch projections
-(`out_proj`, `output_proj`, `linear2`) rather than copying `forward_post` avoids
-forking upstream RF-DETR logic and keeps the side stream variant-agnostic. The
-projection names must be resolved and validated against the actual decoder at
-attach time; if a variant lacks a name, fail with a clear configuration error
-instead of silently skipping the site.
+residual adapter can be reused at every site. Hooking the branch module outputs
+rather than copying `forward_post` avoids forking upstream RF-DETR logic and
+keeps the side stream variant-agnostic. Hook the whole `self_attn` module rather
+than its `out_proj` child because PyTorch's multi-head attention fast path does
+not always call `out_proj` as a module. The hook accepts the
+`(attention_output, weights)` tuple and adapts only the first tensor. Site module
+names are resolved and validated against the actual decoder at attach time; if
+a variant lacks a name, fail with a clear configuration error instead of
+silently skipping the site.
 
 Optional later site (not in the first sweep): adapt the side-stream decoder
 memory / `srcs` before cross-attention. Keep the frozen `pooled` ROI features and

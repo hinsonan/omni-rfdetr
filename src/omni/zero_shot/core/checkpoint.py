@@ -128,14 +128,8 @@ def load_zero_shot_head(
         enable_adapter = getattr(model, "enable_decoder_adapter", None)
         if not callable(enable_adapter):
             raise ValueError("Checkpoint contains decoder adapters but the model cannot attach them.")
-        rank_key = next(
-            (str(key) for key in adapter_state if str(key).startswith("decoder_adapter.adapters.0.down.weight")),
-            None,
-        )
-        if rank_key is None:
-            raise ValueError("Checkpoint decoder adapter state is missing its bottleneck projection.")
-        rank = int(adapter_state[rank_key].shape[0])
-        enable_adapter(rank=rank)
+        rank, sites, layer_ids = _decoder_adapter_layout(adapter_state)
+        enable_adapter(rank=rank, sites=sites, layers=layer_ids)
     model.prompt_head.load_state_dict(adapter_state, strict=True)
     toggle_adapter = getattr(model.prompt_head, "set_decoder_adapter_active", None)
     if callable(toggle_adapter):
@@ -151,6 +145,44 @@ def load_zero_shot_head(
         "text": text,
         "metadata": checkpoint.get("metadata", {}),
     }
+
+
+def _decoder_adapter_layout(adapter_state: dict[str, Any]) -> tuple[int, tuple[str, ...], tuple[int, ...]]:
+    """Infer decoder adapter rank, hook sites and layer indices from state keys.
+
+    Args:
+        adapter_state: Checkpoint prompt-head state dictionary.
+
+    Returns:
+        ``(rank, sites, layer_ids)`` reconstructed from adapter keys.
+
+    Raises:
+        ValueError: If no bottleneck projection exists or ranks disagree.
+    """
+    rank: int | None = None
+    sites: set[str] = set()
+    layer_ids: set[int] = set()
+    for key, value in adapter_state.items():
+        parts = str(key).split(".")
+        if len(parts) < 6 or parts[:2] != ["decoder_adapter", "adapters"] or parts[-2:] != ["down", "weight"]:
+            continue
+        current_rank = int(value.shape[0])
+        if rank is None:
+            rank = current_rank
+        elif rank != current_rank:
+            raise ValueError("Checkpoint decoder adapter projections disagree on rank.")
+        try:
+            layer_ids.add(int(parts[2]))
+        except ValueError as error:
+            raise ValueError("Checkpoint decoder adapter has a malformed layer index.") from error
+        sites.add(parts[3])
+    if rank is None or not sites or not layer_ids:
+        raise ValueError("Checkpoint decoder adapter state is missing its bottleneck projection.")
+    order = ("layer", "self_attn", "cross_attn", "ffn")
+    ordered_sites = tuple(site for site in order if site in sites)
+    if len(ordered_sites) != len(sites):
+        raise ValueError("Checkpoint decoder adapter has an unknown site name.")
+    return rank, ordered_sites, tuple(sorted(layer_ids))
 
 
 def _scalar(value: Any, name: str = "logit_scale") -> float:

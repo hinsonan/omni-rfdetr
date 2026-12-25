@@ -120,6 +120,8 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--focal-alpha`, `--focal-gamma` | Sigmoid focal loss |
 | `--federated-negatives`, `--max-logit-scale`, `--mixup-weight`, `--mixup-alpha` | Tier 1 OVD regularization |
 | `--decoder-adapter`, `--decoder-adapter-rank` | ZSD-only decoder residual adapters on the frozen decoder side stream |
+| `--decoder-adapter-sites` | Hook sites: comma-separated `layer`, `self_attn`, `cross_attn`, `ffn`, or shorthands `sublayers` / `all` (default `layer`) |
+| `--decoder-adapter-layers` | Layers to adapt: `all`, `firstN`, `lastN` or comma-separated zero-based indices (default `all`) |
 | `--patience` | Early stop on the base validation split |
 | `--proto-weight`, `--ways`, `--shots` | Reserved; keep `proto-weight` at 0 |
 | `--limit-samples`, `--limit-batches` | Smoke limits |

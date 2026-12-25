@@ -80,27 +80,47 @@ class PromptHead(nn.Module):
         hidden_dim: int,
         rank: int = 64,
         dropout: float = 0.0,
+        sites: str | tuple[str, ...] = "layer",
+        layers: str | tuple[int, ...] | None = "all",
     ) -> nn.Module:
         """Attach a ZSD-only decoder residual-adapter side stream to this head.
 
         Args:
-            num_layers: Number of frozen decoder layers to adapt.
+            num_layers: Number of frozen decoder layers in the transformer.
             hidden_dim: Decoder hidden width (``d_model``).
             rank: Bottleneck rank of each residual adapter.
             dropout: Dropout inside each residual adapter.
+            sites: Decoder-layer hook sites (``layer``, ``self_attn``,
+                ``cross_attn``, ``ffn``, ``sublayers`` or ``all``).
+            layers: Decoder layers to adapt: ``all``, ``firstN``, ``lastN``,
+                comma-separated zero-based indices, or a sequence of indices.
 
         Returns:
             The attached decoder adapter module.
 
         Raises:
-            ValueError: If an existing adapter has a different shape.
+            ValueError: If an existing adapter has a different configuration.
         """
-        from omni.zero_shot.core.decoder_adapter import DecoderAdapterSideStream
+        from omni.zero_shot.core.decoder_adapter import (
+            DecoderAdapterSideStream,
+            parse_decoder_adapter_layers,
+            parse_decoder_adapter_sites,
+        )
 
+        parsed_sites = parse_decoder_adapter_sites(sites)
+        parsed_layers = parse_decoder_adapter_layers(layers, num_layers)
         existing: Any = self.decoder_adapter
         if existing is not None:
-            current_layers = len(existing.adapters)
-            if (current_layers, existing.hidden_dim, existing.rank) != (num_layers, hidden_dim, rank):
+            current = (
+                existing.num_layers,
+                existing.hidden_dim,
+                existing.rank,
+                existing.dropout,
+                existing.sites,
+                existing.layer_ids,
+            )
+            requested = (num_layers, hidden_dim, rank, dropout, parsed_sites, parsed_layers)
+            if current != requested:
                 raise ValueError("Decoder adapter is already attached with a different configuration.")
             return cast(nn.Module, self.decoder_adapter)
         device = next(self.adapter.parameters()).device
@@ -110,6 +130,8 @@ class PromptHead(nn.Module):
             hidden_dim=hidden_dim,
             rank=rank,
             dropout=dropout,
+            sites=parsed_sites,
+            layers=parsed_layers,
         ).to(device=device, dtype=dtype)
         self.decoder_adapter = decoder_adapter
         return decoder_adapter

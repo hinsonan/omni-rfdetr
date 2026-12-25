@@ -137,7 +137,11 @@ def train_zero_shot(
         activate_adapter = getattr(model, "set_decoder_adapter_active", None)
         if not callable(enable_adapter) or not callable(activate_adapter):
             raise ValueError("Decoder adapter requested but the model does not support ZSD decoder adapters.")
-        enable_adapter(rank=recipe.decoder_adapter_rank)
+        enable_adapter(
+            rank=recipe.decoder_adapter_rank,
+            sites=recipe.decoder_adapter_sites,
+            layers=recipe.decoder_adapter_layers,
+        )
         activate_adapter(True)
     else:
         deactivate_adapter = getattr(model, "set_decoder_adapter_active", None)

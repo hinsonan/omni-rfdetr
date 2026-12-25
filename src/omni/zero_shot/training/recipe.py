@@ -63,6 +63,8 @@ class ZeroShotRecipe:
     # Optional ZSD-only decoder residual adapters.
     decoder_adapter: bool = False
     decoder_adapter_rank: int = 64
+    decoder_adapter_sites: str = "layer"
+    decoder_adapter_layers: str = "all"
     # Validation, selection and optional episodes.
     val_fraction: float = 0.1
     patience: int = 3
@@ -155,6 +157,15 @@ class ZeroShotRecipe:
             raise ValueError("mixup_weight must be nonnegative and mixup_alpha must be positive.")
         if self.decoder_adapter_rank < 1:
             raise ValueError("decoder_adapter_rank must be positive.")
+        if not isinstance(self.decoder_adapter_sites, str) or not isinstance(self.decoder_adapter_layers, str):
+            raise ValueError("decoder_adapter_sites and decoder_adapter_layers must be strings.")
+        from omni.zero_shot.core.decoder_adapter import (
+            parse_decoder_adapter_sites,
+            validate_decoder_adapter_layers,
+        )
+
+        parse_decoder_adapter_sites(self.decoder_adapter_sites)
+        validate_decoder_adapter_layers(self.decoder_adapter_layers)
 
     def _validate_limits(self) -> None:
         """Allow the sample and batch caps to be omitted but not set below one.

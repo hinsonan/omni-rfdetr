@@ -150,6 +150,20 @@ def test_validation_rejects_bad_ranges(changes: dict[str, float]) -> None:
         zero_shot_recipe(**changes)
 
 
+def test_decoder_adapter_placement_recipe_validation() -> None:
+    recipe = zero_shot_recipe(decoder_adapter_sites="sublayers", decoder_adapter_layers="last2")
+    assert recipe.decoder_adapter_sites == "sublayers"
+    assert recipe.decoder_adapter_layers == "last2"
+    for bad in (
+        {"decoder_adapter_sites": "bogus"},
+        {"decoder_adapter_layers": "0,0"},
+        {"decoder_adapter_layers": "first0"},
+        {"decoder_adapter_layers": ""},
+    ):
+        with pytest.raises(ValueError):
+            zero_shot_recipe(**bad)
+
+
 def test_limits_and_accumulation_shape_the_epoch() -> None:
     plan = plan_epoch(list(range(10)), zero_shot_recipe(limit_samples=6, limit_batches=2, accumulation=2), epochs=3)
     assert (plan.samples, plan.batches, plan.steps) == (6, 2, 3)

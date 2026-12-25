@@ -374,12 +374,23 @@ class OmniRFDETR(nn.Module):
         boxes, pooled, _, _ = self.encode_queries_with_context(images)
         return boxes, pooled
 
-    def enable_decoder_adapter(self, *, rank: int = 64, dropout: float = 0.0) -> nn.Module:
+    def enable_decoder_adapter(
+        self,
+        *,
+        rank: int = 64,
+        dropout: float = 0.0,
+        sites: str | tuple[str, ...] = "layer",
+        layers: str | tuple[int, ...] | None = "all",
+    ) -> nn.Module:
         """Attach a ZSD-only decoder residual adapter sized from the frozen decoder.
 
         Args:
             rank: Bottleneck rank for each decoder-layer residual adapter.
             dropout: Dropout inside each residual adapter.
+            sites: Decoder-layer hook sites (``layer``, ``self_attn``,
+                ``cross_attn``, ``ffn``, ``sublayers`` or ``all``).
+            layers: Decoder layers to adapt: ``all``, ``firstN``, ``lastN``,
+                comma-separated zero-based indices, or a sequence of indices.
 
         Returns:
             The attached decoder adapter module.
@@ -391,15 +402,17 @@ class OmniRFDETR(nn.Module):
             raise ValueError("Construct the model with prompts=True to enable decoder adapters.")
         transformer: Any = getattr(self.base, "transformer", None)
         decoder: Any = getattr(transformer, "decoder", None)
-        layers: Any = getattr(decoder, "layers", None)
+        decoder_layers: Any = getattr(decoder, "layers", None)
         hidden_dim = getattr(transformer, "d_model", None)
-        if layers is None or hidden_dim is None:
+        if decoder_layers is None or hidden_dim is None:
             raise ValueError("Frozen RF-DETR transformer has no decoder layers for adapter attachment.")
         return self.prompt_head.enable_decoder_adapter(
-            num_layers=len(layers),
+            num_layers=len(decoder_layers),
             hidden_dim=int(hidden_dim),
             rank=rank,
             dropout=dropout,
+            sites=sites,
+            layers=layers,
         )
 
     def set_decoder_adapter_active(self, active: bool) -> None:
