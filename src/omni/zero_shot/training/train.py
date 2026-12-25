@@ -667,6 +667,7 @@ def _epoch_row(
     return {
         "epoch": epoch,
         "train_loss": train_stats.loss,
+        "train_loss_terms": train_stats.loss_terms,
         "val_map50": validation.map50,
         "val_map50_95": validation.map50_95,
         "val_ap75": validation.ap75,
@@ -734,9 +735,11 @@ def _log_epoch(
         train_stats: Training summary for the epoch.
         validation: Validation summary for the epoch.
     """
+    terms = " ".join(f"{name}={value:.4f}" for name, value in sorted(train_stats.loss_terms.items()))
+    term_suffix = f" train_terms=[{terms}]" if terms else ""
     tqdm.write(
         f"Epoch {row['epoch'] + 1}/{recipe.epochs} "
-        f"train_loss={train_stats.loss:.5f} val_map50={validation.map50:.5f} "
+        f"train_loss={train_stats.loss:.5f}{term_suffix} val_map50={validation.map50:.5f} "
         f"best_val_map50={row['best_val_map50']:.5f}@{row['best_epoch'] + 1} improved={row['improved']} "
         f"train_images={train_stats.samples} val_images={validation.images} "
         f"unmatched_gt={train_stats.unmatched_gt} matched_queries={train_stats.matched_queries} "

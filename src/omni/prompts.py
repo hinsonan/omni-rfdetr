@@ -50,15 +50,22 @@ class PromptHead(nn.Module):
     any part of the base.
     """
 
-    def __init__(self, *, query_dim: int = 256, dropout: float = 0.1) -> None:
+    def __init__(
+        self,
+        *,
+        feature_dim: int = 384,
+        query_dim: int = 256,
+        dropout: float = 0.1,
+    ) -> None:
         super().__init__()
+        self.feature_dim = feature_dim
         self.query_dim = query_dim
-        self.input_norm = nn.LayerNorm(384)
+        self.input_norm = nn.LayerNorm(feature_dim)
         self.query_norm = nn.LayerNorm(query_dim)
-        self.query_proj = nn.Linear(query_dim, 384)
+        self.query_proj = nn.Linear(query_dim, feature_dim)
         self.query_gate = nn.Parameter(torch.zeros(1))
         self.adapter = nn.Sequential(
-            nn.Linear(384, 512),
+            nn.Linear(feature_dim, 512),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(512, SIGLIP_DIM),

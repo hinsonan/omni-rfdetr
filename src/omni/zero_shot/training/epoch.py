@@ -14,7 +14,7 @@ import math
 import random
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -48,7 +48,8 @@ class EpochSummary:
 
     Training fills ``steps``, ``samples`` and the matching counts; validation
     fills ``map50``, ``map50_95`` (torchmetrics COCO mAP) and ``images``. ``loss`` is
-    the image-count weighted mean of the per-batch focal losses in both passes.
+    the image-count weighted mean of the per-batch loss; ``loss_terms`` holds
+    the individual focal and mixup components.
     """
 
     loss: float
@@ -63,6 +64,7 @@ class EpochSummary:
     apc: float | None = None
     apf: float | None = None
     images: int = 0
+    loss_terms: dict[str, float] = field(default_factory=dict)
 
 
 def plan_epoch(data: Any, recipe: ZeroShotRecipe, epochs: int = 1) -> BatchPlan:
@@ -137,6 +139,7 @@ def train_epoch(
     started = time.perf_counter()
     total_loss = 0.0
     total_images = 0
+    term_totals: dict[str, float] = {}
     unmatched = 0
     matched = 0
     steps = 0
@@ -150,9 +153,19 @@ def train_epoch(
         images = batch["image"].to(device)
         boxes, scores, feature_map = _query_embeddings(model, images, text_embeddings, device, precision)
         targets, stats = _targets(boxes, batch, len(text.names), recipe, device)
-        combined_scores, combined_targets = _with_gt_supervision(
-            model, scores, targets, feature_map, batch, text_embeddings, device, precision
+        combined_scores, combined_targets, mixup_loss = _with_gt_supervision(
+            model,
+            scores,
+            targets,
+            feature_map,
+            batch,
+            text_embeddings,
+            device,
+            precision,
+            mixup_alpha=recipe.mixup_alpha if recipe.mixup_weight > 0 else None,
         )
+        if recipe.federated_negatives is not None:
+            combined_targets = _sample_federated_negatives(combined_targets, recipe.federated_negatives)
         normalizer, avg_positives = _batch_normalizer(combined_targets, images.shape[0], avg_positives)
         result = focal_alignment_loss(
             scale.exp() * combined_scores,
@@ -162,20 +175,36 @@ def train_epoch(
             logit_bias=head.logit_bias,
             normalizer=normalizer,
         )
-        require_finite(result.loss, "training loss")
-        scaler.scale(result.loss / recipe.accumulation).backward()  # type: ignore[no-untyped-call]
-        total_loss += float(result.loss.detach()) * images.shape[0]
+        batch_loss = result.loss
+        term_values = {"focal": float(result.loss.detach())}
+        if mixup_loss is not None and recipe.mixup_weight > 0:
+            weighted_mixup = recipe.mixup_weight * mixup_loss
+            batch_loss = batch_loss + weighted_mixup
+            term_values["mixup"] = float(weighted_mixup.detach())
+        require_finite(batch_loss, "training loss")
+        scaler.scale(batch_loss / recipe.accumulation).backward()  # type: ignore[no-untyped-call]
+        total_loss += float(batch_loss.detach()) * images.shape[0]
         total_images += images.shape[0]
+        for name, value in term_values.items():
+            term_totals[name] = term_totals.get(name, 0.0) + value * images.shape[0]
         unmatched += stats["unmatched_gt"]
         matched += stats["matched_queries"]
         pending += 1
         if pending == recipe.accumulation:
-            _opt_step(head, optimizer, scheduler, ema, scaler)
+            _opt_step(head, optimizer, scheduler, ema, scaler, max_logit_scale=recipe.max_logit_scale)
             steps += 1
             pending = 0
         _set_postfix(progress, total_loss, total_images, unmatched)
     if pending:
-        _opt_step(head, optimizer, scheduler, ema, scaler, gradient_factor=recipe.accumulation / pending)
+        _opt_step(
+            head,
+            optimizer,
+            scheduler,
+            ema,
+            scaler,
+            gradient_factor=recipe.accumulation / pending,
+            max_logit_scale=recipe.max_logit_scale,
+        )
         steps += 1
     return EpochSummary(
         loss=total_loss / total_images if total_images else float("nan"),
@@ -185,6 +214,7 @@ def train_epoch(
         matched_queries=matched,
         seconds=time.perf_counter() - started,
         images=total_images,
+        loss_terms={name: value / total_images for name, value in term_totals.items()} if total_images else {},
     )
 
 
@@ -411,7 +441,9 @@ def _with_gt_supervision(
     text_embeddings: Tensor,
     device: torch.device,
     precision: str,
-) -> tuple[Tensor, Tensor]:
+    *,
+    mixup_alpha: float | None = None,
+) -> tuple[Tensor, Tensor, Tensor | None]:
     """Append jittered GT-box pooled scores and targets when a feature map is available.
 
     Args:
@@ -423,26 +455,27 @@ def _with_gt_supervision(
         text_embeddings: Frozen ``[classes, 768]`` float32 embeddings on ``device``.
         device: Training device.
         precision: Requested arithmetic mode.
+        mixup_alpha: Optional Beta concentration parameter for ProxyDet classwise mixup.
 
     Returns:
-        Combined ``[N,C]`` scores and ``[N,C]`` targets including jittered GT boxes
-        when ``feature_map`` is present and the batch has at least one GT box.
+        Combined ``[N,C]`` scores, ``[N,C]`` targets, and optional ProxyDet mixup loss.
     """
     if feature_map is None:
-        return scores, targets
+        return scores, targets, None
     pool_fn: Any = getattr(_prompt_head(model), "pool_regions", None)
     if not callable(pool_fn):
-        return scores, targets
+        return scores, targets, None
     gt_boxes = [_jitter_boxes(item.to(device)) for item in batch["boxes"]]
     gt_labels = [item.to(device) for item in batch["labels"]]
     total_gt = sum(len(item) for item in gt_boxes)
     if total_gt == 0:
-        return scores, targets
+        return scores, targets, None
     gt_pooled = pool_fn(feature_map, gt_boxes)
     enabled, dtype = _amp(device, precision)
     with torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled):
         gt_adapted = _prompt_head(model)(gt_pooled)
-    gt_scores = F.normalize(gt_adapted.float(), dim=-1) @ text_embeddings.T
+    gt_norm = F.normalize(gt_adapted.float(), dim=-1)
+    gt_scores = gt_norm @ text_embeddings.T
     num_classes = int(text_embeddings.shape[0])
     flat_labels = torch.cat(gt_labels, dim=0).long()
     gt_targets = gt_scores.new_zeros((total_gt, num_classes), dtype=torch.float32)
@@ -456,10 +489,69 @@ def _with_gt_supervision(
             if count > 0 and isinstance(federated, dict):
                 _apply_federated_ignore(gt_targets[offset : offset + count], federated, num_classes)
             offset += count
+    mixup_loss = (
+        _proxy_mixup_loss(gt_norm, flat_labels, text_embeddings, mixup_alpha)
+        if mixup_alpha is not None and total_gt >= 2
+        else None
+    )
     return (
         torch.cat((scores.reshape(-1, num_classes), gt_scores.float()), dim=0),
         torch.cat((targets.reshape(-1, num_classes), gt_targets), dim=0),
+        mixup_loss,
     )
+
+
+def _proxy_mixup_loss(
+    region_embeddings: Tensor,
+    labels: Tensor,
+    text_embeddings: Tensor,
+    alpha: float,
+) -> Tensor:
+    """Compute ProxyDet classwise feature/text mixup alignment loss.
+
+    Args:
+        region_embeddings: ``[M,D]`` L2-normalized adapted GT region embeddings.
+        labels: ``[M]`` integer class indices for each GT region.
+        text_embeddings: ``[C,D]`` L2-normalized base class text embeddings.
+        alpha: Beta distribution concentration parameter.
+
+    Returns:
+        Scalar cosine alignment loss on interpolated proxy-novel pairs.
+    """
+    count = int(region_embeddings.shape[0])
+    perm = torch.randperm(count, device=region_embeddings.device)
+    lam = float(random.betavariate(alpha, alpha))
+    mixed_visual = F.normalize(lam * region_embeddings + (1.0 - lam) * region_embeddings[perm], dim=-1)
+    target_text = text_embeddings[labels]
+    mixed_text = F.normalize(lam * target_text + (1.0 - lam) * target_text[perm], dim=-1)
+    return (1.0 - (mixed_visual * mixed_text).sum(dim=-1)).mean()
+
+
+def _sample_federated_negatives(targets: Tensor, max_negatives: int) -> Tensor:
+    """Keep all positive classes plus at most ``max_negatives`` sampled negative classes.
+
+    Args:
+        targets: ``[..., C]`` focal targets with ``1`` positive, ``0`` negative, ``-1`` ignore.
+        max_negatives: Maximum number of negative class columns to keep active per batch.
+
+    Returns:
+        Targets with unsampled negative classes masked to ``-1`` (ignore).
+    """
+    num_classes = int(targets.shape[-1])
+    if max_negatives >= num_classes:
+        return targets
+    positive_classes = (targets == 1.0).reshape(-1, num_classes).any(dim=0)
+    negative_candidates = torch.nonzero(~positive_classes, as_tuple=False).flatten()
+    if int(negative_candidates.numel()) <= max_negatives:
+        return targets
+    perm = torch.randperm(int(negative_candidates.numel()), device=targets.device)[:max_negatives]
+    keep_idx = negative_candidates[perm]
+    active_classes = positive_classes.clone()
+    active_classes[keep_idx] = True
+    masked = targets.clone()
+    inactive = ~active_classes
+    masked[..., inactive] = torch.where(masked[..., inactive] == 0.0, -1.0, masked[..., inactive])
+    return masked
 
 
 def _jitter_boxes(boxes: Tensor, scale: float = 0.05) -> Tensor:
@@ -719,6 +811,7 @@ def _opt_step(
     scaler: torch.amp.GradScaler,
     *,
     gradient_factor: float = 1.0,
+    max_logit_scale: float | None = None,
 ) -> None:
     """Apply one accumulated optimizer step with clipping, schedule and EMA.
 
@@ -729,6 +822,7 @@ def _opt_step(
         ema: Shadow weights refreshed after a successful step.
         scaler: AMP gradient scaler; on overflow the step, schedule and EMA are skipped.
         gradient_factor: Correction for a final, incomplete accumulation group.
+        max_logit_scale: Optional upper bound for ``logit_scale`` (defaults to ``log(100)``).
     """
     if scaler.is_enabled():
         scaler.unscale_(optimizer)
@@ -748,8 +842,9 @@ def _opt_step(
         optimizer.step()
     scheduler.step()
     scale = logit_scale_parameter(head)
+    upper = math.log(100.0) if max_logit_scale is None else max_logit_scale
     with torch.no_grad():
-        scale.clamp_(1.0, math.log(100.0))
+        scale.clamp_(1.0, upper)
     ema.update(head)
     optimizer.zero_grad(set_to_none=True)
 

@@ -52,10 +52,14 @@ class ZeroShotRecipe:
     use_synonyms: bool = False
     match_iou: float = 0.5
     ignore_iou: float = 0.3
-    # Focal alignment.
+    # Focal alignment and OVD regularization.
     focal_alpha: float = 0.25
     focal_gamma: float = 2.0
     logit_bias_init: float = -4.6
+    federated_negatives: int | None = None
+    max_logit_scale: float | None = None
+    mixup_weight: float = 0.0
+    mixup_alpha: float = 0.4
     # Validation, selection and optional episodes.
     val_fraction: float = 0.1
     patience: int = 3
@@ -89,11 +93,15 @@ class ZeroShotRecipe:
             self.focal_alpha,
             self.focal_gamma,
             self.logit_bias_init,
+            self.mixup_weight,
+            self.mixup_alpha,
             self.val_fraction,
             self.proto_weight,
         )
         if not all(math.isfinite(value) for value in numeric):
             raise ValueError("Recipe scalar values must be finite.")
+        if self.max_logit_scale is not None and (not math.isfinite(self.max_logit_scale) or self.max_logit_scale <= 0):
+            raise ValueError("max_logit_scale must be finite and positive when set.")
         if not isinstance(self.name, str) or not self.name:
             raise ValueError("Recipe name must be a non-empty string.")
         if not isinstance(self.template, str) or "{class}" not in self.template:
@@ -138,6 +146,10 @@ class ZeroShotRecipe:
             raise ValueError("Require 0 <= ignore_iou <= match_iou <= 1.")
         if not 0 <= self.focal_alpha <= 1 or self.focal_gamma < 0:
             raise ValueError("focal_alpha must lie in [0, 1] and focal_gamma must be nonnegative.")
+        if self.federated_negatives is not None and self.federated_negatives < 1:
+            raise ValueError("federated_negatives must be positive or omitted.")
+        if self.mixup_weight < 0 or self.mixup_alpha <= 0:
+            raise ValueError("mixup_weight must be nonnegative and mixup_alpha must be positive.")
 
     def _validate_limits(self) -> None:
         """Allow the sample and batch caps to be omitted but not set below one.

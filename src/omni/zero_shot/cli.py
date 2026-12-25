@@ -54,6 +54,10 @@ _DETECT_RECIPE_FLAGS = (
     "ignore_iou",
     "focal_alpha",
     "focal_gamma",
+    "federated_negatives",
+    "max_logit_scale",
+    "mixup_weight",
+    "mixup_alpha",
     "patience",
     "proto_weight",
     "ways",
@@ -116,6 +120,10 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--ignore-iou", type=float)
     detect.add_argument("--focal-alpha", type=float)
     detect.add_argument("--focal-gamma", type=float)
+    detect.add_argument("--federated-negatives", type=int)
+    detect.add_argument("--max-logit-scale", type=float)
+    detect.add_argument("--mixup-weight", type=float)
+    detect.add_argument("--mixup-alpha", type=float)
     detect.add_argument("--patience", type=int)
     detect.add_argument("--proto-weight", type=float, help="Reserved episodic loss weight; keep zero")
     detect.add_argument("--ways", type=int)
