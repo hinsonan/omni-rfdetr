@@ -328,6 +328,9 @@ partial evaluations.
   equal-epoch LVIS OVD ablation. Rank 64 is the best equal-epoch setting
   (generalized AP 15.54 vs 15.26 control, generalized APr 13.22 vs 11.98);
   larger ranks 128-1024 do not improve generalized AP. Rank 64 remains the default.
+- [Decoder adapter placement plan](../../../docs/zero-shot-decoder-adapter-placement-plan.md):
+  plan for keeping rank 64 and adding residual adapters at more decoder-layer
+  sites or layer subsets.
 - [Proposal sidecar negative results](../../../docs/zero-shot-proposal-sidecar-negative-results.md):
   rejected sidecar experiments.
 
