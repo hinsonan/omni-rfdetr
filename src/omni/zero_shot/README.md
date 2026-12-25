@@ -322,6 +322,15 @@ aliases for federated `AP50` and `AP`. The separate `benchmarks.novel` block sco
 the rare-only vocabulary. Sample-limited runs and runs with image failures are
 partial evaluations.
 
+## Experiment reports
+
+- [Decoder adapter rank sweep](../../../docs/zero-shot-decoder-adapter-rank-sweep.md):
+  equal-epoch LVIS OVD ablation. Rank 64 is the best equal-epoch setting
+  (generalized AP 15.54 vs 15.26 control, generalized APr 13.22 vs 11.98);
+  larger ranks 128-1024 do not improve generalized AP. Rank 64 remains the default.
+- [Proposal sidecar negative results](../../../docs/zero-shot-proposal-sidecar-negative-results.md):
+  rejected sidecar experiments.
+
 ## Notebooks
 
 In the top-level `notebooks/` directory:
