@@ -431,9 +431,14 @@ def _query_embeddings(
     query_ctx = queries.reshape(images.shape[0], num_queries, -1) if queries is not None else None
     enabled, dtype = _amp(device, precision)
     head = _prompt_head(model)
+    scorer = getattr(head, "score", None)
     with torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled):
-        adapted = head(pooled, queries=query_ctx) if query_ctx is not None else head(pooled)
-    scores = F.normalize(adapted.float(), dim=-1) @ text_embeddings.T
+        if callable(scorer):
+            _, raw_scores = scorer(pooled, text_embeddings, queries=query_ctx)
+            scores = raw_scores
+        else:
+            adapted = head(pooled, queries=query_ctx) if query_ctx is not None else head(pooled)
+            scores = F.normalize(adapted.float(), dim=-1) @ text_embeddings.T
     return boxes, scores.float(), feature_map
 
 
@@ -477,10 +482,16 @@ def _with_gt_supervision(
         return scores, targets, None
     gt_pooled = pool_fn(feature_map, gt_boxes)
     enabled, dtype = _amp(device, precision)
+    head = _prompt_head(model)
+    scorer = getattr(head, "score", None)
     with torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled):
-        gt_adapted = _prompt_head(model)(gt_pooled)
-    gt_norm = F.normalize(gt_adapted.float(), dim=-1)
-    gt_scores = gt_norm @ text_embeddings.T
+        if callable(scorer):
+            gt_norm, raw_gt_scores = scorer(gt_pooled, text_embeddings)
+            gt_scores = raw_gt_scores
+        else:
+            gt_adapted = head(gt_pooled)
+            gt_norm = F.normalize(gt_adapted.float(), dim=-1)
+            gt_scores = gt_norm @ text_embeddings.T
     num_classes = int(text_embeddings.shape[0])
     flat_labels = torch.cat(gt_labels, dim=0).long()
     gt_targets = gt_scores.new_zeros((total_gt, num_classes), dtype=torch.float32)

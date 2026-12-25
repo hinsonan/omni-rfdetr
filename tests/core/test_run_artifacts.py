@@ -470,8 +470,12 @@ def test_zero_shot_run_writes_the_same_artifact_layout(tmp_path: Path) -> None:
     assert json.loads((output / "run.json").read_text())["status"] == "completed"
     assert (output / "checkpoints" / "best_model" / "best_model.pt").is_file()
     assert (output / "checkpoints" / "best_model" / "detection_head.pt").is_file()
-    assert len(list((output / "checkpoints").glob("epoch-*/detection_head.pt"))) == 2
-    assert len(list((output / "checkpoints").glob("epoch-*/epoch-*.pt"))) == 2
+    history = [json.loads(line) for line in (output / "history.jsonl").read_text().splitlines()]
+    best_map50 = max(row["val_map50"] for row in history)
+    best_epoch = next(row["epoch"] for row in history if row["val_map50"] == best_map50)
+    expected_checkpoints = 2 if best_epoch == 0 else 1
+    assert len(list((output / "checkpoints").glob("epoch-*/detection_head.pt"))) == expected_checkpoints
+    assert len(list((output / "checkpoints").glob("epoch-*/epoch-*.pt"))) == expected_checkpoints
     assert (output / "checkpoints").is_dir()
     assert len(list((output / "jobs").glob("epoch-*.json"))) == 2
     assert (output / "plots" / "metric.png").is_file()

@@ -584,6 +584,7 @@ def _score_shots(
                         banks,
                         alpha=config.alpha,
                         calibrate_blend=True,
+                        prompt_head=getattr(model, "prompt_head", None),
                     )
                     result = decode_query_scores(
                         entry["boxes"],

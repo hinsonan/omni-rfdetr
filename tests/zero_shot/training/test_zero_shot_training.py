@@ -150,12 +150,44 @@ def test_validation_rejects_bad_ranges(changes: dict[str, float]) -> None:
         zero_shot_recipe(**changes)
 
 
+def test_prompt_head_improvements_start_as_base_path_then_update() -> None:
+    from omni.prompts import PromptHead
+
+    torch.manual_seed(0)
+    head = PromptHead(dropout=0.0)
+    features = torch.randn(2, 384)
+    queries = torch.randn(2, 256)
+    text = F.normalize(torch.randn(3, SIGLIP_DIM), dim=-1)
+    base = head(features, queries=queries)
+    torch.testing.assert_close(base, head(features))
+    refined, scores = head.score(features, text, queries=queries)
+    torch.testing.assert_close(refined, base)
+    torch.testing.assert_close(scores, base @ text.T)
+    with torch.no_grad():
+        head.text_cross_attn.out_proj.weight.fill_(0.01)
+    refined_context, context_scores = head.score(features, text, queries=queries)
+    assert not torch.allclose(refined_context, base)
+    context_scores.square().mean().backward()
+    for module in (
+        head.text_cross_attn.q_proj,
+        head.text_cross_attn.k_proj,
+        head.text_cross_attn.v_proj,
+        head.text_cross_attn.out_proj,
+    ):
+        assert module.weight.grad is not None
+        assert module.weight.grad.abs().sum() > 0
+
+
 def test_decoder_adapter_placement_recipe_validation() -> None:
     recipe = zero_shot_recipe(decoder_adapter_sites="sublayers", decoder_adapter_layers="last2")
     assert recipe.decoder_adapter_sites == "sublayers"
     assert recipe.decoder_adapter_layers == "last2"
+    lora = zero_shot_recipe(decoder_adapter_kind="lora", decoder_adapter_sites="all")
+    assert lora.decoder_adapter_kind == "lora"
     for bad in (
         {"decoder_adapter_sites": "bogus"},
+        {"decoder_adapter_kind": "bogus"},
+        {"decoder_adapter_kind": "lora", "decoder_adapter_sites": "layer"},
         {"decoder_adapter_layers": "0,0"},
         {"decoder_adapter_layers": "first0"},
         {"decoder_adapter_layers": ""},
@@ -196,7 +228,7 @@ def test_full_accumulation_preserves_microbatch_normalization() -> None:
     text = zero_shot_text_bank(("cat", "dog"))
     for sample in samples:
         boxes, pooled = reference.encode_queries(sample["image"].unsqueeze(0))
-        scores = F.normalize(head.prompt_head(pooled), dim=-1) @ text.embeddings.T
+        scores = head.prompt_head.score(pooled, text.embeddings)[1]
         target, _ = match_queries(boxes[0], sample["boxes"], sample["labels"], 2)
         loss = focal_alignment_loss(head.logit_scale.exp() * scores, target, logit_bias=head.logit_bias).loss
         (loss / 2).backward()

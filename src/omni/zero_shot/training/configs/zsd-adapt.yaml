@@ -17,10 +17,12 @@ templates:
   - "a photo of a {class}"
   - "a cropped photo of a {class}"
   - "a close-up photo of a {class}"
-  - "a small {class}"
-  - "a photo of the {class}"
-  - "a bright photo of a {class}"
-  - "a blurry photo of a {class}"
+  - "a detailed photo of a {class}"
+  - "a {class} in the scene"
+  - "a photo of a small {class}"
+  - "a photo of a large {class}"
+  - "a clear photo of a {class}"
+  - "a photo of the {class} in the wild"
 use_synonyms: false
 match_iou: 0.5
 ignore_iou: 0.3
@@ -33,8 +35,9 @@ proto_weight: 0.0
 ways: 8
 shots: 5
 
-# ZSD-only decoder residual adapters (disabled by default).
+# ZSD-only decoder adapters (disabled by default).
 decoder_adapter: false
+decoder_adapter_kind: residual
 decoder_adapter_rank: 64
 decoder_adapter_sites: layer
 decoder_adapter_layers: all

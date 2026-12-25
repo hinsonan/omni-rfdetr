@@ -60,8 +60,9 @@ class ZeroShotRecipe:
     max_logit_scale: float | None = None
     mixup_weight: float = 0.0
     mixup_alpha: float = 0.4
-    # Optional ZSD-only decoder residual adapters.
+    # Optional ZSD-only decoder adapters.
     decoder_adapter: bool = False
+    decoder_adapter_kind: str = "residual"
     decoder_adapter_rank: int = 64
     decoder_adapter_sites: str = "layer"
     decoder_adapter_layers: str = "all"
@@ -157,6 +158,8 @@ class ZeroShotRecipe:
             raise ValueError("mixup_weight must be nonnegative and mixup_alpha must be positive.")
         if self.decoder_adapter_rank < 1:
             raise ValueError("decoder_adapter_rank must be positive.")
+        if self.decoder_adapter_kind not in {"residual", "lora"}:
+            raise ValueError("decoder_adapter_kind must be 'residual' or 'lora'.")
         if not isinstance(self.decoder_adapter_sites, str) or not isinstance(self.decoder_adapter_layers, str):
             raise ValueError("decoder_adapter_sites and decoder_adapter_layers must be strings.")
         from omni.zero_shot.core.decoder_adapter import (
@@ -164,7 +167,7 @@ class ZeroShotRecipe:
             validate_decoder_adapter_layers,
         )
 
-        parse_decoder_adapter_sites(self.decoder_adapter_sites)
+        parse_decoder_adapter_sites(self.decoder_adapter_sites, kind=self.decoder_adapter_kind)
         validate_decoder_adapter_layers(self.decoder_adapter_layers)
 
     def _validate_limits(self) -> None:

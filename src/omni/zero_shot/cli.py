@@ -59,6 +59,7 @@ _DETECT_RECIPE_FLAGS = (
     "mixup_weight",
     "mixup_alpha",
     "decoder_adapter",
+    "decoder_adapter_kind",
     "decoder_adapter_rank",
     "decoder_adapter_sites",
     "decoder_adapter_layers",
@@ -133,6 +134,11 @@ def _add_train_detect_parser(commands: Any) -> None:
         action="store_true",
         default=None,
         help="Enable ZSD-only residual adapters on the frozen decoder side stream",
+    )
+    detect.add_argument(
+        "--decoder-adapter-kind",
+        choices=("residual", "lora"),
+        help="Decoder adapter kind: post-output residual adapters or LoRA projection deltas",
     )
     detect.add_argument("--decoder-adapter-rank", type=int)
     detect.add_argument(

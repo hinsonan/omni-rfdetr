@@ -119,8 +119,9 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--match-iou`, `--ignore-iou` | Hungarian assignment band |
 | `--focal-alpha`, `--focal-gamma` | Sigmoid focal loss |
 | `--federated-negatives`, `--max-logit-scale`, `--mixup-weight`, `--mixup-alpha` | Tier 1 OVD regularization |
-| `--decoder-adapter`, `--decoder-adapter-rank` | ZSD-only decoder residual adapters on the frozen decoder side stream |
-| `--decoder-adapter-sites` | Hook sites: comma-separated `layer`, `self_attn`, `cross_attn`, `ffn`, or shorthands `sublayers` / `all` (default `layer`) |
+| `--decoder-adapter`, `--decoder-adapter-rank` | ZSD-only decoder adapters on the frozen decoder side stream |
+| `--decoder-adapter-kind` | `residual` post-output adapters or `lora` low-rank deltas on decoder cross-attention and FFN projections (default `residual`) |
+| `--decoder-adapter-sites` | Residual sites: `layer`, `self_attn`, `cross_attn`, `ffn`, `sublayers`/`all`; LoRA sites: `cross_attn`, `ffn`, `all` (default `layer`/`all` per kind) |
 | `--decoder-adapter-layers` | Layers to adapt: `all`, `firstN`, `lastN` or comma-separated zero-based indices (default `all`) |
 | `--patience` | Early stop on the base validation split |
 | `--proto-weight`, `--ways`, `--shots` | Reserved; keep `proto-weight` at 0 |
@@ -169,9 +170,9 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 
 ## Method
 
-The `PromptHead` adapter, a scalar log-temperature and a scalar logit bias train. The
-RF-DETR base never gets gradients, so the checkpoint is a small sibling head like
-`best_model.pt`.
+The `PromptHead` adapter, query-gated region fusion, query-to-text cross-attention,
+a scalar log-temperature and a scalar logit bias train. The RF-DETR base never
+gets gradients, so the checkpoint is a small sibling head like `best_model.pt`.
 
 ```mermaid
 flowchart TD
@@ -225,7 +226,7 @@ loss = sum(pos * a * (1-p)^g * -log(p) + neg * (1-a) * p^g * -log(1-p)) / normal
 
 ### Text bank
 
-- `build_text_bank` renders the templates (lowercased, seven defaults), encodes them with the frozen SigLIP 2 text tower, averages templates and synonyms per class, and L2-normalizes.
+- `build_text_bank` renders the templates (lowercased, nine defaults with scene/size/detail variants), encodes them with the frozen SigLIP 2 text tower, averages templates and synonyms per class, and L2-normalizes.
 - Cached as `text_bank.pt` in the run directory, never under `labels/`.
 - New banks record ordered class names, rendered prompts and embedding bytes. Older banks keep their original digest.
 

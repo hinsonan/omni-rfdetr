@@ -12,6 +12,7 @@ from omni.prompts import PromptHead
 from omni.zero_shot.core.checkpoint import load_zero_shot_head, save_zero_shot_head
 from omni.zero_shot.core.decoder_adapter import (
     DecoderAdapterSideStream,
+    DecoderLoRASideStream,
     parse_decoder_adapter_layers,
     parse_decoder_adapter_sites,
 )
@@ -81,6 +82,54 @@ class _FakeTransformer(nn.Module):
         return (hidden,)
 
 
+class _FakeLoRALayer(nn.Module):
+    """Decoder layer exposing the linear projections targeted by LoRA."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.self_attn = _SelfAttention(dim)
+        self.cross_attn = _CrossAttention(dim)
+        self.cross_attn.sampling_offsets = nn.Linear(dim, 8)
+        self.cross_attn.attention_weights = nn.Linear(dim, 4)
+        self.cross_attn.value_proj = nn.Linear(dim, dim)
+        self.linear1 = nn.Linear(dim, dim * 2)
+        self.linear2 = nn.Linear(dim * 2, dim)
+
+    def forward(self, hidden: Tensor) -> Tensor:
+        """Apply attention and FFN branches like a decoder layer."""
+        hidden = hidden + self.self_attn(hidden)[0]
+        hidden = hidden + self.cross_attn(hidden)
+        offsets = self.cross_attn.sampling_offsets(hidden)
+        weights = self.cross_attn.attention_weights(hidden)
+        values = self.cross_attn.value_proj(hidden)
+        hidden = hidden + 0.01 * (offsets.sum(-1, keepdim=True) + weights.sum(-1, keepdim=True)) + 0.01 * values
+        return hidden + self.linear2(torch.relu(self.linear1(hidden)))
+
+
+class _FakeLoRATransformer(nn.Module):
+    """Minimal transformer surface for LoRA projection tests."""
+
+    def __init__(self, num_layers: int, dim: int = 4) -> None:
+        super().__init__()
+        self.decoder = nn.Module()
+        self.decoder.layers = nn.ModuleList([_FakeLoRALayer(dim) for _ in range(num_layers)])
+
+    def forward(
+        self,
+        srcs: object,
+        masks: object,
+        positions: object,
+        refpoint_embed: object,
+        query_feat: Tensor,
+    ) -> tuple[Tensor]:
+        """Apply fake decoder layers to query features."""
+        del srcs, masks, positions, refpoint_embed
+        hidden = query_feat
+        for layer in self.decoder.layers:
+            hidden = layer(hidden)
+        return (hidden,)
+
+
 class _DummyModel(nn.Module):
     """Model surface needed to save and load a checkpoint with decoder adapters."""
 
@@ -98,8 +147,11 @@ class _DummyModel(nn.Module):
         dropout: float = 0.0,
         sites: str | tuple[str, ...] = "layer",
         layers: str | tuple[int, ...] | None = "all",
+        kind: str = "residual",
     ) -> nn.Module:
         """Attach two tiny decoder layers for checkpoint round-trip tests."""
+        if kind == "lora":
+            raise AssertionError("LoRA checkpoint round-trip is tested through the real model.")
         return self.prompt_head.enable_decoder_adapter(
             num_layers=2,
             hidden_dim=4,
@@ -107,6 +159,7 @@ class _DummyModel(nn.Module):
             dropout=dropout,
             sites=sites,
             layers=layers,
+            kind=kind,
         )
 
     def set_decoder_adapter_active(self, active: bool) -> None:
@@ -167,6 +220,50 @@ def test_decoder_adapter_layer_subset_and_site_parsing() -> None:
         parse_decoder_adapter_layers("4", 4)
     with pytest.raises(ValueError):
         parse_decoder_adapter_sites("bogus")
+
+
+def test_lora_decoder_adapter_is_identity_then_trains_selected_projections() -> None:
+    generator = torch.Generator().manual_seed(0)
+    query = torch.randn(2, 3, 4, generator=generator)
+    transformer = _FakeLoRATransformer(num_layers=2)
+    transformer.requires_grad_(False)
+    assert parse_decoder_adapter_sites("all", kind="lora") == ("cross_attn", "ffn")
+    side_stream = DecoderLoRASideStream(
+        num_layers=2,
+        hidden_dim=4,
+        rank=2,
+        sites="all",
+        layers="last2",
+        transformer=transformer,
+    )
+    with torch.no_grad():
+        frozen = transformer(None, None, None, None, query)[0]
+        adapted = side_stream(transformer, [query], None, [query], query, query)[0]
+    assert torch.equal(frozen, adapted)
+
+    with torch.no_grad():
+        for site_adapters in side_stream.adapters:
+            for targets in site_adapters.values():
+                for adapter in targets.values():
+                    adapter.up.weight.fill_(0.1)
+    query.requires_grad_(True)
+    output = side_stream(transformer, [query], None, [query], query, query)[0]
+    assert not torch.equal(frozen, output)
+    output.square().mean().backward()
+    assert query.grad is not None
+    for site_adapters in side_stream.adapters:
+        for targets in site_adapters.values():
+            for adapter in targets.values():
+                assert adapter.down.weight.grad is not None
+                assert adapter.up.weight.grad is not None
+    assert all(not parameter.requires_grad for parameter in transformer.parameters())
+    assert all(
+        len(module._forward_hooks) == 0  # noqa: SLF001
+        for layer in transformer.decoder.layers
+        for module in (layer.linear1, layer.linear2, layer.cross_attn.sampling_offsets)
+    )
+    with pytest.raises(ValueError):
+        parse_decoder_adapter_sites("layer", kind="lora")
 
 
 def test_decoder_adapter_rejects_mismatched_layer_count() -> None:

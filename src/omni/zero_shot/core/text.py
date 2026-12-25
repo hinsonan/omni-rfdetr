@@ -25,10 +25,12 @@ DEFAULT_TEMPLATES: tuple[str, ...] = (
     "a photo of a {class}",
     "a cropped photo of a {class}",
     "a close-up photo of a {class}",
-    "a small {class}",
-    "a photo of the {class}",
-    "a bright photo of a {class}",
-    "a blurry photo of a {class}",
+    "a detailed photo of a {class}",
+    "a {class} in the scene",
+    "a photo of a small {class}",
+    "a photo of a large {class}",
+    "a clear photo of a {class}",
+    "a photo of the {class} in the wild",
 )
 
 

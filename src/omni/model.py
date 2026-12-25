@@ -381,16 +381,19 @@ class OmniRFDETR(nn.Module):
         dropout: float = 0.0,
         sites: str | tuple[str, ...] = "layer",
         layers: str | tuple[int, ...] | None = "all",
+        kind: str = "residual",
     ) -> nn.Module:
-        """Attach a ZSD-only decoder residual adapter sized from the frozen decoder.
+        """Attach a ZSD-only decoder adapter sized from the frozen decoder.
 
         Args:
-            rank: Bottleneck rank for each decoder-layer residual adapter.
-            dropout: Dropout inside each residual adapter.
-            sites: Decoder-layer hook sites (``layer``, ``self_attn``,
-                ``cross_attn``, ``ffn``, ``sublayers`` or ``all``).
+            rank: Bottleneck rank for each decoder adapter.
+            dropout: Dropout inside each adapter.
+            sites: Decoder sites: residual uses ``layer``, ``self_attn``,
+                ``cross_attn``, ``ffn``; LoRA uses ``cross_attn``, ``ffn`` or
+                ``all``.
             layers: Decoder layers to adapt: ``all``, ``firstN``, ``lastN``,
                 comma-separated zero-based indices, or a sequence of indices.
+            kind: ``residual`` post-output adapters or ``lora`` projection deltas.
 
         Returns:
             The attached decoder adapter module.
@@ -413,6 +416,8 @@ class OmniRFDETR(nn.Module):
             dropout=dropout,
             sites=sites,
             layers=layers,
+            kind=kind,
+            transformer=transformer,
         )
 
     def set_decoder_adapter_active(self, active: bool) -> None:
@@ -545,15 +550,23 @@ class OmniRFDETR(nn.Module):
             boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
             pooled = self.prompt_head.pool_regions(raw_features[-1], list(boxes))
             queries = out["queries"].reshape(-1, out["queries"].shape[-1])
-            embeddings = (
-                F.normalize(pooled.float(), dim=-1)
-                if support.space == "raw"
-                else self.prompt_head(pooled, queries=queries)
-            )
-            embeddings = embeddings.reshape(images.shape[0], boxes.shape[1], -1)
-            prototypes = F.normalize(support.embeddings.to(embeddings), dim=-1)
+            if support.space == "raw":
+                embeddings = F.normalize(pooled.float(), dim=-1)
+                embeddings = embeddings.reshape(images.shape[0], boxes.shape[1], -1)
+                prototypes = F.normalize(support.embeddings.to(embeddings), dim=-1)
+                scores = embeddings @ prototypes.T
+            else:
+                prototypes = F.normalize(support.embeddings.to(pooled), dim=-1)
+                scorer = getattr(self.prompt_head, "score", None)
+                if callable(scorer):
+                    embeddings, raw_scores = scorer(pooled, prototypes, queries=queries)
+                    scores = raw_scores.reshape(images.shape[0], boxes.shape[1], -1)
+                else:
+                    embeddings = self.prompt_head(pooled, queries=queries)
+                    scores = embeddings @ prototypes.T
+                embeddings = embeddings.reshape(images.shape[0], boxes.shape[1], -1)
             out["prompt_embeddings"] = embeddings
-            out["prompt_scores"] = (embeddings @ prototypes.T).clamp(-1, 1)
+            out["prompt_scores"] = scores.clamp(-1, 1)
         return out
 
     @torch.no_grad()

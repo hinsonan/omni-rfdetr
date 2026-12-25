@@ -141,6 +141,7 @@ def train_zero_shot(
             rank=recipe.decoder_adapter_rank,
             sites=recipe.decoder_adapter_sites,
             layers=recipe.decoder_adapter_layers,
+            kind=recipe.decoder_adapter_kind,
         )
         activate_adapter(True)
     else:

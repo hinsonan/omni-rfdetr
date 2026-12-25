@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 #: A text bank and a visual prototype bank must share this label order to blend.
 BLEND_BANKS = frozenset({"text", "visual"})
 DEFAULT_EVAL_TEMPLATE = "a photo of a {class}"
+SIGLIP_SOURCE = "google/siglip2-base-patch16-224"
 
 
 def encode_image_queries(
@@ -98,6 +99,7 @@ def score_banks(
     *,
     alpha: float,
     calibrate_blend: bool = False,
+    prompt_head: Any | None = None,
 ) -> tuple[Any, tuple[str, ...]]:
     """Return the score matrix and label order for one bank or a text/visual blend.
 
@@ -108,6 +110,8 @@ def score_banks(
         alpha: Text weight in ``[0, 1]``; ignored for a single bank.
         calibrate_blend: Whether to align visual score mean/std to text scores
             before blending.
+        prompt_head: Optional prompt head used to refine text-bank embeddings with
+            query-to-text cross-attention.
 
     Returns:
         A ``[Q,C]`` score matrix and the class names that index its columns.
@@ -126,10 +130,12 @@ def score_banks(
         text_scores = _bank_scores(
             raw_embeddings if getattr(text, "space", "siglip2") == "raw" else adapted_embeddings,
             text,
+            prompt_head=prompt_head,
         )
         visual_scores = _bank_scores(
             raw_embeddings if getattr(visual, "space", "siglip2") == "raw" else adapted_embeddings,
             visual,
+            prompt_head=prompt_head,
         )
         if calibrate_blend:
             visual_scores = _align_score_distribution(visual_scores, text_scores)
@@ -138,7 +144,7 @@ def score_banks(
         raise ValueError("Provide one prompt bank, or both 'text' and 'visual' banks to blend.")
     bank = next(iter(banks.values()))
     source = raw_embeddings if getattr(bank, "space", "siglip2") == "raw" else adapted_embeddings
-    return _bank_scores(source, bank), tuple(bank.labels)
+    return _bank_scores(source, bank, prompt_head=prompt_head), tuple(bank.labels)
 
 
 def decode_query_scores(
@@ -312,6 +318,7 @@ def detect_open_vocab(
         banks,
         alpha=alpha,
         calibrate_blend=calibrate_blend,
+        prompt_head=getattr(model, "prompt_head", None),
     )
     return decode_query_scores(
         boxes,
@@ -882,6 +889,7 @@ def _score_jobs(
                             config,
                             logit_scale=logit_scale,
                             logit_bias=logit_bias,
+                            prompt_head=getattr(model, "prompt_head", None),
                         )
                     except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
                         failures.append({"benchmark": job.name, "sample_id": sample_id(row), "error": str(error)})
@@ -911,6 +919,7 @@ def _decode_job_image(
     *,
     logit_scale: float,
     logit_bias: float,
+    prompt_head: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Score one encoded image against a single benchmark job's prompt banks.
 
@@ -922,6 +931,7 @@ def _decode_job_image(
         config: Evaluation thresholds and NMS/cap settings.
         logit_scale: Checkpoint log-temperature.
         logit_bias: Checkpoint logit bias.
+        prompt_head: Optional prompt head for text cross-attention refinement.
 
     Returns:
         Detection mapping, ground-truth mapping, and compact per-image record.
@@ -930,7 +940,13 @@ def _decode_job_image(
 
     image_size, boxes, adapted_embeddings, raw_embeddings = encoded
     with torch.no_grad():
-        scores, labels = score_banks(adapted_embeddings, raw_embeddings, job.banks, alpha=config.alpha)
+        scores, labels = score_banks(
+            adapted_embeddings,
+            raw_embeddings,
+            job.banks,
+            alpha=config.alpha,
+            prompt_head=prompt_head,
+        )
         result = decode_query_scores(
             boxes,
             image_size,
@@ -1132,12 +1148,14 @@ def _align_score_distribution(visual_scores: Any, text_scores: Any) -> Any:
     return (visual_scores - visual_scores.mean()) / v_std * t_std + text_scores.mean()
 
 
-def _bank_scores(embeddings: Any, bank: Any) -> Any:
+def _bank_scores(embeddings: Any, bank: Any, *, prompt_head: Any | None = None) -> Any:
     """Return the cosine score matrix between queries and one bank.
 
     Args:
         embeddings: Normalized query embeddings ``[Q,768]``.
         bank: Prompt support whose embeddings are ``[C,768]``.
+        prompt_head: Optional prompt head whose text cross-attention refines
+            query embeddings against text banks.
 
     Returns:
         The ``[Q,C]`` matrix ``embeddings @ bank.embeddings.T``.
@@ -1148,5 +1166,13 @@ def _bank_scores(embeddings: Any, bank: Any) -> Any:
     vectors = bank.embeddings.to(device=embeddings.device, dtype=embeddings.dtype)
     if vectors.ndim != 2 or vectors.shape[1] != embeddings.shape[-1]:
         raise ValueError("Prompt bank embeddings must match the query embedding width.")
+    if (
+        prompt_head is not None
+        and getattr(bank, "source", None) == SIGLIP_SOURCE
+        and getattr(bank, "space", "siglip2") == "siglip2"
+    ):
+        refine = getattr(prompt_head, "refine", None)
+        if callable(refine):
+            embeddings = refine(embeddings, vectors)
     return embeddings @ vectors.T
 

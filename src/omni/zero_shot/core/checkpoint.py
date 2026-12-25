@@ -128,8 +128,8 @@ def load_zero_shot_head(
         enable_adapter = getattr(model, "enable_decoder_adapter", None)
         if not callable(enable_adapter):
             raise ValueError("Checkpoint contains decoder adapters but the model cannot attach them.")
-        rank, sites, layer_ids = _decoder_adapter_layout(adapter_state)
-        enable_adapter(rank=rank, sites=sites, layers=layer_ids)
+        rank, sites, layer_ids, kind = _decoder_adapter_layout(adapter_state)
+        enable_adapter(rank=rank, sites=sites, layers=layer_ids, kind=kind)
     model.prompt_head.load_state_dict(adapter_state, strict=True)
     toggle_adapter = getattr(model.prompt_head, "set_decoder_adapter_active", None)
     if callable(toggle_adapter):
@@ -147,23 +147,30 @@ def load_zero_shot_head(
     }
 
 
-def _decoder_adapter_layout(adapter_state: dict[str, Any]) -> tuple[int, tuple[str, ...], tuple[int, ...]]:
-    """Infer decoder adapter rank, hook sites and layer indices from state keys.
+def _decoder_adapter_layout(adapter_state: dict[str, Any]) -> tuple[int, tuple[str, ...], tuple[int, ...], str]:
+    """Infer decoder adapter rank, sites, layer indices and kind from state keys.
 
     Args:
         adapter_state: Checkpoint prompt-head state dictionary.
 
     Returns:
-        ``(rank, sites, layer_ids)`` reconstructed from adapter keys.
+        ``(rank, sites, layer_ids, kind)`` reconstructed from adapter keys.
 
     Raises:
-        ValueError: If no bottleneck projection exists or ranks disagree.
+        ValueError: If no bottleneck projection exists, ranks disagree or a
+            site name is unknown.
     """
     rank: int | None = None
     sites: set[str] = set()
     layer_ids: set[int] = set()
+    residual = any(
+        str(key).startswith("decoder_adapter.adapters.")
+        and (".norm." in str(key) or str(key).endswith(".scale"))
+        for key in adapter_state
+    )
     for key, value in adapter_state.items():
-        parts = str(key).split(".")
+        text = str(key)
+        parts = text.split(".")
         if len(parts) < 6 or parts[:2] != ["decoder_adapter", "adapters"] or parts[-2:] != ["down", "weight"]:
             continue
         current_rank = int(value.shape[0])
@@ -178,11 +185,13 @@ def _decoder_adapter_layout(adapter_state: dict[str, Any]) -> tuple[int, tuple[s
         sites.add(parts[3])
     if rank is None or not sites or not layer_ids:
         raise ValueError("Checkpoint decoder adapter state is missing its bottleneck projection.")
+    kind = "residual" if residual else "lora"
     order = ("layer", "self_attn", "cross_attn", "ffn")
+    allowed = {"cross_attn", "ffn"} if kind == "lora" else set(order)
     ordered_sites = tuple(site for site in order if site in sites)
-    if len(ordered_sites) != len(sites):
+    if len(ordered_sites) != len(sites) or not set(ordered_sites) <= allowed:
         raise ValueError("Checkpoint decoder adapter has an unknown site name.")
-    return rank, ordered_sites, tuple(sorted(layer_ids))
+    return rank, ordered_sites, tuple(sorted(layer_ids)), kind
 
 
 def _scalar(value: Any, name: str = "logit_scale") -> float:
