@@ -23,6 +23,7 @@ classes at `alpha = 0.5`; novel is the 337 held-out novel classes only.
 | v10 rank 256 | 256 | 3 | 31.28 | 15.36 | 22.34 | 15.97 | 12.48 | 13.10 | 19.14 | **13.46** | **19.05** | **14.67** | 528,388 | 8.68% |
 | v10 rank 512 | 512 | 3 | 31.34 | 15.42 | 22.42 | 15.96 | 12.71 | 13.13 | 19.15 | 13.11 | 18.57 | 14.18 | 1,053,700 | 17.32% |
 | v9 rank 1024 | 1024 | 4 | 31.36 | 15.30 | 22.34 | 15.89 | 12.31 | 13.08 | 19.09 | 12.67 | 18.21 | 13.76 | 2,104,324 | 34.59% |
+| v11 rank 64, all sites (`layer,self_attn,cross_attn,ffn`) | 64 | 3 | 31.60 | 15.43 | 22.31 | 16.03 | 12.95 | 13.06 | 19.18 | 13.30 | 18.24 | 14.25 | 537,616 | 8.84% |
 
 Reference: the 16-epoch v2 run without an adapter reached generalized AP 16.33
 (APr 13.05, novel AP 15.56), so it remains the best overall checkpoint and the
@@ -60,19 +61,28 @@ rank 1024 exceeds 2M params.
 4. **The gain over the 5-epoch control is concentrated in rare/novel classes.**
    Rank 64 improves generalized APr by +1.24 points and novel AP by +0.95 points,
    while common/frequent AP is almost unchanged (+0.01/+0.06).
-5. **Base selection metric is not harmed materially.** Base `val_map50` varies
-   between 31.28 and 31.40 across runs; fixed `det`/`seg` inference remains
+5. **Adding every decoder sublayer site did not improve generalized results.**
+   Rank 64 with `all` sites (`layer,self_attn,cross_attn,ffn`, 16 adapters and
+   537,616 params) reached generalized AP 15.43, generalized APr 12.95 and novel
+   AP 13.30 — below post-layer-only rank 64 on generalized AP/APr, with only a
+   +0.04 novel-AP and +0.26 base-val mAP50 difference while using 4x the adapter
+   parameters. Post-layer-only rank 64 remains the better default.
+6. **Base selection metric is not harmed materially.** Base `val_map50` varies
+   between 31.28 and 31.60 across runs; fixed `det`/`seg` inference remains
    bit-identical because the adapter is never active outside `zsd` mode.
-6. **Practical default: rank 64.** It is the strongest, smallest, and fastest
-   adapter; scaling rank further is not justified by this sweep.
+7. **Practical default: rank 64 post-layer adapters on all layers.** It is the
+   strongest generalized adapter, smallest competitive configuration, and
+   fastest; scaling rank or adding every sublayer site is not justified by the
+   current sweep.
 
 ## Next experiments
 
 - Run rank 64 at the full 16-epoch recipe to compare against the 16-epoch v2
   reference under matched schedule.
-- Test alternative decoder adapters at rank 64 (per-query gated residual, shared
-  adapter across layers, LoRA-style deltas on decoder projections) with the same
-  5-epoch recipe and base-val selection.
+- Test remaining decoder-adapter variants at rank 64 (layer-subset post-layer,
+  shared adapter across layers, per-query gated residual, LoRA-style deltas on
+  decoder projections) with the same 5-epoch recipe and base-val selection. The
+  all-sites configuration has been tested and is not better than post-layer-only.
 - Add a seed repeat for the best configuration before making paper claims, and
   quantify proposal recall / latency diagnostics.
 
@@ -86,3 +96,5 @@ rank 1024 exceeds 2M params.
   evals `runs/eval/lvis-v1-ovd-v10-decoder-adapter-r{128,256,512}-zsd`
 - Rank 1024: `runs/detection/lvis-v1-ovd-v9-decoder-adapter-r1024`, eval
   `runs/eval/lvis-v1-ovd-v9-decoder-adapter-r1024-zsd`
+- Rank 64 all sites: `runs/detection/lvis-v1-ovd-v11-decoder-adapter-all-r64`,
+  eval `runs/eval/lvis-v1-ovd-v11-decoder-adapter-all-r64-zsd`

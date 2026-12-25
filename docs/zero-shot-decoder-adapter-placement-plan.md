@@ -149,6 +149,15 @@ outputs.
    - Compare every run to the rank-64 post-layer baseline (generalized AP 15.54,
      generalized APr 13.22, novel AP 13.26 at 5 epochs).
 
+## Results so far
+
+- `all` sites (`layer,self_attn,cross_attn,ffn`) on all 4 layers at rank 64
+  (16 adapters, 537,616 params) reached generalized AP 15.43, generalized APr
+  12.95 and novel AP 13.30, versus 15.54 / 13.22 / 13.26 for post-layer-only
+  rank 64. The extra sublayer sites did not improve generalized results, so
+  post-layer-only rank 64 remains the default.
+- Full metrics and artifacts: `docs/zero-shot-decoder-adapter-rank-sweep.md`.
+
 ## Planned experiment order
 
 1. **`last2` post-layer adapters (layers 2-3 only)** — tests whether all four
