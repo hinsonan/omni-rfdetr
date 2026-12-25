@@ -59,7 +59,13 @@ def save_zero_shot_head(
     }
 
 
-def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False) -> dict[str, Any]:
+def load_zero_shot_head(
+    model: Any,
+    path: Path,
+    *,
+    allow_untrained: bool = False,
+    activate_decoder_adapter: bool = False,
+) -> dict[str, Any]:
     """Strictly load adapter-only tensors; never deserialize arbitrary objects.
 
     Args:
@@ -67,6 +73,9 @@ def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False
         path: Best-model checkpoint file to read (``checkpoints/best_model/best_model.pt`` from a run).
         allow_untrained: Permit a checkpoint whose ``training_status`` is
             ``"untrained"``; intended only for an explicit baseline.
+        activate_decoder_adapter: Run checkpoint decoder residual adapters on the ZSD
+            side stream; pass true only for ZSD evaluation. Adapter weights are loaded
+            either way, but remain inactive for standard/few-shot evaluation.
 
     Returns:
         Checkpoint path, digest, status, base fingerprint and metadata.
@@ -113,7 +122,25 @@ def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False
     ):
         raise ValueError("Zero-shot checkpoint is missing adapter state, logit_scale or logit_bias.")
     json.dumps(checkpoint.get("metadata", {}), allow_nan=False)
-    model.prompt_head.load_state_dict(checkpoint["adapter_state_dict"], strict=True)
+    adapter_state = checkpoint["adapter_state_dict"]
+    has_decoder_adapter = any(str(key).startswith("decoder_adapter.") for key in adapter_state)
+    if has_decoder_adapter and getattr(model.prompt_head, "decoder_adapter", None) is None:
+        enable_adapter = getattr(model, "enable_decoder_adapter", None)
+        if not callable(enable_adapter):
+            raise ValueError("Checkpoint contains decoder adapters but the model cannot attach them.")
+        rank_key = next(
+            (str(key) for key in adapter_state if str(key).startswith("decoder_adapter.adapters.0.down.weight")),
+            None,
+        )
+        if rank_key is None:
+            raise ValueError("Checkpoint decoder adapter state is missing its bottleneck projection.")
+        rank = int(adapter_state[rank_key].shape[0])
+        enable_adapter(rank=rank)
+    model.prompt_head.load_state_dict(adapter_state, strict=True)
+    toggle_adapter = getattr(model.prompt_head, "set_decoder_adapter_active", None)
+    if callable(toggle_adapter):
+        has_adapter = getattr(model.prompt_head, "decoder_adapter", None) is not None
+        toggle_adapter(bool(activate_decoder_adapter and has_adapter))
     return {
         "checkpoint": str(Path(path).resolve()),
         "sha256": sha256(path),

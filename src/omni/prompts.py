@@ -2,7 +2,7 @@
 
 import hashlib
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor, nn
@@ -70,6 +70,62 @@ class PromptHead(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(512, SIGLIP_DIM),
         )
+        self.decoder_adapter: nn.Module | None = None
+        self.decoder_adapter_active = False
+
+    def enable_decoder_adapter(
+        self,
+        *,
+        num_layers: int,
+        hidden_dim: int,
+        rank: int = 64,
+        dropout: float = 0.0,
+    ) -> nn.Module:
+        """Attach a ZSD-only decoder residual-adapter side stream to this head.
+
+        Args:
+            num_layers: Number of frozen decoder layers to adapt.
+            hidden_dim: Decoder hidden width (``d_model``).
+            rank: Bottleneck rank of each residual adapter.
+            dropout: Dropout inside each residual adapter.
+
+        Returns:
+            The attached decoder adapter module.
+
+        Raises:
+            ValueError: If an existing adapter has a different shape.
+        """
+        from omni.zero_shot.core.decoder_adapter import DecoderAdapterSideStream
+
+        existing: Any = self.decoder_adapter
+        if existing is not None:
+            current_layers = len(existing.adapters)
+            if (current_layers, existing.hidden_dim, existing.rank) != (num_layers, hidden_dim, rank):
+                raise ValueError("Decoder adapter is already attached with a different configuration.")
+            return cast(nn.Module, self.decoder_adapter)
+        device = next(self.adapter.parameters()).device
+        dtype = next(self.adapter.parameters()).dtype
+        decoder_adapter = DecoderAdapterSideStream(
+            num_layers=num_layers,
+            hidden_dim=hidden_dim,
+            rank=rank,
+            dropout=dropout,
+        ).to(device=device, dtype=dtype)
+        self.decoder_adapter = decoder_adapter
+        return decoder_adapter
+
+    def set_decoder_adapter_active(self, active: bool) -> None:
+        """Enable or disable the attached decoder side stream without removing weights.
+
+        Args:
+            active: Whether ZSD query encoding should run the decoder adapters.
+
+        Raises:
+            ValueError: If enabling a head that has no decoder adapter attached.
+        """
+        if active and self.decoder_adapter is None:
+            raise ValueError("Cannot activate decoder adapter before attaching it.")
+        self.decoder_adapter_active = bool(active and self.decoder_adapter is not None)
 
     @staticmethod
     def pool_regions(feature: Tensor, boxes: list[Tensor]) -> Tensor:

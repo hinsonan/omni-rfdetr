@@ -118,6 +118,8 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--use-synonyms` | Add each class's synonyms as extra prompts |
 | `--match-iou`, `--ignore-iou` | Hungarian assignment band |
 | `--focal-alpha`, `--focal-gamma` | Sigmoid focal loss |
+| `--federated-negatives`, `--max-logit-scale`, `--mixup-weight`, `--mixup-alpha` | Tier 1 OVD regularization |
+| `--decoder-adapter`, `--decoder-adapter-rank` | ZSD-only decoder residual adapters on the frozen decoder side stream |
 | `--patience` | Early stop on the base validation split |
 | `--proto-weight`, `--ways`, `--shots` | Reserved; keep `proto-weight` at 0 |
 | `--limit-samples`, `--limit-batches` | Smoke limits |
@@ -151,7 +153,7 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 
 | Flag | Meaning |
 |---|---|
-| `--mode {zsd,fsod,standard}` | Partition and class bank to score |
+| `--mode {zsd,fsod,standard}` | Partition and class bank to score; checkpoint decoder adapters activate only for `zsd` |
 | `--generalized` | Base ∪ novel bank for `zsd`; requires a test split that retains base annotations |
 | `--alpha` | Text weight in `alpha·text + (1-alpha)·visual` |
 | `--shots` | Few-shot counts reported as one curve |

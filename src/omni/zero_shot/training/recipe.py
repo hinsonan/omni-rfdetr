@@ -60,6 +60,9 @@ class ZeroShotRecipe:
     max_logit_scale: float | None = None
     mixup_weight: float = 0.0
     mixup_alpha: float = 0.4
+    # Optional ZSD-only decoder residual adapters.
+    decoder_adapter: bool = False
+    decoder_adapter_rank: int = 64
     # Validation, selection and optional episodes.
     val_fraction: float = 0.1
     patience: int = 3
@@ -150,6 +153,8 @@ class ZeroShotRecipe:
             raise ValueError("federated_negatives must be positive or omitted.")
         if self.mixup_weight < 0 or self.mixup_alpha <= 0:
             raise ValueError("mixup_weight must be nonnegative and mixup_alpha must be positive.")
+        if self.decoder_adapter_rank < 1:
+            raise ValueError("decoder_adapter_rank must be positive.")
 
     def _validate_limits(self) -> None:
         """Allow the sample and batch caps to be omitted but not set below one.

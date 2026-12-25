@@ -58,6 +58,8 @@ _DETECT_RECIPE_FLAGS = (
     "max_logit_scale",
     "mixup_weight",
     "mixup_alpha",
+    "decoder_adapter",
+    "decoder_adapter_rank",
     "patience",
     "proto_weight",
     "ways",
@@ -124,6 +126,13 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--max-logit-scale", type=float)
     detect.add_argument("--mixup-weight", type=float)
     detect.add_argument("--mixup-alpha", type=float)
+    detect.add_argument(
+        "--decoder-adapter",
+        action="store_true",
+        default=None,
+        help="Enable ZSD-only residual adapters on the frozen decoder side stream",
+    )
+    detect.add_argument("--decoder-adapter-rank", type=int)
     detect.add_argument("--patience", type=int)
     detect.add_argument("--proto-weight", type=float, help="Reserved episodic loss weight; keep zero")
     detect.add_argument("--ways", type=int)

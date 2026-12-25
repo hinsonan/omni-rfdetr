@@ -32,3 +32,7 @@ patience: 3
 proto_weight: 0.0
 ways: 8
 shots: 5
+
+# ZSD-only decoder residual adapters (disabled by default).
+decoder_adapter: false
+decoder_adapter_rank: 64

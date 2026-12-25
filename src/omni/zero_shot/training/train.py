@@ -132,6 +132,17 @@ def train_zero_shot(
     if keep_best < 1:
         raise ValueError("keep_best must be at least 1.")
     prompt_head = submodule(model, "prompt_head")
+    if recipe.decoder_adapter:
+        enable_adapter = getattr(model, "enable_decoder_adapter", None)
+        activate_adapter = getattr(model, "set_decoder_adapter_active", None)
+        if not callable(enable_adapter) or not callable(activate_adapter):
+            raise ValueError("Decoder adapter requested but the model does not support ZSD decoder adapters.")
+        enable_adapter(rank=recipe.decoder_adapter_rank)
+        activate_adapter(True)
+    else:
+        deactivate_adapter = getattr(model, "set_decoder_adapter_active", None)
+        if callable(deactivate_adapter) and getattr(prompt_head, "decoder_adapter", None) is not None:
+            deactivate_adapter(False)
     _validate_text(train_data, text)
     head = ZeroShotHead(prompt_head, logit_bias_init=recipe.logit_bias_init)
     run = open_run(output, resume, recipe)

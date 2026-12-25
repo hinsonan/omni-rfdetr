@@ -374,9 +374,54 @@ class OmniRFDETR(nn.Module):
         boxes, pooled, _, _ = self.encode_queries_with_context(images)
         return boxes, pooled
 
-    @torch.no_grad()
+    def enable_decoder_adapter(self, *, rank: int = 64, dropout: float = 0.0) -> nn.Module:
+        """Attach a ZSD-only decoder residual adapter sized from the frozen decoder.
+
+        Args:
+            rank: Bottleneck rank for each decoder-layer residual adapter.
+            dropout: Dropout inside each residual adapter.
+
+        Returns:
+            The attached decoder adapter module.
+
+        Raises:
+            ValueError: If prompts are disabled or the base exposes no decoder layers.
+        """
+        if self.prompt_head is None:
+            raise ValueError("Construct the model with prompts=True to enable decoder adapters.")
+        transformer: Any = getattr(self.base, "transformer", None)
+        decoder: Any = getattr(transformer, "decoder", None)
+        layers: Any = getattr(decoder, "layers", None)
+        hidden_dim = getattr(transformer, "d_model", None)
+        if layers is None or hidden_dim is None:
+            raise ValueError("Frozen RF-DETR transformer has no decoder layers for adapter attachment.")
+        return self.prompt_head.enable_decoder_adapter(
+            num_layers=len(layers),
+            hidden_dim=int(hidden_dim),
+            rank=rank,
+            dropout=dropout,
+        )
+
+    def set_decoder_adapter_active(self, active: bool) -> None:
+        """Toggle the attached ZSD decoder side stream without changing frozen base outputs.
+
+        Args:
+            active: Whether ZSD query encoding should run the decoder adapters.
+
+        Raises:
+            ValueError: If prompts are disabled.
+        """
+        if self.prompt_head is None:
+            raise ValueError("Construct the model with prompts=True to toggle decoder adapters.")
+        self.prompt_head.set_decoder_adapter_active(active)
+
     def encode_queries_with_context(self, images: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Return query boxes, pooled backbone regions, decoder queries and feature map.
+
+        When the ZSD decoder adapter is active, boxes are still read from the frozen
+        base decoder while returned ``queries`` come from the adapted side stream.
+        Inactive models and all fixed-class ``det``/``seg`` forward paths keep the
+        original frozen behavior.
 
         Args:
             images: Normalized ``[B,3,S,S]`` batch; ``S`` must equal ``config.resolution``.
@@ -396,12 +441,15 @@ class OmniRFDETR(nn.Module):
         size = self.config.resolution
         if images.ndim != 4 or images.shape[1:] != (3, size, size):
             raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
-        out, raw_features = self._frozen_forward(images, {"det"})
-        center, extent = out["pred_boxes"].chunk(2, dim=-1)
-        boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
-        feature_map = raw_features[-1]
-        pooled = self.prompt_head.pool_regions(feature_map, list(boxes))
-        queries = out["queries"].reshape(-1, out["queries"].shape[-1])
+        if bool(getattr(self.prompt_head, "decoder_adapter_active", False)):
+            return self._encode_queries_with_decoder_adapter(images)
+        with torch.no_grad():
+            out, raw_features = self._frozen_forward(images, {"det"})
+            center, extent = out["pred_boxes"].chunk(2, dim=-1)
+            boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
+            feature_map = raw_features[-1]
+            pooled = self.prompt_head.pool_regions(feature_map, list(boxes))
+            queries = out["queries"].reshape(-1, out["queries"].shape[-1])
         return boxes, pooled, queries, feature_map
 
     def train(self, mode: bool = True) -> "OmniRFDETR":
@@ -514,26 +562,14 @@ class OmniRFDETR(nn.Module):
                     first; all four share one grid, and the first feeds the finest DPT scale.
         """
         size = self.config.resolution
-        # RF-DETR's NestedTensor bundles images with a padding mask (True = padding).
-        # Our equally sized square inputs need no padding, so their masks are all False.
-        samples = nested_tensor_from_tensor_list(images)
-        backbone: Any = self.base.backbone[0]
-        raw_features = list(backbone.encoder(samples.tensors))
         if not tasks & {"det", "seg", "prompt_det", "prompt_seg"}:
+            # RF-DETR's NestedTensor bundles images with a padding mask (True = padding).
+            # Our equally sized square inputs need no padding, so their masks are all False.
+            samples = nested_tensor_from_tensor_list(images)
+            backbone: Any = self.base.backbone[0]
+            raw_features = list(backbone.encoder(samples.tensors))
             return {}, raw_features
-        # Mirror Backbone + Joiner without rerunning the encoder. Depth reads raw
-        # maps; the pretrained detector still receives its original projected maps.
-        features = [
-            NestedTensor(feature, backbone._level_mask(samples, feature), samples.no_padding)
-            for feature in backbone.projector(raw_features)
-        ]
-        positions = [
-            self.base.backbone[1](feature, align_dim_orders=False).to(feature.tensors.dtype) for feature in features
-        ]
-        # Each map is [B, D, Hf, Wf]; its padding mask is [B, Hf, Wf]. Positions
-        # tell the transformer where each feature lies in the image.
-        srcs = [feature.tensors for feature in features]
-        masks = [feature.mask for feature in features]
+        srcs, masks, positions, raw_features = self._decoder_inputs(images)
         # Inference uses the first Q learned query/reference embeddings, not the
         # additional groups used by upstream detector training. The transformer returns
         # per-layer queries [L,B,Q,D] and box references (possibly shared across layers).
@@ -545,24 +581,7 @@ class OmniRFDETR(nn.Module):
             self.base.query_feat.weight[: self.base.num_queries],
         )[:2]
         assert queries is not None and references is not None
-        # Mirror LWDETR.forward's box math exactly. Each query predicts four values:
-        # center-x/center-y offsets and width/height adjustments, relative to its reference.
-        delta = self.base.bbox_embed(queries)
-        if self.base.bbox_reparam:
-            # Center offsets are scaled by reference width/height; exp turns predicted
-            # log-scale adjustments into positive width/height multipliers. These are
-            # image-relative cxcywh coordinates, not pixels, and need not stay in [0,1].
-            boxes = torch.cat(
-                (
-                    delta[..., :2] * references[..., 2:] + references[..., :2],
-                    delta[..., 2:].exp() * references[..., 2:],
-                ),
-                dim=-1,
-            )
-        else:
-            # Alternate upstream parameterization: add offsets in logit space, then
-            # sigmoid to obtain normalized cxcywh coordinates.
-            boxes = (delta + references).sigmoid()
+        boxes = self._boxes_from_queries(queries, references)
         # [-1] selects the FINAL decoder layer, not the last batch item. Class logits
         # are raw scores; postprocessing applies sigmoid and selects query/class pairs.
         out = {
@@ -580,6 +599,98 @@ class OmniRFDETR(nn.Module):
         # computing masks and discarding them). `queries` stays in the output for the
         # prompt/query heads.
         return out, raw_features
+
+    def _decoder_inputs(
+        self, images: Tensor
+    ) -> tuple[list[Tensor], list[Tensor | None], list[Tensor], list[Tensor]]:
+        """Project frozen encoder maps and compute masks and positional embeddings.
+
+        Args:
+            images: Normalized ``[B,3,S,S]`` batch with native square resolution.
+
+        Returns:
+            ``(srcs, masks, positions, raw_features)`` where ``raw_features`` are the
+            unprojected encoder maps shallowest-first.
+        """
+        samples = nested_tensor_from_tensor_list(images)
+        backbone: Any = self.base.backbone[0]
+        raw_features = list(backbone.encoder(samples.tensors))
+        features = [
+            NestedTensor(feature, backbone._level_mask(samples, feature), samples.no_padding)
+            for feature in backbone.projector(raw_features)
+        ]
+        positions = [
+            self.base.backbone[1](feature, align_dim_orders=False).to(feature.tensors.dtype) for feature in features
+        ]
+        srcs: list[Tensor] = [feature.tensors for feature in features]
+        masks: list[Tensor | None] = [feature.mask for feature in features]
+        position_list: list[Tensor] = positions
+        return srcs, masks, position_list, raw_features
+
+    def _boxes_from_queries(self, queries: Tensor, references: Tensor) -> Tensor:
+        """Convert per-layer decoder queries and references into normalized boxes.
+
+        Args:
+            queries: ``[L,B,Q,D]`` decoder layer hidden states.
+            references: ``[L,B,Q,4]`` reference boxes matching ``queries``.
+
+        Returns:
+            ``[L,B,Q,4]`` boxes in normalized center-size parameterization.
+        """
+        delta: Tensor = self.base.bbox_embed(queries)
+        if self.base.bbox_reparam:
+            boxes: Tensor = torch.cat(
+                (
+                    delta[..., :2] * references[..., 2:] + references[..., :2],
+                    delta[..., 2:].exp() * references[..., 2:],
+                ),
+                dim=-1,
+            )
+            return boxes
+        sigmoid_boxes: Tensor = (delta + references).sigmoid()
+        return sigmoid_boxes
+
+    def _encode_queries_with_decoder_adapter(self, images: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Run frozen boxes and adapted ZSD decoder queries on one image batch.
+
+        Args:
+            images: Validated normalized ``[B,3,S,S]`` batch.
+
+        Returns:
+            ``(boxes, pooled, queries, feature_map)`` with frozen boxes and adapted queries.
+
+        Raises:
+            ValueError: If the adapted side stream returns no decoder queries.
+        """
+        if self.prompt_head is None:
+            raise ValueError("Construct the model with prompts=True to encode queries.")
+        with torch.no_grad():
+            srcs, masks, positions, raw_features = self._decoder_inputs(images)
+            transformer: Any = self.base.transformer
+            refpoint_embed = self.base.refpoint_embed.weight[: self.base.num_queries]
+            query_feat = self.base.query_feat.weight[: self.base.num_queries]
+            base_queries, base_references = transformer(
+                srcs,
+                masks,
+                positions,
+                refpoint_embed,
+                query_feat,
+            )[:2]
+            assert base_queries is not None and base_references is not None
+            center_size = self._boxes_from_queries(base_queries, base_references)[-1]
+            center, extent = center_size.chunk(2, dim=-1)
+            boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
+            feature_map = raw_features[-1]
+            pooled = self.prompt_head.pool_regions(feature_map, list(boxes))
+        adapter = self.prompt_head.decoder_adapter
+        if adapter is None:
+            raise ValueError("Decoder adapter is active but not attached.")
+        adapted_outputs = adapter(transformer, srcs, masks, positions, refpoint_embed, query_feat)
+        adapted_queries = adapted_outputs[0]
+        if not isinstance(adapted_queries, Tensor):
+            raise ValueError("Decoder adapter side stream returned no decoder queries.")
+        queries = adapted_queries[-1].reshape(-1, adapted_queries.shape[-1])
+        return boxes, pooled, queries, feature_map
 
     @torch.inference_mode()
     def predict(

@@ -371,7 +371,12 @@ def _encode_queries(
     bf16_frozen = device.type == "cuda" and precision == "bf16"
     context_encoder: Any = getattr(model, "encode_queries_with_context", None)
     if callable(context_encoder):
-        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=bf16_frozen):
+        prompt_head = getattr(model, "prompt_head", None)
+        adapter_training = bool(
+            getattr(prompt_head, "decoder_adapter_active", False) and getattr(model, "training", False)
+        )
+        context = torch.enable_grad() if adapter_training else torch.no_grad()
+        with context, torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=bf16_frozen):
             boxes, pooled, queries, feature_map = context_encoder(images)
         return boxes, pooled, queries, feature_map
     encoder: Any = getattr(model, "encode_queries", None)
