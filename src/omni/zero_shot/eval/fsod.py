@@ -373,7 +373,13 @@ def _load_model(config: ZeroShotEvalConfig, device: Any) -> tuple[Any, dict[str,
     from omni.model import OmniRFDETR
     from omni.zero_shot.core.checkpoint import load_zero_shot_head
 
-    model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
+    model = OmniRFDETR(
+        config.variant,
+        weights=config.base_weights,
+        device=device,
+        resolution=config.resolution,
+        prompts=True,
+    )
     return model, load_zero_shot_head(model, config.checkpoint)
 
 

@@ -45,7 +45,7 @@ def save_zero_shot_head(
     if model.prompt_head is None:
         raise ValueError("Model has no prompt head.")
     json.dumps(metadata or {}, allow_nan=False)
-    return {
+    payload: dict[str, Any] = {
         "schema": 2,
         "kind": "omni-zero-shot-head",
         "variant": model.variant,
@@ -57,6 +57,10 @@ def save_zero_shot_head(
         "text": _text_provenance(text),
         "metadata": metadata or {},
     }
+    resolution = getattr(getattr(model, "config", None), "resolution", None)
+    if resolution is not None:
+        payload["resolution"] = int(resolution)
+    return payload
 
 
 def load_zero_shot_head(
@@ -101,6 +105,16 @@ def load_zero_shot_head(
         raise ValueError("Incompatible zero-shot checkpoint schema/kind/variant/head.")
     if checkpoint.get("base_fingerprint") != fingerprint(model.base):
         raise ValueError("Zero-shot checkpoint belongs to different RF-DETR base parameters/buffers.")
+    resolution = checkpoint.get("resolution")
+    if resolution is not None:
+        model_resolution = getattr(getattr(model, "config", None), "resolution", None)
+        if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution < 1:
+            raise ValueError("Zero-shot checkpoint has an invalid input resolution.")
+        if model_resolution is not None and int(model_resolution) != resolution:
+            raise ValueError(
+                f"Zero-shot checkpoint was trained at resolution {resolution}, "
+                f"but the model is at {model_resolution}."
+            )
     status = checkpoint.get("training_status")
     if status not in {"trained", "untrained"} or (status == "untrained" and not allow_untrained):
         raise ValueError("Checkpoint is untrained/unspecified; use --allow-untrained only for an explicit baseline.")
@@ -135,6 +149,7 @@ def load_zero_shot_head(
         "sha256": sha256(path),
         "training_status": status,
         "base_fingerprint": checkpoint["base_fingerprint"],
+        "resolution": resolution,
         "logit_scale": _scalar(checkpoint["logit_scale"], "logit_scale"),
         "logit_bias": _scalar(checkpoint["logit_bias"], "logit_bias"),
         "text": text,

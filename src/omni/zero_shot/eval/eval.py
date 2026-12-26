@@ -507,6 +507,8 @@ def _validate_flags(config: ZeroShotEvalConfig) -> None:
     """
     if config.mode not in {"zsd", "fsod", "standard"}:
         raise ValueError("mode must be 'zsd', 'fsod' or 'standard'.")
+    if config.resolution is not None and config.resolution < 1:
+        raise ValueError("resolution must be a positive integer.")
     if not 0 <= config.alpha <= 1:
         raise ValueError("alpha must lie in [0, 1].")
     if not -1 <= config.threshold <= 1:
@@ -679,7 +681,13 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
     from omni.model import OmniRFDETR
 
     device, precision = resolve_device_precision(config.device, config.precision, purpose="detection evaluation")
-    model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
+    model = OmniRFDETR(
+        config.variant,
+        weights=config.base_weights,
+        device=device,
+        resolution=config.resolution,
+        prompts=True,
+    )
     checkpoint = load_zero_shot_head(model, config.checkpoint)
     jobs = _jobs(config, model, classes, checkpoint, device)
     protocol = _protocol(config, checkpoint)

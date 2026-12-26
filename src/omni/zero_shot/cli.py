@@ -96,7 +96,15 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--resume", type=Path, help="Continue a run from training_state.pt")
     detect.add_argument("--config", type=Path, help="Recipe YAML or JSON; defaults match the zsd-adapt recipe")
     detect.add_argument("--variant", choices=tuple(NATIVE_RESOLUTION), default="seg-nano")
-    detect.add_argument("--base-weights", type=Path, help="Local official RF-DETR Seg weights")
+    detect.add_argument(
+        "--base-weights", type=Path, help="Local official RF-DETR Seg weights"
+    )
+    detect.add_argument(
+        "--resolution",
+        type=int,
+        default=None,
+        help="Custom square input resolution (multiple of 12 for seg-nano, 24 for other variants)",
+    )
     detect.add_argument("--device", default="auto")
     detect.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="fp32")
     detect.add_argument("--epochs", type=int)
@@ -169,7 +177,13 @@ def run_train(args: argparse.Namespace) -> int:
         document, classes, train_rows, val_rows = _detect_inputs(dataset)
         base_classes = _base_classes(classes)
         seed_all(recipe.seed)
-        model = OmniRFDETR(args.variant, weights=args.base_weights, device=device, prompts=True)
+        model = OmniRFDETR(
+            args.variant,
+            weights=args.base_weights,
+            device=device,
+            resolution=args.resolution,
+            prompts=True,
+        )
         synonyms = classes.get("synonyms") if recipe.use_synonyms else None
         text = build_text_bank(
             base_classes,
@@ -470,6 +484,7 @@ def _detect_provenance(
             "classes": len(text.names),
         },
         "variant": args.variant,
+        "resolution": getattr(args, "resolution", None),
         "base_weights": str(args.base_weights) if args.base_weights is not None else None,
     }
 
@@ -511,6 +526,12 @@ def _add_eval_detect_parser(commands: Any) -> None:
     detect.add_argument("--variant", choices=tuple(NATIVE_RESOLUTION), default="seg-nano")
     detect.add_argument(
         "--base-weights", type=Path, help="Local official RF-DETR Seg weights (otherwise upstream default)"
+    )
+    detect.add_argument(
+        "--resolution",
+        type=int,
+        default=None,
+        help="Model square input resolution; defaults to the variant native resolution and must match the checkpoint",
     )
     detect.add_argument("--device", default="auto")
     detect.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="auto")
@@ -576,6 +597,7 @@ def _detect_config(args: argparse.Namespace) -> ZeroShotEvalConfig:
         mode=args.mode,
         variant=args.variant,
         base_weights=args.base_weights,
+        resolution=args.resolution,
         device=args.device,
         precision=args.precision,
         template=args.template,

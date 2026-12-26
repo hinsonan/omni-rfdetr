@@ -47,6 +47,7 @@ class OmniRFDETR(nn.Module):
         *,
         weights: str | Path | None = None,
         device: str | torch.device | None = None,
+        resolution: int | None = None,
         depth: bool = False,
         depth_pretrained: bool = True,
         depth_adapters: bool = False,
@@ -78,7 +79,10 @@ class OmniRFDETR(nn.Module):
         deltas over the frozen encoder on a side stream; the detector/segmentation
         path keeps reading the original frozen weights. ``prompts=True`` adds raw
         visual matching and a random SigLIP-space adapter; it does not load a
-        pretrained open-vocabulary detector.
+        pretrained open-vocabulary detector. ``resolution`` optionally overrides
+        the variant's native square input size while keeping the same pretrained
+        weights; it must be divisible by the variant's patch size times its window
+        count (12 for seg-nano, 24 for the other Seg variants).
         """
         super().__init__()
         # Seg models already contain trained box/class AND mask heads. Use their
@@ -102,6 +106,18 @@ class OmniRFDETR(nn.Module):
             options["pretrain_weights"] = str(Path(weights).resolve())
         if device is not None:
             options["device"] = str(device)
+        if resolution is not None:
+            if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution < 1:
+                raise ValueError("resolution must be a positive integer.")
+            config_class = getattr(variants[variant], "_model_config_class", None)
+            if config_class is not None:
+                defaults = config_class()
+                step = int(defaults.patch_size) * int(defaults.num_windows)
+                if resolution % step:
+                    raise ValueError(
+                        f"resolution must be a multiple of {step} for {variant}; got {resolution}."
+                    )
+            options["resolution"] = resolution
         # RF-DETR checkpoints may include TorchVersion as harmless version
         # metadata. PyTorch's weights-only loader (the default since 2.6) rejects it
         # unless explicitly allowlisted; keep the rest of the checkpoint under
@@ -181,6 +197,7 @@ class OmniRFDETR(nn.Module):
         *,
         weights: str | Path | None = None,
         device: str | torch.device | None = None,
+        resolution: int | None = None,
         depth: bool = False,
         depth_pretrained: bool = True,
         depth_adapters: bool = False,
@@ -205,6 +222,7 @@ class OmniRFDETR(nn.Module):
             variant,
             weights=weights,
             device=device,
+            resolution=resolution,
             depth=depth,
             depth_pretrained=depth_pretrained,
             depth_adapters=depth_adapters,

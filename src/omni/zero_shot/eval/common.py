@@ -31,6 +31,7 @@ class ZeroShotEvalConfig:
     mode: str = "zsd"
     variant: str = "seg-nano"
     base_weights: Path | None = None
+    resolution: int | None = None
     device: str = "auto"
     precision: str = "auto"
     template: str | None = None
