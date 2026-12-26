@@ -1,5 +1,7 @@
 # Zero-shot / OV-LVIS ablation record
 
+> Interactive visual explainer: open [`zsd-explainer.html`](zsd-explainer.html) in a browser for a clickable walkthrough of the model pipeline, prompt-head pieces, text bank, loss/matching, eval calibration, experiment history, and resolution tradeoffs.
+
 This is the single record for the zero-shot / open-vocabulary detection (OV-LVIS)
 experiments on Omni-RF-DETR. It consolidates the decoder-adapter rank sweep,
 placement tests, LoRA and prompt-head ablations, rejected proposal sidecars, and

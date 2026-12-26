@@ -8,6 +8,7 @@ prototypes are blended with text vectors, with no second training run.
 
 - Data preparation & formats: [../data/README.md](../data/README.md#detection-datasets-zero-shot-and-few-shot)
 - Sibling depth head: [../depth/README.md](../depth/README.md) ([training/README.md](../depth/training/README.md))
+- Interactive visual explainer: [../../../docs/zsd-explainer.html](../../../docs/zsd-explainer.html)
 
 ```mermaid
 flowchart TD
