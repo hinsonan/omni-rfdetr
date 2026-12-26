@@ -11,8 +11,8 @@ negative-result history. The current implementation builds on the v13
 prompt-head path with three zero-initialized, real-time-preserving components:
 four-level frozen encoder pooling/fusion, a cached residual text adapter, and
 learned per-template text-bank weighting (all ablatable through recipe fields or
-`--no-*` train flags). Their held-out OV-LVIS numbers are not measured yet; all
-zero-initialized modules start as exact v13 behavior.
+`--no-*` train flags). All zero-initialized modules start as exact v13 behavior;
+their 312px (v15) and 648px (v16) held-out OV-LVIS numbers are recorded below.
 
 ## Scope and constraints
 
@@ -30,12 +30,46 @@ zero-initialized modules start as exact v13 behavior.
   `max_dets=300`. Generalized uses base + novel classes; novel-only uses the 337
   novel classes and is easier than generalized APr.
 - All runs use `seg-nano`, seed 42, the same 5-epoch recipe, and base-validation
-  selection, except the 16-epoch v2 reference and the sidecar runs noted below.
+  selection, except the 16-epoch v2 reference, the 648px v16 run noted below,
+  and the sidecar runs noted below.
 - Runs are executed sequentially on the single GPU.
 
 ## Current best
 
-### Best equal-epoch 5-epoch configuration: v13 prompt-head only
+### Overall best generalized result: v16 at 648px
+
+`v16` is the v15 real-time prompt-head recipe (v13 prompt head + multi-level
+encoder fusion + cached text adapter + template weighting) trained for 5 epochs
+at input resolution **648px** (`seg-nano`; valid resolutions are multiples of 12,
+so 640px is rejected). It uses the frozen base and no decoder adapter. The run
+was resumed from its cleanly saved epoch-1 state after an earlier interruption,
+so the five epochs are complete under one schedule.
+
+| Metric | Value |
+|---|---:|
+| Input resolution | 648 |
+| Best epoch (1-based) | 4 |
+| Generalized AP | **19.09** |
+| Generalized AP50 | **26.23** |
+| Generalized AP75 | **19.90** |
+| Generalized APr | **15.45** |
+| Generalized APc | **17.94** |
+| Generalized APf | **21.97** |
+| Novel-only AP | **16.73** |
+| Base validation mAP50 | **37.80** |
+| Trainable prompt-head parameters | 1,286,626 |
+
+Compared with the native-312px v13 baseline, 648px improves generalized AP by
+`+2.88` (`16.21 -> 19.09`), generalized APr by `+2.09` (`13.36 -> 15.45`),
+novel-only AP by `+3.46` (`13.27 -> 16.73`) and base-val mAP50 by `+4.82`
+(`32.98 -> 37.80`). It also improves over the 312px v15 run (`15.93` Gen AP) and
+over the 16-epoch v2 reference (`16.33` Gen AP). Training the five epochs took
+about 54 minutes total (roughly 2.3-2.5 train batches/s at batch 64, bf16, peak
+allocated VRAM ~7.3 GB). Resolution raises inference compute versus 312px, so
+the custom resolution stays opt-in via `--resolution 648`; the default remains
+the native 312px resolution.
+
+### Best native-resolution (312px) 5-epoch configuration: v13 prompt-head only
 
 `v13` uses the frozen base, the improved prompt head (per-query gated
 region/query fusion + zero-initialized query-to-text cross-attention), and the
@@ -43,22 +77,22 @@ expanded 9-template text bank, with **no decoder adapter**.
 
 | Metric | Value |
 |---|---:|
-| Generalised AP | **16.21** |
+| Generalised AP | 16.21 |
 | Generalized AP50 | 23.34 |
-| Generalized AP75 | **16.87** |
-| Generalized APr | **13.36** |
+| Generalized AP75 | 16.87 |
+| Generalized APr | 13.36 |
 | Generalized APc | 14.05 |
 | Generalized APf | 19.86 |
 | Novel-only AP | 13.27 |
 | Base validation mAP50 | 32.98 |
 | Trainable prompt-head parameters | 912,609 |
 
-### Best absolute generalized checkpoint so far: v2 16 epochs
+### Native-resolution 16-epoch reference: v2
 
-The existing 16-epoch v2 reference still has the highest absolute generalized AP
-(`16.33` / AP_r `13.05`), but it uses the old prompt head/templates and was not
-retrained with the v13 prompt-head improvements. The fair next comparison is v13
-at 16 epochs.
+The 16-epoch v2 reference reached generalized AP `16.33` / APr `13.05` with the
+old prompt head/templates and was not retrained with the v13 prompt-head
+improvements. It remains the highest native-312px absolute result, but is now
+below the 648px v16 result.
 
 ## Real-time prompt-head upgrades (v15, 5-epoch benchmark)
 
@@ -87,6 +121,14 @@ the full generalized evaluation took about 405 s vs 292 s. This single-seed
 upgrades train without breaking the frozen-base contract and improve novel-only
 AP, with per-component ablations and the full 16-epoch recipe still needed.
 
+At **648px** (v16), the same recipe selected epoch 4 on base validation
+(`val_map50 = 0.3780`) and reached held-out LVIS generalized box AP `19.09`
+(`APr 15.45`, `APc 17.94`, `APf 21.97`), novel-only AP `16.73`, AP50 `26.23` and
+AP75 `19.90`. This is the current best generalized result and shows resolution
+is the highest-leverage non-longer-training change tested so far; component
+isolation at 648px and latency measurement are still needed before treating
+648px as the default.
+
 ## Main ablation results
 
 All values are LVIS federated box AP (%). `—` means not applicable or not
@@ -102,8 +144,9 @@ prompt head.
 | v10 rank-512 residual | 3 | 31.34 | 15.42 | 22.42 | 15.96 | 12.71 | 13.13 | 19.15 | 13.11 | 1,053,700 | 1,744,773 |
 | v9 rank-1024 residual | 4 | 31.36 | 15.30 | 22.34 | 15.89 | 12.31 | 13.08 | 19.09 | 12.67 | 2,104,324 | 2,795,397 |
 | v11 rank-64 residual all sites | 3 | 31.60 | 15.43 | 22.31 | 16.03 | 12.95 | 13.06 | 19.18 | 13.30 | 537,616 | 1,228,689 |
-| **v13 prompt-head only** | 5 | 32.98 | **16.21** | 23.34 | **16.87** | **13.36** | 14.05 | 19.86 | 13.27 | 0 | 912,609 |
-| v15 multi-level + text adapter + template weighting | 4 | **34.26** | 15.93 | 23.67 | 16.37 | 12.93 | 14.73 | 18.58 | 14.25 | 0 | 1,286,626 |
+| **v13 prompt-head only** | 5 | 32.98 | 16.21 | 23.34 | 16.87 | 13.36 | 14.05 | 19.86 | 13.27 | 0 | 912,609 |
+| v15 multi-level + text adapter + template weighting | 4 | 34.26 | 15.93 | 23.67 | 16.37 | 12.93 | 14.73 | 18.58 | 14.25 | 0 | 1,286,626 |
+| **v16 v15 recipe at 648px** | 4 | **37.80** | **19.09** | **26.23** | **19.90** | **15.45** | **17.94** | **21.97** | **16.73** | 0 | 1,286,626 |
 | v14 LoRA only (old prompt head + 7 templates) | 3 | 31.02 | 15.25 | 22.03 | 15.87 | 12.40 | 13.06 | 18.94 | 12.99 | 399,360 | 1,311,969 |
 | v12 rank-16 LoRA + prompt head | 3 | **33.44** | 16.18 | **23.41** | 16.77 | 12.88 | **14.18** | 19.85 | **14.83** | 399,360 | 1,311,969 |
 | v2 reference 16 epochs | 15 | 33.78 | 16.33 | 24.04 | 16.85 | 13.05 | 14.73 | 19.56 | 15.56 | 0 | 691,073 |
@@ -224,8 +267,9 @@ and YOLO-World/YOLOE report box AP. YOLOE numbers are on LVIS minival, not val.
 
 | Method | Backbone / model | Training data | Metric | Eval set | AP | APr | APc | APf | Source |
 |---|---|---|---|---|---:|---:|---:|---:|---|
-| **Omni v13 prompt-head only (ours)** | Seg-nano, frozen RF-DETR | LVIS base only | **Box AP** | LVIS v1 val | **16.21** | **13.36** | 14.05 | 19.86 | this repo |
-| Omni v15 real-time upgrades (ours) | Seg-nano, frozen RF-DETR | LVIS base only | Box AP | LVIS v1 val | 15.93 | 12.93 | 14.73 | 18.58 | this repo |
+| **Omni v16 v15 recipe at 648px (ours)** | Seg-nano, frozen RF-DETR, 648px | LVIS base only | **Box AP** | LVIS v1 val | **19.09** | **15.45** | 17.94 | 21.97 | this repo |
+| Omni v13 prompt-head only (ours) | Seg-nano, frozen RF-DETR, 312px | LVIS base only | Box AP | LVIS v1 val | 16.21 | 13.36 | 14.05 | 19.86 | this repo |
+| Omni v15 real-time upgrades (ours) | Seg-nano, frozen RF-DETR, 312px | LVIS base only | Box AP | LVIS v1 val | 15.93 | 12.93 | 14.73 | 18.58 | this repo |
 | Omni v2 16-ep reference (ours) | Seg-nano, frozen RF-DETR | LVIS base only | Box AP | LVIS v1 val | 16.33 | 13.05 | 14.73 | 19.56 | this repo |
 | Omni v12 LoRA + prompt head (ours) | Seg-nano, frozen RF-DETR | LVIS base only | Box AP | LVIS v1 val | 16.18 | 12.88 | 14.18 | 19.85 | this repo |
 | YOLO-Worldv2-S | YOLOv8-S, 640px | O365 + GoldG | Box AP | LVIS val 1.0 | 17.3 | 11.3 | 14.9 | 22.7 | YOLO-World repo |
@@ -269,10 +313,12 @@ and YOLO-World/YOLOE report box AP. YOLOE numbers are on LVIS minival, not val.
 
 Interpretation:
 
-- Our v13 generalized box AP `16.21` / APr `13.36` is close to YOLO-Worldv2-S
-  `17.3` AP / `11.3` APr in box-AP metric type. This is not a matched-protocol
-  comparison: YOLO-World trains end-to-end with external Objects365+GoldG data at
-  640px and a larger backbone.
+- Our v16 648px generalized box AP `19.09` / APr `15.45` exceeds the published
+  YOLO-Worldv2-S `17.3` AP / `11.3` APr in box-AP metric type. This is not a
+  matched-protocol comparison: YOLO-World trains end-to-end with external
+  Objects365+GoldG data at 640px and a smaller model (~13M params vs our ~34.9M
+  frozen Seg-nano with 1.29M trainable prompt-head params), while we train only
+  on LVIS base classes and keep the RF-DETR base frozen.
 - Standard OV-LVIS mask-AP tables require mask evaluation for our model or box
   evaluation of those models through our exact evaluator before direct
   comparison.
@@ -281,10 +327,10 @@ Interpretation:
 
 ## Recommended next steps
 
-1. Treat **v13 prompt-head-only** as the default generalized zero-shot configuration; v15 remains opt-in until component ablations show a gain.
-2. Run v13 and v15 at the full 16-epoch recipe and 2–3 seeds against the 16-epoch v2 reference (`16.33` Gen AP / `13.05` APr).
-3. Isolate prompt-head components and the three v15 additions with the `--no-*` flags.
-4. Profile per-image inference latency/VRAM for v13 vs v15, especially multi-level ROIAlign cost.
+1. Treat **v16 (v15 recipe at 648px)** as the best generalized zero-shot configuration when custom resolution is acceptable; keep the native 312px v13 default when resolution/compute matters.
+2. Run v16 at the full 16-epoch recipe and 2–3 seeds, and compare against 312px v13/v15 under the same schedule.
+3. Isolate prompt-head components and the three v15 additions with the `--no-*` flags, at both 312px and 648px.
+4. Profile per-image inference latency/VRAM for v13 (312px) vs v15 (312px) vs v16 (648px), especially multi-level ROIAlign cost and 648px base cost.
 5. Run proposal-recall@100 / oracle-box diagnostics and tiled-inference
    diagnostics to measure candidate-generation headroom.
 6. If recall is the bottleneck, revisit ZSD-only extra queries/dense branch rather
@@ -312,6 +358,8 @@ Interpretation:
   `runs/eval/lvis-v1-ovd-v13-prompt-head-only-zsd`
 - v15 real-time upgrades: `runs/detection/lvis-v1-ovd-v15-realtime-prompt-head`, eval
   `runs/eval/lvis-v1-ovd-v15-realtime-prompt-head-zsd`
+- v16 v15 recipe at 648px: `runs/detection/lvis-v1-ovd-v16-res648-prompt-head`,
+  eval `runs/eval/lvis-v1-ovd-v16-res648-prompt-head-zsd`
 - v14 LoRA only: `runs/detection/lvis-v1-ovd-v14-lora-only`, eval
   `runs/eval/lvis-v1-ovd-v14-lora-only-zsd`
 - v12 LoRA + prompt head: `runs/detection/lvis-v1-ovd-v12-lora-r16-prompt`, eval

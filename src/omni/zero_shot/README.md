@@ -96,7 +96,7 @@ datasets/detection/<name>/
 
 - **Row format (`*.jsonl`):** each line has `sample_id`, `partition`, `source`, `image` (`path`, `sha256`, `width`, `height`), and `targets.detection.boxes[]` (`class`, `class_id`, `bbox`, `iscrowd`).
 - **Box formatting requirements:** `bbox` is **native-pixel `[x, y, width, height]`** with `width > 0`, `height > 0`, and `x + width <= image_width`, `y + height <= image_height`. `train.jsonl` and `valid.jsonl` must contain base classes only; `classes.json` defines the `base` and `novel` split.
-- **Training loader contract (`DetectionDataset`):** converts RGB images to `[3, R, R]` float32 tensors (square-resized to the variant's native resolution without aspect-preserving padding and ImageNet-normalized) and maps `xywh` boxes to normalized, clipped `[0, 1]` `xyxy` tensors with `int64` class IDs.
+- **Training loader contract (`DetectionDataset`):** converts RGB images to `[3, R, R]` float32 tensors (square-resized to the variant's native resolution, or the custom `--resolution`, without aspect-preserving padding and ImageNet-normalized) and maps `xywh` boxes to normalized, clipped `[0, 1]` `xyxy` tensors with `int64` class IDs.
 
 ## Train
 
@@ -112,6 +112,7 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--output` | New run directory (required unless `--resume`) |
 | `--config` | Recipe YAML or JSON; the built-in defaults mirror `training/configs/zsd-adapt.yaml` |
 | `--variant` | Seg variant; must match the checkpoint's frozen base |
+| `--resolution` | Optional custom square input resolution; multiple of 12 for `seg-nano`, 24 for other variants (default: variant native resolution) |
 | `--epochs`, `--batch-size`, `--accumulation` | Run length and effective batch |
 | `--lr`, `--weight-decay`, `--warmup-fraction`, `--min-lr`, `--ema-decay` | Optimizer and schedule |
 | `--template` | Replace the default template set with one prompt containing `{class}` |
@@ -156,6 +157,7 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 | Flag | Meaning |
 |---|---|
 | `--mode {zsd,fsod,standard}` | Partition and class bank to score |
+| `--resolution` | Square input resolution for evaluation; must match the checkpoint's recorded resolution (defaults to the variant native resolution) |
 | `--generalized` | Base ∪ novel bank for `zsd`; requires a test split that retains base annotations |
 | `--alpha` | Text weight in `alpha·text + (1-alpha)·visual` |
 | `--shots` | Few-shot counts reported as one curve |
