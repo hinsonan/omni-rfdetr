@@ -132,6 +132,9 @@ def train_zero_shot(
     if keep_best < 1:
         raise ValueError("keep_best must be at least 1.")
     prompt_head = submodule(model, "prompt_head")
+    configure_prompt_head = getattr(prompt_head, "set_prompt_head_improvements", None)
+    if callable(configure_prompt_head):
+        configure_prompt_head(recipe.prompt_head_improvements)
     if recipe.decoder_adapter:
         enable_adapter = getattr(model, "enable_decoder_adapter", None)
         activate_adapter = getattr(model, "set_decoder_adapter_active", None)

@@ -119,8 +119,17 @@ class PromptHead(nn.Module):
             nn.Linear(512, SIGLIP_DIM),
         )
         self.text_cross_attn = TextCrossAttention(SIGLIP_DIM)
+        self.prompt_head_improvements = True
         self.decoder_adapter: nn.Module | None = None
         self.decoder_adapter_active = False
+
+    def set_prompt_head_improvements(self, enabled: bool) -> None:
+        """Enable or disable query-gated fusion and query-to-text cross-attention.
+
+        Args:
+            enabled: Whether the newer prompt-head paths are active.
+        """
+        self.prompt_head_improvements = bool(enabled)
 
     def enable_decoder_adapter(
         self,
@@ -254,7 +263,10 @@ class PromptHead(nn.Module):
             if queries.shape[-1] != self.query_dim:
                 raise ValueError(f"Query width {queries.shape[-1]} does not match the head's {self.query_dim}.")
             normalized_query = self.query_norm(queries.to(dtype))
-            gate = (self.query_gate.to(dtype) + self.query_gate_mlp(normalized_query)).tanh()
+            if self.prompt_head_improvements:
+                gate = (self.query_gate.to(dtype) + self.query_gate_mlp(normalized_query)).tanh()
+            else:
+                gate = self.query_gate.to(dtype).tanh()
             hidden = hidden + gate * self.query_proj(normalized_query)
         projected: Tensor = self.adapter(hidden)
         return F.normalize(projected.float(), dim=-1)
@@ -269,6 +281,8 @@ class PromptHead(nn.Module):
         Returns:
             L2-normalized refined region embeddings in float32.
         """
+        if not self.prompt_head_improvements:
+            return embeddings
         text = F.normalize(
             text_embeddings.to(device=embeddings.device, dtype=embeddings.dtype),
             dim=-1,

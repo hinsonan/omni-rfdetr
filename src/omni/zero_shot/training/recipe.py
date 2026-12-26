@@ -60,6 +60,8 @@ class ZeroShotRecipe:
     max_logit_scale: float | None = None
     mixup_weight: float = 0.0
     mixup_alpha: float = 0.4
+    # Prompt-head improvements (query gating and query-to-text cross-attention).
+    prompt_head_improvements: bool = True
     # Optional ZSD-only decoder adapters.
     decoder_adapter: bool = False
     decoder_adapter_kind: str = "residual"
@@ -156,6 +158,8 @@ class ZeroShotRecipe:
             raise ValueError("federated_negatives must be positive or omitted.")
         if self.mixup_weight < 0 or self.mixup_alpha <= 0:
             raise ValueError("mixup_weight must be nonnegative and mixup_alpha must be positive.")
+        if not isinstance(self.prompt_head_improvements, bool):
+            raise ValueError("prompt_head_improvements must be a boolean.")
         if self.decoder_adapter_rank < 1:
             raise ValueError("decoder_adapter_rank must be positive.")
         if self.decoder_adapter_kind not in {"residual", "lora"}:

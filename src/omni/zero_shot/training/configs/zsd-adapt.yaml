@@ -35,6 +35,9 @@ proto_weight: 0.0
 ways: 8
 shots: 5
 
+# Prompt-head improvements (query gating and query-to-text cross-attention).
+prompt_head_improvements: true
+
 # ZSD-only decoder adapters (disabled by default).
 decoder_adapter: false
 decoder_adapter_kind: residual

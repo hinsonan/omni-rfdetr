@@ -176,6 +176,10 @@ def test_prompt_head_improvements_start_as_base_path_then_update() -> None:
     ):
         assert module.weight.grad is not None
         assert module.weight.grad.abs().sum() > 0
+    head.set_prompt_head_improvements(False)
+    disabled_refined, disabled_scores = head.score(features, text, queries=queries)
+    torch.testing.assert_close(disabled_refined, base)
+    torch.testing.assert_close(disabled_scores, base @ text.T)
 
 
 def test_decoder_adapter_placement_recipe_validation() -> None:

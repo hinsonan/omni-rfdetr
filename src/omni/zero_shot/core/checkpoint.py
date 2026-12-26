@@ -131,6 +131,12 @@ def load_zero_shot_head(
         rank, sites, layer_ids, kind = _decoder_adapter_layout(adapter_state)
         enable_adapter(rank=rank, sites=sites, layers=layer_ids, kind=kind)
     model.prompt_head.load_state_dict(adapter_state, strict=True)
+    metadata = checkpoint.get("metadata", {})
+    recipe = metadata.get("recipe") if isinstance(metadata, dict) else None
+    improvements = recipe.get("prompt_head_improvements", True) if isinstance(recipe, dict) else True
+    configure_prompt_head = getattr(model.prompt_head, "set_prompt_head_improvements", None)
+    if callable(configure_prompt_head):
+        configure_prompt_head(bool(improvements))
     toggle_adapter = getattr(model.prompt_head, "set_decoder_adapter_active", None)
     if callable(toggle_adapter):
         has_adapter = getattr(model.prompt_head, "decoder_adapter", None) is not None

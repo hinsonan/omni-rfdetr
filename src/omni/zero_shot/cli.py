@@ -58,6 +58,7 @@ _DETECT_RECIPE_FLAGS = (
     "max_logit_scale",
     "mixup_weight",
     "mixup_alpha",
+    "prompt_head_improvements",
     "decoder_adapter",
     "decoder_adapter_kind",
     "decoder_adapter_rank",
@@ -129,6 +130,13 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--max-logit-scale", type=float)
     detect.add_argument("--mixup-weight", type=float)
     detect.add_argument("--mixup-alpha", type=float)
+    detect.add_argument(
+        "--no-prompt-head-improvements",
+        dest="prompt_head_improvements",
+        action="store_false",
+        default=None,
+        help="Disable query-gated fusion and query-to-text cross-attention for ablation",
+    )
     detect.add_argument(
         "--decoder-adapter",
         action="store_true",
