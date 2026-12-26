@@ -457,7 +457,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
             <li><strong>v12 / v14:</strong> decoder LoRA + prompt head and LoRA-only; did not beat prompt-head-only on generalized AP/APr and were removed from runtime.</li>
             <li><strong>v13:</strong> current prompt-head core — query-gated region/query fusion + zero-init query→text cross-attention + 9 templates. 912,609 params.</li>
             <li><strong>v15:</strong> three zero-init upgrades — multi-level encoder fusion, cached text adapter, template weighting. 1,286,626 params. At 312px it did not beat v13 generalized AP, but improved novel-only AP.</li>
-            <li><strong>v16:</strong> same v15 recipe at <strong>648px</strong>; jumped to <strong>19.09 Gen AP / 15.45 APr</strong>, now the best result.</li>
+            <li><strong>v16:</strong> same v15 recipe at <strong>648px</strong>; jumped to <strong>19.09 Gen AP / 15.45 APr</strong>, nominal best result. The completed resolution sweep found <strong>576px</strong> effectively tied (19.06 Gen AP, 17.13 novel AP) at lower cost; 720px plateaued/regressed.</li>
           </ul>
           <div class="callout" style="margin-top:13px">
             Negative results are part of the design: decoder adapters, LoRA and proposal sidecars were all
@@ -472,7 +472,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
           <div>Use <strong>Model flow</strong> to click every stage of one image and see what is frozen, trainable, or cached.</div>
           <div>Use <strong>Prompt head pieces</strong> to toggle v15 upgrades and see the parameter budget change.</div>
           <div>Use <strong>Training &amp; loss</strong> to play with IoU thresholds and focal loss; <strong>Eval &amp; calibration</strong> to see how cosine becomes a probability.</div>
-          <div>Use <strong>What changed</strong> to compare every run and rejected idea; <strong>Resolution explorer</strong> to see the token/memory cost of 312 → 648px.</div>
+          <div>Use <strong>What changed</strong> to compare every run and rejected idea; <strong>Resolution explorer</strong> to see the completed token/memory/accuracy curve from 312 → 720px.</div>
         </div>
       </div>
     </section>
@@ -1349,7 +1349,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
     <section class="section" id="resolution">
       <div class="kicker">Compute vs accuracy</div>
       <h2 class="title">Resolution explorer</h2>
-      <p class="lede">Resolution is the highest-leverage non-longer-training change measured so far. It also scales the frozen encoder's tokens, latency, and activation memory. This explorer uses real data where measured and clearly marks pending sweep points.</p>
+      <p class="lede">Resolution is the highest-leverage non-longer-training change measured so far. It also scales the frozen encoder's tokens, latency, and activation memory. The same-recipe sweep from 312 to 720px is complete: <strong>576px is the cost/accuracy knee</strong>, 648px is the nominal max by +0.03 Gen AP, and 720px is past the plateau.</p>
 
       <div class="grid g2">
         <div class="card">
@@ -1357,8 +1357,8 @@ button.code-mini, a.code-mini { text-decoration: none; }
             <h3 style="margin:0">Input resolution</h3>
             <span class="tag neutral">Seg-nano step = 12</span>
           </div>
-          <div class="res-big" id="res-big">648 px</div>
-          <input type="range" id="res-range" min="312" max="720" step="12" value="648" style="margin-top:10px">
+          <div class="res-big" id="res-big">576 px</div>
+          <input type="range" id="res-range" min="312" max="720" step="12" value="576" style="margin-top:10px">
           <div class="btn-row" style="margin-top:8px">
             <button class="btn res-jump" data-res="312">312</button>
             <button class="btn res-jump" data-res="384">384</button>
@@ -1368,10 +1368,10 @@ button.code-mini, a.code-mini { text-decoration: none; }
             <button class="btn res-jump" data-res="720">720</button>
           </div>
           <div class="stat-strip">
-            <div class="stat"><div class="v" id="res-tokens">2,916</div><div class="k">ViT tokens (patch 12)</div></div>
-            <div class="stat"><div class="v" id="res-pix">4.31×</div><div class="k">pixels vs 312</div></div>
-            <div class="stat"><div class="v" id="res-ap">19.09</div><div class="k">Gen AP (same recipe)</div></div>
-            <div class="stat"><div class="v" id="res-status">measured</div><div class="k">sweep status</div></div>
+            <div class="stat"><div class="v" id="res-tokens">2,304</div><div class="k">ViT tokens (patch 12)</div></div>
+            <div class="stat"><div class="v" id="res-pix">3.41×</div><div class="k">pixels vs 312</div></div>
+            <div class="stat"><div class="v" id="res-ap">19.06</div><div class="k">Gen AP (same recipe)</div></div>
+            <div class="stat"><div class="v" id="res-status">measured · knee</div><div class="k">sweep status</div></div>
           </div>
           <div class="callout" id="res-note" style="margin-top:12px"></div>
         </div>
@@ -1379,19 +1379,20 @@ button.code-mini, a.code-mini { text-decoration: none; }
         <div class="card">
           <h3>Measured training cost (bf16, batch 64)</h3>
           <table class="table">
-            <thead><tr><th></th><th class="num">312px (v15)</th><th class="num">648px (v16)</th></tr></thead>
+            <thead><tr><th></th><th class="num">312px (v15)</th><th class="num">576px (v17)</th><th class="num">648px (v16)</th></tr></thead>
             <tbody>
-              <tr><td>Train time / epoch</td><td class="num">~212 s</td><td class="num">~640 s (3.0×)</td></tr>
-              <tr><td>Peak allocated VRAM</td><td class="num">1.95 GB</td><td class="num">7.30 GB (3.75×)</td></tr>
-              <tr><td>Peak reserved VRAM</td><td class="num">3.07 GB</td><td class="num">10.11 GB</td></tr>
-              <tr><td>Total 5 epochs</td><td class="num">~18 min</td><td class="num">~54 min</td></tr>
-              <tr><td>Prompt-head params</td><td class="num">1,286,626</td><td class="num">1,286,626</td></tr>
+              <tr><td>Train time / epoch</td><td class="num">~212 s</td><td class="num">~516 s (2.4×)</td><td class="num">~640 s (3.0×)</td></tr>
+              <tr><td>Peak allocated VRAM</td><td class="num">1.95 GB</td><td class="num">5.84 GB (3.0×)</td><td class="num">7.30 GB (3.75×)</td></tr>
+              <tr><td>Total 5 epochs</td><td class="num">~18 min</td><td class="num">~43 min</td><td class="num">~53 min*</td></tr>
+              <tr><td>Prompt-head params</td><td class="num">1,286,626</td><td class="num">1,286,626</td><td class="num">1,286,626</td></tr>
             </tbody>
           </table>
           <div class="divider"></div>
           <h4>Why cost grows</h4>
-          <p class="small muted">Patch 12 turns an R×R image into (R/12)² tokens: 676 at 312, 2,916 at 648, 3,600 at 720. Encoder attention is superlinear in tokens; decoder queries, prompt head, cosine scoring, and cached text are mostly constant. Inference weights are small (~140 MB FP32 base + ~5 MB head); activations dominate variable VRAM.</p>
-          <div class="callout warn" style="margin-top:10px"><strong>Clean full-model inference latency/VRAM is still pending</strong> while the 384/480/576/720 training sweep runs. Earlier base-only FP32 batch-8 smoke at 648px was ~9.7 ms/image; do not treat that as the final full-model number.</div>
+          <p class="small muted">Patch 12 turns an R×R image into (R/12)² tokens: 676 at 312, 2,304 at 576, 2,916 at 648, 3,600 at 720. Encoder attention is superlinear in tokens; decoder queries, prompt head, cosine scoring, and cached text are mostly constant. Inference weights are small (~140 MB FP32 base + ~5 MB head); activations dominate variable VRAM.</p>
+          <p class="small muted">*648px wall time includes the earlier interrupted attempt resumed from epoch 1; per-epoch time is ~640 s.</p>
+          <div class="callout warn" style="margin-top:10px"><strong>Clean full-model inference latency/VRAM is still pending</strong> (the training sweep is complete). Earlier base-only FP32 batch-8 smoke at 648px was ~9.7 ms/image; do not treat that as the final full-model number.</div>
+          <div class="callout good" style="margin-top:10px"><strong>Knee: 576px.</strong> It nearly ties 648px on Gen AP (19.06 vs 19.09) with ~19% less training time, ~20% less peak VRAM, higher novel-only AP (17.13 vs 16.73) and higher base-val mAP50 (38.01 vs 37.80). 720px regressed to 18.94 Gen AP / 14.60 APr at ~65 min and 8.94 GB — not worth it.</div>
         </div>
       </div>
 
@@ -1401,7 +1402,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
           <thead><tr><th>Resolution</th><th class="num">Tokens</th><th class="num">Pixels vs 312</th><th class="num">Base-val mAP50</th><th class="num">Gen AP</th><th class="num">APr</th><th>Status</th></tr></thead>
           <tbody></tbody>
         </table>
-        <p class="small muted" style="margin-top:10px">v13 @ 312px is a different prompt-head recipe (no v15 upgrades): Gen AP 16.21. The resolution curve compares v15/v16 only so resolution is isolated. 640px is invalid for Seg-nano because it is not a multiple of 12; 648 is the nearest practical point to YOLO-style 640.</p>
+        <p class="small muted" style="margin-top:10px">v13 @ 312px is a different prompt-head recipe (no v15 upgrades): Gen AP 16.21. The resolution curve compares v15/v16/v17 only so resolution is isolated. 640px is invalid for Seg-nano because it is not a multiple of 12; 648 is the nearest practical point to YOLO-style 640. All six sweep points are now measured; intermediate slider values show token/pixel scaling only.</p>
       </div>
     </section>
 
@@ -1450,8 +1451,10 @@ button.code-mini, a.code-mini { text-decoration: none; }
             <li><a href="../src/omni/zero_shot/README.md">src/omni/zero_shot/README.md</a> — CLI and method reference.</li>
             <li><code>runs/detection/lvis-v1-ovd-v13-prompt-head-only</code> — v13 baseline.</li>
             <li><code>runs/detection/lvis-v1-ovd-v15-realtime-prompt-head</code> — v15 at 312px.</li>
-            <li><code>runs/detection/lvis-v1-ovd-v16-res648-prompt-head</code> — v16 at 648px (current best).</li>
+            <li><code>runs/detection/lvis-v1-ovd-v16-res648-prompt-head</code> — v16 at 648px (nominal best Gen AP).</li>
             <li><code>runs/eval/lvis-v1-ovd-v16-res648-prompt-head-zsd/summary.json</code> — v16 metrics and provenance.</li>
+            <li><code>runs/detection/lvis-v1-ovd-v17-res{384,480,576,720}-prompt-head</code> — resolution sweep runs; 576px is the recommended knee.</li>
+            <li><code>runs/eval/lvis-v1-ovd-v17-res{384,480,576,720}-prompt-head-zsd/summary.json</code> — sweep metrics and provenance.</li>
           </ul>
           <div class="callout" style="margin-top:10px">This guide is a static, offline HTML file with inline CSS/JS and no external dependencies. Open it directly in a browser or serve the repo with a static server.</div>
         </div>
@@ -1877,7 +1880,9 @@ button.code-mini, a.code-mini { text-decoration: none; }
   /* ---------- history chart ---------- */
   const runs = [
     { id: "v16", name: "v16 · 648px", ap: 19.09, apr: 15.45, novel: 16.73, params: "1,286,626", epoch: 4, group: "keep", best: true,
-      desc: "Real-time prompt-head recipe (v15) at 648px input resolution. Best generalized result.", changed: "Changed input resolution 312→648px; same v15 recipe, seed 42, 5 epochs." },
+      desc: "Real-time prompt-head recipe (v15) at 648px input resolution. Nominal best generalized AP, effectively tied with 576px.", changed: "Changed input resolution 312→648px; same v15 recipe, seed 42, 5 epochs." },
+    { id: "v17-576", name: "v17 · 576px knee", ap: 19.06, apr: 15.37, novel: 17.13, params: "1,286,626", epoch: 5, group: "keep",
+      desc: "Same v15 recipe at 576px. Cost/accuracy knee: -0.03 Gen AP vs 648px, higher novel AP and base-val, ~20% less training time/VRAM.", changed: "Resolution sweep point 576px; same v15 recipe, seed 42, 5 epochs." },
     { id: "v2-16", name: "v2 · 16 epochs", ap: 16.33, apr: 13.05, novel: 15.56, params: "691,073", epoch: 15, group: "keep",
       desc: "Old prompt head + 7-template bank, longer schedule. Highest native-312px absolute result.", changed: "Longer training only; no v13/v15 prompt-head upgrades." },
     { id: "v13", name: "v13 · prompt head", ap: 16.21, apr: 13.36, novel: 13.27, params: "912,609", epoch: 5, group: "keep",
@@ -1966,10 +1971,12 @@ button.code-mini, a.code-mini { text-decoration: none; }
   /* ---------- resolution explorer ---------- */
   const resRange = document.getElementById("res-range");
   const resData = {
-    312: { ap: "15.93", status: "measured (v15)", note: "<strong>v15 @ 312px:</strong> Gen AP 15.93, APr 12.93, novel-only AP 14.25. Base-val mAP50 34.26. This is the native resolution and the starting point for the resolution comparison." },
-    384: { ap: "17.26", status: "measured (v17)", note: "<strong>v17 @ 384px:</strong> Gen AP 17.26, APr 15.18, novel-only AP 16.71, base-val mAP50 34.67. 1.52× pixels vs 312; ~23 min for 5 epochs; 2.78 GB peak allocated training VRAM." },
-    480: { ap: "17.88", status: "measured (v17)", note: "<strong>v17 @ 480px:</strong> Gen AP 17.88, APr 14.63, novel-only AP 16.64, base-val mAP50 36.83. 2.37× pixels vs 312; ~31 min for 5 epochs; 4.15 GB peak allocated training VRAM." },
-    648: { ap: "19.09", status: "measured (v16)", note: "<strong>v16 @ 648px:</strong> Gen AP 19.09, APr 15.45, novel-only AP 16.73, base-val mAP50 37.80. +3.16 Gen AP over the same recipe at 312px; ~54 min for 5 epochs, 7.30 GB peak allocated training VRAM." }
+    312: { ap: "15.93", status: "measured (v15)", note: "<strong>v15 @ 312px:</strong> Gen AP 15.93, APr 12.93, novel-only AP 14.25, base-val mAP50 34.26. Native resolution and starting point for the resolution comparison; ~18 min / 5 epochs; 1.95 GB peak allocated training VRAM." },
+    384: { ap: "17.26", status: "measured (v17)", note: "<strong>v17 @ 384px:</strong> Gen AP 17.26, APr 15.18, novel-only AP 16.71, base-val mAP50 34.67. +1.33 Gen AP over 312px; 1.52× pixels vs 312; ~23 min for 5 epochs; 2.78 GB peak allocated training VRAM." },
+    480: { ap: "17.88", status: "measured (v17)", note: "<strong>v17 @ 480px:</strong> Gen AP 17.88, APr 14.63, novel-only AP 16.65, base-val mAP50 36.83. 2.37× pixels vs 312; ~31 min for 5 epochs; 4.15 GB peak allocated training VRAM." },
+    576: { ap: "19.06", status: "measured · knee", note: "<strong>v17 @ 576px · recommended knee:</strong> Gen AP 19.06, APr 15.37, novel-only AP 17.13, base-val mAP50 38.01. Effectively tied with 648px (-0.03 Gen AP) at ~19% less training time and ~20% less peak VRAM; best novel-only AP of the sweep. 3.41× pixels vs 312; ~43 min for 5 epochs; 5.84 GB peak allocated training VRAM." },
+    648: { ap: "19.09", status: "measured (v16)", note: "<strong>v16 @ 648px:</strong> Gen AP 19.09, APr 15.45, novel-only AP 16.73, base-val mAP50 37.80. Nominal best generalized AP (+0.03 over 576px) but costs ~24% more training time and ~25% more peak VRAM than 576px. 4.31× pixels vs 312; ~53 min for 5 epochs*; 7.30 GB peak allocated training VRAM. *Resumed run; per-epoch time ~640 s." },
+    720: { ap: "18.94", status: "past plateau", note: "<strong>v17 @ 720px:</strong> Gen AP 18.94, APr 14.60, novel-only AP 16.91, base-val mAP50 37.77. Reaches the best AP75 (19.95) but generalized AP/APr regress while cost rises to ~65 min for 5 epochs and 8.94 GB peak allocated training VRAM (~52% more time and ~53% more VRAM than 576px). Not worth it." }
   };
   function isotonic(a) {
     // simple monotone piecewise mapping only for display of tokens; not used for AP
@@ -1991,21 +1998,21 @@ button.code-mini, a.code-mini { text-decoration: none; }
       document.getElementById("res-note").innerHTML = d.note;
     } else {
       document.getElementById("res-ap").textContent = "—";
-      document.getElementById("res-status").textContent = "sweep pending";
-      document.getElementById("res-note").innerHTML = `<strong>${res}px:</strong> token count is ${tokens.toLocaleString()} (${ratio.toFixed(2)}× pixels vs 312). The same-recipe 5-epoch sweep is still running for ${res <= 576 ? "576px" : "576px and 720px"}; AP, latency and VRAM will be filled in after evaluation.`;
+      document.getElementById("res-status").textContent = "not measured";
+      document.getElementById("res-note").innerHTML = `<strong>${res}px:</strong> token count is ${tokens.toLocaleString()} (${ratio.toFixed(2)}× pixels vs 312). This intermediate resolution was not trained; the measured sweep points are 312, 384, 480, 576, 648 and 720px.`;
     }
   }
   resRange.addEventListener("input", () => updateResolution(Number(resRange.value)));
   document.querySelectorAll(".res-jump").forEach((b) => b.addEventListener("click", () => updateResolution(Number(b.dataset.res))));
-  updateResolution(648);
+  updateResolution(576);
 
   const resRows = [
     { r: 312, tokens: 676, ratio: "1.00×", val: "34.26", ap: "15.93", apr: "12.93", status: "measured · v15" },
     { r: 384, tokens: 1024, ratio: "1.52×", val: "34.67", ap: "17.26", apr: "15.18", status: "measured · v17" },
     { r: 480, tokens: 1600, ratio: "2.37×", val: "36.83", ap: "17.88", apr: "14.63", status: "measured · v17" },
-    { r: 576, tokens: 2304, ratio: "3.41×", val: "pending", ap: "pending", apr: "pending", status: "sweep running" },
+    { r: 576, tokens: 2304, ratio: "3.41×", val: "38.01", ap: "19.06", apr: "15.37", status: "measured · v17 · knee" },
     { r: 648, tokens: 2916, ratio: "4.31×", val: "37.80", ap: "19.09", apr: "15.45", status: "measured · v16" },
-    { r: 720, tokens: 3600, ratio: "5.33×", val: "pending", ap: "pending", apr: "pending", status: "sweep queued" }
+    { r: 720, tokens: 3600, ratio: "5.33×", val: "37.77", ap: "18.94", apr: "14.60", status: "measured · v17 · past plateau" }
   ];
   document.querySelector("#res-table tbody").innerHTML = resRows.map((x) => `
     <tr>

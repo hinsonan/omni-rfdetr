@@ -33,12 +33,13 @@ their 312px (v15) and 648px (v16) held-out OV-LVIS numbers are recorded below.
   novel classes and is easier than generalized APr.
 - All runs use `seg-nano`, seed 42, the same 5-epoch recipe, and base-validation
   selection, except the 16-epoch v2 reference, the 648px v16 run noted below,
-  and the sidecar runs noted below.
+  the 384/480/576/720px v17 resolution-sweep runs noted below, and the sidecar
+  runs noted below.
 - Runs are executed sequentially on the single GPU.
 
 ## Current best
 
-### Overall best generalized result: v16 at 648px
+### Overall best generalized result: v16 at 648px (576px sweep tie)
 
 `v16` is the v15 real-time prompt-head recipe (v13 prompt head + multi-level
 encoder fusion + cached text adapter + template weighting) trained for 5 epochs
@@ -70,6 +71,13 @@ about 54 minutes total (roughly 2.3-2.5 train batches/s at batch 64, bf16, peak
 allocated VRAM ~7.3 GB). Resolution raises inference compute versus 312px, so
 the custom resolution stays opt-in via `--resolution 648`; the default remains
 the native 312px resolution.
+
+The completed resolution sweep shows **576px** is effectively tied on generalized
+AP (`19.06` vs `19.09`) at ~19% less training time and ~20% less peak allocated
+VRAM, with higher novel-only AP (`17.13` vs `16.73`) and base-val mAP50
+(`38.01` vs `37.80`). See the resolution sweep table below: 576px is the
+recommended cost/accuracy knee, while 648px remains the nominal highest
+generalized AP.
 
 ### Best native-resolution (312px) 5-epoch configuration: v13 prompt-head only
 
@@ -130,6 +138,50 @@ AP75 `19.90`. This is the current best generalized result and shows resolution
 is the highest-leverage non-longer-training change tested so far; component
 isolation at 648px and latency measurement are still needed before treating
 648px as the default.
+
+## Resolution sweep (v17, same v15 recipe, seed 42, 5 epochs)
+
+To locate the accuracy/compute knee, the v15 recipe was retrained at 384, 480,
+576 and 720px (`v17` runs) alongside the existing 312px v15 and 648px v16
+anchors. Every run uses the same recipe, seed, 5 epochs, and base-validation
+`val_map50` checkpoint selection. The 648px run was resumed from its saved
+epoch-1 state, so its wall time (`3,194 s`) includes the earlier interruption;
+per-epoch time at 648px is about `640 s`.
+
+| Resolution | Best epoch | Base val mAP50 | Gen AP | Gen AP50 | Gen AP75 | Gen APr | Gen APc | Gen APf | Novel AP | 5-epoch train time | Peak allocated VRAM |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 312px (v15) | 4 | 34.26 | 15.93 | 23.67 | 16.37 | 12.93 | 14.73 | 18.58 | 14.25 | 1,064 s (~18 min) | 1.95 GB |
+| 384px (v17) | 5 | 34.67 | 17.26 | 24.94 | 17.81 | 15.18 | 15.95 | 19.65 | 16.71 | 1,382 s (~23 min) | 2.78 GB |
+| 480px (v17) | 5 | 36.83 | 17.88 | 25.27 | 18.60 | 14.63 | 16.56 | 20.77 | 16.65 | 1,870 s (~31 min) | 4.15 GB |
+| 576px (v17) | 5 | 38.01 | 19.06 | 26.57 | 19.83 | 15.37 | 18.45 | 21.35 | 17.13 | 2,581 s (~43 min) | 5.84 GB |
+| 648px (v16) | 4 | 37.80 | **19.09** | 26.23 | 19.90 | **15.45** | 17.94 | 21.97 | 16.73 | 3,194 s (~53 min)* | 7.30 GB |
+| 720px (v17) | 4 | 37.77 | 18.94 | 26.08 | **19.95** | 14.60 | 18.08 | 21.80 | 16.91 | 3,915 s (~65 min) | 8.94 GB |
+
+Tokens at patch 12 are `(R/12)^2`: 676, 1,024, 1,600, 2,304, 2,916, and 3,600
+for 312/384/480/576/648/720. Pixels scale as `(R/312)^2` (1.00× to 5.33×).
+
+### Finding: 576px is the cost/accuracy knee; 720px is past the plateau
+
+- **576px nearly ties 648px** on generalized AP (`19.06` vs `19.09`, a `-0.03`
+  difference) while using ~19% less training time and ~20% less peak allocated
+  VRAM. It is slightly better on base-val mAP50 (`38.01` vs `37.80`), novel-only
+  AP (`17.13` vs `16.73`), AP50 (`26.57` vs `26.23`), and APc (`18.45` vs `17.94`);
+  648px remains slightly higher on APr (`15.45` vs `15.37`) and APf (`21.97` vs
+  `21.35`).
+- **720px is not worth it.** It reaches the best AP75 (`19.95`) but generalized AP
+  falls to `18.94` and APr to `14.60`; it costs ~23% more training time and ~22%
+  more peak VRAM than 648px, and ~52% / ~53% more than 576px.
+- **The curve rises steeply from 312 → 576px:** 312 → 384 adds `+1.33` Gen AP
+  for ~30% more time; 384 → 480 adds `+0.62`; 480 → 576 adds `+1.18` for ~38%
+  more time. After 576px, 576 → 648 adds `+0.03` Gen AP for ~24% more time, and
+  648 → 720 loses `-0.15`.
+- **Recommendation:** use **576px** when custom resolution is acceptable and cost
+  matters — it delivers effectively the same generalized accuracy as the 648px
+  nominal best at lower training/VRAM cost and with the best novel-only AP of
+  the sweep. Keep **648px** if the absolute maximum generalized AP (`+0.03`) is
+  the only criterion. Keep native **312px** as the default until full-model
+  inference latency/VRAM is measured and the resolution choice is made explicitly
+  via `--resolution`.
 
 ## Main ablation results
 
@@ -194,7 +246,11 @@ prompt head.
    improvements; they remain a valid opt-in baseline, not the default.
 3. **Tier-1 OVD recipe** used throughout: federated negatives 64, max logit scale
    3.55, mixup weight 0.5, synonym-expanded prompts, base-val selection.
-4. **Frozen-base guardrails worked:** no fixed det/seg regression, adapter hooks
+4. **Resolution sweep found the knee at 576px:** Gen AP rises `15.93 -> 19.06`
+   from 312 to 576px; 648px is effectively tied at `19.09` for ~24% more
+   training time, and 720px drops to `18.94` despite higher cost. The 576px
+   run has the best novel-only AP (`17.13`) of the sweep.
+5. **Frozen-base guardrails worked:** no fixed det/seg regression, adapter hooks
    temporary/ZSD-only, checkpoints strictly reject base-fingerprint changes.
 
 ## What did not work
@@ -329,7 +385,7 @@ Interpretation:
 
 ## Recommended next steps
 
-1. Treat **v16 (v15 recipe at 648px)** as the best generalized zero-shot configuration when custom resolution is acceptable; keep the native 312px v13 default when resolution/compute matters.
+1. Treat **v17 at 576px** as the recommended cost/accuracy point (Gen AP `19.06`, novel AP `17.13`, ~43 min / 5.84 GB training) and **v16 at 648px** as the nominal max generalized AP (`19.09`, ~53 min / 7.30 GB); do not use 720px. Keep native 312px as the default until full-model inference latency/VRAM is measured.
 2. Run v16 at the full 16-epoch recipe and 2–3 seeds, and compare against 312px v13/v15 under the same schedule.
 3. Isolate prompt-head components and the three v15 additions with the `--no-*` flags, at both 312px and 648px.
 4. Profile per-image inference latency/VRAM for v13 (312px) vs v15 (312px) vs v16 (648px), especially multi-level ROIAlign cost and 648px base cost.
@@ -362,6 +418,8 @@ Interpretation:
   `runs/eval/lvis-v1-ovd-v15-realtime-prompt-head-zsd`
 - v16 v15 recipe at 648px: `runs/detection/lvis-v1-ovd-v16-res648-prompt-head`,
   eval `runs/eval/lvis-v1-ovd-v16-res648-prompt-head-zsd`
+- v17 resolution sweep: `runs/detection/lvis-v1-ovd-v17-res{384,480,576,720}-prompt-head`,
+  evals `runs/eval/lvis-v1-ovd-v17-res{384,480,576,720}-prompt-head-zsd`
 - v14 LoRA only: `runs/detection/lvis-v1-ovd-v14-lora-only`, eval
   `runs/eval/lvis-v1-ovd-v14-lora-only-zsd`
 - v12 LoRA + prompt head: `runs/detection/lvis-v1-ovd-v12-lora-r16-prompt`, eval
