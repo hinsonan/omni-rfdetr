@@ -337,6 +337,9 @@ partial evaluations.
 - [Decoder LoRA + prompt-head result](../../../docs/zero-shot-lora-prompt-head-result.md):
   5-epoch combined run. Generalized AP 16.18, novel AP 14.83; combined result
   needs isolated ablations before attribution.
+- [LVIS / OV-LVIS model comparison](../../../docs/zero-shot-lvis-model-comparison.md):
+  our box-AP results beside standard OV-LVIS mask-AP papers and modern LVIS
+  box-AP zero-shot detectors, with protocol caveats.
 - [Proposal sidecar negative results](../../../docs/zero-shot-proposal-sidecar-negative-results.md):
   rejected sidecar experiments.
 
