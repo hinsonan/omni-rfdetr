@@ -39,45 +39,40 @@ their 312px (v15) and 648px (v16) held-out OV-LVIS numbers are recorded below.
 
 ## Current best
 
-### Overall best generalized result: v16 at 648px (576px sweep tie)
+### Selected model: v17 at 576px
 
-`v16` is the v15 real-time prompt-head recipe (v13 prompt head + multi-level
-encoder fusion + cached text adapter + template weighting) trained for 5 epochs
-at input resolution **648px** (`seg-nano`; valid resolutions are multiples of 12,
-so 640px is rejected). It uses the frozen base and no decoder adapter. The run
-was resumed from its cleanly saved epoch-1 state after an earlier interruption,
-so the five epochs are complete under one schedule.
+`v17` at **576px** is the selected zero-shot checkpoint — the cost/accuracy knee
+from the resolution sweep. It uses the v15 real-time prompt-head recipe (v13 core
++ multi-level encoder fusion + cached residual text adapter + learned template
+weighting), the frozen RF-DETR Seg-nano base, no decoder adapter, seed 42,
+5 epochs, and base-validation checkpoint selection.
 
 | Metric | Value |
 |---|---:|
-| Input resolution | 648 |
-| Best epoch (1-based) | 4 |
-| Generalized AP | **19.09** |
-| Generalized AP50 | **26.23** |
-| Generalized AP75 | **19.90** |
-| Generalized APr | **15.45** |
-| Generalized APc | **17.94** |
-| Generalized APf | **21.97** |
-| Novel-only AP | **16.73** |
-| Base validation mAP50 | **37.80** |
+| Input resolution | 576 |
+| Best epoch (1-based) | 5 |
+| Generalized AP | **19.06** |
+| Generalized AP50 | **26.57** |
+| Generalized AP75 | **19.83** |
+| Generalized APr | **15.37** |
+| Generalized APc | **18.45** |
+| Generalized APf | **21.35** |
+| Novel-only AP | **17.13** |
+| Base validation mAP50 | **38.01** |
 | Trainable prompt-head parameters | 1,286,626 |
 
-Compared with the native-312px v13 baseline, 648px improves generalized AP by
-`+2.88` (`16.21 -> 19.09`), generalized APr by `+2.09` (`13.36 -> 15.45`),
-novel-only AP by `+3.46` (`13.27 -> 16.73`) and base-val mAP50 by `+4.82`
-(`32.98 -> 37.80`). It also improves over the 312px v15 run (`15.93` Gen AP) and
-over the 16-epoch v2 reference (`16.33` Gen AP). Training the five epochs took
-about 54 minutes total (roughly 2.3-2.5 train batches/s at batch 64, bf16, peak
-allocated VRAM ~7.3 GB). Resolution raises inference compute versus 312px, so
-the custom resolution stays opt-in via `--resolution 648`; the default remains
-the native 312px resolution.
+Compared with the native-312px v13 baseline, 576px improves generalized AP by
+`+2.85` (`16.21 -> 19.06`), generalized APr by `+2.01` (`13.36 -> 15.37`),
+novel-only AP by `+3.86` (`13.27 -> 17.13`) and base-val mAP50 by `+5.03`
+(`32.98 -> 38.01`). Training the five epochs took about 43 minutes total with
+5.84 GB peak allocated VRAM (bf16, batch 64).
 
-The completed resolution sweep shows **576px** is effectively tied on generalized
-AP (`19.06` vs `19.09`) at ~19% less training time and ~20% less peak allocated
-VRAM, with higher novel-only AP (`17.13` vs `16.73`) and base-val mAP50
-(`38.01` vs `37.80`). See the resolution sweep table below: 576px is the
-recommended cost/accuracy knee, while 648px remains the nominal highest
-generalized AP.
+The 648px `v16` anchor reached `19.09` generalized AP (`+0.03`) and `15.45` APr
+(`+0.08`), but costs ~24% more training time and ~25% more peak allocated VRAM,
+and is lower on novel-only AP (`16.73` vs `17.13`) and base-val mAP50 (`37.80`
+vs `38.01`). **576px is therefore retained as the selected model**, and the other
+trained run directories (including 648px and all older/rejected models) were
+deleted after the sweep; this document keeps their historical results.
 
 ### Best native-resolution (312px) 5-epoch configuration: v13 prompt-head only
 
@@ -134,10 +129,11 @@ AP, with per-component ablations and the full 16-epoch recipe still needed.
 At **648px** (v16), the same recipe selected epoch 4 on base validation
 (`val_map50 = 0.3780`) and reached held-out LVIS generalized box AP `19.09`
 (`APr 15.45`, `APc 17.94`, `APf 21.97`), novel-only AP `16.73`, AP50 `26.23` and
-AP75 `19.90`. This is the current best generalized result and shows resolution
-is the highest-leverage non-longer-training change tested so far; component
-isolation at 648px and latency measurement are still needed before treating
-648px as the default.
+AP75 `19.90`. This was the nominal highest generalized AP by `+0.03` over 576px,
+but 576px was selected as the deployed checkpoint on lower cost and higher
+novel-only/base-validation accuracy; component isolation at 576/648px and
+full-model latency measurement are still needed before changing the 312px
+default.
 
 ## Resolution sweep (v17, same v15 recipe, seed 42, 5 epochs)
 
@@ -385,7 +381,7 @@ Interpretation:
 
 ## Recommended next steps
 
-1. Treat **v17 at 576px** as the recommended cost/accuracy point (Gen AP `19.06`, novel AP `17.13`, ~43 min / 5.84 GB training) and **v16 at 648px** as the nominal max generalized AP (`19.09`, ~53 min / 7.30 GB); do not use 720px. Keep native 312px as the default until full-model inference latency/VRAM is measured.
+1. Keep **v17 at 576px** as the selected model (Gen AP `19.06`, APr `15.37`, novel AP `17.13`, ~43 min / 5.84 GB training). Do not use 720px; 648px is the historical nominal max by `+0.03` Gen AP but costs more and was not retained. Keep native 312px as the default CLI resolution until full-model inference latency/VRAM is measured.
 2. Run v16 at the full 16-epoch recipe and 2–3 seeds, and compare against 312px v13/v15 under the same schedule.
 3. Isolate prompt-head components and the three v15 additions with the `--no-*` flags, at both 312px and 648px.
 4. Profile per-image inference latency/VRAM for v13 (312px) vs v15 (312px) vs v16 (648px), especially multi-level ROIAlign cost and 648px base cost.
@@ -399,6 +395,13 @@ Interpretation:
    YOLOE-v8-S/M) through our exact LVIS evaluator and state protocol differences.
 
 ## Artifacts
+
+**Retained on disk (selected 576px model):**
+- v17 selected model: `runs/detection/lvis-v1-ovd-v17-res576-prompt-head`, eval
+  `runs/eval/lvis-v1-ovd-v17-res576-prompt-head-zsd`
+
+Other run directories were deleted after the resolution sweep; the paths below
+record the historical runs documented in this file.
 
 - v2 5-epoch control: `runs/detection/lvis-v1-ovd-v2-5ep`, eval
   `runs/eval/lvis-v1-ovd-v2-5ep-zsd`

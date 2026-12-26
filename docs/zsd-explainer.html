@@ -411,16 +411,16 @@ button.code-mini, a.code-mini { text-decoration: none; }
 
       <div class="grid g4" style="margin-bottom:16px">
         <div class="card">
-          <div class="metric" style="color:var(--green)">19.09</div>
-          <div class="metric-label">v16 generalized AP · 648px · LVIS box AP</div>
+          <div class="metric" style="color:var(--green)">19.06</div>
+          <div class="metric-label">v17 selected model · 576px · LVIS box AP</div>
         </div>
         <div class="card">
-          <div class="metric" style="color:var(--cyan)">15.45</div>
-          <div class="metric-label">v16 generalized APr (rare / novel classes)</div>
+          <div class="metric" style="color:var(--cyan)">15.37</div>
+          <div class="metric-label">v17 generalized APr (rare / novel classes)</div>
         </div>
         <div class="card">
           <div class="metric" style="color:var(--purple)">1.29M</div>
-          <div class="metric-label">trainable prompt-head params (v15/v16)</div>
+          <div class="metric-label">trainable prompt-head params (v15/v17)</div>
         </div>
         <div class="card">
           <div class="metric" style="color:var(--orange)">1 pass</div>
@@ -457,7 +457,8 @@ button.code-mini, a.code-mini { text-decoration: none; }
             <li><strong>v12 / v14:</strong> decoder LoRA + prompt head and LoRA-only; did not beat prompt-head-only on generalized AP/APr and were removed from runtime.</li>
             <li><strong>v13:</strong> current prompt-head core — query-gated region/query fusion + zero-init query→text cross-attention + 9 templates. 912,609 params.</li>
             <li><strong>v15:</strong> three zero-init upgrades — multi-level encoder fusion, cached text adapter, template weighting. 1,286,626 params. At 312px it did not beat v13 generalized AP, but improved novel-only AP.</li>
-            <li><strong>v16:</strong> same v15 recipe at <strong>648px</strong>; jumped to <strong>19.09 Gen AP / 15.45 APr</strong>, nominal best result. The completed resolution sweep found <strong>576px</strong> effectively tied (19.06 Gen AP, 17.13 novel AP) at lower cost; 720px plateaued/regressed.</li>
+            <li><strong>v16:</strong> same v15 recipe at <strong>648px</strong>; <strong>19.09 Gen AP / 15.45 APr</strong>, nominal max by +0.03 but more expensive.</li>
+            <li><strong>v17 576px (selected):</strong> completed resolution sweep found <strong>576px</strong> is the cost/accuracy knee — <strong>19.06 Gen AP / 15.37 APr / 17.13 novel AP</strong>, ~20% lower training/VRAM than 648px. 720px plateaued/regressed. Only the 576px model is retained.</li>
           </ul>
           <div class="callout" style="margin-top:13px">
             Negative results are part of the design: decoder adapters, LoRA and proposal sidecars were all
@@ -1016,7 +1017,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
           <div class="eq">
             <span class="line"><span class="lbl">calibrate</span><var>z</var><sub>q,c</sub> = exp(<var>τ</var>) <var>S</var><sub>q,c</sub> + <var>β</var>, &nbsp; <var>p</var><sub>q,c</sub> = σ(<var>z</var><sub>q,c</sub>) = 1 / (1 + exp(−<var>z</var><sub>q,c</sub>))</span>
           </div>
-          <p class="why"><strong>What the equation says.</strong> Multiply each cosine score by a learned temperature <code>exp(τ)</code>, add a learned bias <var>β</var>, and pass the result (the logit <var>z</var><sub>q,c</sub>) through sigmoid to get a probability <var>p</var><sub>q,c</sub> ∈ (0, 1). v16 learned <code>logit_scale τ = 2.91917777</code> (so <code>exp(τ) ≈ 18.53</code>) and <code>logit_bias β = −4.59281</code>.</p>
+          <p class="why"><strong>What the equation says.</strong> Multiply each cosine score by a learned temperature <code>exp(τ)</code>, add a learned bias <var>β</var>, and pass the result (the logit <var>z</var><sub>q,c</sub>) through sigmoid to get a probability <var>p</var><sub>q,c</sub> ∈ (0, 1). v17 576px learned <code>logit_scale τ = 2.94305897</code> (so <code>exp(τ) ≈ 18.97</code>) and <code>logit_bias β = −4.57769</code>.</p>
           <p class="why"><strong>Why it helps.</strong></p>
           <ul class="why-list">
             <li><strong>Temperature sharpens ranking:</strong> exp(<var>τ</var>) stretches cosine differences (e.g. 0.2 vs 0.3) so the sigmoid can separate them cleanly.</li>
@@ -1108,9 +1109,9 @@ button.code-mini, a.code-mini { text-decoration: none; }
 
         <div class="card">
           <div class="btn-row" style="justify-content:space-between;margin-bottom:8px">
-            <h3 style="margin:0">Template weights · v16 checkpoint <button class="btn code-mini code-link" data-code="prompts_template_weighter">view code</button></h3>
+            <h3 style="margin:0">Template weights · v17 576px checkpoint <button class="btn code-mini code-link" data-code="prompts_template_weighter">view code</button></h3>
             <div class="btn-row">
-              <button class="btn active" id="tmpl-learned">Learned v16</button>
+              <button class="btn active" id="tmpl-learned">Learned v17 576px</button>
               <button class="btn" id="tmpl-uniform">Plain average</button>
             </div>
           </div>
@@ -1126,7 +1127,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
         </div>
         <div class="card flat">
           <h3>Why templates help</h3>
-          <p class="small muted">A single phrase like “a photo of a {class}” is a brittle prompt. Multiple phrasings average out wording noise. v16 learned to emphasize certain templates strongly instead of weighting all 9 equally.</p>
+          <p class="small muted">A single phrase like “a photo of a {class}” is a brittle prompt. Multiple phrasings average out wording noise. the selected v17 model learned to emphasize certain templates strongly instead of weighting all 9 equally.</p>
         </div>
         <div class="card flat">
           <h3>Why synonyms help</h3>
@@ -1225,16 +1226,16 @@ button.code-mini, a.code-mini { text-decoration: none; }
 
       <div class="grid g2">
         <div class="card">
-          <h3>Calibration explorer · v16 checkpoint defaults <button class="btn code-mini code-link" data-code="eval_decode">view code</button></h3>
-          <p class="small muted">A raw score is cosine similarity in [−1,1]. Calibration uses <code>sigmoid(exp(scale) · cosine + bias)</code>. v16 learned raw <code>logit_scale = 2.919</code> (temperature ≈ 18.53) and <code>bias = −4.593</code>. LVIS eval thresholds calibrated probabilities at 0.001 and keeps at most 300 detections after NMS.</p>
+          <h3>Calibration explorer · v17 576px checkpoint defaults <button class="btn code-mini code-link" data-code="eval_decode">view code</button></h3>
+          <p class="small muted">A raw score is cosine similarity in [−1,1]. Calibration uses <code>sigmoid(exp(scale) · cosine + bias)</code>. v17 576px learned raw <code>logit_scale = 2.943</code> (temperature ≈ 18.97) and <code>bias = −4.578</code>. LVIS eval thresholds calibrated probabilities at 0.001 and keeps at most 300 detections after NMS.</p>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px">
             <div class="control">
               <label><span>cosine</span><output id="cal-cos-out">0.35</output></label>
               <input type="range" id="cal-cos" min="-1" max="1" step="0.01" value="0.35">
-              <label style="margin-top:8px"><span>logit_scale (raw)</span><output id="cal-scale-out">2.919</output></label>
-              <input type="range" id="cal-scale" min="-1" max="4" step="0.01" value="2.919">
-              <label style="margin-top:8px"><span>logit_bias</span><output id="cal-bias-out">-4.593</output></label>
-              <input type="range" id="cal-bias" min="-8" max="2" step="0.001" value="-4.593">
+              <label style="margin-top:8px"><span>logit_scale (raw)</span><output id="cal-scale-out">2.943</output></label>
+              <input type="range" id="cal-scale" min="-1" max="4" step="0.01" value="2.943">
+              <label style="margin-top:8px"><span>logit_bias</span><output id="cal-bias-out">-4.578</output></label>
+              <input type="range" id="cal-bias" min="-8" max="2" step="0.001" value="-4.578">
             </div>
             <div class="control">
               <label><span>probability threshold</span><output id="cal-thr-out">0.001</output></label>
@@ -1248,7 +1249,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
             </div>
           </div>
           <div class="btn-row" style="margin-top:10px">
-            <button class="btn" id="cal-reset">Restore v16 defaults</button>
+            <button class="btn" id="cal-reset">Restore v17 defaults</button>
             <span class="pill-note" id="cal-formula-line"></span>
           </div>
         </div>
@@ -1273,7 +1274,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
       <div class="card" style="margin-top:14px">
         <div class="btn-row" style="justify-content:space-between;align-items:center">
           <div>
-            <h3 style="margin:0">What the metrics mean · v16 @ 648px <button class="btn code-mini code-link" data-code="eval_score">view score_banks code</button></h3>
+            <h3 style="margin:0">What the metrics mean · v17 selected @ 576px <button class="btn code-mini code-link" data-code="eval_score">view score_banks code</button></h3>
             <div class="small muted">LVIS federated box AP on full LVIS v1 val, max_dets=300</div>
           </div>
           <div class="metric-tabs">
@@ -1451,10 +1452,9 @@ button.code-mini, a.code-mini { text-decoration: none; }
             <li><a href="../src/omni/zero_shot/README.md">src/omni/zero_shot/README.md</a> — CLI and method reference.</li>
             <li><code>runs/detection/lvis-v1-ovd-v13-prompt-head-only</code> — v13 baseline.</li>
             <li><code>runs/detection/lvis-v1-ovd-v15-realtime-prompt-head</code> — v15 at 312px.</li>
-            <li><code>runs/detection/lvis-v1-ovd-v16-res648-prompt-head</code> — v16 at 648px (nominal best Gen AP).</li>
-            <li><code>runs/eval/lvis-v1-ovd-v16-res648-prompt-head-zsd/summary.json</code> — v16 metrics and provenance.</li>
-            <li><code>runs/detection/lvis-v1-ovd-v17-res{384,480,576,720}-prompt-head</code> — resolution sweep runs; 576px is the recommended knee.</li>
-            <li><code>runs/eval/lvis-v1-ovd-v17-res{384,480,576,720}-prompt-head-zsd/summary.json</code> — sweep metrics and provenance.</li>
+            <li><code>runs/detection/lvis-v1-ovd-v17-res576-prompt-head</code> — selected v17 576px model (only trained run retained).</li>
+            <li><code>runs/eval/lvis-v1-ovd-v17-res576-prompt-head-zsd/summary.json</code> — selected 576px metrics and provenance.</li>
+            <li><code>notebooks/zero-shot-inference.ipynb</code> — 3 LVIS + 3 COCO images with ground truth using the 576px model.</li>
           </ul>
           <div class="callout" style="margin-top:10px">This guide is a static, offline HTML file with inline CSS/JS and no external dependencies. Open it directly in a browser or serve the repo with a static server.</div>
         </div>
@@ -1550,7 +1550,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
       tag: "trainable", label: "Trainable",
       title: "09 · Cosine scores + calibration",
       desc: "Refined [Q,768] query embeddings multiply the cached [C,768] bank to give [Q,C] cosine scores. During training, focal loss uses exp(scale)·cos + bias. At evaluation, sigmoid(exp(scale)·cos + bias) gives calibrated probabilities.",
-      facts: [["Raw score", "cosine in [−1,1]"], ["v16 learned", "scale 2.919, bias −4.593"], ["Temperature", "exp(2.919) ≈ 18.53"], ["Classes", "base / novel / generalized"]],
+      facts: [["Raw score", "cosine in [−1,1]"], ["v17 learned", "scale 2.943, bias −4.578"], ["Temperature", "exp(2.943) ≈ 18.97"], ["Classes", "base / novel / generalized"]],
       pointer: "PromptHead.score · decode_query_scores · src/omni/zero_shot/eval/eval.py"
     },
     {
@@ -1663,15 +1663,15 @@ button.code-mini, a.code-mini { text-decoration: none; }
 
   /* ---------- template weights ---------- */
   const templates = [
-    { t: "a photo of a {class}", mean: 0.3448, std: 0.0477, min: 0.166, max: 0.508 },
-    { t: "a cropped photo of a {class}", mean: 0.0277, std: 0.0092, min: 0.011, max: 0.066 },
-    { t: "a close-up photo of a {class}", mean: 0.0196, std: 0.0063, min: 0.008, max: 0.090 },
-    { t: "a detailed photo of a {class}", mean: 0.0335, std: 0.0103, min: 0.013, max: 0.078 },
-    { t: "a {class} in the scene", mean: 0.2143, std: 0.0569, min: 0.066, max: 0.549 },
-    { t: "a photo of a small {class}", mean: 0.0651, std: 0.0255, min: 0.015, max: 0.148 },
-    { t: "a photo of a large {class}", mean: 0.1365, std: 0.0430, min: 0.036, max: 0.326 },
-    { t: "a clear photo of a {class}", mean: 0.1375, std: 0.0213, min: 0.050, max: 0.237 },
-    { t: "a photo of the {class} in the wild", mean: 0.0210, std: 0.0137, min: 0.005, max: 0.087 }
+    { t: "a photo of a {class}", mean: 0.3733, std: 0.0602, min: 0.218, max: 0.583 },
+    { t: "a cropped photo of a {class}", mean: 0.0203, std: 0.0082, min: 0.006, max: 0.059 },
+    { t: "a close-up photo of a {class}", mean: 0.0161, std: 0.0067, min: 0.006, max: 0.098 },
+    { t: "a detailed photo of a {class}", mean: 0.0250, std: 0.0091, min: 0.008, max: 0.064 },
+    { t: "a {class} in the scene", mean: 0.2328, std: 0.0592, min: 0.084, max: 0.452 },
+    { t: "a photo of a small {class}", mean: 0.0536, std: 0.0225, min: 0.010, max: 0.135 },
+    { t: "a photo of a large {class}", mean: 0.1250, std: 0.0390, min: 0.036, max: 0.296 },
+    { t: "a clear photo of a {class}", mean: 0.1294, std: 0.0300, min: 0.055, max: 0.244 },
+    { t: "a photo of the {class} in the wild", mean: 0.0244, std: 0.0130, min: 0.006, max: 0.095 }
   ];
   let tmplMode = "learned";
   const tmplBars = document.getElementById("template-bars");
@@ -1709,7 +1709,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
       ? `<strong style="color:var(--text)">${row.t}</strong>
          <p class="small muted" style="margin-top:6px">Plain average mode: every template gets weight <span class="mono">${uniform.toFixed(3)}</span>. This is the pre-v15 behavior.</p>`
       : `<strong style="color:var(--text)">${row.t}</strong>
-         <p class="small muted" style="margin-top:6px">v16 mean weight across 866 base classes: <span class="mono" style="color:var(--cyan)">${row.mean.toFixed(4)}</span> (± ${row.std.toFixed(4)}; range ${row.min.toFixed(3)}–${row.max.toFixed(3)}).</p>
+         <p class="small muted" style="margin-top:6px">v17 576px mean weight across 866 base classes: <span class="mono" style="color:var(--cyan)">${row.mean.toFixed(4)}</span> (± ${row.std.toFixed(4)}; range ${row.min.toFixed(3)}–${row.max.toFixed(3)}).</p>
          <p class="small muted">That is <strong style="color:var(--green)">${factor.toFixed(2)}×</strong> a uniform 1/9 weight. Per-class weights are computed from that class's template embeddings, so they vary by class.</p>`;
     tmplBars.parentElement.appendChild(box);
   }
@@ -1820,7 +1820,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
   /* ---------- calibration explorer ---------- */
   const calIds = ["cal-cos", "cal-scale", "cal-bias", "cal-thr"];
   const calEls = Object.fromEntries(calIds.map((id) => [id, document.getElementById(id)]));
-  const calDefaults = { "cal-cos": 0.35, "cal-scale": 2.919, "cal-bias": -4.593, "cal-thr": 0.001 };
+  const calDefaults = { "cal-cos": 0.35, "cal-scale": 2.943, "cal-bias": -4.578, "cal-thr": 0.001 };
   function updateCalibration() {
     const cos = Number(calEls["cal-cos"].value);
     const scale = Number(calEls["cal-scale"].value);
@@ -1855,11 +1855,11 @@ button.code-mini, a.code-mini { text-decoration: none; }
   /* ---------- eval metric toggle ---------- */
   const evalData = {
     generalized: {
-      cards: [["AP", "19.09", "mean over IoU 0.50:0.95"], ["APr", "15.45", "rare categories"], ["APc", "17.94", "common categories"], ["APf", "21.97", "frequent categories"]],
-      explain: "<strong>Generalized (base ∪ novel):</strong> all 866 base + 337 novel classes are available at once. APr is the rare-category slice of LVIS; it is not exactly the same as the 337-class novel-only score. This is the main deployment metric and our best result."
+      cards: [["AP", "19.06", "mean over IoU 0.50:0.95"], ["APr", "15.37", "rare categories"], ["APc", "18.45", "common categories"], ["APf", "21.35", "frequent categories"]],
+      explain: "<strong>Generalized (base ∪ novel):</strong> all 866 base + 337 novel classes are available at once. APr is the rare-category slice of LVIS; it is not exactly the same as the 337-class novel-only score. This is the selected 576px model's main deployment metric."
     },
     novel: {
-      cards: [["AP", "16.73", "337 novel classes only"], ["AP50", "21.22", "IoU 0.50"], ["AP75", "17.54", "IoU 0.75"], ["APr", "16.73", "all classes are rare/novel"]],
+      cards: [["AP", "17.13", "337 novel classes only"], ["AP50", "22.56", "IoU 0.50"], ["AP75", "17.82", "IoU 0.75"], ["APr", "17.13", "all classes are rare/novel"]],
       explain: "<strong>Novel-only:</strong> only the 337 rare/novel classes are in the bank and GT is filtered to them. No base classes compete for detections, so this is easier than generalized APr and should not be compared directly to it."
     }
   };
@@ -1879,10 +1879,10 @@ button.code-mini, a.code-mini { text-decoration: none; }
 
   /* ---------- history chart ---------- */
   const runs = [
-    { id: "v16", name: "v16 · 648px", ap: 19.09, apr: 15.45, novel: 16.73, params: "1,286,626", epoch: 4, group: "keep", best: true,
-      desc: "Real-time prompt-head recipe (v15) at 648px input resolution. Nominal best generalized AP, effectively tied with 576px.", changed: "Changed input resolution 312→648px; same v15 recipe, seed 42, 5 epochs." },
-    { id: "v17-576", name: "v17 · 576px knee", ap: 19.06, apr: 15.37, novel: 17.13, params: "1,286,626", epoch: 5, group: "keep",
-      desc: "Same v15 recipe at 576px. Cost/accuracy knee: -0.03 Gen AP vs 648px, higher novel AP and base-val, ~20% less training time/VRAM.", changed: "Resolution sweep point 576px; same v15 recipe, seed 42, 5 epochs." },
+    { id: "v16", name: "v16 · 648px", ap: 19.09, apr: 15.45, novel: 16.73, params: "1,286,626", epoch: 4, group: "keep",
+      desc: "Real-time prompt-head recipe (v15) at 648px input resolution. Nominal max by +0.03 Gen AP but more expensive; historical, model not retained.", changed: "Changed input resolution 312→648px; same v15 recipe, seed 42, 5 epochs." },
+    { id: "v17-576", name: "v17 · 576px selected", ap: 19.06, apr: 15.37, novel: 17.13, params: "1,286,626", epoch: 5, group: "keep", best: true,
+      desc: "Selected model: same v15 recipe at 576px, the cost/accuracy knee. -0.03 Gen AP vs 648px, higher novel AP and base-val, ~20% less training time/VRAM.", changed: "Resolution sweep point 576px; same v15 recipe, seed 42, 5 epochs. Other models deleted." },
     { id: "v2-16", name: "v2 · 16 epochs", ap: 16.33, apr: 13.05, novel: 15.56, params: "691,073", epoch: 15, group: "keep",
       desc: "Old prompt head + 7-template bank, longer schedule. Highest native-312px absolute result.", changed: "Longer training only; no v13/v15 prompt-head upgrades." },
     { id: "v13", name: "v13 · prompt head", ap: 16.21, apr: 13.36, novel: 13.27, params: "912,609", epoch: 5, group: "keep",
@@ -1917,7 +1917,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
   const historyChart = document.getElementById("history-chart");
   const versionDetail = document.getElementById("version-detail");
   let histFilter = "all";
-  let selectedRun = "v16";
+  let selectedRun = "v17-576";
   function runVisible(r) {
     if (histFilter === "all") return true;
     if (histFilter === "failed") return r.group === "failed" || r.group === "sidecar";
