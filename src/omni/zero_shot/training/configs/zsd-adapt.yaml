@@ -29,6 +29,9 @@ ignore_iou: 0.3
 focal_alpha: 0.25
 focal_gamma: 2.0
 logit_bias_init: -4.6
+multi_level: true
+text_adapter: true
+template_weighting: true
 val_fraction: 0.1
 patience: 3
 proto_weight: 0.0

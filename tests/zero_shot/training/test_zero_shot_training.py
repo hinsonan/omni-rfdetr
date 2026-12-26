@@ -178,6 +178,64 @@ def test_prompt_head_improvements_start_as_base_path_then_update() -> None:
         assert module.weight.grad.abs().sum() > 0
 
 
+def test_multi_level_pooling_starts_as_deepest_and_trains_fusion() -> None:
+    from omni.prompts import PromptHead
+
+    torch.manual_seed(1)
+    head = PromptHead(dropout=0.0)
+    maps = [torch.full((1, 384, 8, 8), float(index)) for index in range(4)]
+    boxes = [torch.tensor([[0.0, 0.0, 1.0, 1.0]])]
+    fused = head.pool_regions(maps, boxes)
+    deepest = head.pool_regions(maps[-1], boxes)
+    torch.testing.assert_close(fused, deepest)
+    head.configure(multi_level=False)
+    torch.testing.assert_close(head.pool_regions(maps, boxes), deepest)
+    head.configure(multi_level=True)
+    last = head.level_fusions[0][2]
+    assert isinstance(last, torch.nn.Linear)
+    with torch.no_grad():
+        last.weight.fill_(0.01)
+        last.bias.fill_(0.1)
+    changed = head.pool_regions(maps, boxes)
+    assert not torch.allclose(changed, deepest)
+    changed.sum().backward()
+    assert last.weight.grad is not None and last.weight.grad.abs().sum() > 0
+
+
+def test_text_adapter_and_template_weights_fold_and_train() -> None:
+    from omni.prompts import PromptHead
+
+    torch.manual_seed(2)
+    head = PromptHead(dropout=0.0)
+    classes, templates = 3, 4
+    template_embeddings = torch.stack(
+        [
+            torch.stack(
+                [F.normalize(torch.randn(SIGLIP_DIM), dim=-1) for _ in range(templates)],
+                dim=0,
+            )
+            for _ in range(classes)
+        ]
+    )
+    bank = F.normalize(template_embeddings.mean(dim=1), dim=-1)
+    prepared = head.prepare_text(bank, template_embeddings)
+    torch.testing.assert_close(prepared, bank, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(head.prepare_text(bank), bank, atol=1e-6, rtol=1e-6)
+    head.configure(text_adapter=False, template_weighting=False)
+    torch.testing.assert_close(head.prepare_text(bank, template_embeddings), bank, atol=1e-6, rtol=1e-6)
+    head.configure(text_adapter=True, template_weighting=True)
+    with torch.no_grad():
+        head.text_adapter.up.weight.fill_(0.01)
+        head.template_weighter.up.weight.fill_(0.01)
+    adapted = head.prepare_text(bank, template_embeddings)
+    assert not torch.allclose(adapted, bank)
+    adapted.square().mean().backward()
+    assert head.text_adapter.down.weight.grad is not None
+    assert head.template_weighter.down.weight.grad is not None
+    assert head.text_adapter.down.weight.grad.abs().sum() > 0
+    assert head.template_weighter.down.weight.grad.abs().sum() > 0
+
+
 def test_limits_and_accumulation_shape_the_epoch() -> None:
     plan = plan_epoch(list(range(10)), zero_shot_recipe(limit_samples=6, limit_batches=2, accumulation=2), epochs=3)
     assert (plan.samples, plan.batches, plan.steps) == (6, 2, 3)

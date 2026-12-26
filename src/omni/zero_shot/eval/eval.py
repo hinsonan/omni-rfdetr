@@ -79,15 +79,20 @@ def encode_image_queries(
     context_encoder = getattr(model, "encode_queries_with_context", None)
     with torch.autocast(device_type=tensor.device.type, dtype=dtype, enabled=use_autocast):
         if callable(context_encoder):
-            boxes, pooled, queries, _ = context_encoder(tensor.unsqueeze(0))
+            boxes, pooled, queries, feature_maps = context_encoder(tensor.unsqueeze(0))
         else:
             boxes, pooled = model.encode_queries(tensor.unsqueeze(0))
             queries = None
+            feature_maps = None
         if boxes.shape[0] != 1:
             raise ValueError("detect_open_vocab scores exactly one image per call.")
         adapted = model.prompt_head(pooled, queries=queries) if queries is not None else model.prompt_head(pooled)
+        if isinstance(feature_maps, (list, tuple)) and feature_maps:
+            raw_pooled = model.prompt_head.pool_regions(feature_maps[-1], list(boxes))
+        else:
+            raw_pooled = pooled
     boxes = boxes[0].float()
-    raw_embeddings = F.normalize(pooled.float(), dim=-1)
+    raw_embeddings = F.normalize(raw_pooled.float(), dim=-1)
     adapted_embeddings = F.normalize(adapted.float(), dim=-1)
     return pil_image.size, boxes, adapted_embeddings, raw_embeddings
 
@@ -772,18 +777,22 @@ def _jobs(
     """
     import torch
 
+    from omni.prompts import prepare_text_support
     from omni.zero_shot.core.text import build_text_bank
 
+    prompt_head = getattr(model, "prompt_head", None)
     template, templates = resolve_eval_templates(config.template, checkpoint)
     if config.mode == "zsd":
         novel = tuple(str(name) for name in classes["novel"])
         rows = _partition_rows(config, "test")
         novel_bank = build_text_bank(novel, template, templates=templates, device=device)
-        jobs = [_BenchmarkJob("novel", rows, {"text": novel_bank.support(model)}, novel)]
+        novel_support = prepare_text_support(novel_bank.support(model), prompt_head)
+        jobs = [_BenchmarkJob("novel", rows, {"text": novel_support}, novel)]
         if config.generalized:
             base = tuple(str(name) for name in classes["base"])
             combined = tuple(dict.fromkeys((*base, *novel)))
             combined_bank = build_text_bank(combined, template, templates=templates, device=device)
+            combined_support = prepare_text_support(combined_bank.support(model), prompt_head)
             base_set = set(base)
             bias_vec = (
                 torch.tensor([config.base_bias if name in base_set else 0.0 for name in combined], dtype=torch.float32)
@@ -794,7 +803,7 @@ def _jobs(
                 _BenchmarkJob(
                     "generalized",
                     rows,
-                    {"text": combined_bank.support(model)},
+                    {"text": combined_support},
                     combined,
                     base_classes=base,
                     novel_classes=novel,
@@ -805,7 +814,8 @@ def _jobs(
     base = tuple(str(name) for name in classes["base"])
     rows = _partition_rows(config, "valid")
     base_bank = build_text_bank(base, template, templates=templates, device=device)
-    return [_BenchmarkJob("base", rows, {"text": base_bank.support(model)}, base)]
+    base_support = prepare_text_support(base_bank.support(model), prompt_head)
+    return [_BenchmarkJob("base", rows, {"text": base_support}, base)]
 
 
 def _partition_rows(config: ZeroShotEvalConfig, partition: str) -> list[dict[str, Any]]:
@@ -1169,6 +1179,9 @@ def _bank_scores(embeddings: Any, bank: Any, *, prompt_head: Any | None = None) 
     ):
         refine = getattr(prompt_head, "refine", None)
         if callable(refine):
-            embeddings = refine(embeddings, vectors)
+            if getattr(bank, "prepared", False):
+                embeddings = refine(embeddings, vectors, prepared=True)
+            else:
+                embeddings = refine(embeddings, vectors)
     return embeddings @ vectors.T
 

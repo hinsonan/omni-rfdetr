@@ -2,7 +2,8 @@
 
 import hashlib
 import math
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import torch
@@ -13,6 +14,10 @@ from torchvision.ops import roi_align  # type: ignore[import-untyped]
 SIGLIP_MODEL = "google/siglip2-base-patch16-224"
 SIGLIP_DIM = 768
 TEXT_ATTENTION_BOTTLENECK = 64
+TEXT_ADAPTER_BOTTLENECK = 128
+TEMPLATE_WEIGHT_HIDDEN = 32
+ENCODER_LEVELS = 4
+LEVEL_FUSION_BOTTLENECK = 64
 
 
 def fingerprint(module: nn.Module) -> str:
@@ -39,6 +44,9 @@ class PromptSupport:
     feature_key: str
     adapter_key: str | None = None
     source: str = "visual"
+    template_embeddings: Tensor | None = None
+    templates: tuple[str, ...] = ()
+    prepared: bool = False
 
 
 class TextCrossAttention(nn.Module):
@@ -78,6 +86,68 @@ class TextCrossAttention(nn.Module):
         return embeddings + cast(Tensor, self.out_proj(context))
 
 
+class TextAdapter(nn.Module):
+    """Zero-initialized low-rank residual adapter for frozen SigLIP text vectors."""
+
+    def __init__(self, dim: int = SIGLIP_DIM, bottleneck: int = TEXT_ADAPTER_BOTTLENECK) -> None:
+        super().__init__()
+        if dim < 1 or bottleneck < 1:
+            raise ValueError("dim and bottleneck must be positive.")
+        self.input_norm = nn.LayerNorm(dim)
+        self.down = nn.Linear(dim, bottleneck)
+        self.up = nn.Linear(bottleneck, dim)
+        nn.init.zeros_(self.up.weight)
+        nn.init.zeros_(self.up.bias)
+
+    def forward(self, embeddings: Tensor) -> Tensor:
+        """Return L2-normalized text embeddings with a residual adapter update.
+
+        Args:
+            embeddings: Normalized class text embeddings ``[C, dim]``.
+
+        Returns:
+            Adapted L2-normalized embeddings of the same shape.
+        """
+        base = F.normalize(embeddings, dim=-1)
+        hidden = F.gelu(self.down(self.input_norm(base)))
+        return F.normalize(base + self.up(hidden), dim=-1)
+
+
+class TemplateWeighter(nn.Module):
+    """Learn a query-independent mix over per-template class embeddings.
+
+    The scorer is zero-initialized, so the initial softmax weights are uniform
+    and the folded output equals the plain average of the template vectors.
+    """
+
+    def __init__(self, dim: int = SIGLIP_DIM, hidden: int = TEMPLATE_WEIGHT_HIDDEN) -> None:
+        super().__init__()
+        if dim < 1 or hidden < 1:
+            raise ValueError("dim and hidden must be positive.")
+        self.input_norm = nn.LayerNorm(dim)
+        self.down = nn.Linear(dim, hidden)
+        self.up = nn.Linear(hidden, 1)
+        nn.init.zeros_(self.up.weight)
+        nn.init.zeros_(self.up.bias)
+
+    def forward(self, template_embeddings: Tensor) -> Tensor:
+        """Fold per-template vectors into one normalized vector per class.
+
+        Args:
+            template_embeddings: ``[C, K, dim]`` per-template class vectors.
+
+        Returns:
+            L2-normalized ``[C, dim]`` folded class vectors.
+        """
+        if template_embeddings.ndim != 3:
+            raise ValueError("template_embeddings must have shape [classes, templates, dim].")
+        unit = F.normalize(template_embeddings, dim=-1)
+        logits = self.up(F.gelu(self.down(self.input_norm(unit)))).squeeze(-1)
+        weights = logits.softmax(dim=-1).unsqueeze(-1)
+        folded = (weights * template_embeddings).sum(dim=1)
+        return F.normalize(folded, dim=-1)
+
+
 class PromptHead(nn.Module):
     """Pool final raw RF-DETR regions and optionally project to SigLIP 2 space.
 
@@ -95,10 +165,17 @@ class PromptHead(nn.Module):
         feature_dim: int = 384,
         query_dim: int = 256,
         dropout: float = 0.1,
+        encoder_levels: int = ENCODER_LEVELS,
     ) -> None:
         super().__init__()
+        if feature_dim < 1 or query_dim < 1 or encoder_levels < 1:
+            raise ValueError("feature_dim, query_dim and encoder_levels must be positive.")
         self.feature_dim = feature_dim
         self.query_dim = query_dim
+        self.encoder_levels = encoder_levels
+        self.use_multi_level = True
+        self.use_text_adapter = True
+        self.use_template_weighting = True
         self.input_norm = nn.LayerNorm(feature_dim)
         self.query_norm = nn.LayerNorm(query_dim)
         self.query_proj = nn.Linear(query_dim, feature_dim)
@@ -119,19 +196,81 @@ class PromptHead(nn.Module):
             nn.Linear(512, SIGLIP_DIM),
         )
         self.text_cross_attn = TextCrossAttention(SIGLIP_DIM)
+        self.text_adapter = TextAdapter(SIGLIP_DIM)
+        self.template_weighter = TemplateWeighter(SIGLIP_DIM)
+        self.level_fusions = nn.ModuleList(
+            [_level_fusion(feature_dim) for _ in range(max(0, encoder_levels - 1))]
+        )
+
+    def configure(
+        self,
+        *,
+        multi_level: bool = True,
+        text_adapter: bool = True,
+        template_weighting: bool = True,
+    ) -> None:
+        """Enable or disable the optional real-time prompt-head components.
+
+        Args:
+            multi_level: Pool and fuse all frozen encoder levels instead of the deepest.
+            text_adapter: Apply the cached residual text adapter before scoring.
+            template_weighting: Fold per-template text vectors with learned weights.
+        """
+        self.use_multi_level = bool(multi_level)
+        self.use_text_adapter = bool(text_adapter)
+        self.use_template_weighting = bool(template_weighting)
 
     @staticmethod
-    def pool_regions(feature: Tensor, boxes: list[Tensor]) -> Tensor:
-        """Pool normalized xyxy boxes; return [total_regions,384] in batch order.
+    def _pool_map(feature: Tensor, boxes: list[Tensor]) -> Tensor:
+        """Pool one feature map at normalized xyxy boxes into a region vector.
 
-        ROIs use the existing feature map, not separately encoded crops. Bounding
-        coordinates must already be clipped to [0,1]; empty candidates are rejected
-        during image-level postprocessing. Float32 pooling also supports CPU use.
+        Args:
+            feature: ``[B, D, H, W]`` feature map.
+            boxes: Per-image ``[N, 4]`` normalized xyxy boxes.
+
+        Returns:
+            ``[total_regions, D]`` pooled region features.
         """
         height, width = feature.shape[-2:]
         scale = feature.new_tensor([width, height, width, height], dtype=torch.float32)
         regions = roi_align(feature.float(), [box.float() * scale for box in boxes], 7, aligned=True)
         return regions.mean(dim=(-2, -1))  # type: ignore[no-any-return]
+
+    def pool_regions(self, features: Tensor | Sequence[Tensor], boxes: list[Tensor]) -> Tensor:
+        """Pool normalized xyxy boxes; return ``[total_regions, feature_dim]`` in batch order.
+
+        ROIs use the existing feature maps, not separately encoded crops. A
+        sequence of encoder maps is pooled and fused with zero-initialized
+        residual projections from the shallower levels into the deepest map.
+        Bounding coordinates must already be clipped to ``[0,1]``; empty
+        candidates are rejected during image-level postprocessing. Float32
+        pooling also supports CPU use.
+
+        Args:
+            features: One ``[B, D, H, W]`` map or a shallowest-first sequence of maps.
+            boxes: Per-image ``[N, 4]`` normalized xyxy boxes.
+
+        Returns:
+            ``[total_regions, D]`` pooled region features.
+
+        Raises:
+            ValueError: If more maps are supplied than the head was configured for.
+        """
+        if isinstance(features, Tensor):
+            return self._pool_map(features, boxes)
+        maps = list(features)
+        if not maps:
+            raise ValueError("At least one encoder feature map is required.")
+        if not self.use_multi_level or len(maps) == 1:
+            return self._pool_map(maps[-1], boxes)
+        if len(maps) > self.encoder_levels:
+            raise ValueError(f"Prompt head accepts at most {self.encoder_levels} encoder levels.")
+        pooled = [self._pool_map(feature, boxes) for feature in maps]
+        fused = pooled[-1]
+        for index in range(len(pooled) - 1):
+            fusion = self.level_fusions[index]
+            fused = fused + fusion(pooled[index])
+        return fused
 
     def forward(self, features: Tensor, queries: Tensor | None = None) -> Tensor:
         """Return normalized region embeddings for distillation or prompt matching.
@@ -157,20 +296,55 @@ class PromptHead(nn.Module):
         projected: Tensor = self.adapter(hidden)
         return F.normalize(projected.float(), dim=-1)
 
-    def refine(self, embeddings: Tensor, text_embeddings: Tensor) -> Tensor:
+    def prepare_text(
+        self,
+        text_embeddings: Tensor,
+        template_embeddings: Tensor | None = None,
+    ) -> Tensor:
+        """Fold and adapt one class bank for scoring, ready to cache per vocabulary.
+
+        Args:
+            text_embeddings: Frozen class bank ``[C, SIGLIP_DIM]``.
+            template_embeddings: Optional ``[C, K, SIGLIP_DIM]`` per-template vectors.
+
+        Returns:
+            L2-normalized adapted class vectors ``[C, SIGLIP_DIM]`` in float32.
+        """
+        dtype = next(self.adapter.parameters()).dtype
+        device = next(self.adapter.parameters()).device
+        if template_embeddings is not None and self.use_template_weighting:
+            text = self.template_weighter(template_embeddings.to(device=device, dtype=dtype))
+        else:
+            text = F.normalize(text_embeddings.to(device=device, dtype=dtype), dim=-1)
+        if self.use_text_adapter:
+            text = self.text_adapter(text)
+        return F.normalize(text.float(), dim=-1)
+
+    def refine(
+        self,
+        embeddings: Tensor,
+        text_embeddings: Tensor,
+        *,
+        prepared: bool = False,
+    ) -> Tensor:
         """Refine normalized region embeddings with query-to-text cross-attention.
 
         Args:
             embeddings: Normalized region embeddings ``[N,SIGLIP_DIM]``.
-            text_embeddings: Class text embeddings ``[C,SIGLIP_DIM]``.
+            text_embeddings: Class text embeddings ``[C,SIGLIP_DIM]``, either raw
+                frozen vectors or vectors already folded/adapted by ``prepare_text``.
+            prepared: Whether ``text_embeddings`` already passed ``prepare_text``.
 
         Returns:
             L2-normalized refined region embeddings in float32.
         """
-        text = F.normalize(
-            text_embeddings.to(device=embeddings.device, dtype=embeddings.dtype),
-            dim=-1,
-        )
+        if prepared:
+            text = F.normalize(
+                text_embeddings.to(device=embeddings.device, dtype=embeddings.dtype),
+                dim=-1,
+            )
+        else:
+            text = self.prepare_text(text_embeddings).to(device=embeddings.device, dtype=embeddings.dtype)
         updated = self.text_cross_attn(embeddings, text)
         return F.normalize(updated.float(), dim=-1)
 
@@ -179,6 +353,9 @@ class PromptHead(nn.Module):
         features: Tensor,
         text_embeddings: Tensor,
         queries: Tensor | None = None,
+        *,
+        template_embeddings: Tensor | None = None,
+        prepared: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Return refined embeddings and cosine scores for one class bank.
 
@@ -186,14 +363,68 @@ class PromptHead(nn.Module):
             features: ``[N,feature_dim]`` pooled region features.
             text_embeddings: ``[C,SIGLIP_DIM]`` class text embeddings.
             queries: Optional ``[N,query_dim]`` decoder query vectors to fuse.
+            template_embeddings: Optional ``[C, K, SIGLIP_DIM]`` per-template vectors.
+            prepared: Whether ``text_embeddings`` already passed ``prepare_text``.
 
         Returns:
             ``(embedding, scores)`` with normalized ``[N,SIGLIP_DIM]`` refined
             embeddings and ``[N,C]`` cosine scores in float32.
         """
-        text = F.normalize(text_embeddings.to(device=features.device), dim=-1)
-        refined = self.refine(self.forward(features, queries=queries), text)
+        if prepared:
+            text = F.normalize(
+                text_embeddings.to(device=features.device, dtype=features.dtype),
+                dim=-1,
+            )
+        else:
+            text = self.prepare_text(text_embeddings, template_embeddings).to(device=features.device)
+        refined = self.refine(self.forward(features, queries=queries), text, prepared=True)
         return refined, refined @ text.T
+
+
+def _level_fusion(feature_dim: int) -> nn.Module:
+    """Build a zero-initialized bottleneck residual fusion for one encoder level.
+
+    Args:
+        feature_dim: Width of one pooled encoder map.
+
+    Returns:
+        A sequential module whose final linear layer starts at zero.
+    """
+    fusion = nn.Sequential(
+        nn.Linear(feature_dim, LEVEL_FUSION_BOTTLENECK),
+        nn.GELU(),
+        nn.Linear(LEVEL_FUSION_BOTTLENECK, feature_dim),
+    )
+    output = fusion[2]
+    if isinstance(output, nn.Linear):
+        nn.init.zeros_(output.weight)
+        nn.init.zeros_(output.bias)
+    return fusion
+
+
+@torch.no_grad()
+def prepare_text_support(support: PromptSupport, prompt_head: Any) -> PromptSupport:
+    """Fold and adapt one SigLIP text support bank for cached scoring.
+
+    Args:
+        support: Prompt support to prepare; visual/raw or already prepared banks pass through.
+        prompt_head: Prompt head exposing ``prepare_text``; skipped when absent.
+
+    Returns:
+        A support with CPU embeddings prepared once and marked ``prepared=True``.
+    """
+    if support.prepared or support.space != "siglip2" or support.source != SIGLIP_MODEL:
+        return support
+    prepare = getattr(prompt_head, "prepare_text", None)
+    if not callable(prepare):
+        return support
+    prepared = prepare(support.embeddings, support.template_embeddings)
+    return replace(
+        support,
+        embeddings=prepared.detach().cpu(),
+        adapter_key=fingerprint(prompt_head),
+        prepared=True,
+    )
 
 
 @torch.no_grad()

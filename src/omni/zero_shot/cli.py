@@ -124,6 +124,14 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--max-logit-scale", type=float)
     detect.add_argument("--mixup-weight", type=float)
     detect.add_argument("--mixup-alpha", type=float)
+    detect.add_argument("--no-multi-level", action="store_true", default=None, help="Pool only the deepest encoder map")
+    detect.add_argument("--no-text-adapter", action="store_true", default=None, help="Disable the cached text adapter")
+    detect.add_argument(
+        "--no-template-weighting",
+        action="store_true",
+        default=None,
+        help="Average templates instead of learning per-template weights",
+    )
     detect.add_argument("--patience", type=int)
     detect.add_argument("--proto-weight", type=float, help="Reserved episodic loss weight; keep zero")
     detect.add_argument("--ways", type=int)
@@ -245,6 +253,13 @@ def _detect_overrides(args: argparse.Namespace) -> dict[str, Any]:
         for name in _DETECT_RECIPE_FLAGS
         if getattr(args, name) is not None
     }
+    for flag, field in (
+        ("no_multi_level", "multi_level"),
+        ("no_text_adapter", "text_adapter"),
+        ("no_template_weighting", "template_weighting"),
+    ):
+        if getattr(args, flag, None):
+            overrides[field] = False
     if "template" in overrides:
         overrides["templates"] = (overrides["template"],)
     return overrides

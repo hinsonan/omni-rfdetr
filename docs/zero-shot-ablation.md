@@ -7,8 +7,12 @@ external LVIS/OV-LVIS comparison notes.
 
 The decoder-adapter/LoRA code, proposal sidecar code, and their CLI flags have
 been removed from the runtime; this document preserves their results as
-negative-result history. The current implementation contains only the v13
-prompt-head path.
+negative-result history. The current implementation builds on the v13
+prompt-head path with three zero-initialized, real-time-preserving components:
+four-level frozen encoder pooling/fusion, a cached residual text adapter, and
+learned per-template text-bank weighting (all ablatable through recipe fields or
+`--no-*` train flags). Their held-out OV-LVIS numbers are not measured yet; all
+zero-initialized modules start as exact v13 behavior.
 
 ## Scope and constraints
 
@@ -55,6 +59,23 @@ The existing 16-epoch v2 reference still has the highest absolute generalized AP
 (`16.33` / AP_r `13.05`), but it uses the old prompt head/templates and was not
 retrained with the v13 prompt-head improvements. The fair next comparison is v13
 at 16 epochs.
+
+## Implemented real-time prompt-head upgrades (pending benchmark)
+
+Three follow-up components are implemented on top of v13 and stay compatible
+with the frozen-base/real-time constraints. All are zero-initialized, so their
+initial behavior is exactly v13, and each can be disabled with
+`--no-multi-level`, `--no-text-adapter` or `--no-template-weighting`:
+
+| Component | What it does | Added params | Runtime cost |
+|---|---|---:|---|
+| Multi-level encoder fusion | Pools all four frozen encoder maps and learns zero-initialized residual projections into the deepest map | 148,800 | Extra ROIAligns on existing maps + small MLPs; still one frozen forward |
+| Text adapter | Residual `768 -> 128 -> 768` adapter on SigLIP class vectors, folded and cached per vocabulary | 199,040 | Cached once per class bank; no per-image adapter pass |
+| Template weighting | Stores per-template vectors in `TextBank` and learns a zero-initialized mix folded into the cached class vector | 26,177 | Folded during `prepare_text_support`; no per-image cost |
+
+The three additions bring the trainable prompt head to 1,286,626 parameters
+(from 912,609). Checkpoints record the three recipe booleans; legacy v13
+checkpoints load with the new modules at their identity initialization.
 
 ## Main ablation results
 

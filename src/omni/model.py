@@ -23,7 +23,15 @@ from torchvision.transforms import functional as tvf  # type: ignore[import-unty
 
 from omni.depth.encoder import EncoderAdapters, depth_encoder_features
 from omni.depth.head import DA_V2_CHANNELS, DepthHead
-from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead, PromptSupport, encode_siglip_text, fingerprint
+from omni.prompts import (
+    SIGLIP_DIM,
+    SIGLIP_MODEL,
+    PromptHead,
+    PromptSupport,
+    encode_siglip_text,
+    fingerprint,
+    prepare_text_support,
+)
 
 
 class OmniRFDETR(nn.Module):
@@ -275,8 +283,11 @@ class OmniRFDETR(nn.Module):
             regions = regions.clamp(0.0, 1.0)
             if (regions[:, 2:] <= regions[:, :2]).any():
                 raise ValueError("Support boxes must have positive area and lie inside the original image.")
-            feature = backbone.encoder(tensor.unsqueeze(0))[-1]
-            pooled = self.prompt_head.pool_regions(feature, [regions])
+            encoder_maps = list(backbone.encoder(tensor.unsqueeze(0)))
+            pooled = self.prompt_head.pool_regions(
+                encoder_maps[-1] if space == "raw" else encoder_maps,
+                [regions],
+            )
             vectors.append(F.normalize(pooled, dim=-1) if space == "raw" else self.prompt_head(pooled))
             names.extend(region_labels)
         classes = tuple(dict.fromkeys(names))
@@ -358,7 +369,7 @@ class OmniRFDETR(nn.Module):
         """Return normalized xyxy query boxes [B,Q,4] and pooled 384-d regions [B*Q,384].
 
         Boxes come from the frozen detector and are not regressed here. Regions are
-        pooled from the final (deepest) raw encoder map in batch-then-query order, so
+        pooled and fused from the frozen encoder maps in batch-then-query order, so
         callers can reshape them to ``[B,Q,384]`` when they need per-image structure.
 
         Args:
@@ -374,18 +385,20 @@ class OmniRFDETR(nn.Module):
         boxes, pooled, _, _ = self.encode_queries_with_context(images)
         return boxes, pooled
 
-    def encode_queries_with_context(self, images: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        """Return query boxes, pooled backbone regions, decoder queries and feature map.
+    def encode_queries_with_context(
+        self, images: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, list[Tensor]]:
+        """Return query boxes, pooled backbone regions, decoder queries and feature maps.
 
         Args:
             images: Normalized ``[B,3,S,S]`` batch; ``S`` must equal ``config.resolution``.
 
         Returns:
-            A tuple ``(boxes, pooled, queries, feature_map)`` where ``boxes`` is
-            ``[B,Q,4]`` normalized xyxy clamped to ``[0,1]``, ``pooled`` is ``[B*Q,384]``,
-            ``queries`` is ``[B*Q,D]`` final decoder embeddings, and ``feature_map`` is
-            the final (deepest) raw encoder map ``[B,384,Hf,Wf]`` for optional GT-box
-            pooling.
+            A tuple ``(boxes, pooled, queries, feature_maps)`` where ``boxes`` is
+            ``[B,Q,4]`` normalized xyxy clamped to ``[0,1]``, ``pooled`` is ``[B*Q,384]``
+            fused from all encoder levels, ``queries`` is ``[B*Q,D]`` final decoder
+            embeddings, and ``feature_maps`` is the shallowest-first list of raw
+            ``[B,384,Hf,Wf]`` encoder maps for optional GT-box pooling.
 
         Raises:
             ValueError: If prompts are disabled or the image batch has the wrong shape.
@@ -395,14 +408,12 @@ class OmniRFDETR(nn.Module):
         size = self.config.resolution
         if images.ndim != 4 or images.shape[1:] != (3, size, size):
             raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
-        with torch.no_grad():
-            out, raw_features = self._frozen_forward(images, {"det"})
-            center, extent = out["pred_boxes"].chunk(2, dim=-1)
-            boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
-            feature_map = raw_features[-1]
-            pooled = self.prompt_head.pool_regions(feature_map, list(boxes))
-            queries = out["queries"].reshape(-1, out["queries"].shape[-1])
-        return boxes, pooled, queries, feature_map
+        out, raw_features = self._frozen_forward(images, {"det"})
+        center, extent = out["pred_boxes"].chunk(2, dim=-1)
+        boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
+        pooled = self.prompt_head.pool_regions(raw_features, list(boxes))
+        queries = out["queries"].reshape(-1, out["queries"].shape[-1])
+        return boxes, pooled, queries, raw_features
 
     def train(self, mode: bool = True) -> "OmniRFDETR":
         """Keep the pretrained base in evaluation mode during sibling-head training."""
@@ -482,18 +493,25 @@ class OmniRFDETR(nn.Module):
             assert self.prompt_head is not None and support is not None
             center, extent = out["pred_boxes"].chunk(2, dim=-1)
             boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
-            pooled = self.prompt_head.pool_regions(raw_features[-1], list(boxes))
             queries = out["queries"].reshape(-1, out["queries"].shape[-1])
             if support.space == "raw":
+                pooled = self.prompt_head.pool_regions(raw_features[-1], list(boxes))
                 embeddings = F.normalize(pooled.float(), dim=-1)
                 embeddings = embeddings.reshape(images.shape[0], boxes.shape[1], -1)
                 prototypes = F.normalize(support.embeddings.to(embeddings), dim=-1)
                 scores = embeddings @ prototypes.T
             else:
+                support = prepare_text_support(support, self.prompt_head)
+                pooled = self.prompt_head.pool_regions(raw_features, list(boxes))
                 prototypes = F.normalize(support.embeddings.to(pooled), dim=-1)
                 scorer = getattr(self.prompt_head, "score", None)
                 if callable(scorer):
-                    embeddings, raw_scores = scorer(pooled, prototypes, queries=queries)
+                    embeddings, raw_scores = scorer(
+                        pooled,
+                        prototypes,
+                        queries=queries,
+                        prepared=support.prepared or support.source != SIGLIP_MODEL,
+                    )
                     scores = raw_scores.reshape(images.shape[0], boxes.shape[1], -1)
                 else:
                     embeddings = self.prompt_head(pooled, queries=queries)

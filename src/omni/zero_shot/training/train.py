@@ -132,6 +132,13 @@ def train_zero_shot(
     if keep_best < 1:
         raise ValueError("keep_best must be at least 1.")
     prompt_head = submodule(model, "prompt_head")
+    configure = getattr(prompt_head, "configure", None)
+    if callable(configure):
+        configure(
+            multi_level=recipe.multi_level,
+            text_adapter=recipe.text_adapter,
+            template_weighting=recipe.template_weighting,
+        )
     _validate_text(train_data, text)
     head = ZeroShotHead(prompt_head, logit_bias_init=recipe.logit_bias_init)
     run = open_run(output, resume, recipe)

@@ -40,7 +40,9 @@ class TextBank:
 
     ``names`` index the prompt outputs, not COCO ids. Newly built banks hash
     their ordered names, rendered prompts, provenance and resulting embeddings.
-    Older saved banks retain their original digest when loaded.
+    Older saved banks retain their original digest when loaded. ``template_embeddings``
+    optionally keeps the per-template class vectors before averaging so the prompt
+    head can learn a folded template mix without storing extra runtime branches.
     """
 
     names: tuple[str, ...]
@@ -49,6 +51,8 @@ class TextBank:
     model: str
     sha256: str
     dim: int = SIGLIP_DIM
+    templates: tuple[str, ...] = ()
+    template_embeddings: Tensor | None = None
 
     def __post_init__(self) -> None:
         """Reject banks whose names, shape or dtype cannot score prompts."""
@@ -58,6 +62,16 @@ class TextBank:
             raise ValueError("Bank embeddings must be [classes, dim] in name order.")
         if self.embeddings.shape[1] != self.dim or self.embeddings.dtype != torch.float32:
             raise ValueError("Bank embeddings must be float32 with the declared dim.")
+        if self.template_embeddings is not None:
+            if (
+                self.template_embeddings.ndim != 3
+                or self.template_embeddings.shape[0] != len(self.names)
+                or self.template_embeddings.shape[2] != self.dim
+                or self.template_embeddings.dtype != torch.float32
+            ):
+                raise ValueError("Template embeddings must be float32 [classes, templates, dim].")
+            if self.templates and self.template_embeddings.shape[1] != len(self.templates):
+                raise ValueError("Template embeddings must match the declared template count.")
 
     def support(self, model: Any) -> PromptSupport:
         """Wrap this bank as cached text support for a prompt-enabled model."""
@@ -67,6 +81,10 @@ class TextBank:
             space="siglip2",
             feature_key=model.feature_key,
             source=SIGLIP_MODEL,
+            template_embeddings=(
+                self.template_embeddings.detach().cpu() if self.template_embeddings is not None else None
+            ),
+            templates=self.templates,
         )
 
 
@@ -101,7 +119,13 @@ def build_text_bank(
         prompts.extend(value.format(**{"class": phrase}).lower() for phrase in phrases for value in rendered)
         spans.append((start, len(prompts)))
     vectors = F.normalize(encode_siglip_text(tuple(prompts)).float(), dim=-1)
-    pooled = torch.stack([F.normalize(vectors[start:stop].mean(dim=0), dim=-1) for start, stop in spans])
+    per_template: list[Tensor] = []
+    for start, stop in spans:
+        phrase_count = (stop - start) // len(rendered)
+        grouped = vectors[start:stop].reshape(phrase_count, len(rendered), SIGLIP_DIM).mean(dim=0)
+        per_template.append(grouped)
+    template_embeddings = torch.stack(per_template)
+    pooled = torch.stack([F.normalize(item.mean(dim=0), dim=-1) for item in per_template])
     if pooled.shape[-1] != SIGLIP_DIM:
         raise ValueError("Text bank width must match the region adapter.")
     return TextBank(
@@ -109,8 +133,12 @@ def build_text_bank(
         embeddings=pooled.to(device),
         template=template,
         model=SIGLIP_MODEL,
-        sha256=_bank_digest(SIGLIP_MODEL, template, rendered, classes, prompts, spans, pooled),
+        sha256=_bank_digest(
+            SIGLIP_MODEL, template, rendered, classes, prompts, spans, pooled, template_embeddings
+        ),
         dim=SIGLIP_DIM,
+        templates=rendered,
+        template_embeddings=template_embeddings.to(device),
     )
 
 
@@ -129,6 +157,10 @@ def save_text_bank(bank: TextBank, path: Path) -> None:
             "model": bank.model,
             "sha256": bank.sha256,
             "dim": bank.dim,
+            "templates": list(bank.templates),
+            "template_embeddings": (
+                bank.template_embeddings.detach().cpu() if bank.template_embeddings is not None else None
+            ),
         },
     )
 
@@ -143,6 +175,11 @@ def load_text_bank(path: Path) -> TextBank:
     embeddings = payload.get("embeddings")
     if not isinstance(embeddings, Tensor):
         raise ValueError("Text bank embeddings must be a tensor.")
+    template_embeddings = payload.get("template_embeddings")
+    if template_embeddings is not None and not isinstance(template_embeddings, Tensor):
+        raise ValueError("Text bank template embeddings must be a tensor when present.")
+    raw_templates = payload.get("templates", [])
+    templates = tuple(str(value) for value in raw_templates) if isinstance(raw_templates, list) else ()
     return TextBank(
         names=tuple(str(name) for name in payload["names"]),
         embeddings=embeddings.float(),
@@ -150,6 +187,8 @@ def load_text_bank(path: Path) -> TextBank:
         model=str(payload["model"]),
         sha256=str(payload["sha256"]),
         dim=int(payload["dim"]),
+        templates=templates,
+        template_embeddings=template_embeddings.float() if template_embeddings is not None else None,
     )
 
 
@@ -161,6 +200,7 @@ def _bank_digest(
     prompts: Sequence[str],
     spans: Sequence[tuple[int, int]],
     embeddings: Tensor,
+    template_embeddings: Tensor,
 ) -> str:
     """Hash ordered prompt provenance and the resulting float32 embeddings.
 
@@ -172,6 +212,7 @@ def _bank_digest(
         prompts: Rendered prompts in encoding order.
         spans: Prompt ranges pooled for each class.
         embeddings: Pooled class vectors in name order.
+        template_embeddings: Per-template class vectors before averaging.
 
     Returns:
         SHA-256 digest of the provenance and tensor bytes.
@@ -186,4 +227,5 @@ def _bank_digest(
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
     digest.update(embeddings.detach().cpu().contiguous().numpy().tobytes())
+    digest.update(template_embeddings.detach().cpu().contiguous().numpy().tobytes())
     return digest.hexdigest()

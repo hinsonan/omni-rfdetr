@@ -146,12 +146,22 @@ def train_epoch(
     pending = 0
     avg_positives: float | None = None
     text_embeddings = text.embeddings.to(device).float()
+    template_embeddings = (
+        text.template_embeddings.to(device).float() if text.template_embeddings is not None else None
+    )
     progress = _progress(loader, data, recipe, epoch, train=True)
     for batch_index, batch in enumerate(progress):
         if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
             break
         images = batch["image"].to(device)
-        boxes, scores, feature_map = _query_embeddings(model, images, text_embeddings, device, precision)
+        boxes, scores, feature_map = _query_embeddings(
+            model,
+            images,
+            text_embeddings,
+            device,
+            precision,
+            template_embeddings=template_embeddings,
+        )
         targets, stats = _targets(boxes, batch, len(text.names), recipe, device)
         combined_scores, combined_targets, mixup_loss = _with_gt_supervision(
             model,
@@ -163,6 +173,7 @@ def train_epoch(
             device,
             precision,
             mixup_alpha=recipe.mixup_alpha if recipe.mixup_weight > 0 else None,
+            template_embeddings=template_embeddings,
         )
         if recipe.federated_negatives is not None:
             combined_targets = _sample_federated_negatives(combined_targets, recipe.federated_negatives)
@@ -271,14 +282,22 @@ def validate_epoch(
     top_k = LVIS_MAX_DETS if use_lvis else 100
     class_to_index = {name: idx for idx, name in enumerate(classes)}
     lvis_predictions: list[dict[str, Any]] = []
-    text_embeddings = text.embeddings.to(device).float()
+    text_embeddings, template_embeddings, text_prepared = _prepared_text(model, text, device)
     with torch.no_grad():
         progress = _progress(loader, data, recipe, 0, train=False)
         for batch_index, batch in enumerate(progress):
             if recipe.limit_batches is not None and batch_index >= recipe.limit_batches:
                 break
             image_tensor = batch["image"].to(device)
-            boxes, scores, _ = _query_embeddings(model, image_tensor, text_embeddings, device, precision)
+            boxes, scores, _ = _query_embeddings(
+                model,
+                image_tensor,
+                text_embeddings,
+                device,
+                precision,
+                template_embeddings=template_embeddings,
+                text_prepared=text_prepared,
+            )
             targets, stats = _targets(boxes, batch, len(classes), recipe, device)
             scaled = scores if scale is None else scale.exp() * scores
             result = focal_alignment_loss(
@@ -352,7 +371,7 @@ def _encode_queries(
     images: Tensor,
     device: torch.device,
     precision: str,
-) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | Sequence[Tensor] | None]:
     """Run the frozen detector's query encoder and return boxes, regions and context.
 
     Args:
@@ -371,7 +390,9 @@ def _encode_queries(
     bf16_frozen = device.type == "cuda" and precision == "bf16"
     context_encoder: Any = getattr(model, "encode_queries_with_context", None)
     if callable(context_encoder):
-        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=bf16_frozen):
+        # The frozen forward runs under no_grad inside the model, while pooling the
+        # encoder levels stays outside it so multi-level fusion receives gradients.
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=bf16_frozen):
             boxes, pooled, queries, feature_map = context_encoder(images)
         return boxes, pooled, queries, feature_map
     encoder: Any = getattr(model, "encode_queries", None)
@@ -400,13 +421,46 @@ def _prompt_head(model: nn.Module) -> nn.Module:
     return head
 
 
+def _prepared_text(
+    model: nn.Module,
+    text: TextBank,
+    device: torch.device,
+) -> tuple[Tensor, Tensor | None, bool]:
+    """Prepare one text bank once for validation without gradient tracking.
+
+    Args:
+        model: Detector owning the prompt head that folds and adapts text vectors.
+        text: Frozen base class bank.
+        device: Device the embeddings are placed on.
+
+    Returns:
+        ``(embeddings, template_embeddings, prepared)`` for scoring calls; when a
+        prompt head prepared the bank, template embeddings are ``None`` and
+        ``prepared`` is true.
+    """
+    head = _prompt_head(model)
+    embeddings = text.embeddings.to(device).float()
+    template_embeddings = (
+        text.template_embeddings.to(device).float() if text.template_embeddings is not None else None
+    )
+    prepare = getattr(head, "prepare_text", None)
+    if callable(prepare) and callable(getattr(head, "score", None)):
+        with torch.no_grad():
+            embeddings = prepare(embeddings, template_embeddings)
+        return embeddings, None, True
+    return embeddings, template_embeddings, False
+
+
 def _query_embeddings(
     model: nn.Module,
     images: Tensor,
     text_embeddings: Tensor,
     device: torch.device,
     precision: str,
-) -> tuple[Tensor, Tensor, Tensor | None]:
+    *,
+    template_embeddings: Tensor | None = None,
+    text_prepared: bool = False,
+) -> tuple[Tensor, Tensor, Tensor | Sequence[Tensor] | None]:
     """Pool frozen queries, adapt them and score against the text bank.
 
     Args:
@@ -415,10 +469,12 @@ def _query_embeddings(
         text_embeddings: Frozen ``[classes, 768]`` float32 embeddings on ``device``.
         device: Device the batch and autocast context use.
         precision: Requested arithmetic mode; autocast runs on CUDA only.
+        template_embeddings: Optional per-template ``[classes, K, 768]`` embeddings.
+        text_prepared: Whether ``text_embeddings`` already passed ``prepare_text``.
 
     Returns:
         ``[B,Q,4]`` normalized xyxy boxes, ``[B,Q,C]`` float32 cosine scores,
-        and the optional ``[B,384,Hf,Wf]`` encoder feature map.
+        and the optional ``[B,384,Hf,Wf]`` or map-list encoder features.
     """
     boxes, pooled, queries, feature_map = _encode_queries(model, images, device, precision)
     num_queries = boxes.shape[1]
@@ -429,7 +485,13 @@ def _query_embeddings(
     scorer = getattr(head, "score", None)
     with torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled):
         if callable(scorer):
-            _, raw_scores = scorer(pooled, text_embeddings, queries=query_ctx)
+            _, raw_scores = scorer(
+                pooled,
+                text_embeddings,
+                queries=query_ctx,
+                template_embeddings=template_embeddings,
+                prepared=text_prepared,
+            )
             scores = raw_scores
         else:
             adapted = head(pooled, queries=query_ctx) if query_ctx is not None else head(pooled)
@@ -441,13 +503,15 @@ def _with_gt_supervision(
     model: nn.Module,
     scores: Tensor,
     targets: Tensor,
-    feature_map: Tensor | None,
+    feature_map: Tensor | Sequence[Tensor] | None,
     batch: dict[str, Any],
     text_embeddings: Tensor,
     device: torch.device,
     precision: str,
     *,
     mixup_alpha: float | None = None,
+    template_embeddings: Tensor | None = None,
+    text_prepared: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor | None]:
     """Append jittered GT-box pooled scores and targets when a feature map is available.
 
@@ -455,12 +519,14 @@ def _with_gt_supervision(
         model: Detector owning ``prompt_head`` with ``pool_regions``.
         scores: ``[B,Q,C]`` query cosine scores.
         targets: ``[B,Q,C]`` query focal targets.
-        feature_map: Optional ``[B,384,Hf,Wf]`` encoder map from the frozen backbone.
+        feature_map: Optional ``[B,384,Hf,Wf]`` encoder map or map list from the frozen backbone.
         batch: Collated batch holding per-image GT ``boxes``, ``labels``, and optional ``federated``.
         text_embeddings: Frozen ``[classes, 768]`` float32 embeddings on ``device``.
         device: Training device.
         precision: Requested arithmetic mode.
         mixup_alpha: Optional Beta concentration parameter for ProxyDet classwise mixup.
+        template_embeddings: Optional per-template ``[classes, K, 768]`` embeddings.
+        text_prepared: Whether ``text_embeddings`` already passed ``prepare_text``.
 
     Returns:
         Combined ``[N,C]`` scores, ``[N,C]`` targets, and optional ProxyDet mixup loss.
@@ -481,7 +547,12 @@ def _with_gt_supervision(
     scorer = getattr(head, "score", None)
     with torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled):
         if callable(scorer):
-            gt_norm, raw_gt_scores = scorer(gt_pooled, text_embeddings)
+            gt_norm, raw_gt_scores = scorer(
+                gt_pooled,
+                text_embeddings,
+                template_embeddings=template_embeddings,
+                prepared=text_prepared,
+            )
             gt_scores = raw_gt_scores
         else:
             gt_adapted = head(gt_pooled)

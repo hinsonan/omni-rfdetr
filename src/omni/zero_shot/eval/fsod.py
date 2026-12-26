@@ -418,10 +418,12 @@ def _text_bank(
     Returns:
         A ``siglip2`` text support bank.
     """
+    from omni.prompts import prepare_text_support
     from omni.zero_shot.core.text import build_text_bank
 
     template, templates = resolve_eval_templates(config.template, checkpoint)
-    return build_text_bank(classes, template, templates=templates, device=device).support(model)
+    support = build_text_bank(classes, template, templates=templates, device=device).support(model)
+    return prepare_text_support(support, getattr(model, "prompt_head", None))
 
 
 def _absolute_rows(rows: Sequence[dict[str, Any]], root: Path) -> list[dict[str, Any]]:
