@@ -305,6 +305,35 @@ svg { max-width: 100%; display: block; }
 button.code-mini, a.code-mini { text-decoration: none; }
 .flow-node .codehint { display: block; margin-top: 5px; font-size: 9.5px; color: var(--cyan); font-family: var(--mono); }
 
+
+/* math of components */
+.math-card { display: flex; flex-direction: column; }
+.math-card h3 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.math-num { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 22px; padding: 0 6px; border-radius: 6px; background: rgba(77,217,255,.12); border: 1px solid rgba(77,217,255,.3); color: var(--cyan); font-family: var(--mono); font-size: 11px; font-weight: 700; }
+.math-num.v15 { background: rgba(92,230,160,.12); border-color: rgba(92,230,160,.32); color: var(--green); }
+.eq { font-family: "Cambria Math", "STIX Two Math", Georgia, "Times New Roman", serif; background: #08101e; border: 1px solid #1f2f4d; border-left: 3px solid var(--cyan); border-radius: 8px; padding: 11px 13px; margin: 8px 0 11px; font-size: 13.8px; line-height: 1.85; overflow-x: auto; color: #e6f2ff; white-space: normal; }
+.eq.green { border-left-color: var(--green); }
+.eq .lbl { display: inline-block; font-family: var(--sans); font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--cyan); font-weight: 700; margin-right: 8px; vertical-align: middle; }
+.eq.green .lbl { color: var(--green); }
+.eq .line { display: block; }
+.eq var { font-style: italic; color: #d6ecff; }
+.eq sub, .eq sup { font-size: 0.72em; line-height: 0; }
+.why { color: var(--muted); font-size: 12.8px; margin: 0 0 8px; }
+.why strong { color: var(--text); }
+.why:last-child { margin-bottom: 0; }
+.mini-facts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 8px; }
+.mini-facts span { font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); background: #0d1629; border-radius: 999px; padding: 2px 8px; }
+.math-chain { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.math-step { border: 1px solid var(--line); background: #0d1629; border-radius: 9px; padding: 9px 10px; }
+.math-step strong { display: block; font-size: 12px; color: var(--text); }
+.math-step code { display: inline-block; margin-top: 4px; font-size: 10px; color: var(--cyan); background: transparent; border: 0; padding: 0; }
+@media (max-width: 1080px) {
+  .math-chain { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .math-chain { grid-template-columns: 1fr; }
+}
+
 </style>
 </head>
 <body>
@@ -323,6 +352,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
       <button class="nav-link" data-target="pipeline"><span class="ico">→</span> Model flow</button>
       <button class="nav-link" data-target="code-graph"><span class="ico">⌘</span> Graph &amp; code</button>
       <button class="nav-link" data-target="pieces"><span class="ico">⬡</span> Prompt head pieces</button>
+      <button class="nav-link" data-target="math"><span class="ico">∂</span> Math of components</button>
       <button class="nav-link" data-target="text"><span class="ico">Aa</span> Text bank &amp; templates</button>
       <button class="nav-link" data-target="training"><span class="ico">∑</span> Training &amp; loss</button>
       <button class="nav-link" data-target="eval"><span class="ico">✓</span> Eval &amp; calibration</button>
@@ -686,7 +716,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
     <section class="section" id="pieces">
       <div class="kicker">PromptHead anatomy</div>
       <h2 class="title">Every piece and what it does</h2>
-      <p class="lede">The prompt head has a v13 core (912,609 params) plus three optional v15 residual modules (374,017 params). All optional modules are zero-initialized, so a fresh v15 head starts as exact v13 behavior.</p>
+      <p class="lede">The prompt head has a v13 core (912,609 params) plus three optional v15 residual modules (374,017 params). All optional modules are zero-initialized, so a fresh v15 head starts as exact v13 behavior. <button class="btn code-mini math-link" data-math="math-chain" style="margin-top:6px">See the math of every component →</button></p>
 
       <div class="grid g2">
         <div class="card">
@@ -767,6 +797,164 @@ button.code-mini, a.code-mini { text-decoration: none; }
           </ul>
           <button class="btn code-mini code-link" data-code="checkpoint_load">view checkpoint loader</button>
         </div>
+      </div>
+    </section>
+
+
+    <!-- MATH -->
+    <section class="section" id="math">
+      <div class="kicker">Equations behind every piece</div>
+      <h2 class="title">Math of each added component</h2>
+      <p class="lede">The frozen RF-DETR features are constants. Everything below is the trainable head that sits on top: four v13-core pieces plus the three v15 upgrades, followed by the scoring and training math. Each card shows the exact formula the code computes and why that operation helps open-vocabulary detection.</p>
+
+      <div class="card flat" id="math-chain" style="margin-bottom:14px">
+        <div class="formula">F<sub>ℓ</sub>, b<sub>q</sub>, q → p<sub>fused</sub> → h′ → e<sub>q</sub> → e<sub>q</sub><sup>+</sup> → S = E U<sup>T</sup> → p = σ(e<sup>τ</sup>S + β)</div>
+        <div class="small muted">Notation: <code>q</code> = frozen decoder query vector (256-d), <code>b<sub>q</sub></code> = its normalized box, <code>F<sub>ℓ</sub></code> = frozen encoder map at level ℓ (1 = shallowest, 4 = deepest, 384-d), <code>C</code> = vocabulary size, <code>Q</code> = number of queries. <code>normalize</code> is L2 normalization.</div>
+        <div class="math-chain">
+          <div class="math-step"><strong>1 · Region</strong>pool frozen maps<span><code>0 params</code></span></div>
+          <div class="math-step"><strong>2 · Fuse</strong>levels + query<span><code>v15 + v13 core</code></span></div>
+          <div class="math-step"><strong>3 · Project</strong>384 → 768, unit norm<span><code>591,104 params</code></span></div>
+          <div class="math-step"><strong>4 · Refine</strong>attend over class bank<span><code>200,640 params</code></span></div>
+          <div class="math-step"><strong>5 · Score</strong>cosine + calibration<span><code>2 scalars</code></span></div>
+        </div>
+      </div>
+
+      <div class="grid g2">
+        <div class="card math-card" id="math-pool">
+          <h3><span class="math-num">01</span> ROIAlign region pooling <button class="btn code-mini code-link" data-code="prompts_pool">view code</button></h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">pool</span><var>p</var><sub>ℓ</sub>(<var>q</var>) = (1/49) Σ<sub>i=1</sub><sup>7</sup> Σ<sub>j=1</sub><sup>7</sup> ROIAlign<sub>7×7</sub>(<var>F</var><sub>ℓ</sub>, <var>b</var><sub>q</sub>)[i, j] ∈ ℝ<sup>384</sup></span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> a fixed 7×7 grid is bilinearly sampled inside the query box on each frozen feature map, then averaged to one 384-d vector per box. <strong>Why it helps:</strong> it reads a region descriptor directly from the single frozen forward pass — no crop re-encoding, no extra backbone. Spatial averaging keeps the descriptor stable to small box shifts and part positions, while 7×7 preserves coarse layout.</p>
+          <div class="mini-facts"><span>0 params</span><span>runs per query</span><span>frozen maps only</span></div>
+        </div>
+
+        <div class="card math-card" id="math-multilevel">
+          <h3><span class="math-num v15">02 · v15</span> Multi-level encoder fusion <button class="btn code-mini code-link" data-code="prompts_level_fusion">view code</button></h3>
+          <div class="eq green">
+            <span class="line"><span class="lbl">fusion</span><var>p</var><sub>fused</sub> = <var>p</var><sub>4</sub> + Σ<sub>ℓ=1</sub><sup>3</sup> <var>M</var><sub>ℓ</sub>(<var>p</var><sub>ℓ</sub>)</span>
+            <span class="line"><var>M</var><sub>ℓ</sub>(<var>x</var>) = <var>W</var><sub>ℓ</sub><sup>(2)</sup> GELU(<var>W</var><sub>ℓ</sub><sup>(1)</sup> <var>x</var>), &nbsp; <var>W</var><sub>ℓ</sub><sup>(2)</sup> = 0 at init</span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> the deepest map supplies the semantic base; each shallower map passes through a 384→64→384 bottleneck and is added as a residual. <strong>Why it helps:</strong> shallow maps carry fine spatial detail and edges, while the deep map carries class-level semantics — useful for small and rare objects. Because <var>W</var><sub>ℓ</sub><sup>(2)</sup> is zero-initialized, <var>M</var><sub>ℓ</sub>(<var>x</var>) = 0 at step 0, so training starts exactly at the v13 deepest-only head and only learns shallow contributions the data supports.</p>
+          <div class="mini-facts"><span>3 × 49,600 = 148,800 params</span><span>3 extra ROIAligns</span><span>still one base forward</span></div>
+        </div>
+
+        <div class="card math-card" id="math-query">
+          <h3><span class="math-num">03</span> Query-gated fusion <button class="btn code-mini code-link" data-code="prompts_forward">view code</button></h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">query</span><var>q̂</var> = LN<sub>q</sub>(<var>q</var>), &nbsp; <var>h</var> = LN<sub>p</sub>(<var>p</var><sub>fused</sub>)</span>
+            <span class="line"><var>g</var> = tanh(<var>α</var> + MLP(<var>q̂</var>)) ∈ ℝ<sup>384</sup></span>
+            <span class="line"><var>h′</var> = <var>h</var> + <var>g</var> ⊙ <var>W</var><sub>q</sub> <var>q̂</var>, &nbsp; <var>W</var><sub>q</sub>: 256 → 384</span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> a bounded tanh gate combines a learned scalar <var>α</var> and a small MLP of the decoder query to decide, per channel, how much query context to inject into the pooled region. <strong>Why it helps:</strong> the decoder query already encodes the detector's learned hypothesis about what that box contains; injecting it through a residual lets a box that is ambiguous from appearance alone borrow semantic context. Zero-init (<var>α</var> = 0 and zero MLP output, so <var>g</var> = 0) makes <var>h′</var> = <var>h</var> initially, preserving the v13 path.</p>
+          <div class="mini-facts"><span>119,585 params</span><span>tanh bounded injection</span><span>identity at init</span></div>
+        </div>
+
+        <div class="card math-card" id="math-region-adapter">
+          <h3><span class="math-num">04</span> Region adapter <button class="btn code-mini code-link" data-code="prompts_forward">view code</button></h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">region</span><var>e</var> = normalize(<var>W</var><sub>2</sub> Dropout(GELU(<var>W</var><sub>1</sub> <var>h′</var>))) ∈ ℝ<sup>768</sup></span>
+            <span class="line"><var>W</var><sub>1</sub> ∈ ℝ<sup>512×384</sup>, &nbsp; <var>W</var><sub>2</sub> ∈ ℝ<sup>768×512</sup>, &nbsp; ‖<var>e</var>‖<sub>2</sub> = 1</span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> a two-layer nonlinear projection maps the 384-d detector feature into the frozen SigLIP 2 768-d space, then L2-normalizes it. <strong>Why it helps:</strong> RF-DETR features and SigLIP text vectors live in unrelated spaces; a single linear map cannot undo that nonlinear mismatch, while GELU + dropout learns a robust bridge. L2 normalization puts regions on the unit sphere so the dot product with a unit class vector is exactly cosine similarity in [−1, 1]. This is the main capacity of the head and is trained from random init.</p>
+          <div class="mini-facts"><span>591,104 params</span><span>nonlinear + dropout</span><span>unit-sphere output</span></div>
+        </div>
+
+        <div class="card math-card" id="math-template">
+          <h3><span class="math-num v15">05 · v15</span> Learned template weighting <button class="btn code-mini code-link" data-code="prompts_template_weighter">view code</button></h3>
+          <div class="eq green">
+            <span class="line"><span class="lbl">fold</span><var>û</var><sub>c,k</sub> = <var>t</var><sub>c,k</sub> / ‖<var>t</var><sub>c,k</sub>‖<sub>2</sub></span>
+            <span class="line"><var>ℓ</var><sub>c,k</sub> = <var>w</var><sub>2</sub><sup>T</sup> GELU(<var>W</var><sub>1</sub> LN(<var>û</var><sub>c,k</sub>)) + <var>b</var><sub>2</sub>, &nbsp; <var>w</var><sub>2</sub> = 0 at init</span>
+            <span class="line"><var>a</var><sub>c,k</sub> = exp(<var>ℓ</var><sub>c,k</sub>) / Σ<sub>j</sub> exp(<var>ℓ</var><sub>c,j</sub>)</span>
+            <span class="line"><var>t̄</var><sub>c</sub> = normalize(Σ<sub>k</sub> <var>a</var><sub>c,k</sub> <var>t</var><sub>c,k</sub>)</span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> for each class <var>c</var> and each of the 9 templates <var>k</var>, a tiny scorer produces a logit; a per-class softmax turns them into weights over the template vectors, which are mixed and re-normalized. <strong>Why it helps:</strong> prompt phrasing is class-dependent — e.g. “a photo of a {class}” may fit one category better than “a {class}”. Learning one query-independent mix per class captures that prior without conditioning on the image. Because the mix depends only on the class, it folds into a single vector per class and is cached once per vocabulary, so image-time cost is zero. At init logits are 0, so weights are uniform (1/9) and the output is the plain average.</p>
+          <div class="mini-facts"><span>26,177 params</span><span>cached per vocabulary</span><span>0 image-time cost</span></div>
+        </div>
+
+        <div class="card math-card" id="math-text-adapter">
+          <h3><span class="math-num v15">06 · v15</span> Cached residual text adapter <button class="btn code-mini code-link" data-code="prompts_text_adapter">view code</button></h3>
+          <div class="eq green">
+            <span class="line"><span class="lbl">text</span><var>x</var><sub>c</sub> = normalize(<var>t̄</var><sub>c</sub>)</span>
+            <span class="line"><var>u</var><sub>c</sub> = normalize(<var>x</var><sub>c</sub> + <var>W</var><sub>u</sub> GELU(<var>W</var><sub>d</sub> LN(<var>x</var><sub>c</sub>)))</span>
+            <span class="line"><var>W</var><sub>d</sub> ∈ ℝ<sup>128×768</sup>, &nbsp; <var>W</var><sub>u</sub> ∈ ℝ<sup>768×128</sup>, &nbsp; <var>W</var><sub>u</sub> = 0 at init</span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> a low-rank residual adapter shifts each frozen SigLIP class vector, then re-normalizes to the unit sphere. <strong>Why it helps:</strong> the region adapter is newly trained, while the text tower is frozen from pretraining — the two spaces still have a domain gap. A 128-d bottleneck residual can rotate text directions toward the learned region subspace without discarding the pretrained semantic geometry. Zero-initializing <var>W</var><sub>u</sub> makes <var>u</var><sub>c</sub> = <var>x</var><sub>c</sub> at step 0. Because it is class-only, it is applied once on CPU when the vocabulary is prepared and cached forever; per-image cost is zero and only 199,040 parameters are added.</p>
+          <div class="mini-facts"><span>199,040 params</span><span>low-rank 128-d</span><span>cached once, CPU</span></div>
+        </div>
+
+        <div class="card math-card" id="math-cross-attn">
+          <h3><span class="math-num">07</span> Query→text cross-attention <button class="btn code-mini code-link" data-code="prompts_cross_attn">view code</button></h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">attend</span><var>q</var><sub>q</sub> = <var>W</var><sub>Q</sub> LN(<var>e</var><sub>q</sub>) ∈ ℝ<sup>64</sup>, &nbsp; <var>k</var><sub>c</sub> = <var>W</var><sub>K</sub> LN(<var>u</var><sub>c</sub>), &nbsp; <var>v</var><sub>c</sub> = <var>W</var><sub>V</sub> LN(<var>u</var><sub>c</sub>)</span>
+            <span class="line"><var>a</var><sub>q,c</sub> = exp(<var>q</var><sub>q</sub><sup>T</sup> <var>k</var><sub>c</sub> / √64) / Σ<sub>c′</sub> exp(<var>q</var><sub>q</sub><sup>T</sup> <var>k</var><sub>c′</sub> / √64)</span>
+            <span class="line"><var>e</var><sub>q</sub><sup>+</sup> = normalize(<var>e</var><sub>q</sub> + <var>W</var><sub>O</sub> Σ<sub>c</sub> <var>a</var><sub>q,c</sub> <var>v</var><sub>c</sub>), &nbsp; <var>W</var><sub>O</sub> = 0 at init</span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> a single-head, 64-d bottleneck attention lets each query embedding read a weighted combination of all class vectors in the target vocabulary and adds that context as a residual. <strong>Why it helps:</strong> scoring one class at a time ignores relations between classes; attention lets similar classes share evidence and lets the query sharpen which feature dimensions matter for this vocabulary — while still producing independent per-class scores. <var>W</var><sub>O</sub> = 0 makes the residual exactly zero at initialization, so v13 scoring is recovered at step 0. Cost is only O(<var>Q</var>·<var>C</var>·64) per image, tiny next to the frozen ViT forward, and the 64-d bottleneck keeps it at 200,640 parameters.</p>
+          <div class="mini-facts"><span>200,640 params</span><span>1 head · 64-d bottleneck</span><span>per image, O(Q·C·64)</span></div>
+        </div>
+
+        <div class="card math-card" id="math-cosine">
+          <h3><span class="math-num">08</span> Cosine score matrix <button class="btn code-mini code-link" data-code="prompts_score">view code</button></h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">score</span><var>S</var> = <var>E</var> <var>U</var><sup>T</sup> ∈ ℝ<sup>Q×C</sup>, &nbsp; <var>S</var><sub>q,c</sub> = <var>e</var><sub>q</sub><sup>+</sup> · <var>u</var><sub>c</sub> = cos(<var>e</var><sub>q</sub><sup>+</sup>, <var>u</var><sub>c</sub>)</span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> one matrix multiply between the normalized query embeddings and the cached normalized class bank. <strong>Why it helps:</strong> the prompt head learns a shared metric space, not a fixed classifier. The class bank can be swapped for 337 novel classes or 1,203 base ∪ novel classes with no retraining and no new parameters; every score stays bounded in [−1, 1]. A per-class softmax would couple classes together, whereas LVIS images can contain multiple classes — independent per-class similarities match multi-label detection.</p>
+          <div class="mini-facts"><span>no class-specific weights</span><span>swap bank = zero-shot</span><span>per-class independent</span></div>
+        </div>
+
+        <div class="card math-card" id="math-calibration">
+          <h3><span class="math-num">09</span> Calibration and threshold <button class="btn code-mini code-link" data-code="eval_decode">view code</button></h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">calibrate</span><var>z</var><sub>q,c</sub> = exp(<var>τ</var>) <var>S</var><sub>q,c</sub> + <var>β</var>, &nbsp; <var>p</var><sub>q,c</sub> = σ(<var>z</var><sub>q,c</sub>) = 1 / (1 + exp(−<var>z</var><sub>q,c</sub>))</span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> two learned scalars — temperature <var>τ</var> (raw parameter, so the multiplier is exp(<var>τ</var>)) and bias <var>β</var> — map cosine similarity to a calibrated probability. v16 learned <code>logit_scale = 2.91917777</code> (exp(<var>τ</var>) ≈ 18.53) and <code>logit_bias = −4.59281</code>. <strong>Why it helps:</strong> LVIS scoring compares about <var>Q</var> × <var>C</var> ≈ 300 × 1,203 pairs per image, overwhelmingly negatives. Temperature sharpens the cosine ranking, bias sets the positive/negative prior, and focal training keeps gradients informative. Because both are class-agnostic scalars, they transfer to novel classes and cannot memorize base-class frequencies. Decoding keeps <var>p</var> &gt; 0.001, caps pre-NMS candidates, applies per-class NMS at IoU 0.5, and keeps at most 300 boxes.</p>
+          <div class="mini-facts"><span>2 learned scalars</span><span>class-agnostic</span><span>0 new detection weights</span></div>
+        </div>
+
+        <div class="card math-card" id="math-objective">
+          <h3><span class="math-num">10</span> Training objective <button class="btn code-mini code-link" data-code="losses_focal">view code</button></h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">focal</span>L<sub>focal</sub> = (1 / max(1, N<sub>+</sub>)) [ Σ<sub>+</sub> α(1−p)<sup>γ</sup>(−log p) + Σ<sub>−</sub> (1−α) p<sup>γ</sup>(−log(1−p)) ]</span>
+            <span class="line"><span class="lbl">mixup</span>λ ~ Beta(0.4, 0.4), &nbsp; ẽ = normalize(λe<sub>i</sub> + (1−λ)e<sub>π(i)</sub>), &nbsp; t̃ = normalize(λt<sub>y_i</sub> + (1−λ)t<sub>y_π(i)</sub>)</span>
+            <span class="line">L<sub>mix</sub> = mean(1 − ẽ·t̃), &nbsp; L = L<sub>focal</sub> + 0.5 L<sub>mix</sub></span>
+          </div>
+          <p class="why"><strong>What it computes:</strong> each query/class pair is an independent sigmoid decision with target 1 (positive), 0 (background) or −1 (ignored). Focal loss down-weights easy examples by (1−p)<sup>γ</sup> or p<sup>γ</sup> and balances positives with α = 0.25, γ = 2. GT boxes add positive rows with ±5% jitter; Hungarian matching with a 0.3–0.5 ignore band avoids contradictory labels; federated sampling keeps all positives and at most 64 negative class columns, masking the rest; mixup aligns interpolated region/text embeddings. When a microbatch has no positives the normalizer falls back to a running EMA floor rather than zero. <strong>Why it helps:</strong> LVIS has extreme positive-to-negative imbalance, noisy box proposals, and non-exhaustive negatives. These pieces focus capacity on hard confusions, supervise true box features directly, and smooth the vision–text geometry toward unseen compositions.</p>
+          <div class="mini-facts"><span>α = 0.25 · γ = 2.0</span><span>match 0.5 · ignore 0.3</span><span>≤64 negative columns</span></div>
+        </div>
+      </div>
+
+      <div class="grid g2" style="margin-top:14px">
+        <div class="card">
+          <h3>Zero-init equivalence at step 0</h3>
+          <table class="table">
+            <thead><tr><th>Component</th><th>Zero-initialized piece</th><th>Value at step 0</th></tr></thead>
+            <tbody>
+              <tr><td>Multi-level fusion</td><td>Final linear <var>W</var><sub>ℓ</sub><sup>(2)</sup></td><td><var>p</var><sub>fused</sub> = <var>p</var><sub>4</sub> (deepest only)</td></tr>
+              <tr><td>Query gate</td><td>Scalar <var>α</var> and last MLP linear</td><td><var>g</var> = 0, so <var>h′</var> = <var>h</var></td></tr>
+              <tr><td>Cross-attention</td><td>Output projection <var>W</var><sub>O</sub></td><td><var>e</var><sup>+</sup> = <var>e</var></td></tr>
+              <tr><td>Template weighting</td><td>Scorer output <var>w</var><sub>2</sub></td><td><var>a</var><sub>c,k</sub> = 1/9, plain average</td></tr>
+              <tr><td>Text adapter</td><td>Up projection <var>W</var><sub>u</sub></td><td><var>u</var><sub>c</sub> = normalize(<var>x</var><sub>c</sub>)</td></tr>
+            </tbody>
+          </table>
+          <p class="small muted" style="margin-top:10px">Only the region adapter and the base sigmoid calibration start from active random/initial values. Every new residual branch is a no-op at step 0, so training is a stable refinement of the v13 solution rather than a fresh random model.</p>
+        </div>
+
+        <div class="card">
+          <h3>Why the whole chain stays real-time</h3>
+          <ul class="clean">
+            <li><strong>Frozen forward:</strong> one RF-DETR encoder + decoder pass — unchanged cost dominates.</li>
+            <li><strong>ROIAlign:</strong> 4 small box-pooling ops on existing maps; no image crops re-encoded.</li>
+            <li><strong>Region head:</strong> three tiny MLPs (<var>Q</var> rows) plus one cross-attention at 64-d over <var>C</var> classes.</li>
+            <li><strong>Cached text path:</strong> template weighting and the text adapter run once per vocabulary on CPU and are stored as a <code>[C, 768]</code> matrix.</li>
+            <li><strong>Scoring:</strong> one <code>[Q, 768] × [768, C]</code> matrix multiply, then threshold and NMS.</li>
+          </ul>
+          <div class="callout good" style="margin-top:10px">No second image encoder, no multi-pass inference, no per-class retraining. Swapping the cached text bank swaps the vocabulary.</div>
+        </div>
+      </div>
+
+      <div class="callout warn" style="margin-top:14px">
+        <strong>Evidence scope:</strong> the mechanism of each component is exact from the implementation, but an isolated per-component ablation has not been run yet. The measured v13 → v15 gain at 312px (novel AP 13.27 → 14.25, base-val mAP50 32.98 → 34.26, generalized AP 16.21 → 15.93) is the combined effect of all three v15 upgrades, and resolution changes are a separate factor. Treat per-component gains as hypotheses until ablated independently.
       </div>
     </section>
 
@@ -1807,6 +1995,16 @@ button.code-mini, a.code-mini { text-decoration: none; }
       node.classList.add("active");
     }
     document.getElementById("code-workbench").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  /* ---------- math section links ---------- */
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest(".math-link");
+    if (!link) return;
+    event.preventDefault();
+    showSection("math");
+    const target = document.getElementById(link.dataset.math);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 
 })();
