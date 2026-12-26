@@ -35,7 +35,9 @@ Therefore:
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Omni v2 control (no adapter) | 5 | 31.41 | 15.26 | 11.98 | 13.01 | 19.22 | 12.31 |
 | Omni v8 rank-64 residual post-layer | 5 | 31.34 | 15.54 | 13.22 | 13.15 | 19.23 | 13.26 |
-| Omni v12 rank-16 LoRA + prompt head | 5 | 33.44 | **16.18** | 12.88 | **14.18** | **19.85** | **14.83** |
+| Omni v13 prompt-head only | 5 | 32.98 | **16.21** | **13.36** | 14.05 | 19.86 | 13.27 |
+| Omni v14 LoRA only (old prompt head) | 5 | 31.02 | 15.25 | 12.40 | 13.06 | 18.94 | 12.99 |
+| Omni v12 rank-16 LoRA + prompt head | 5 | 33.44 | 16.18 | 12.88 | **14.18** | **19.85** | **14.83** |
 | Omni v2 reference | 16 | 33.78 | 16.33 | 13.05 | 14.73 | 19.56 | 15.56 |
 
 ## Standard OV-LVIS literature (mask AP)
@@ -105,11 +107,14 @@ LVIS minival** at 640px (box detection table; not LVIS val):
   box AP is typically more forgiving than mask AP, so we must either evaluate
   masks for our model or evaluate published detectors as boxes on our exact
   evaluator before claiming any head-to-head result.
-- Against **box-AP LVIS zero-shot** references, our v12 generalized AP `16.18`
-  is close to YOLO-Worldv2-S `17.3` on LVIS val, and our generalized APr `12.88`
-  is above YOLO-Worldv2-S APr `11.3`. This comparison must be qualified heavily:
-  YOLO-World uses end-to-end training, external Objects365+GoldG data, 640px,
-  and a much larger detector backbone. It is **not** a matched-protocol win.
+- Against **box-AP LVIS zero-shot** references, our best equal-epoch result
+  (v13 prompt-head only) has generalized AP `16.21` and generalized APr `13.36`;
+  v12 (LoRA + prompt head) has generalized AP `16.18` / APr `12.88` and the best
+  novel-only AP `14.83`. The generalized AP is close to YOLO-Worldv2-S `17.3`
+  on LVIS val, and generalized APr is above YOLO-Worldv2-S APr `11.3`. This
+  comparison must be qualified heavily: YOLO-World uses end-to-end training,
+  external Objects365+GoldG data, 640px, and a much larger detector backbone.
+  It is **not** a matched-protocol win.
 - YOLOE's numbers are on LVIS minival, so they must not be mixed with LVIS val
   rows without re-evaluating them on the same split/evaluator.
 - For a fair paper table, evaluate any locally runnable external models
