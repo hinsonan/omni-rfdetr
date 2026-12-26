@@ -325,23 +325,17 @@ aliases for federated `AP50` and `AP`. The separate `benchmarks.novel` block sco
 the rare-only vocabulary. Sample-limited runs and runs with image failures are
 partial evaluations.
 
-## Experiment reports
+## Zero-shot ablation record
 
-- [Decoder adapter rank sweep](../../../docs/zero-shot-decoder-adapter-rank-sweep.md):
-  equal-epoch LVIS OVD ablation. Rank 64 is the best equal-epoch setting
-  (generalized AP 15.54 vs 15.26 control, generalized APr 13.22 vs 11.98);
-  larger ranks 128-1024 do not improve generalized AP. Rank 64 remains the default.
-- [Decoder adapter placement plan](../../../docs/zero-shot-decoder-adapter-placement-plan.md):
-  plan for keeping rank 64 and adding residual adapters at more decoder-layer
-  sites or layer subsets.
-- [Decoder LoRA + prompt-head result](../../../docs/zero-shot-lora-prompt-head-result.md):
-  5-epoch combined run. Generalized AP 16.18, novel AP 14.83; combined result
-  needs isolated ablations before attribution.
-- [LVIS / OV-LVIS model comparison](../../../docs/zero-shot-lvis-model-comparison.md):
-  our box-AP results beside standard OV-LVIS mask-AP papers and modern LVIS
-  box-AP zero-shot detectors, with protocol caveats.
-- [Proposal sidecar negative results](../../../docs/zero-shot-proposal-sidecar-negative-results.md):
-  rejected sidecar experiments.
+See [Zero-shot / OV-LVIS ablation record](../../../docs/zero-shot-ablation.md) for
+the consolidated decoder-adapter rank sweep, placement tests, LoRA/prompt-head
+ablations, rejected proposal sidecars, external comparison tables, and artifacts.
+
+Current best equal-epoch configuration is the **v13 prompt-head only** path
+(query-gated fusion, query-to-text cross-attention, 9 templates; generalized box
+AP 16.21, APr 13.36 at 5 epochs). Decoder residual rank scaling, all-site
+residual adapters, decoder LoRA, and proposal sidecars did not improve
+generalized OV-LVIS results.
 
 ## Notebooks
 
