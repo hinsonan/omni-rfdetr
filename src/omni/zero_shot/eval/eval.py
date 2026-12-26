@@ -675,11 +675,7 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
 
     device, precision = resolve_device_precision(config.device, config.precision, purpose="detection evaluation")
     model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
-    checkpoint = load_zero_shot_head(
-        model,
-        config.checkpoint,
-        activate_decoder_adapter=config.mode == "zsd",
-    )
+    checkpoint = load_zero_shot_head(model, config.checkpoint)
     jobs = _jobs(config, model, classes, checkpoint, device)
     protocol = _protocol(config, checkpoint)
     if lvis is not None:

@@ -34,13 +34,3 @@ patience: 3
 proto_weight: 0.0
 ways: 8
 shots: 5
-
-# Prompt-head improvements (query gating and query-to-text cross-attention).
-prompt_head_improvements: true
-
-# ZSD-only decoder adapters (disabled by default).
-decoder_adapter: false
-decoder_adapter_kind: residual
-decoder_adapter_rank: 64
-decoder_adapter_sites: layer
-decoder_adapter_layers: all

@@ -374,7 +374,7 @@ def _load_model(config: ZeroShotEvalConfig, device: Any) -> tuple[Any, dict[str,
     from omni.zero_shot.core.checkpoint import load_zero_shot_head
 
     model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
-    return model, load_zero_shot_head(model, config.checkpoint, activate_decoder_adapter=False)
+    return model, load_zero_shot_head(model, config.checkpoint)
 
 
 def _caller_checkpoint(config: ZeroShotEvalConfig, model: Any) -> dict[str, Any]:

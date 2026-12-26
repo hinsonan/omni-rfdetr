@@ -58,12 +58,6 @@ _DETECT_RECIPE_FLAGS = (
     "max_logit_scale",
     "mixup_weight",
     "mixup_alpha",
-    "prompt_head_improvements",
-    "decoder_adapter",
-    "decoder_adapter_kind",
-    "decoder_adapter_rank",
-    "decoder_adapter_sites",
-    "decoder_adapter_layers",
     "patience",
     "proto_weight",
     "ways",
@@ -130,33 +124,6 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--max-logit-scale", type=float)
     detect.add_argument("--mixup-weight", type=float)
     detect.add_argument("--mixup-alpha", type=float)
-    detect.add_argument(
-        "--no-prompt-head-improvements",
-        dest="prompt_head_improvements",
-        action="store_false",
-        default=None,
-        help="Disable query-gated fusion and query-to-text cross-attention for ablation",
-    )
-    detect.add_argument(
-        "--decoder-adapter",
-        action="store_true",
-        default=None,
-        help="Enable ZSD-only residual adapters on the frozen decoder side stream",
-    )
-    detect.add_argument(
-        "--decoder-adapter-kind",
-        choices=("residual", "lora"),
-        help="Decoder adapter kind: post-output residual adapters or LoRA projection deltas",
-    )
-    detect.add_argument("--decoder-adapter-rank", type=int)
-    detect.add_argument(
-        "--decoder-adapter-sites",
-        help="Comma-separated decoder sites: layer, self_attn, cross_attn, ffn, sublayers or all",
-    )
-    detect.add_argument(
-        "--decoder-adapter-layers",
-        help="Decoder layer selector: all, firstN, lastN or comma-separated zero-based indices",
-    )
     detect.add_argument("--patience", type=int)
     detect.add_argument("--proto-weight", type=float, help="Reserved episodic loss weight; keep zero")
     detect.add_argument("--ways", type=int)

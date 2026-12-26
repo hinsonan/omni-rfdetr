@@ -119,10 +119,6 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--match-iou`, `--ignore-iou` | Hungarian assignment band |
 | `--focal-alpha`, `--focal-gamma` | Sigmoid focal loss |
 | `--federated-negatives`, `--max-logit-scale`, `--mixup-weight`, `--mixup-alpha` | Tier 1 OVD regularization |
-| `--decoder-adapter`, `--decoder-adapter-rank` | ZSD-only decoder adapters on the frozen decoder side stream |
-| `--decoder-adapter-kind` | `residual` post-output adapters or `lora` low-rank deltas on decoder cross-attention and FFN projections (default `residual`) |
-| `--decoder-adapter-sites` | Residual sites: `layer`, `self_attn`, `cross_attn`, `ffn`, `sublayers`/`all`; LoRA sites: `cross_attn`, `ffn`, `all` (default `layer`/`all` per kind) |
-| `--decoder-adapter-layers` | Layers to adapt: `all`, `firstN`, `lastN` or comma-separated zero-based indices (default `all`) |
 | `--patience` | Early stop on the base validation split |
 | `--proto-weight`, `--ways`, `--shots` | Reserved; keep `proto-weight` at 0 |
 | `--limit-samples`, `--limit-batches` | Smoke limits |
@@ -156,7 +152,7 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 
 | Flag | Meaning |
 |---|---|
-| `--mode {zsd,fsod,standard}` | Partition and class bank to score; checkpoint decoder adapters activate only for `zsd` |
+| `--mode {zsd,fsod,standard}` | Partition and class bank to score |
 | `--generalized` | Base ∪ novel bank for `zsd`; requires a test split that retains base annotations |
 | `--alpha` | Text weight in `alpha·text + (1-alpha)·visual` |
 | `--shots` | Few-shot counts reported as one curve |
@@ -328,14 +324,13 @@ partial evaluations.
 ## Zero-shot ablation record
 
 See [Zero-shot / OV-LVIS ablation record](../../../docs/zero-shot-ablation.md) for
-the consolidated decoder-adapter rank sweep, placement tests, LoRA/prompt-head
-ablations, rejected proposal sidecars, external comparison tables, and artifacts.
+the historical negative results and external comparison tables. Removed
+experimental code (decoder adapters/LoRA and proposal sidecars) is documented
+there but is no longer part of the runtime or CLI.
 
-Current best equal-epoch configuration is the **v13 prompt-head only** path
-(query-gated fusion, query-to-text cross-attention, 9 templates; generalized box
-AP 16.21, APr 13.36 at 5 epochs). Decoder residual rank scaling, all-site
-residual adapters, decoder LoRA, and proposal sidecars did not improve
-generalized OV-LVIS results.
+The current implementation is the **v13 prompt-head** path: query-gated
+region/query fusion, query-to-text cross-attention, and the 9-template text bank
+(generalized box AP 16.21, APr 13.36 at 5 epochs on `seg-nano`).
 
 ## Notebooks
 

@@ -176,28 +176,6 @@ def test_prompt_head_improvements_start_as_base_path_then_update() -> None:
     ):
         assert module.weight.grad is not None
         assert module.weight.grad.abs().sum() > 0
-    head.set_prompt_head_improvements(False)
-    disabled_refined, disabled_scores = head.score(features, text, queries=queries)
-    torch.testing.assert_close(disabled_refined, base)
-    torch.testing.assert_close(disabled_scores, base @ text.T)
-
-
-def test_decoder_adapter_placement_recipe_validation() -> None:
-    recipe = zero_shot_recipe(decoder_adapter_sites="sublayers", decoder_adapter_layers="last2")
-    assert recipe.decoder_adapter_sites == "sublayers"
-    assert recipe.decoder_adapter_layers == "last2"
-    lora = zero_shot_recipe(decoder_adapter_kind="lora", decoder_adapter_sites="all")
-    assert lora.decoder_adapter_kind == "lora"
-    for bad in (
-        {"decoder_adapter_sites": "bogus"},
-        {"decoder_adapter_kind": "bogus"},
-        {"decoder_adapter_kind": "lora", "decoder_adapter_sites": "layer"},
-        {"decoder_adapter_layers": "0,0"},
-        {"decoder_adapter_layers": "first0"},
-        {"decoder_adapter_layers": ""},
-    ):
-        with pytest.raises(ValueError):
-            zero_shot_recipe(**bad)
 
 
 def test_limits_and_accumulation_shape_the_epoch() -> None:

@@ -5,6 +5,11 @@ experiments on Omni-RF-DETR. It consolidates the decoder-adapter rank sweep,
 placement tests, LoRA and prompt-head ablations, rejected proposal sidecars, and
 external LVIS/OV-LVIS comparison notes.
 
+The decoder-adapter/LoRA code, proposal sidecar code, and their CLI flags have
+been removed from the runtime; this document preserves their results as
+negative-result history. The current implementation contains only the v13
+prompt-head path.
+
 ## Scope and constraints
 
 - RF-DETR Seg base weights stay frozen; fixed-class `det` / `seg` outputs remain

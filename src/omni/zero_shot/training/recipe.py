@@ -60,14 +60,6 @@ class ZeroShotRecipe:
     max_logit_scale: float | None = None
     mixup_weight: float = 0.0
     mixup_alpha: float = 0.4
-    # Prompt-head improvements (query gating and query-to-text cross-attention).
-    prompt_head_improvements: bool = True
-    # Optional ZSD-only decoder adapters.
-    decoder_adapter: bool = False
-    decoder_adapter_kind: str = "residual"
-    decoder_adapter_rank: int = 64
-    decoder_adapter_sites: str = "layer"
-    decoder_adapter_layers: str = "all"
     # Validation, selection and optional episodes.
     val_fraction: float = 0.1
     patience: int = 3
@@ -158,21 +150,6 @@ class ZeroShotRecipe:
             raise ValueError("federated_negatives must be positive or omitted.")
         if self.mixup_weight < 0 or self.mixup_alpha <= 0:
             raise ValueError("mixup_weight must be nonnegative and mixup_alpha must be positive.")
-        if not isinstance(self.prompt_head_improvements, bool):
-            raise ValueError("prompt_head_improvements must be a boolean.")
-        if self.decoder_adapter_rank < 1:
-            raise ValueError("decoder_adapter_rank must be positive.")
-        if self.decoder_adapter_kind not in {"residual", "lora"}:
-            raise ValueError("decoder_adapter_kind must be 'residual' or 'lora'.")
-        if not isinstance(self.decoder_adapter_sites, str) or not isinstance(self.decoder_adapter_layers, str):
-            raise ValueError("decoder_adapter_sites and decoder_adapter_layers must be strings.")
-        from omni.zero_shot.core.decoder_adapter import (
-            parse_decoder_adapter_sites,
-            validate_decoder_adapter_layers,
-        )
-
-        parse_decoder_adapter_sites(self.decoder_adapter_sites, kind=self.decoder_adapter_kind)
-        validate_decoder_adapter_layers(self.decoder_adapter_layers)
 
     def _validate_limits(self) -> None:
         """Allow the sample and batch caps to be omitted but not set below one.

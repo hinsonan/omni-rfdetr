@@ -119,117 +119,6 @@ class PromptHead(nn.Module):
             nn.Linear(512, SIGLIP_DIM),
         )
         self.text_cross_attn = TextCrossAttention(SIGLIP_DIM)
-        self.prompt_head_improvements = True
-        self.decoder_adapter: nn.Module | None = None
-        self.decoder_adapter_active = False
-
-    def set_prompt_head_improvements(self, enabled: bool) -> None:
-        """Enable or disable query-gated fusion and query-to-text cross-attention.
-
-        Args:
-            enabled: Whether the newer prompt-head paths are active.
-        """
-        self.prompt_head_improvements = bool(enabled)
-
-    def enable_decoder_adapter(
-        self,
-        *,
-        num_layers: int,
-        hidden_dim: int,
-        rank: int = 64,
-        dropout: float = 0.0,
-        sites: str | tuple[str, ...] = "layer",
-        layers: str | tuple[int, ...] | None = "all",
-        kind: str = "residual",
-        transformer: nn.Module | None = None,
-    ) -> nn.Module:
-        """Attach a ZSD-only decoder side stream to this head.
-
-        Args:
-            num_layers: Number of frozen decoder layers in the transformer.
-            hidden_dim: Decoder hidden width (``d_model``).
-            rank: Bottleneck rank for residual or LoRA adapters.
-            dropout: Dropout inside each adapter.
-            sites: Decoder sites: residual uses ``layer``, ``self_attn``,
-                ``cross_attn``, ``ffn``; LoRA uses ``cross_attn``, ``ffn`` or
-                ``all``.
-            layers: Decoder layers to adapt: ``all``, ``firstN``, ``lastN``,
-                comma-separated zero-based indices, or a sequence of indices.
-            kind: ``residual`` post-output adapters or ``lora`` projection deltas.
-            transformer: Frozen transformer needed to size LoRA projection adapters.
-
-        Returns:
-            The attached decoder adapter module.
-
-        Raises:
-            ValueError: If an existing adapter has a different configuration or
-                LoRA is requested without a transformer.
-        """
-        from omni.zero_shot.core.decoder_adapter import (
-            DecoderAdapterSideStream,
-            DecoderLoRASideStream,
-            parse_decoder_adapter_layers,
-            parse_decoder_adapter_sites,
-        )
-
-        if kind not in {"residual", "lora"}:
-            raise ValueError("Decoder adapter kind must be 'residual' or 'lora'.")
-        parsed_sites = parse_decoder_adapter_sites(sites, kind=kind)
-        parsed_layers = parse_decoder_adapter_layers(layers, num_layers)
-        existing: Any = self.decoder_adapter
-        if existing is not None:
-            current = (
-                existing.num_layers,
-                existing.hidden_dim,
-                existing.rank,
-                existing.dropout,
-                existing.kind,
-                existing.sites,
-                existing.layer_ids,
-            )
-            requested = (num_layers, hidden_dim, rank, dropout, kind, parsed_sites, parsed_layers)
-            if current != requested:
-                raise ValueError("Decoder adapter is already attached with a different configuration.")
-            return cast(nn.Module, self.decoder_adapter)
-        if kind == "lora" and transformer is None:
-            raise ValueError("LoRA decoder adapters require the frozen transformer to size projections.")
-        device = next(self.adapter.parameters()).device
-        dtype = next(self.adapter.parameters()).dtype
-        decoder_adapter: nn.Module
-        if kind == "lora":
-            decoder_adapter = DecoderLoRASideStream(
-                num_layers=num_layers,
-                hidden_dim=hidden_dim,
-                rank=rank,
-                dropout=dropout,
-                sites=parsed_sites,
-                layers=parsed_layers,
-                transformer=transformer,
-            ).to(device=device, dtype=dtype)
-        else:
-            decoder_adapter = DecoderAdapterSideStream(
-                num_layers=num_layers,
-                hidden_dim=hidden_dim,
-                rank=rank,
-                dropout=dropout,
-                sites=parsed_sites,
-                layers=parsed_layers,
-            ).to(device=device, dtype=dtype)
-        self.decoder_adapter = decoder_adapter
-        return decoder_adapter
-
-    def set_decoder_adapter_active(self, active: bool) -> None:
-        """Enable or disable the attached decoder side stream without removing weights.
-
-        Args:
-            active: Whether ZSD query encoding should run the decoder adapters.
-
-        Raises:
-            ValueError: If enabling a head that has no decoder adapter attached.
-        """
-        if active and self.decoder_adapter is None:
-            raise ValueError("Cannot activate decoder adapter before attaching it.")
-        self.decoder_adapter_active = bool(active and self.decoder_adapter is not None)
 
     @staticmethod
     def pool_regions(feature: Tensor, boxes: list[Tensor]) -> Tensor:
@@ -263,10 +152,7 @@ class PromptHead(nn.Module):
             if queries.shape[-1] != self.query_dim:
                 raise ValueError(f"Query width {queries.shape[-1]} does not match the head's {self.query_dim}.")
             normalized_query = self.query_norm(queries.to(dtype))
-            if self.prompt_head_improvements:
-                gate = (self.query_gate.to(dtype) + self.query_gate_mlp(normalized_query)).tanh()
-            else:
-                gate = self.query_gate.to(dtype).tanh()
+            gate = (self.query_gate.to(dtype) + self.query_gate_mlp(normalized_query)).tanh()
             hidden = hidden + gate * self.query_proj(normalized_query)
         projected: Tensor = self.adapter(hidden)
         return F.normalize(projected.float(), dim=-1)
@@ -281,8 +167,6 @@ class PromptHead(nn.Module):
         Returns:
             L2-normalized refined region embeddings in float32.
         """
-        if not self.prompt_head_improvements:
-            return embeddings
         text = F.normalize(
             text_embeddings.to(device=embeddings.device, dtype=embeddings.dtype),
             dim=-1,
