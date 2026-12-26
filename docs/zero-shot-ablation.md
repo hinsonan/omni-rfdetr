@@ -183,67 +183,68 @@ Sidecar artifacts were removed except the v2 checkpoints and v2 5-epoch control.
   generalized box AP/APr is the only reasonable metric-type match to
   YOLO-World/YOLOE, still with training-protocol caveats.
 
-### Standard OV-LVIS literature (mask AP)
+### OV-LVIS / LVIS benchmark comparison — all models
 
-| Method | Backbone | Extra data | AP^m | AP_r^m | AP_c^m | AP_f^m | Source |
-|---|---|---|---:|---:|---:|---:|---|
-| ViLD | RN50-FPN | CLIP | 22.5 | 16.1 | 20.0 | 28.3 | OV-DETR project table |
-| ViLD-Ens | RN50-FPN | CLIP | 25.5 | 16.6 | 24.6 | 30.3 | CoDet Table 1 / F-VLM |
-| RegionCLIP | RN50-C4 | Caption | 28.2 | 17.1 | 27.4 | 34.0 | CoDet Table 1 |
-| DetPro | RN50-FPN | CLIP | 25.9 | 19.8 | 25.6 | 28.9 | CoDet Table 1 |
-| OV-DETR | RN50-C4 | Caption | 26.6 | 17.4 | 25.0 | 32.5 | CoDet / OV-DETR |
-| PromptDet | RN50-FPN | Caption | 21.4 | 19.0 | 18.5 | 25.8 | CoDet Table 1 |
-| Detic | RN50 | Caption | 30.9 | 19.5 | — | — | CoDet Table 1 |
-| F-VLM | RN50-FPN | CLIP | 24.2 | 18.6 | — | — | F-VLM Table 1 |
-| VLDet | RN50 | Caption | 30.1 | 21.7 | 29.8 | 34.3 | CoDet Table 1 |
-| BARON | RN50-FPN | CLIP | 27.6 | 22.6 | 27.6 | 29.8 | CoDet Table 1 |
-| OADP | RN50 | CLIP | 26.0 | 19.9 | 26.0 | 28.7 | RALF Table 2 |
-| OADP + RALF | RN50 | CLIP + retrieval/LLM | 26.6 | 21.9 | 26.2 | 29.1 | RALF Table 2 |
-| CoDet | RN50 | Caption (CC3M) | 30.7 | 23.4 | 30.0 | 34.6 | CoDet Table 1 |
-| F-VLM | RN50x64 | CLIP | 34.9 | 32.8 | — | — | F-VLM Table 1 |
-| OWL-ViT | ViT-L/14 | Web image-text | 34.7 | 25.6 | — | — | CLIPSelf Table A7 |
-| RO-ViT | ViT-L/16 | CLIP/contrastive | 34.0 | 32.1 | — | — | CLIPSelf Table A7 |
-| CFM-ViT | ViT-L/16 | CLIP/contrastive | 36.6 | 33.9 | — | — | CLIPSelf Table A7 |
-| F-ViT + CLIPSelf | ViT-L/14 | CLIP + self-distill | 35.1 | 34.9 | 34.6 | 35.6 | CLIPSelf Table A7 |
-| CoDet | Swin-B | Caption (CC3M) | 39.2 | 29.4 | 39.5 | 43.0 | CoDet Table 1 |
-| CoDet | EVA02-L | Caption (CC3M) | 44.7 | 37.0 | 46.3 | 46.3 | CoDet Table 1 |
+This single table places the current Omni model beside the published OV-LVIS
+literature and modern LVIS zero-shot detectors. **Read the Metric and Eval columns
+before comparing numbers**: standard OV-LVIS papers report mask AP, while Omni
+and YOLO-World/YOLOE report box AP. YOLOE numbers are on LVIS minival, not val.
 
-CORA notes: CORA RN50x4 `AP_r = 22.2`; CORA+ `AP_r = 28.1` with extra pseudo-box
-data (CORA paper, mask AP). The source used did not list overall AP for CORA.
+| Method | Backbone / model | Training data | Metric | Eval set | AP | APr | APc | APf | Source |
+|---|---|---|---|---|---:|---:|---:|---:|---|
+| **Omni v13 prompt-head only (ours)** | Seg-nano, frozen RF-DETR | LVIS base only | **Box AP** | LVIS v1 val | **16.21** | **13.36** | 14.05 | 19.86 | this repo |
+| Omni v2 16-ep reference (ours) | Seg-nano, frozen RF-DETR | LVIS base only | Box AP | LVIS v1 val | 16.33 | 13.05 | 14.73 | 19.56 | this repo |
+| Omni v12 LoRA + prompt head (ours) | Seg-nano, frozen RF-DETR | LVIS base only | Box AP | LVIS v1 val | 16.18 | 12.88 | 14.18 | 19.85 | this repo |
+| YOLO-Worldv2-S | YOLOv8-S, 640px | O365 + GoldG | Box AP | LVIS val 1.0 | 17.3 | 11.3 | 14.9 | 22.7 | YOLO-World repo |
+| YOLO-Worldv2-M | YOLOv8-M, 640px | O365 + GoldG | Box AP | LVIS val 1.0 | 23.5 | 17.1 | 20.0 | 30.1 | YOLO-World repo |
+| YOLO-Worldv2-L | YOLOv8-L, 640px | O365 + GoldG | Box AP | LVIS val 1.0 | 26.0 | 18.6 | 23.0 | 32.6 | YOLO-World repo |
+| YOLO-Worldv2-L | YOLOv8-L, 640px | O365 + GoldG + CC3M-Lite | Box AP | LVIS val 1.0 | 26.6 | 20.3 | 23.2 | 33.2 | YOLO-World repo |
+| YOLO-Worldv2-L (CLIP-Large) | YOLOv8-L, 640px | O365 + GoldG | Box AP | LVIS val 1.0 | 27.1 | 19.9 | 23.9 | 33.9 | YOLO-World repo |
+| YOLO-Worldv2-X | YOLOv8-X, 640px | O365 + GoldG + CC3M-Lite | Box AP | LVIS val 1.0 | 28.4 | 20.6 | 25.6 | 35.0 | YOLO-World repo |
+| YOLO-Worldv2-XL | YOLOv8-XL, 640px | O365 + GoldG + CC3M-Lite | Box AP | LVIS val 1.0 | 29.1 | 21.1 | 26.3 | 35.8 | YOLO-World repo |
+| YOLOE-v8-S | YOLOE-v8-S, 12M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 27.9 | 22.3 | 27.8 | 29.0 | YOLOE repo |
+| YOLOE-v8-M | YOLOE-v8-M, 27M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 32.6 | 26.9 | 31.9 | 34.4 | YOLOE repo |
+| YOLOE-v8-L | YOLOE-v8-L, 45M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 35.9 | 33.2 | 34.8 | 37.3 | YOLOE repo |
+| YOLOE-11-S | YOLOE-11-S, 10M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 27.5 | 21.4 | 26.8 | 29.3 | YOLOE repo |
+| YOLOE-11-M | YOLOE-11-M, 21M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 33.0 | 26.9 | 32.5 | 34.5 | YOLOE repo |
+| YOLOE-11-L | YOLOE-11-L, 26M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 35.2 | 29.1 | 35.0 | 36.5 | YOLOE repo |
+| ViLD | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 22.5 | 16.1 | 20.0 | 28.3 | OV-DETR project table |
+| ViLD-Ens | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 25.5 | 16.6 | 24.6 | 30.3 | CoDet Table 1 / F-VLM |
+| RegionCLIP | RN50-C4 | Caption | Mask AP | OV-LVIS val | 28.2 | 17.1 | 27.4 | 34.0 | CoDet Table 1 |
+| DetPro | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 25.9 | 19.8 | 25.6 | 28.9 | CoDet Table 1 |
+| OV-DETR | RN50-C4 | Caption | Mask AP | OV-LVIS val | 26.6 | 17.4 | 25.0 | 32.5 | CoDet / OV-DETR |
+| PromptDet | RN50-FPN | Caption | Mask AP | OV-LVIS val | 21.4 | 19.0 | 18.5 | 25.8 | CoDet Table 1 |
+| Detic | RN50 | Caption | Mask AP | OV-LVIS val | 30.9 | 19.5 | — | — | CoDet Table 1 |
+| F-VLM | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 24.2 | 18.6 | — | — | F-VLM Table 1 |
+| VLDet | RN50 | Caption | Mask AP | OV-LVIS val | 30.1 | 21.7 | 29.8 | 34.3 | CoDet Table 1 |
+| BARON | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 27.6 | 22.6 | 27.6 | 29.8 | CoDet Table 1 |
+| OADP | RN50 | CLIP | Mask AP | OV-LVIS val | 26.0 | 19.9 | 26.0 | 28.7 | RALF Table 2 |
+| OADP + RALF | RN50 | CLIP + retrieval/LLM | Mask AP | OV-LVIS val | 26.6 | 21.9 | 26.2 | 29.1 | RALF Table 2 |
+| CoDet | RN50 | Caption (CC3M) | Mask AP | OV-LVIS val | 30.7 | 23.4 | 30.0 | 34.6 | CoDet Table 1 |
+| CORA | RN50x4 | CLIP | Mask AP | OV-LVIS val | — | 22.2 | — | — | CORA paper |
+| CORA+ | RN50x4 | CLIP + pseudo boxes | Mask AP | OV-LVIS val | — | 28.1 | — | — | CORA paper |
+| F-VLM | RN50x64 | CLIP | Mask AP | OV-LVIS val | 34.9 | 32.8 | — | — | F-VLM Table 1 |
+| F-ViT | ViT-B/16 | CLIP | Mask AP | OV-LVIS val | 15.4 | 11.5 | 12.3 | 20.6 | CLIPSelf Table A7 |
+| F-ViT | ViT-L/14 | CLIP | Mask AP | OV-LVIS val | 28.7 | 24.2 | 27.9 | 31.5 | CLIPSelf Table A7 |
+| F-ViT + CLIPSelf | ViT-B/16 | CLIP + self-distill | Mask AP | OV-LVIS val | 25.2 | 25.3 | 21.8 | 29.1 | CLIPSelf Table A7 |
+| F-ViT + CLIPSelf | ViT-L/14 | CLIP + self-distill | Mask AP | OV-LVIS val | 35.1 | 34.9 | 34.6 | 35.6 | CLIPSelf Table A7 |
+| OWL-ViT | ViT-L/14 | Web image-text | Mask AP | OV-LVIS val | 34.7 | 25.6 | — | — | CLIPSelf Table A7 |
+| RO-ViT | ViT-L/16 | CLIP/contrastive | Mask AP | OV-LVIS val | 34.0 | 32.1 | — | — | CLIPSelf Table A7 |
+| CFM-ViT | ViT-L/16 | CLIP/contrastive | Mask AP | OV-LVIS val | 36.6 | 33.9 | — | — | CLIPSelf Table A7 |
+| CoDet | Swin-B | Caption (CC3M) | Mask AP | OV-LVIS val | 39.2 | 29.4 | 39.5 | 43.0 | CoDet Table 1 |
+| CoDet | EVA02-L | Caption (CC3M) | Mask AP | OV-LVIS val | 44.7 | 37.0 | 46.3 | 46.3 | CoDet Table 1 |
 
-### Modern LVIS box-AP zero-shot detectors
+Interpretation:
 
-YOLO-World v2 official repo (`docs/yoloworld_v2_results.md`), box AP on LVIS
-val 1.0 at 640px:
-
-| Model | Pretrain data | AP | APr | APc | APf |
-|---|---|---:|---:|---:|---:|
-| YOLO-Worldv2-S | O365 + GoldG | 17.3 | 11.3 | 14.9 | 22.7 |
-| YOLO-Worldv2-M | O365 + GoldG | 23.5 | 17.1 | 20.0 | 30.1 |
-| YOLO-Worldv2-L | O365 + GoldG | 26.0 | 18.6 | 23.0 | 32.6 |
-| YOLO-Worldv2-L | O365 + GoldG + CC3M-Lite | 26.6 | 20.3 | 23.2 | 33.2 |
-| YOLO-Worldv2-L (CLIP-Large) | O365 + GoldG | 27.1 | 19.9 | 23.9 | 33.9 |
-| YOLO-Worldv2-X | O365 + GoldG + CC3M-Lite | 28.4 | 20.6 | 25.6 | 35.0 |
-| YOLO-Worldv2-XL | O365 + GoldG + CC3M-Lite | 29.1 | 21.1 | 26.3 | 35.8 |
-
-YOLOE official repo (`THU-MIG/yoloe`), text-prompt fixed AP on **LVIS minival**
-(not LVIS val), 640px:
-
-| Model | Params | Pretrain data | AP | APr | APc | APf |
-|---|---:|---|---:|---:|---:|---:|
-| YOLOE-v8-S | 12M | O365 + GoldG + GQA/Flickr | 27.9 | 22.3 | 27.8 | 29.0 |
-| YOLOE-v8-M | 27M | O365 + GoldG + GQA/Flickr | 32.6 | 26.9 | 31.9 | 34.4 |
-| YOLOE-v8-L | 45M | O365 + GoldG + GQA/Flickr | 35.9 | 33.2 | 34.8 | 37.3 |
-| YOLOE-11-S | 10M | O365 + GoldG + GQA/Flickr | 27.5 | 21.4 | 26.8 | 29.3 |
-| YOLOE-11-M | 21M | O365 + GoldG + GQA/Flickr | 33.0 | 26.9 | 32.5 | 34.5 |
-| YOLOE-11-L | 26M | O365 + GoldG + GQA/Flickr | 35.2 | 29.1 | 35.0 | 36.5 |
-
-Interpretation: v13 generalized AP `16.21` / APr `13.36` is close to
-YOLO-Worldv2-S `17.3` AP / `11.3` APr in metric type, but YOLO-World uses
-end-to-end training, external Objects365+GoldG, 640px and a larger detector. This
-is an external reference, not a matched-protocol win. Standard OV-LVIS mask-AP
-tables require mask evaluation for our model or box evaluation of their models
-before direct comparison.
+- Our v13 generalized box AP `16.21` / APr `13.36` is close to YOLO-Worldv2-S
+  `17.3` AP / `11.3` APr in box-AP metric type. This is not a matched-protocol
+  comparison: YOLO-World trains end-to-end with external Objects365+GoldG data at
+  640px and a larger backbone.
+- Standard OV-LVIS mask-AP tables require mask evaluation for our model or box
+  evaluation of those models through our exact evaluator before direct
+  comparison.
+- YOLOE rows are LVIS minival box AP and must not be mixed with LVIS val rows
+  without re-evaluation.
 
 ## Recommended next steps
 
