@@ -21,6 +21,38 @@ ENCODER_LEVELS = 4
 LEVEL_FUSION_BOTTLENECK = 64
 
 
+def calibrate_prompt_scores(
+    scores: Tensor,
+    logit_scale: float | None = None,
+    logit_bias: float | None = None,
+    *,
+    class_bias: Tensor | None = None,
+) -> Tensor:
+    """Map cosine prompt scores to calibrated probabilities with a learned sigmoid.
+
+    Args:
+        scores: Raw cosine similarity scores of any shape.
+        logit_scale: Optional log-temperature; ``exp(logit_scale)`` multiplies scores.
+        logit_bias: Optional scalar bias added before the sigmoid.
+        class_bias: Optional per-class additive offset applied to logits or raw scores.
+
+    Returns:
+        Float32 calibrated probabilities when either calibration scalar is given,
+        otherwise the scores with any ``class_bias`` applied.
+    """
+    values = scores.float()
+    if logit_scale is not None or logit_bias is not None:
+        scale_val = math.exp(float(logit_scale)) if logit_scale is not None else 1.0
+        bias_val = float(logit_bias) if logit_bias is not None else 0.0
+        logits = scale_val * values + bias_val
+        if class_bias is not None:
+            logits = logits + class_bias.to(device=logits.device, dtype=logits.dtype)
+        return torch.sigmoid(logits)
+    if class_bias is not None:
+        return values + class_bias.to(device=values.device, dtype=values.dtype)
+    return values
+
+
 @dataclass(frozen=True)
 class PromptSupport:
     """Cached CPU class vectors; labels index the prompt outputs, not COCO IDs.

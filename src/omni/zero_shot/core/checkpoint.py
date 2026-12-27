@@ -144,14 +144,19 @@ def load_zero_shot_head(
             text_adapter=bool(recipe.get("text_adapter", True)),
             template_weighting=bool(recipe.get("template_weighting", True)),
         )
+    logit_scale = _scalar(checkpoint["logit_scale"], "logit_scale")
+    logit_bias = _scalar(checkpoint["logit_bias"], "logit_bias")
+    setter = getattr(model, "set_prompt_calibration", None)
+    if callable(setter):
+        setter(logit_scale, logit_bias)
     return {
         "checkpoint": str(Path(path).resolve()),
         "sha256": sha256(path),
         "training_status": status,
         "base_fingerprint": checkpoint["base_fingerprint"],
         "resolution": resolution,
-        "logit_scale": _scalar(checkpoint["logit_scale"], "logit_scale"),
-        "logit_bias": _scalar(checkpoint["logit_bias"], "logit_bias"),
+        "logit_scale": logit_scale,
+        "logit_bias": logit_bias,
         "text": text,
         "metadata": checkpoint.get("metadata", {}),
     }

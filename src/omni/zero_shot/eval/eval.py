@@ -187,16 +187,14 @@ def decode_query_scores(
     import torch
     from torchvision.ops import batched_nms  # type: ignore[import-untyped]
 
-    values = scores.float()
-    if logit_scale is not None or logit_bias is not None:
-        scale_val = math.exp(logit_scale) if logit_scale is not None else 1.0
-        bias_val = logit_bias if logit_bias is not None else 0.0
-        logits = scale_val * values + bias_val
-        if class_bias is not None:
-            logits = logits + class_bias.to(device=logits.device, dtype=logits.dtype)
-        values = torch.sigmoid(logits)
-    elif class_bias is not None:
-        values = values + class_bias.to(device=values.device, dtype=values.dtype)
+    from omni.models.prompts import calibrate_prompt_scores
+
+    values = calibrate_prompt_scores(
+        scores,
+        logit_scale,
+        logit_bias,
+        class_bias=class_bias,
+    )
     width, height = image_size
     scale = boxes.new_tensor([width, height, width, height], dtype=torch.float32)
     absolute = boxes.float() * scale

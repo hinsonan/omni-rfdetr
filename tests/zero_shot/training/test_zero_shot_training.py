@@ -381,10 +381,15 @@ def test_one_epoch_writes_auditable_artifacts(tmp_path: Path) -> None:
     assert "logit_bias" in state["head"]
     assert "logit_bias" in payload
 
+    seen_calibration: list[tuple[float, float]] = []
+    model.set_prompt_calibration = lambda scale, bias: seen_calibration.append((scale, bias))
     loaded = load_zero_shot_head(model, output / "checkpoints" / "best_model" / "best_model.pt")
     assert loaded["training_status"] == "trained"
     assert loaded["text"]["dim"] == SIGLIP_DIM
     assert loaded["logit_bias"] == pytest.approx(payload["logit_bias"], abs=5e-7)
+    assert len(seen_calibration) == 1
+    assert seen_calibration[0][0] == pytest.approx(float(payload["logit_scale"]), abs=5e-7)
+    assert seen_calibration[0][1] == pytest.approx(float(payload["logit_bias"]), abs=5e-7)
     assert load_text_bank(output / "text_bank.pt").names == ("cat", "dog")
 
     # A checkpoint without logit_bias is rejected: there is no legacy fallback.

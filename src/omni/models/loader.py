@@ -70,7 +70,9 @@ def load_omni_model(
     Returns:
         A :class:`LoadedModel` holding the eval-mode ``OmniRFDETR`` and loaded
         checkpoint metadata (including ``logit_scale`` and ``logit_bias`` when a
-        prompt checkpoint was loaded).
+        prompt checkpoint was loaded). The model itself stores that calibration,
+        so ``model.predict(...)`` thresholds and returns calibrated probabilities
+        for SigLIP2 prompt banks.
 
     Raises:
         FileNotFoundError: If a specified checkpoint path does not exist.

@@ -1,5 +1,6 @@
 """Frozen RF-DETR Seg with optional depth and visual/text prompt branches."""
 
+import math
 import warnings
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -29,6 +30,7 @@ from omni.models.prompts import (
     SIGLIP_MODEL,
     PromptHead,
     PromptSupport,
+    calibrate_prompt_scores,
     encode_siglip_text,
     prepare_text_support,
 )
@@ -182,6 +184,8 @@ class OmniRFDETR(nn.Module):
         )
         query_dim = int(getattr(self.base.transformer, "d_model", 256))
         self.prompt_head = PromptHead(query_dim=query_dim) if prompts else None
+        self.prompt_logit_scale: float | None = None
+        self.prompt_logit_bias: float | None = None
         # Hash the frozen encoder once. Cached visual prototypes must not silently
         # cross variants/checkpoints; adapter fingerprints are checked separately.
         backbone: Any = self.base.backbone[0]
@@ -246,6 +250,26 @@ class OmniRFDETR(nn.Module):
     def feature_key(self) -> str:
         """Return the base/variant/resolution fingerprint required by PromptSupport."""
         return self._feature_key
+
+    def set_prompt_calibration(self, logit_scale: float, logit_bias: float = 0.0) -> None:
+        """Store the learned prompt calibration applied by ``predict``.
+
+        The values come from a zero-shot head checkpoint and remain plain Python
+        floats, so they do not change parameter state or base fingerprints.
+
+        Args:
+            logit_scale: Raw log-temperature from the checkpoint.
+            logit_bias: Scalar logit bias from the checkpoint.
+
+        Raises:
+            ValueError: If either calibration value is not finite.
+        """
+        scale = float(logit_scale)
+        bias = float(logit_bias)
+        if not math.isfinite(scale) or not math.isfinite(bias):
+            raise ValueError("Prompt calibration values must be finite.")
+        self.prompt_logit_scale = scale
+        self.prompt_logit_bias = bias
 
     @torch.no_grad()
     def encode_support(
@@ -662,14 +686,29 @@ class OmniRFDETR(nn.Module):
 
         Keys are boxes (N,4 xyxy), scores, labels (checkpoint class IDs), and optional
         boolean masks (N,H,W), and/or relative inverse ``depth`` (H,W), larger = nearer.
-        Prompt results have separate ``prompt_*`` keys; their cosine scores are
-        not probabilities and labels index ``support.labels``, not COCO classes.
-        Download remote images explicitly before calling this method.
+        Prompt results have separate ``prompt_*`` keys and labels index ``support.labels``.
+        When checkpoint calibration is loaded and ``support`` is a SigLIP2 bank,
+        ``prompt_scores`` are calibrated probabilities and ``prompt_threshold`` is a
+        probability in [0,1]; raw visual supports keep cosine scores and thresholds
+        in [-1,1]. Download remote images explicitly before calling this method.
         """
         if not 0 <= threshold <= 1:
             raise ValueError("threshold must be between 0 and 1.")
-        if not -1 <= prompt_threshold <= 1 or not 0 <= prompt_nms_iou <= 1 or prompt_top_k < 0:
-            raise ValueError("Use prompt_threshold in [-1,1], prompt_nms_iou in [0,1] and prompt_top_k >= 0.")
+        calibrated = (
+            support is not None
+            and support.space == "siglip2"
+            and (self.prompt_logit_scale is not None or self.prompt_logit_bias is not None)
+        )
+        if calibrated:
+            valid_prompt_threshold = 0.0 <= prompt_threshold <= 1.0
+            range_message = "[0,1]"
+        else:
+            valid_prompt_threshold = -1.0 <= prompt_threshold <= 1.0
+            range_message = "[-1,1]"
+        if not valid_prompt_threshold or not 0 <= prompt_nms_iou <= 1 or prompt_top_k < 0:
+            raise ValueError(
+                f"Use prompt_threshold in {range_message}, prompt_nms_iou in [0,1] and prompt_top_k >= 0."
+            )
         tasks = {tasks} if isinstance(tasks, str) else set(tasks)
         image, tensor = self._prepare_image(image)
         device = tensor.device
@@ -685,21 +724,43 @@ class OmniRFDETR(nn.Module):
         if "masks" in result:
             result["masks"] = result["masks"].squeeze(1)
         if "prompt_scores" in outputs:
-            score_matrix = outputs["prompt_scores"][0]
+            raw_scores = outputs["prompt_scores"][0]
+            score_matrix = (
+                calibrate_prompt_scores(raw_scores, self.prompt_logit_scale, self.prompt_logit_bias)
+                if calibrated
+                else raw_scores.float()
+            )
             center, extent = outputs["pred_boxes"][0].split(2, dim=-1)
             boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
-            valid = torch.isfinite(boxes).all(-1) & (boxes[:, 2:] > boxes[:, :2]).all(-1)
-            query_ids, labels = torch.where(valid[:, None] & (score_matrix > prompt_threshold))
-            scores = score_matrix[query_ids, labels]
-            selected = batched_nms(boxes[query_ids].float(), scores.float(), labels, prompt_nms_iou)
-            selected = selected[:prompt_top_k]
-            ids = query_ids[selected]
-            chosen_labels = labels[selected]
-            chosen_scores = scores[selected]
+            pixel_boxes = boxes * boxes.new_tensor([image.width, image.height] * 2)
+            valid = torch.isfinite(pixel_boxes).all(-1) & (pixel_boxes[:, 2:] > pixel_boxes[:, :2]).all(-1)
+            keep = (score_matrix > prompt_threshold) & torch.isfinite(score_matrix) & valid[:, None]
+            flat_indices = torch.nonzero(keep, as_tuple=False)
+            flat_scores = score_matrix[keep]
+            pre_nms_k = max(prompt_top_k * 10, 1000)
+            if len(flat_scores) > pre_nms_k:
+                flat_scores, top = torch.topk(flat_scores, pre_nms_k)
+                flat_indices = flat_indices[top]
+            if len(flat_scores) and prompt_top_k > 0:
+                query_ids = flat_indices[:, 0]
+                labels = flat_indices[:, 1]
+                selected = batched_nms(
+                    pixel_boxes[query_ids].float(),
+                    flat_scores.float(),
+                    labels,
+                    prompt_nms_iou,
+                )[:prompt_top_k]
+                ids = query_ids[selected]
+                chosen_labels = labels[selected]
+                chosen_scores = flat_scores[selected]
+            else:
+                ids = torch.empty(0, dtype=torch.long, device=device)
+                chosen_labels = ids
+                chosen_scores = score_matrix.new_zeros((0,))
             result.update(
-                prompt_boxes=(boxes[ids] * boxes.new_tensor([image.width, image.height] * 2)).cpu(),
+                prompt_boxes=pixel_boxes[ids].cpu(),
                 prompt_scores=chosen_scores.cpu(),
-                prompt_labels=chosen_labels.cpu(),
+                prompt_labels=chosen_labels.cpu().to(torch.int64),
                 prompt_query_ids=ids.cpu(),
             )
             if "prompt_seg" in tasks:
