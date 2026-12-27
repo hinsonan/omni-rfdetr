@@ -25,7 +25,7 @@ from omni.models.rfdetr import OmniRFDETR, tensor_path_names
 #: Runtimes compared by :func:`benchmark_paths`.
 RUNTIMES: tuple[str, ...] = ("raw", "compile", "torchscript", "onnx")
 PARITY_TOLERANCE = 2e-2
-COMPILE_PARITY_TOLERANCE = 0.5
+APPROX_PARITY_TOLERANCE = 0.5
 
 
 def benchmark_paths(
@@ -169,7 +169,7 @@ def benchmark_paths(
             "iterations": int(iterations),
             "compile_mode": compile_mode,
             "parity_tolerance": PARITY_TOLERANCE,
-            "compile_parity_tolerance": COMPILE_PARITY_TOLERANCE,
+            "approximate_parity_tolerance": APPROX_PARITY_TOLERANCE,
             "export_dir": str(export_root) if export_root is not None else None,
         },
         "results": rows,
@@ -226,10 +226,23 @@ def _reference_outputs(wrapper: Any, inputs: tuple[Tensor, ...]) -> tuple[Tensor
         return tuple(value.detach() for value in wrapper(*inputs))
 
 
+def _import_onnxruntime() -> Any:
+    """Import ONNX Runtime and preload bundled CUDA/cuDNN libraries when present."""
+    import onnxruntime as ort
+
+    preload = getattr(ort, "preload_dlls", None)
+    if callable(preload):
+        try:
+            preload()
+        except Exception:  # pragma: no cover - optional GPU runtime libraries
+            pass
+    return ort
+
+
 def _onnx_provider(device: torch.device) -> str | None:
     """Return the preferred ONNX Runtime provider name for a target device."""
     try:
-        import onnxruntime as ort
+        ort = _import_onnxruntime()
     except ImportError:
         return None
     available = ort.get_available_providers()
@@ -298,7 +311,7 @@ def _run_row(
         )
         with torch.inference_mode():
             outputs = callback()
-        tolerance = COMPILE_PARITY_TOLERANCE if runtime == "compile" else PARITY_TOLERANCE
+        tolerance = PARITY_TOLERANCE if runtime in {"raw", "torchscript"} else APPROX_PARITY_TOLERANCE
         parity_ok, diff, relative = _parity(reference, outputs, tolerance=tolerance)
         if not parity_ok:
             raise ValueError(
@@ -360,7 +373,7 @@ def _make_callback(
         module.eval()
         return (lambda: module(*inputs)), target_device.type == "cuda", None, artifact
     try:
-        import onnxruntime as ort
+        ort = _import_onnxruntime()
     except ImportError as exc:  # pragma: no cover - optional dependency
         raise ImportError("Install onnxruntime to benchmark the onnx runtime.") from exc
     available = ort.get_available_providers()

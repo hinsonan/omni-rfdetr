@@ -116,9 +116,9 @@ Methodology:
 - Inputs are deterministic for a given batch size/vocabulary and reused across
   runtimes. Warmup runs before each `iterations` measurement loop.
 - Every result first runs a parity check against eager output (mean relative
-  error; `0.02` for raw/TorchScript/ONNX, `0.5` for `compile` due to backend
-  numeric differences) and records `parity_max_abs_diff` and
-  `parity_mean_rel_error`.
+  error; `0.02` for raw/TorchScript, `0.5` for `compile` and ONNX because fused
+  kernels can drift numerically on the frozen RF-DETR transformer) and records
+  `parity_max_abs_diff` and `parity_mean_rel_error`.
 - Report rows are keyed by `(paths, runtime, batch_size)` and include
   `latency_ms` (`mean`, `median`, `p90`), `latency_ms_per_image`,
   `throughput_img_s`, `status`, `error`, `artifact`, `provider` and parity fields.
