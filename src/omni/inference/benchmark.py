@@ -98,15 +98,23 @@ def benchmark_paths(
             )
             for size in sizes
         }
-        references = {
-            size: _reference_outputs(wrapper, inputs) for size, inputs in inputs_by_batch.items()
-        }
+        references: dict[int, tuple[Tensor, ...]] = {}
+        reference_errors: dict[int, str] = {}
+        for size, inputs in inputs_by_batch.items():
+            try:
+                references[size] = _reference_outputs(wrapper, inputs)
+            except Exception as exc:
+                reference_errors[size] = f"{type(exc).__name__}: {exc}"
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         onnx_provider = _onnx_provider(target_device) if "onnx" in chosen_runtimes else None
         cpu_references: dict[int, tuple[Tensor, ...]] = {}
         if onnx_provider == "CPUExecutionProvider" and target_device.type != "cpu":
             wrapper.to("cpu")
             try:
                 for size in sizes:
+                    if size not in references:
+                        continue
                     cpu_inputs = make_inputs(
                         paths,
                         batch_size=size,
@@ -123,11 +131,16 @@ def benchmark_paths(
                 runtime, wrapper, compile_mode, dynamic=bool(dynamic_batch or len(sizes) > 1)
             )
             for size, inputs in inputs_by_batch.items():
-                reference = (
-                    cpu_references[size]
-                    if runtime == "onnx" and onnx_provider == "CPUExecutionProvider" and size in cpu_references
-                    else references[size]
-                )
+                if size in reference_errors:
+                    reference: tuple[Tensor, ...] = ()
+                    row_error: Exception | None = RuntimeError(f"eager reference failed: {reference_errors[size]}")
+                else:
+                    reference = (
+                        cpu_references[size]
+                        if runtime == "onnx" and onnx_provider == "CPUExecutionProvider" and size in cpu_references
+                        else references[size]
+                    )
+                    row_error = runtime_error
                 settings = {
                     "export_root": export_root,
                     "paths": paths,
@@ -141,7 +154,7 @@ def benchmark_paths(
                     runtime,
                     wrapper=wrapper,
                     compiled=compiled,
-                    runtime_error=runtime_error,
+                    runtime_error=row_error,
                     inputs=inputs,
                     reference=reference,
                     input_names=input_names,
@@ -337,6 +350,8 @@ def _run_row(
         )
     except Exception as exc:
         row["error"] = f"{type(exc).__name__}: {exc}"
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     return row
 
 
