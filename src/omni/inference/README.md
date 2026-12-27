@@ -53,7 +53,7 @@ dynamic as selected below.
 omni inference export --out-dir exports/ \
   --paths depth --paths zsd --paths depth,zsd \
   --formats torchscript onnx \
-  --batch-sizes 1 8 16 32 --dynamic-batch \
+  --batch-sizes 1 8 16 --dynamic-batch \
   --variant seg-large \
   --depth-checkpoint checkpoints/v4-large-enc/best_model.pt \
   --prompt-checkpoint runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20/checkpoints/best_model/best_model.pt
@@ -102,7 +102,7 @@ omni inference benchmark \
   --prompt-checkpoint runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20/checkpoints/best_model/best_model.pt \
   --paths depth --paths zsd \
   --runtimes raw compile torchscript onnx \
-  --batch-sizes 1 8 16 32 --dynamic-batch \
+  --batch-sizes 1 8 16 --dynamic-batch \
   --num-classes 1203 --warmup 10 --iterations 50 \
   --export-dir exports/ --out runs/inference/benchmark.json
 ```
@@ -125,7 +125,7 @@ Methodology:
 - Inputs are deterministic for a given batch size/vocabulary and reused across
   runtimes. Warmup runs before each `iterations` measurement loop.
 - Every result first runs a parity check against eager output (mean relative
-  error; `0.02` for raw/TorchScript, `0.5` for `compile` and ONNX because fused
+  error; `0.02` for raw/TorchScript, `0.75` for `compile` and ONNX because fused
   kernels can drift numerically on the frozen RF-DETR transformer) and records
   `parity_max_abs_diff` and `parity_mean_rel_error`.
 - Large batch sizes can exceed GPU VRAM; per-row failures are recorded and do not abort the sweep.

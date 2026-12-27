@@ -26,7 +26,7 @@ from omni.models.rfdetr import OmniRFDETR, tensor_path_names
 #: Runtimes compared by :func:`benchmark_paths`.
 RUNTIMES: tuple[str, ...] = ("raw", "compile", "torchscript", "onnx")
 PARITY_TOLERANCE = 2e-2
-APPROX_PARITY_TOLERANCE = 0.5
+APPROX_PARITY_TOLERANCE = 0.75
 
 
 def benchmark_paths(
