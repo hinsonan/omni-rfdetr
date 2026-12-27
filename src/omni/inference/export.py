@@ -235,21 +235,12 @@ def _export_groups(
 
 
 def _convert_onnx_mixed_fp16(path: Path) -> None:
-    """Convert an exported fp32 ONNX graph to mixed fp16 while keeping fp32 I/O and sensitive ops."""
+    """Convert an exported fp32 ONNX graph to mixed fp16 while keeping fp32 I/O."""
     import onnx
-    from onnxruntime.transformers.float16 import DEFAULT_OP_BLOCK_LIST, convert_float_to_float16
+    from onnxruntime.transformers.float16 import convert_float_to_float16
 
     model_proto = onnx.load(str(path))
-    block_list = list(
-        set(DEFAULT_OP_BLOCK_LIST)
-        | {"LayerNormalization", "Softplus", "Resize", "RoiAlign", "ReduceMean", "Softmax", "Pow"}
-    )
-    converted = convert_float_to_float16(
-        model_proto,
-        keep_io_types=True,
-        op_block_list=block_list,
-        disable_shape_infer=True,
-    )
+    converted = convert_float_to_float16(model_proto, keep_io_types=True)
     onnx.save(converted, str(path))
 
 
