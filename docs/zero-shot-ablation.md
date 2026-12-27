@@ -14,7 +14,9 @@ prompt-head path with three zero-initialized, real-time-preserving components:
 four-level frozen encoder pooling/fusion, a cached residual text adapter, and
 learned per-template text-bank weighting (all ablatable through recipe fields or
 `--no-*` train flags). All zero-initialized modules start as exact v13 behavior;
-their 312px (v15) and 648px (v16) held-out OV-LVIS numbers are recorded below.
+their 312px (v15), 576px (v17 seg-nano), 648px (v16), and 504px (v18 seg-large)
+held-out OV-LVIS numbers are recorded below. The two retained checkpoints are
+`seg-nano` 576px and `seg-large` 504px.
 
 ## Scope and constraints
 
@@ -32,20 +34,22 @@ their 312px (v15) and 648px (v16) held-out OV-LVIS numbers are recorded below.
   `max_dets=300`. Generalized uses base + novel classes; novel-only uses the 337
   novel classes and is easier than generalized APr.
 - All runs use `seg-nano`, seed 42, the same 5-epoch recipe, and base-validation
-  selection, except the 16-epoch v2 reference, the 648px v16 run noted below,
-  the 384/480/576/720px v17 resolution-sweep runs noted below, and the sidecar
-  runs noted below.
+  selection, except the 16-epoch v2 reference, the 648px v16 run, the
+  384/480/576/720px v17 resolution-sweep runs, the 504px v18 `seg-large` run,
+  and the sidecar runs noted below.
 - Runs are executed sequentially on the single GPU.
 
-## Current best
+## Retained models
 
-### Selected model: v17 at 576px
+Both retained checkpoints use the same real-time prompt-head recipe (v13 core +
+multi-level encoder fusion + cached residual text adapter + learned template
+weighting), no decoder adapter, seed 42, 5 epochs, and base-validation checkpoint
+selection. They differ only in the frozen RF-DETR Seg base and input resolution.
 
-`v17` at **576px** is the selected zero-shot checkpoint — the cost/accuracy knee
-from the resolution sweep. It uses the v15 real-time prompt-head recipe (v13 core
-+ multi-level encoder fusion + cached residual text adapter + learned template
-weighting), the frozen RF-DETR Seg-nano base, no decoder adapter, seed 42,
-5 epochs, and base-validation checkpoint selection.
+### Selected seg-nano model: v17 at 576px
+
+`v17` at **576px** is the retained cost/accuracy `seg-nano` checkpoint — the knee
+from the resolution sweep. It uses the frozen RF-DETR Seg-nano base.
 
 | Metric | Value |
 |---|---:|
@@ -60,19 +64,51 @@ weighting), the frozen RF-DETR Seg-nano base, no decoder adapter, seed 42,
 | Novel-only AP | **17.13** |
 | Base validation mAP50 | **38.01** |
 | Trainable prompt-head parameters | 1,286,626 |
+| 5-epoch training time | ~43 min |
+| Peak allocated training VRAM | 5.84 GB |
 
 Compared with the native-312px v13 baseline, 576px improves generalized AP by
 `+2.85` (`16.21 -> 19.06`), generalized APr by `+2.01` (`13.36 -> 15.37`),
 novel-only AP by `+3.86` (`13.27 -> 17.13`) and base-val mAP50 by `+5.03`
-(`32.98 -> 38.01`). Training the five epochs took about 43 minutes total with
-5.84 GB peak allocated VRAM (bf16, batch 64).
+(`32.98 -> 38.01`).
 
 The 648px `v16` anchor reached `19.09` generalized AP (`+0.03`) and `15.45` APr
 (`+0.08`), but costs ~24% more training time and ~25% more peak allocated VRAM,
 and is lower on novel-only AP (`16.73` vs `17.13`) and base-val mAP50 (`37.80`
-vs `38.01`). **576px is therefore retained as the selected model**, and the other
-trained run directories (including 648px and all older/rejected models) were
-deleted after the sweep; this document keeps their historical results.
+vs `38.01`). The 576px checkpoint is therefore retained; the other resolution-sweep
+runs were deleted after the sweep, while this document keeps their historical
+results.
+
+### Retained seg-large model: v18 at 504px
+
+`v18` applies the same recipe to the frozen RF-DETR **Seg-large** base at its
+native **504px** resolution.
+
+| Metric | Value |
+|---|---:|
+| Input resolution | 504 |
+| Best epoch (1-based) | 5 |
+| Generalized AP | **19.48** |
+| Generalized AP50 | **27.59** |
+| Generalized AP75 | **20.18** |
+| Generalized APc | **18.56** |
+| Generalized APf | **23.29** |
+| Generalized APr | 13.13 |
+| Novel-only AP | **17.90** |
+| Base validation mAP50 | **38.67** |
+| Trainable prompt-head parameters | 1,286,626 |
+| 5-epoch training time | 2,171 s (~36 min) |
+| Peak allocated training VRAM | 4.65 GB |
+
+Compared with the retained `seg-nano` 576px checkpoint, `seg-large` 504px gains
+`+0.42` generalized AP, `+1.02` AP50, `+0.35` AP75, `+0.11` APc, `+1.94` APf,
+`+0.77` novel-only AP, and `+0.66` base-val mAP50, while losing `-2.24` APr. It
+trains in ~36 min vs ~43 min and uses 4.65 GB vs 5.84 GB peak allocated VRAM,
+because 504px has fewer tokens than 576px. Both checkpoints are retained:
+`seg-nano` 576px keeps the stronger rare-class APr, while `seg-large` 504px is
+stronger on generalized/frequent accuracy. See
+`notebooks/zero-shot-comparison.ipynb` for side-by-side boxes, ZSD masks,
+latency/throughput, and VRAM.
 
 ### Best native-resolution (312px) 5-epoch configuration: v13 prompt-head only
 
@@ -97,7 +133,7 @@ expanded 9-template text bank, with **no decoder adapter**.
 The 16-epoch v2 reference reached generalized AP `16.33` / APr `13.05` with the
 old prompt head/templates and was not retrained with the v13 prompt-head
 improvements. It remains the highest native-312px absolute result, but is now
-below the 648px v16 result.
+below the retained 504px `seg-large` and 576px `seg-nano` checkpoints.
 
 ## Real-time prompt-head upgrades (v15, 5-epoch benchmark)
 
@@ -129,11 +165,10 @@ AP, with per-component ablations and the full 16-epoch recipe still needed.
 At **648px** (v16), the same recipe selected epoch 4 on base validation
 (`val_map50 = 0.3780`) and reached held-out LVIS generalized box AP `19.09`
 (`APr 15.45`, `APc 17.94`, `APf 21.97`), novel-only AP `16.73`, AP50 `26.23` and
-AP75 `19.90`. This was the nominal highest generalized AP by `+0.03` over 576px,
-but 576px was selected as the deployed checkpoint on lower cost and higher
-novel-only/base-validation accuracy; component isolation at 576/648px and
-full-model latency measurement are still needed before changing the 312px
-default.
+AP75 `19.90`. It was the nominal highest `seg-nano` resolution-sweep point by
+`+0.03` AP over 576px, but 576px was preferred on lower cost and higher
+novel-only/base-validation accuracy; the later 504px `seg-large` run superseded
+both on generalized AP.
 
 ## Resolution sweep (v17, same v15 recipe, seed 42, 5 epochs)
 
@@ -175,9 +210,9 @@ for 312/384/480/576/648/720. Pixels scale as `(R/312)^2` (1.00× to 5.33×).
   matters — it delivers effectively the same generalized accuracy as the 648px
   nominal best at lower training/VRAM cost and with the best novel-only AP of
   the sweep. Keep **648px** if the absolute maximum generalized AP (`+0.03`) is
-  the only criterion. Keep native **312px** as the default until full-model
-  inference latency/VRAM is measured and the resolution choice is made explicitly
-  via `--resolution`.
+  the only criterion. The comparison notebook now reports live inference
+  latency/throughput/VRAM for the retained 576px `seg-nano` and 504px
+  `seg-large` checkpoints.
 
 ## Main ablation results
 
@@ -196,7 +231,9 @@ prompt head.
 | v11 rank-64 residual all sites | 3 | 31.60 | 15.43 | 22.31 | 16.03 | 12.95 | 13.06 | 19.18 | 13.30 | 537,616 | 1,228,689 |
 | **v13 prompt-head only** | 5 | 32.98 | 16.21 | 23.34 | 16.87 | 13.36 | 14.05 | 19.86 | 13.27 | 0 | 912,609 |
 | v15 multi-level + text adapter + template weighting | 4 | 34.26 | 15.93 | 23.67 | 16.37 | 12.93 | 14.73 | 18.58 | 14.25 | 0 | 1,286,626 |
-| **v16 v15 recipe at 648px** | 4 | **37.80** | **19.09** | **26.23** | **19.90** | **15.45** | **17.94** | **21.97** | **16.73** | 0 | 1,286,626 |
+| v16 v15 recipe at 648px | 4 | 37.80 | 19.09 | 26.23 | 19.90 | **15.45** | 17.94 | 21.97 | 16.73 | 0 | 1,286,626 |
+| **v17 v15 recipe at 576px (seg-nano, retained)** | 5 | 38.01 | 19.06 | 26.57 | 19.83 | 15.37 | 18.45 | 21.35 | 17.13 | 0 | 1,286,626 |
+| **v18 v15 recipe at 504px (seg-large, retained)** | 5 | **38.67** | **19.48** | **27.59** | **20.18** | 13.13 | **18.56** | **23.29** | **17.90** | 0 | 1,286,626 |
 | v14 LoRA only (old prompt head + 7 templates) | 3 | 31.02 | 15.25 | 22.03 | 15.87 | 12.40 | 13.06 | 18.94 | 12.99 | 399,360 | 1,311,969 |
 | v12 rank-16 LoRA + prompt head | 3 | **33.44** | 16.18 | **23.41** | 16.77 | 12.88 | **14.18** | 19.85 | **14.83** | 399,360 | 1,311,969 |
 | v2 reference 16 epochs | 15 | 33.78 | 16.33 | 24.04 | 16.85 | 13.05 | 14.73 | 19.56 | 15.56 | 0 | 691,073 |
@@ -248,6 +285,10 @@ prompt head.
    run has the best novel-only AP (`17.13`) of the sweep.
 5. **Frozen-base guardrails worked:** no fixed det/seg regression, adapter hooks
    temporary/ZSD-only, checkpoints strictly reject base-fingerprint changes.
+6. **Scaling the frozen base to `seg-large` at 504px helped:** generalized AP rose
+   from `19.06` to `19.48` and APf from `21.35` to `23.29` at lower training time
+   and allocated VRAM than `seg-nano` 576px, while `seg-nano` kept the stronger APr
+   (`15.37` vs `13.13`).
 
 ## What did not work
 
@@ -303,105 +344,79 @@ Sidecar artifacts were removed except the v2 checkpoints and v2 5-epoch control.
 
 ### Metric caveat
 
-- Standard OV-LVIS papers (ViLD, RegionCLIP, DetPro, OV-DETR, Detic, F-VLM,
-  CoDet, RALF, CLIPSelf) report **mask AP** on the 866/337 split.
-- Our benchmark reports **box AP** on full LVIS v1 val (`max_dets=300`).
-- YOLO-World/YOLOE report **box AP**, but train end-to-end on large external
-  datasets and use larger resolution/backbones.
-- Therefore our box AP is not directly comparable to mask-AP OV-LVIS tables;
-  generalized box AP/APr is the only reasonable metric-type match to
-  YOLO-World/YOLOE, still with training-protocol caveats.
+- Our benchmark reports **box AP** on full LVIS v1 val (`max_dets=300`) for the
+  retained `seg-nano` 576px and `seg-large` 504px checkpoints.
+- The table below keeps only similar-size real-time open-vocabulary detectors with
+  box-AP LVIS results: the YOLO-Worldv2 and YOLOE families. Larger or older
+  non-real-time OV-LVIS papers mostly report mask AP on the 866/337 split and are
+  excluded because they are neither size-matched nor metric-matched.
+- YOLO-World/YOLOE train end-to-end on large external datasets at 640px;
+  YOLOE entries are on LVIS **minival**, not val. These are protocol differences,
+  not matched-protocol rankings.
 
-### OV-LVIS / LVIS benchmark comparison — all models
-
-This single table places the current Omni model beside the published OV-LVIS
-literature and modern LVIS zero-shot detectors. **Read the Metric and Eval columns
-before comparing numbers**: standard OV-LVIS papers report mask AP, while Omni
-and YOLO-World/YOLOE report box AP. YOLOE numbers are on LVIS minival, not val.
+### Similar-size real-time comparison — box AP
 
 | Method | Backbone / model | Training data | Metric | Eval set | AP | APr | APc | APf | Source |
 |---|---|---|---|---|---:|---:|---:|---:|---|
-| **Omni v16 v15 recipe at 648px (ours)** | Seg-nano, frozen RF-DETR, 648px | LVIS base only | **Box AP** | LVIS v1 val | **19.09** | **15.45** | 17.94 | 21.97 | this repo |
-| Omni v13 prompt-head only (ours) | Seg-nano, frozen RF-DETR, 312px | LVIS base only | Box AP | LVIS v1 val | 16.21 | 13.36 | 14.05 | 19.86 | this repo |
-| Omni v15 real-time upgrades (ours) | Seg-nano, frozen RF-DETR, 312px | LVIS base only | Box AP | LVIS v1 val | 15.93 | 12.93 | 14.73 | 18.58 | this repo |
-| Omni v2 16-ep reference (ours) | Seg-nano, frozen RF-DETR | LVIS base only | Box AP | LVIS v1 val | 16.33 | 13.05 | 14.73 | 19.56 | this repo |
-| Omni v12 LoRA + prompt head (ours) | Seg-nano, frozen RF-DETR | LVIS base only | Box AP | LVIS v1 val | 16.18 | 12.88 | 14.18 | 19.85 | this repo |
+| **Omni v18 seg-large 504px (ours)** | RF-DETR Seg-large, frozen, 504px | LVIS base only | **Box AP** | LVIS v1 val | **19.48** | 13.13 | **18.56** | **23.29** | this repo |
+| **Omni v17 seg-nano 576px (ours)** | RF-DETR Seg-nano, frozen, 576px | LVIS base only | Box AP | LVIS v1 val | 19.06 | **15.37** | 18.45 | 21.35 | this repo |
 | YOLO-Worldv2-S | YOLOv8-S, 640px | O365 + GoldG | Box AP | LVIS val 1.0 | 17.3 | 11.3 | 14.9 | 22.7 | YOLO-World repo |
 | YOLO-Worldv2-M | YOLOv8-M, 640px | O365 + GoldG | Box AP | LVIS val 1.0 | 23.5 | 17.1 | 20.0 | 30.1 | YOLO-World repo |
 | YOLO-Worldv2-L | YOLOv8-L, 640px | O365 + GoldG | Box AP | LVIS val 1.0 | 26.0 | 18.6 | 23.0 | 32.6 | YOLO-World repo |
 | YOLO-Worldv2-L | YOLOv8-L, 640px | O365 + GoldG + CC3M-Lite | Box AP | LVIS val 1.0 | 26.6 | 20.3 | 23.2 | 33.2 | YOLO-World repo |
 | YOLO-Worldv2-L (CLIP-Large) | YOLOv8-L, 640px | O365 + GoldG | Box AP | LVIS val 1.0 | 27.1 | 19.9 | 23.9 | 33.9 | YOLO-World repo |
-| YOLO-Worldv2-X | YOLOv8-X, 640px | O365 + GoldG + CC3M-Lite | Box AP | LVIS val 1.0 | 28.4 | 20.6 | 25.6 | 35.0 | YOLO-World repo |
-| YOLO-Worldv2-XL | YOLOv8-XL, 640px | O365 + GoldG + CC3M-Lite | Box AP | LVIS val 1.0 | 29.1 | 21.1 | 26.3 | 35.8 | YOLO-World repo |
 | YOLOE-v8-S | YOLOE-v8-S, 12M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 27.9 | 22.3 | 27.8 | 29.0 | YOLOE repo |
 | YOLOE-v8-M | YOLOE-v8-M, 27M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 32.6 | 26.9 | 31.9 | 34.4 | YOLOE repo |
 | YOLOE-v8-L | YOLOE-v8-L, 45M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 35.9 | 33.2 | 34.8 | 37.3 | YOLOE repo |
 | YOLOE-11-S | YOLOE-11-S, 10M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 27.5 | 21.4 | 26.8 | 29.3 | YOLOE repo |
 | YOLOE-11-M | YOLOE-11-M, 21M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 33.0 | 26.9 | 32.5 | 34.5 | YOLOE repo |
 | YOLOE-11-L | YOLOE-11-L, 26M, 640px | O365 + GoldG + GQA/Flickr | Box AP | LVIS minival | 35.2 | 29.1 | 35.0 | 36.5 | YOLOE repo |
-| ViLD | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 22.5 | 16.1 | 20.0 | 28.3 | OV-DETR project table |
-| ViLD-Ens | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 25.5 | 16.6 | 24.6 | 30.3 | CoDet Table 1 / F-VLM |
-| RegionCLIP | RN50-C4 | Caption | Mask AP | OV-LVIS val | 28.2 | 17.1 | 27.4 | 34.0 | CoDet Table 1 |
-| DetPro | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 25.9 | 19.8 | 25.6 | 28.9 | CoDet Table 1 |
-| OV-DETR | RN50-C4 | Caption | Mask AP | OV-LVIS val | 26.6 | 17.4 | 25.0 | 32.5 | CoDet / OV-DETR |
-| PromptDet | RN50-FPN | Caption | Mask AP | OV-LVIS val | 21.4 | 19.0 | 18.5 | 25.8 | CoDet Table 1 |
-| Detic | RN50 | Caption | Mask AP | OV-LVIS val | 30.9 | 19.5 | — | — | CoDet Table 1 |
-| F-VLM | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 24.2 | 18.6 | — | — | F-VLM Table 1 |
-| VLDet | RN50 | Caption | Mask AP | OV-LVIS val | 30.1 | 21.7 | 29.8 | 34.3 | CoDet Table 1 |
-| BARON | RN50-FPN | CLIP | Mask AP | OV-LVIS val | 27.6 | 22.6 | 27.6 | 29.8 | CoDet Table 1 |
-| OADP | RN50 | CLIP | Mask AP | OV-LVIS val | 26.0 | 19.9 | 26.0 | 28.7 | RALF Table 2 |
-| OADP + RALF | RN50 | CLIP + retrieval/LLM | Mask AP | OV-LVIS val | 26.6 | 21.9 | 26.2 | 29.1 | RALF Table 2 |
-| CoDet | RN50 | Caption (CC3M) | Mask AP | OV-LVIS val | 30.7 | 23.4 | 30.0 | 34.6 | CoDet Table 1 |
-| CORA | RN50x4 | CLIP | Mask AP | OV-LVIS val | — | 22.2 | — | — | CORA paper |
-| CORA+ | RN50x4 | CLIP + pseudo boxes | Mask AP | OV-LVIS val | — | 28.1 | — | — | CORA paper |
-| F-VLM | RN50x64 | CLIP | Mask AP | OV-LVIS val | 34.9 | 32.8 | — | — | F-VLM Table 1 |
-| F-ViT | ViT-B/16 | CLIP | Mask AP | OV-LVIS val | 15.4 | 11.5 | 12.3 | 20.6 | CLIPSelf Table A7 |
-| F-ViT | ViT-L/14 | CLIP | Mask AP | OV-LVIS val | 28.7 | 24.2 | 27.9 | 31.5 | CLIPSelf Table A7 |
-| F-ViT + CLIPSelf | ViT-B/16 | CLIP + self-distill | Mask AP | OV-LVIS val | 25.2 | 25.3 | 21.8 | 29.1 | CLIPSelf Table A7 |
-| F-ViT + CLIPSelf | ViT-L/14 | CLIP + self-distill | Mask AP | OV-LVIS val | 35.1 | 34.9 | 34.6 | 35.6 | CLIPSelf Table A7 |
-| OWL-ViT | ViT-L/14 | Web image-text | Mask AP | OV-LVIS val | 34.7 | 25.6 | — | — | CLIPSelf Table A7 |
-| RO-ViT | ViT-L/16 | CLIP/contrastive | Mask AP | OV-LVIS val | 34.0 | 32.1 | — | — | CLIPSelf Table A7 |
-| CFM-ViT | ViT-L/16 | CLIP/contrastive | Mask AP | OV-LVIS val | 36.6 | 33.9 | — | — | CLIPSelf Table A7 |
-| CoDet | Swin-B | Caption (CC3M) | Mask AP | OV-LVIS val | 39.2 | 29.4 | 39.5 | 43.0 | CoDet Table 1 |
-| CoDet | EVA02-L | Caption (CC3M) | Mask AP | OV-LVIS val | 44.7 | 37.0 | 46.3 | 46.3 | CoDet Table 1 |
 
 Interpretation:
 
-- Our v16 648px generalized box AP `19.09` / APr `15.45` exceeds the published
-  YOLO-Worldv2-S `17.3` AP / `11.3` APr in box-AP metric type. This is not a
-  matched-protocol comparison: YOLO-World trains end-to-end with external
-  Objects365+GoldG data at 640px and a smaller model (~13M params vs our ~34.9M
-  frozen Seg-nano with 1.29M trainable prompt-head params), while we train only
-  on LVIS base classes and keep the RF-DETR base frozen.
-- Standard OV-LVIS mask-AP tables require mask evaluation for our model or box
-  evaluation of those models through our exact evaluator before direct
-  comparison.
+- On full LVIS val box AP, `seg-large` 504px (`19.48` AP) and `seg-nano` 576px
+  (`19.06` AP) both beat YOLO-Worldv2-S (`17.3` AP / `11.3` APr) and sit below
+  YOLO-Worldv2-M (`23.5` AP / `17.1` APr) and the larger YOLO-Worldv2-L variants.
+  This is not a matched-protocol comparison: YOLO-World trains end-to-end with
+  external Objects365 + GoldG data at 640px and a ~13M-parameter S model, while
+  our RF-DETR base stays frozen (~35M parameters plus a 1.29M trainable prompt
+  head) and trains only on LVIS base classes.
 - YOLOE rows are LVIS minival box AP and must not be mixed with LVIS val rows
-  without re-evaluation.
+  without re-evaluation. Their higher reported AP reflects both the different
+  validation split and much larger external training data.
 
 ## Recommended next steps
 
-1. Keep **v17 at 576px** as the selected model (Gen AP `19.06`, APr `15.37`, novel AP `17.13`, ~43 min / 5.84 GB training). Do not use 720px; 648px is the historical nominal max by `+0.03` Gen AP but costs more and was not retained. Keep native 312px as the default CLI resolution until full-model inference latency/VRAM is measured.
-2. Run v16 at the full 16-epoch recipe and 2–3 seeds, and compare against 312px v13/v15 under the same schedule.
-3. Isolate prompt-head components and the three v15 additions with the `--no-*` flags, at both 312px and 648px.
-4. Profile per-image inference latency/VRAM for v13 (312px) vs v15 (312px) vs v16 (648px), especially multi-level ROIAlign cost and 648px base cost.
+1. Keep both retained checkpoints: `v17 seg-nano 576px` for rare-class APr and
+   `v18 seg-large 504px` for generalized/frequent AP. Use
+   `notebooks/zero-shot-comparison.ipynb` for the live boxes, masks, latency,
+   throughput, and VRAM comparison.
+2. Run both retained configurations for the full 16-epoch recipe and 2–3 seeds to
+   check whether the 504px `seg-large` gain over 576px `seg-nano` holds under a
+   longer schedule.
+3. Isolate the three v15 prompt-head additions with the `--no-*` flags at both
+   576px `seg-nano` and 504px `seg-large`.
+4. Evaluate ZSD segmentation-mask quality and mask calibration; masks are currently
+   visualized from the frozen class-agnostic query heads but are not mask-AP
+   benchmarked for novel classes.
 5. Run proposal-recall@100 / oracle-box diagnostics and tiled-inference
    diagnostics to measure candidate-generation headroom.
 6. If recall is the bottleneck, revisit ZSD-only extra queries/dense branch rather
    than decoder LoRA; do not rebuild the failed sidecar unchanged.
-7. Test the winning prompt head on `seg-large`; verify `feature_dim` for each
-   variant (PromptHead currently defaults to 384).
-8. Before paper/release claims, add external local evaluations (YOLO-Worldv2-S/M,
+7. Before paper/release claims, add external local evaluations (YOLO-Worldv2-S/M,
    YOLOE-v8-S/M) through our exact LVIS evaluator and state protocol differences.
 
 ## Artifacts
 
-**Retained on disk (selected 576px model):**
-- v17 selected model: `runs/detection/lvis-v1-ovd-v17-res576-prompt-head`, eval
+**Retained on disk (selected models):**
+- v17 `seg-nano` 576px: `runs/detection/lvis-v1-ovd-v17-res576-prompt-head`, eval
   `runs/eval/lvis-v1-ovd-v17-res576-prompt-head-zsd`
+- v18 `seg-large` 504px: `runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head`,
+  eval `runs/eval/lvis-v1-ovd-v18-seg-large-res504-prompt-head-zsd`
+- Comparison notebook: `notebooks/zero-shot-comparison.ipynb`
 
-Other run directories were deleted after the resolution sweep; the paths below
-record the historical runs documented in this file.
+Other historical run directories were deleted; the paths below record the
+historical runs documented in this file.
 
 - v2 5-epoch control: `runs/detection/lvis-v1-ovd-v2-5ep`, eval
   `runs/eval/lvis-v1-ovd-v2-5ep-zsd`
@@ -432,11 +447,5 @@ record the historical runs documented in this file.
 
 ## Sources for external tables
 
-- F-VLM: https://arxiv.org/html/2209.15639v2 (Table 1)
-- OV-DETR: https://mmlab-ntu.github.io/project/ovdetr (Table 1)
-- CoDet: https://arxiv.org/html/2310.16667v1 (Table 1)
-- RALF: https://arxiv.org/html/2404.05687v1 (Table 2)
-- CLIPSelf: https://arxiv.org/html/2310.01403v2 (Table A7)
-- CORA: https://arxiv.org/html/2303.13076v1
 - YOLO-World v2: https://github.com/AILab-CVC/YOLO-World/blob/master/docs/yoloworld_v2_results.md
 - YOLOE: https://github.com/THU-MIG/yoloe/blob/main/README.md
