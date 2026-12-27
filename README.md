@@ -27,7 +27,7 @@ boxes_only = model.predict("image.jpg", tasks={"det"})  # Skips the mask head.
 - Output: CPU tensors `boxes` (pixel xyxy), `scores`, `labels` (checkpoint class IDs), optional bool `masks` (N,H,W).
 - Variants: `seg-nano`, `seg-small`, `seg-medium`, `seg-large`, `seg-xlarge`, `seg-2xlarge`.
 - Options: `device="cpu"|"cuda"`, `weights=` for a local Seg checkpoint.
-- The loader does not yet read multitask head bundles. Base parameters stay frozen.
+- Base parameters stay frozen. Use `omni.load_omni_model(...)` to attach trained depth and/or prompt head checkpoints to one base.
 - Demo: [notebooks/inference.ipynb](notebooks/inference.ipynb).
 
 ## Experimental depth
@@ -69,12 +69,31 @@ prediction = model.predict(
 - Visual supports must be re-encoded after adapter updates. Text vectors stay reusable.
 - Train only the prompt head plus the scalar log-temperature and logit bias. Save and load with `state_dict()` / `load_state_dict()`.
 - Prompt scoring cannot recover objects the frozen detector never proposes.
-- Demo: [notebooks/prompt-inference.ipynb](notebooks/prompt-inference.ipynb). Its self-match example checks wiring only.
+- Demo: [notebooks/few-shot-inference.ipynb](notebooks/few-shot-inference.ipynb) and [notebooks/zero-shot-inference.ipynb](notebooks/zero-shot-inference.ipynb).
+
+## Inference export and benchmarking
+
+Export combined models to TorchScript/ONNX and compare raw, compiled,
+TorchScript, and ONNX latency/throughput for any path group (`depth`, `zsd`,
+`depth,zsd`, or `all`):
+
+```bash
+omni inference export --out-dir exports/ --paths depth --paths zsd \
+  --batch-sizes 1 --dynamic-batch
+
+omni inference benchmark --paths depth --paths zsd \
+  --runtimes raw compile torchscript onnx --batch-sizes 1 2 --dynamic-batch \
+  --out runs/inference/benchmark.json
+```
+
+See [src/omni/inference/README.md](src/omni/inference/README.md) for path names,
+artifact naming, dynamic/static batch modes, methodology and limitations.
 
 ## Other docs
 
 - Data: [src/omni/data/README.md](src/omni/data/README.md)
 - Depth: [src/omni/depth/README.md](src/omni/depth/README.md)
+- Inference export & benchmarking: [src/omni/inference/README.md](src/omni/inference/README.md)
 - Zero-shot: [src/omni/zero_shot/README.md](src/omni/zero_shot/README.md)
 - Full depth runbook: [src/omni/depth/training/FULL_RUN.md](src/omni/depth/training/FULL_RUN.md)
 - Scripts and their environment variables: [scripts/README.md](scripts/README.md)

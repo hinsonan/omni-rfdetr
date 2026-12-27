@@ -16,7 +16,7 @@ from rfdetr import (
     RFDETRSegSmall,
     RFDETRSegXLarge,
 )
-from rfdetr.utilities.tensors import NestedTensor, nested_tensor_from_tensor_list
+from rfdetr.utilities.tensors import NestedTensor
 from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
 from torchvision.ops import batched_nms  # type: ignore[import-untyped]
@@ -34,6 +34,38 @@ from omni.models.prompts import (
     encode_siglip_text,
     prepare_text_support,
 )
+
+#: Canonical tensor inference paths in deterministic order.
+TENSOR_PATHS: tuple[str, ...] = ("det", "seg", "depth", "prompt_det", "prompt_seg")
+
+
+def tensor_path_names(paths: Sequence[str]) -> tuple[str, ...]:
+    """Return deterministic output tensor names for a canonical path set.
+
+    Args:
+        paths: Canonical inference path names from :data:`TENSOR_PATHS`.
+
+    Returns:
+        Output tensor names in fixed order: ``boxes``, ``logits``, ``masks``,
+        ``depth``, ``prompt_boxes``, ``prompt_scores``.
+
+    Raises:
+        ValueError: If any path is unknown.
+    """
+    selected = set(paths)
+    unknown = selected - set(TENSOR_PATHS)
+    if unknown:
+        raise ValueError(f"Unknown tensor paths: {tuple(sorted(unknown))}.")
+    names: list[str] = []
+    if selected & {"det", "seg"}:
+        names.extend(("boxes", "logits"))
+    if selected & {"seg", "prompt_seg"}:
+        names.append("masks")
+    if "depth" in selected:
+        names.append("depth")
+    if selected & {"prompt_det", "prompt_seg"}:
+        names.extend(("prompt_boxes", "prompt_scores"))
+    return tuple(names)
 
 
 class OmniRFDETR(nn.Module):
@@ -564,6 +596,108 @@ class OmniRFDETR(nn.Module):
         return out
 
     @torch.no_grad()
+    def tensor_forward(
+        self,
+        images: Tensor,
+        paths: Sequence[str],
+        prototypes: Tensor | None = None,
+    ) -> tuple[Tensor, ...]:
+        """Run one tensor-only forward for a canonical subset of inference paths.
+
+        Args:
+            images: Normalized ``[B,3,S,S]`` batch; ``S`` must equal ``config.resolution``.
+            paths: Canonical path names (see :data:`TENSOR_PATHS`), e.g.
+                ``("depth", "prompt_det")``.
+            prototypes: Prepared normalized prompt class bank ``[C,768]`` (or raw
+                visual bank ``[C,384]``); required when prompt paths are requested.
+
+        Returns:
+            Tensors ordered by :func:`tensor_path_names`: normalized center-size
+            ``boxes`` and raw ``logits`` for ``det``/``seg``; raw ``masks`` for
+            ``seg``/``prompt_seg``; relative inverse ``depth``; normalized xyxy
+            ``prompt_boxes`` and calibrated (or raw) ``prompt_scores``.
+
+        Raises:
+            ValueError: If paths, heads, input shape or prototypes are invalid.
+        """
+        selected = set(paths)
+        tensor_path_names(tuple(paths))
+        if not selected:
+            raise ValueError("At least one tensor path is required.")
+        if "depth" in selected and self.depth_head is None:
+            raise ValueError("Depth is not enabled; construct the model with depth=True.")
+        prompt = bool(selected & {"prompt_det", "prompt_seg"})
+        if prompt:
+            if self.prompt_head is None or prototypes is None:
+                raise ValueError("Prompt paths require prompts=True and a prototypes tensor.")
+            if prototypes.ndim != 2 or int(prototypes.shape[0]) < 1:
+                raise ValueError("Prototypes must be a nonempty [classes, dim] tensor.")
+            if int(prototypes.shape[-1]) not in {SIGLIP_DIM, self.prompt_head.feature_dim}:
+                raise ValueError(f"Prototypes must have width {SIGLIP_DIM} or {self.prompt_head.feature_dim}.")
+        size = self.config.resolution
+        if images.ndim != 4 or images.shape[1:] != (3, size, size):
+            raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
+        detector_paths = selected & {"det", "seg", "prompt_det", "prompt_seg"}
+        out, raw_features = self._frozen_forward(images, detector_paths) if detector_paths else ({}, [])
+        outputs: dict[str, Tensor] = {}
+        if selected & {"det", "seg"}:
+            outputs["boxes"] = out["pred_boxes"]
+            outputs["logits"] = out["pred_logits"]
+        if selected & {"seg", "prompt_seg"}:
+            outputs["masks"] = out["pred_masks"]
+        if "depth" in selected:
+            assert self.depth_head is not None
+            if self.depth_head.encoder_adapters is not None:
+                backbone: Any = self.base.backbone[0]
+                adapted = depth_encoder_features(
+                    backbone.encoder,
+                    images,
+                    self.depth_head.encoder_adapters,
+                    checkpoint=self.depth_encoder_checkpointing,
+                )
+                depth = self.depth_head(adapted, (size, size), rgb=images)
+            else:
+                if not detector_paths:
+                    _, raw_features = self._frozen_forward(images, set())
+                depth = self.depth_head(raw_features, (size, size), rgb=images)
+            outputs["depth"] = depth
+        if prompt:
+            assert prototypes is not None
+            boxes, scores = self._prompt_tensor_outputs(
+                out, raw_features, prototypes=prototypes, batch=images.shape[0]
+            )
+            outputs["prompt_boxes"] = boxes
+            outputs["prompt_scores"] = scores
+        return tuple(outputs[name] for name in tensor_path_names(tuple(paths)))
+
+    def _prompt_tensor_outputs(
+        self,
+        out: dict[str, Tensor],
+        raw_features: list[Tensor],
+        *,
+        prototypes: Tensor,
+        batch: int,
+    ) -> tuple[Tensor, Tensor]:
+        """Return normalized prompt boxes and calibrated/raw prompt scores."""
+        assert self.prompt_head is not None
+        assert "pred_boxes" in out and "queries" in out
+        center, extent = out["pred_boxes"].chunk(2, dim=-1)
+        boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
+        bank = F.normalize(prototypes.to(device=boxes.device, dtype=torch.float32), dim=-1)
+        box_count = int(boxes.shape[1])
+        if int(bank.shape[-1]) == SIGLIP_DIM:
+            pooled = self.prompt_head.pool_regions_batched(raw_features, boxes)
+            queries = out["queries"].reshape(-1, out["queries"].shape[-1])
+            _, raw_scores = self.prompt_head.score(pooled, bank, queries=queries, prepared=True)
+            scores = raw_scores.reshape(batch, box_count, -1).clamp(-1, 1)
+            if self.prompt_logit_scale is not None or self.prompt_logit_bias is not None:
+                scores = calibrate_prompt_scores(scores, self.prompt_logit_scale, self.prompt_logit_bias)
+            return boxes, scores
+        pooled = self.prompt_head.pool_regions_batched(raw_features[-1], boxes)
+        embeddings = F.normalize(pooled.float(), dim=-1).reshape(batch, box_count, -1)
+        return boxes, (embeddings @ bank.T).clamp(-1, 1)
+
+    @torch.no_grad()
     def _frozen_forward(self, images: Tensor, tasks: set[str]) -> tuple[dict[str, Tensor], list[Tensor]]:
         """Extract once; skip projector, transformer and masks for depth-only calls.
 
@@ -585,7 +719,7 @@ class OmniRFDETR(nn.Module):
         if not tasks & {"det", "seg", "prompt_det", "prompt_seg"}:
             # RF-DETR's NestedTensor bundles images with a padding mask (True = padding).
             # Our equally sized square inputs need no padding, so their masks are all False.
-            samples = nested_tensor_from_tensor_list(images)
+            samples = self._nested_images(images)
             backbone: Any = self.base.backbone[0]
             raw_features = list(backbone.encoder(samples.tensors))
             return {}, raw_features
@@ -632,11 +766,18 @@ class OmniRFDETR(nn.Module):
             ``(srcs, masks, positions, raw_features)`` where ``raw_features`` are the
             unprojected encoder maps shallowest-first.
         """
-        samples = nested_tensor_from_tensor_list(images)
+        samples = self._nested_images(images)
         backbone: Any = self.base.backbone[0]
         raw_features = list(backbone.encoder(samples.tensors))
         features = [
-            NestedTensor(feature, backbone._level_mask(samples, feature), samples.no_padding)
+            NestedTensor(
+                feature,
+                feature.new_zeros(
+                    (feature.shape[0], feature.shape[2], feature.shape[3]),
+                    dtype=torch.bool,
+                ),
+                samples.no_padding,
+            )
             for feature in backbone.projector(raw_features)
         ]
         positions = [
@@ -646,6 +787,11 @@ class OmniRFDETR(nn.Module):
         masks: list[Tensor | None] = [feature.mask for feature in features]
         position_list: list[Tensor] = positions
         return srcs, masks, position_list, raw_features
+
+    @staticmethod
+    def _nested_images(images: Tensor) -> NestedTensor:
+        """Wrap an equally sized square BCHW batch without per-image padding loops."""
+        return NestedTensor(images.contiguous(), None, True)
 
     def _boxes_from_queries(self, queries: Tensor, references: Tensor) -> Tensor:
         """Convert per-layer decoder queries and references into normalized boxes.

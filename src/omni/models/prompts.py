@@ -260,6 +260,60 @@ class PromptHead(nn.Module):
         regions = roi_align(feature.float(), [box.float() * scale for box in boxes], 7, aligned=True)
         return regions.mean(dim=(-2, -1))  # type: ignore[no-any-return]
 
+    @staticmethod
+    def _pool_map_batched(feature: Tensor, boxes: Tensor) -> Tensor:
+        """Pool one map over a batched normalized xyxy box tensor without batch loops.
+
+        Args:
+            feature: ``[B, D, H, W]`` feature map.
+            boxes: ``[B, N, 4]`` normalized xyxy boxes.
+
+        Returns:
+            ``[B*N, D]`` pooled region features in batch-then-box order.
+        """
+        height, width = feature.shape[-2:]
+        count = int(boxes.shape[1])
+        scale = feature.new_tensor([width, height, width, height], dtype=torch.float32)
+        flat = boxes.reshape(-1, 4).float() * scale
+        indices = torch.div(
+            torch.arange(flat.shape[0], device=boxes.device, dtype=flat.dtype),
+            count,
+            rounding_mode="floor",
+        )
+        rois = torch.cat((indices.unsqueeze(1), flat), dim=1)
+        regions = roi_align(feature.float(), rois, 7, aligned=True)
+        return regions.mean(dim=(-2, -1))  # type: ignore[no-any-return]
+
+    def pool_regions_batched(self, features: Tensor | Sequence[Tensor], boxes: Tensor) -> Tensor:
+        """Pool normalized ``[B, N, 4]`` boxes across encoder maps for tracing/export.
+
+        Args:
+            features: One ``[B, D, H, W]`` map or a shallowest-first sequence of maps.
+            boxes: ``[B, N, 4]`` normalized xyxy boxes on the model device.
+
+        Returns:
+            ``[B*N, D]`` fused region features in batch-then-box order.
+
+        Raises:
+            ValueError: If the box tensor is malformed or too many maps are supplied.
+        """
+        if boxes.ndim != 3 or int(boxes.shape[-1]) != 4:
+            raise ValueError("Batched boxes must be shaped [B, N, 4].")
+        if isinstance(features, Tensor):
+            return self._pool_map_batched(features, boxes)
+        maps = list(features)
+        if not maps:
+            raise ValueError("At least one encoder feature map is required.")
+        if not self.use_multi_level or len(maps) == 1:
+            return self._pool_map_batched(maps[-1], boxes)
+        if len(maps) > self.encoder_levels:
+            raise ValueError(f"Prompt head accepts at most {self.encoder_levels} encoder levels.")
+        pooled = [self._pool_map_batched(feature, boxes) for feature in maps]
+        fused = pooled[-1]
+        for index in range(len(pooled) - 1):
+            fused = fused + self.level_fusions[index](pooled[index])
+        return fused
+
     def pool_regions(self, features: Tensor | Sequence[Tensor], boxes: list[Tensor]) -> Tensor:
         """Pool normalized xyxy boxes; return ``[total_regions, feature_dim]`` in batch order.
 
