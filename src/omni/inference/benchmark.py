@@ -485,22 +485,15 @@ def _onnx_io_binding(
     target_device: torch.device,
 ) -> tuple[Callable[[], Any], Callable[[], Any]]:
     """Bind CUDA tensors directly to an ONNX Runtime session to avoid host-device copies."""
-    numpy_dtypes: dict[torch.dtype, Any] = {
-        torch.float32: np.float32,
-        torch.float16: np.float16,
-    }
     device_id = int(target_device.index or 0)
-    contiguous_inputs = tuple(value.contiguous() for value in inputs)
+    contiguous_inputs = tuple(value.to(dtype=torch.float32).contiguous() for value in inputs)
     io_binding = session.io_binding()
     for name, tensor in zip(input_names, contiguous_inputs, strict=True):
-        np_dtype = numpy_dtypes.get(tensor.dtype)
-        if np_dtype is None:
-            raise ValueError(f"ONNX CUDA io_binding does not support dtype {tensor.dtype}; use fp32 or fp16.")
         io_binding.bind_input(
             name=name,
             device_type="cuda",
             device_id=device_id,
-            element_type=np_dtype,
+            element_type=np.float32,
             shape=tuple(tensor.shape),
             buffer_ptr=int(tensor.data_ptr()),
         )

@@ -169,13 +169,15 @@ def _export_groups(
     """Trace/export every path group and batch mode into manifest entries."""
     entries: list[dict[str, Any]] = []
     for fmt in chosen_formats:
-        if fmt == "torchscript" or (target_dtype != torch.float32 and original_device.type == "cuda"):
+        if fmt == "torchscript":
             format_device = original_device
+            export_dtype = target_dtype
         else:
             format_device = torch.device("cpu")
-        model.to(device=format_device, dtype=target_dtype)
+            export_dtype = torch.float32
+        model.to(device=format_device, dtype=export_dtype)
         for paths in normalized_groups:
-            wrapper = build_path_module(model, paths).to(device=format_device, dtype=target_dtype).eval()
+            wrapper = build_path_module(model, paths).to(device=format_device, dtype=export_dtype).eval()
             input_names = wrapper_input_names(paths)
             output_names = tensor_path_names(paths)
             modes: list[int | str] = list(sizes)
@@ -189,7 +191,7 @@ def _export_groups(
                     resolution=int(model.config.resolution),
                     num_classes=num_classes,
                     device=format_device,
-                    dtype=target_dtype,
+                    dtype=export_dtype,
                 )
                 path = artifact_path(output_dir, paths, fmt, mode, dtype=dtype_name)
                 if path.exists():
@@ -210,6 +212,8 @@ def _export_groups(
                         do_constant_folding=True,
                         dynamo=False,
                     )
+                    if target_dtype != torch.float32:
+                        _convert_onnx_mixed_fp16(path)
                 entry = {
                     "paths": list(paths),
                     "format": fmt,
@@ -228,6 +232,25 @@ def _export_groups(
                 }
                 entries.append(entry)
     return entries
+
+
+def _convert_onnx_mixed_fp16(path: Path) -> None:
+    """Convert an exported fp32 ONNX graph to mixed fp16 while keeping fp32 I/O and sensitive ops."""
+    import onnx
+    from onnxruntime.transformers.float16 import DEFAULT_OP_BLOCK_LIST, convert_float_to_float16
+
+    model_proto = onnx.load(str(path))
+    block_list = list(
+        set(DEFAULT_OP_BLOCK_LIST)
+        | {"LayerNormalization", "Softplus", "Resize", "RoiAlign", "ReduceMean", "Softmax", "Pow"}
+    )
+    converted = convert_float_to_float16(
+        model_proto,
+        keep_io_types=True,
+        op_block_list=block_list,
+        disable_shape_infer=True,
+    )
+    onnx.save(converted, str(path))
 
 
 def _prepare_backbones(model: OmniRFDETR, resolution: int) -> None:
