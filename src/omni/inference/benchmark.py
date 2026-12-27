@@ -91,9 +91,11 @@ def benchmark_paths(
         dtype=dtype_name,
     )
     rows: list[dict[str, Any]] = []
+    use_autocast = target_dtype == torch.bfloat16
+    wrapper_dtype = torch.float32 if use_autocast else target_dtype
     try:
         for paths in normalized_groups:
-            wrapper = build_path_module(model, paths).to(device=target_device, dtype=target_dtype).eval()
+            wrapper = build_path_module(model, paths).to(device=target_device, dtype=wrapper_dtype).eval()
             input_names = wrapper_input_names(paths)
             output_names = tensor_path_names(paths)
             inputs_by_batch = {
@@ -103,7 +105,7 @@ def benchmark_paths(
                     resolution=int(model.config.resolution),
                     num_classes=num_classes,
                     device=target_device,
-                    dtype=target_dtype,
+                    dtype=wrapper_dtype,
                     seed=size,
                 )
                 for size in sizes
@@ -112,7 +114,9 @@ def benchmark_paths(
             reference_errors: dict[int, str] = {}
             for size, inputs in inputs_by_batch.items():
                 try:
-                    references[size] = _reference_outputs(wrapper, inputs)
+                    references[size] = _reference_outputs(
+                        wrapper, inputs, autocast_dtype=target_dtype if use_autocast else None, device=target_device
+                    )
                 except Exception as exc:
                     reference_errors[size] = f"{type(exc).__name__}: {exc}"
                     if torch.cuda.is_available():
@@ -260,9 +264,18 @@ def _benchmark_setup(
     return normalized_groups, chosen_runtimes, sizes, target_device, export_root
 
 
-def _reference_outputs(wrapper: Any, inputs: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+def _reference_outputs(
+    wrapper: Any,
+    inputs: tuple[Tensor, ...],
+    *,
+    autocast_dtype: torch.dtype | None = None,
+    device: torch.device | None = None,
+) -> tuple[Tensor, ...]:
     """Run the eager wrapper once and move detached outputs to CPU for parity checks."""
     with torch.inference_mode():
+        if autocast_dtype is not None and device is not None:
+            with torch.amp.autocast(device_type=device.type, dtype=autocast_dtype):
+                return tuple(value.detach().cpu() for value in wrapper(*inputs))
         return tuple(value.detach().cpu() for value in wrapper(*inputs))
 
 
@@ -355,7 +368,11 @@ def _run_row(
         )
         with torch.inference_mode():
             outputs = parity_callback()
-        tolerance = PARITY_TOLERANCE if runtime in {"raw", "torchscript"} else APPROX_PARITY_TOLERANCE
+        tolerance = (
+            PARITY_TOLERANCE
+            if runtime in {"raw", "torchscript"} and settings["dtype"] == "fp32"
+            else APPROX_PARITY_TOLERANCE
+        )
         parity_ok, diff, relative = _parity(reference, outputs, tolerance=tolerance)
         if not parity_ok:
             raise ValueError(
@@ -403,11 +420,23 @@ def _make_callback(
     artifact_cache: dict[Path, Any],
 ) -> tuple[Callable[[], Any], Callable[[], Any], bool, str | None, str | None]:
     """Build timed/parity callables and metadata for one runtime configuration."""
+    _, target_dtype = resolve_dtype(dtype)
+    use_autocast = target_dtype == torch.bfloat16
     if runtime == "raw":
+        if use_autocast:
+            def run_raw_amp() -> Any:
+                with torch.amp.autocast(device_type=target_device.type, dtype=target_dtype):
+                    return wrapper(*inputs)
+            return run_raw_amp, run_raw_amp, target_device.type == "cuda", None, None
         call = lambda: wrapper(*inputs)  # noqa: E731
         return call, call, target_device.type == "cuda", None, None
     if runtime == "compile":
         assert compiled is not None
+        if use_autocast:
+            def run_compile_amp() -> Any:
+                with torch.amp.autocast(device_type=target_device.type, dtype=target_dtype):
+                    return compiled(*inputs)
+            return run_compile_amp, run_compile_amp, target_device.type == "cuda", None, None
         call = lambda: compiled(*inputs)  # noqa: E731
         return call, call, target_device.type == "cuda", None, None
     if export_root is None:
@@ -424,7 +453,8 @@ def _make_callback(
             module = torch.jit.load(str(path), map_location=target_device)  # type: ignore[no-untyped-call]
             module.eval()
             artifact_cache[path] = module
-        call = lambda: module(*inputs)  # noqa: E731
+        ts_inputs = tuple(value.to(dtype=target_dtype) for value in inputs)
+        call = lambda: module(*ts_inputs)  # noqa: E731
         return call, call, target_device.type == "cuda", None, artifact
     try:
         ort = _import_onnxruntime()
