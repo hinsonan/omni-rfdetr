@@ -1,0 +1,59 @@
+\section{Experiments and Results}
+\label{sec:experiments}
+
+\subsection{Experimental Setup}
+\label{sec:exp:setup}
+\TODO{Describe datasets, splits, input resolutions, optimizer/schedule, batch size, precision, hardware, and evaluation protocols. Include the train/val split selection rule and dataset preprocessing. Mention the 5-epoch main ZSD schedule and depth distillation setup.}
+
+\subsection{Closed-Set Parity}
+\label{sec:exp:parity}
+\TODO{Report bit-identical closed-set detection and segmentation outputs between the base RF-DETR Seg checkpoint and Omni-RF-DETR with adapters attached. Include the verification protocol and fingerprints. Add a compact parity table if useful.}
+
+\subsection{Relative Depth Evaluation}
+\label{sec:exp:depth}
+\TODO{Report held-out NYUv2, KITTI, DIODE, and DA-2K results with the DA3MONO-LARGE teacher and the Omni seg-nano/seg-large depth adapters. Use the exact numbers from the retained summaries and paired comparisons in \texttt{evals/}. Clarify paired coverage counts and metric definitions (AbsRel, $\delta_1$, DA-2K pair accuracy).}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Relative depth evaluation.} \TODO{Fill exact values and paired coverage from \texttt{evals/da3-teacher-full/summary.json}, the retained adapter summaries, and the paired teacher-gap comparison files.}}
+\label{tab:depth}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Model & NYUv2 AbsRel$\downarrow$ / $\delta_1\uparrow$ & KITTI AbsRel$\downarrow$ / $\delta_1\uparrow$ & DIODE AbsRel$\downarrow$ / $\delta_1\uparrow$ & DA-2K Acc$\uparrow$ \\
+\midrule
+DA3 teacher & -- / -- & -- / -- & -- / -- & -- \\
+Omni seg-nano + 6.82M & -- / -- & -- / -- & -- / -- & -- \\
+Omni seg-large + 6.82M & -- / -- & -- / -- & -- / -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Open-Vocabulary Detection}
+\label{sec:exp:zsd}
+\TODO{Describe LVIS v1 federated ZSD evaluation, base/novel class split, base-only training, calibration, class-aware NMS, and retained checkpoint selection. Report the retained seg-nano (576px, v17) and seg-large (504px, v18) metrics, training cost, and parameter counts.}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Retained zero-shot detection models on LVIS v1.} \TODO{Verify all values against the retained \texttt{summary.json} files.}}
+\label{tab:zsd}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Variant & Res. & Gen.\ AP & AP50 & AP75 & APr & APc & APf \\
+\midrule
+seg-nano v17 & 576 & -- & -- & -- & -- & -- & -- \\
+seg-large v18 & 504 & -- & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{External Comparison and Protocol Caveats}
+\label{sec:exp:external}
+\TODO{Include only similar-size real-time box-AP models (YOLO-Worldv2 / YOLOE families) in the main comparison table. Disclose that YOLO-World/YOLOE train the full detector end-to-end on large external datasets at 640px, while Omni freezes the base and trains only the 1.29M prompt head on LVIS base classes. State that YOLOE rows use LVIS minival and are not directly comparable without re-evaluation.}
+
+\subsection{System-Level Resource Comparison}
+\label{sec:exp:system}
+\TODO{Add a fixed-GPU comparison of total parameters, peak VRAM, median/mean/p90 latency, and throughput for closed-set only, depth only, prompt only, all-tasks Omni, and separate specialist models. Include the shared-GPU jitter caveat and distinguish box-only \texttt{detect\_open\_vocab} from the all-tasks path.}

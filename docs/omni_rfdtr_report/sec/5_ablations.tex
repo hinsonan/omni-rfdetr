@@ -1,0 +1,18 @@
+\section{Ablations and Negative Results}
+\label{sec:ablations}
+
+\subsection{Zero-Shot Prompt Head}
+\label{sec:abl:zsd}
+\TODO{Summarize the zsd-adapt ablations: decoder adapter rank sweeps, LoRA placement failures, prompt-head components (text adapter, template weighting, multi-level features, calibration), resolution sweeps, and the seg-nano vs.\ seg-large comparison. Explain what was kept and what was rejected.}
+
+\subsection{Frozen-Proposal Recall Ceiling}
+\label{sec:abl:proposals}
+\TODO{Report the fixed proposal-to-GT matching rates on train and validation splits, the unmatched-GT counts, and why longer training cannot increase recall when the frozen query boxes are fixed. Discuss rejected proposal-sidecar approaches.}
+
+\subsection{Zero-Shot Mask Transfer}
+\label{sec:abl:masks}
+\TODO{Explain that ZSD masks come from the frozen class-agnostic COCO segmentation head and are not trained or evaluated for novel mask quality. Report any calibration/overlay observations as exploratory, clearly labeled.}
+
+\subsection{Depth Adapter Components}
+\label{sec:abl:depth}
+\TODO{Mirror the ZSD ablation record: document the rank/side-stream/refiner/attention/FiLM contributions and any rejected depth variants. Link to the depth ablation appendix or companion document.}

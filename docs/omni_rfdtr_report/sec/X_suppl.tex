@@ -1,0 +1,21 @@
+\clearpage
+\appendix
+\section{Depth Adapter Details}
+\label{app:depth}
+\TODO{Document architecture diagrams, channel widths, parameter breakdown (6.82M trainable total, including 2.51M depth-only encoder side-stream), training recipe, pseudo-label corpus sources/sizes, and paired benchmark coverage.}
+
+\section{Zero-Shot Training and Evaluation Protocol}
+\label{app:zsd_protocol}
+\TODO{Document LVIS base/novel split, text-bank construction and templates, augmentation/matching rules, loss terms, calibration, class-aware NMS, and checkpoint selection using training-split base validation only.}
+
+\section{Additional Ablations}
+\label{app:ablations}
+\TODO{Add full ablation tables: decoder adapter ranks, LoRA placements, prompt-head components, input-resolution sweeps, rejected proposal sidecars, and depth adapter component sweeps.}
+
+\section{Checkpoint and Dataset Provenance}
+\label{app:provenance}
+\TODO{List dataset versions, checksums, base fingerprints, adapter checkpoint hashes, and exact CLI commands needed to reproduce the reported numbers.}
+
+\section{License and Provenance Notes}
+\label{app:licenses}
+\TODO{Record exact terms and attribution for RF-DETR Seg base weights, DA3 teacher labels, Depth Anything V2 Small decoder, SigLIP~2, and all datasets. Separate code license from weight/data licenses where required.}
