@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from omni.prompts import SIGLIP_MODEL
+from omni.models.prompts import SIGLIP_MODEL
 from omni.zero_shot.core.text import (
     DEFAULT_TEMPLATES,
     TextBank,

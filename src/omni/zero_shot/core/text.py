@@ -18,7 +18,7 @@ from torch import Tensor
 from torch.nn import functional as F  # noqa: N812
 
 from omni.core.storage import atomic_torch
-from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptSupport, encode_siglip_text
+from omni.models.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptSupport, encode_siglip_text
 
 #: Default prompt ensemble for open-vocabulary detection text banks.
 DEFAULT_TEMPLATES: tuple[str, ...] = (

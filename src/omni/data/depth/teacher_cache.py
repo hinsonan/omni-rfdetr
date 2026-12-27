@@ -269,11 +269,9 @@ def hash_file(path: Path) -> str:
     Returns:
         Hexadecimal digest.
     """
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    from omni.core.storage import hash_file as storage_hash_file
+
+    return storage_hash_file(path)
 
 
 def read_entry(path: Path, *, size: int, mtime_ns: int) -> dict[str, Any] | None:

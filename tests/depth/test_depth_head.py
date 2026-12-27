@@ -10,7 +10,9 @@ import torch
 from torch import nn
 
 from omni.depth.core.checkpoint import depth_head_architecture, head_architecture, load_depth_head, save_depth_head
-from omni.depth.head import (
+from omni.depth.training.optim import adamw, parameter_groups, set_adaptation_stage
+from omni.depth.training.recipe import DepthRecipe
+from omni.models.depth_head import (
     DA_V2_CHANNELS,
     DEPTH_LEVELS,
     DepthHead,
@@ -20,8 +22,6 @@ from omni.depth.head import (
     SceneAttention,
     apply_rope_2d,
 )
-from omni.depth.training.optim import adamw, parameter_groups, set_adaptation_stage
-from omni.depth.training.recipe import DepthRecipe
 
 #: ``(variant, resolution, patch)`` for every RF-DETR size, from the upstream configs.
 VARIANTS = (

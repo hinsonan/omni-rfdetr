@@ -40,7 +40,7 @@ def save_zero_shot_head(
     Raises:
         ValueError: If the model has no prompt head or metadata is not JSON-safe.
     """
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     if model.prompt_head is None:
         raise ValueError("Model has no prompt head.")
@@ -86,7 +86,7 @@ def load_zero_shot_head(
     """
     import torch
 
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)

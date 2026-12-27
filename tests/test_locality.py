@@ -21,6 +21,7 @@ PACKAGES = (
     (REPO_ROOT / "src/omni/data", "omni.data"),
     (REPO_ROOT / "src/omni/depth", "omni.depth"),
     (REPO_ROOT / "src/omni/metrics", "omni.metrics"),
+    (REPO_ROOT / "src/omni/models", "omni.models"),
     (REPO_ROOT / "src/omni/zero_shot", "omni.zero_shot"),
 )
 

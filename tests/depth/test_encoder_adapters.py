@@ -10,7 +10,7 @@ from rfdetr.models.backbone.dinov2_with_windowed_attn import (
 )
 from torch import nn
 
-from omni.depth.encoder import (
+from omni.models.depth_encoder import (
     EncoderAdapters,
     compress_adapters,
     depth_encoder_features,

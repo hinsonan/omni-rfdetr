@@ -59,7 +59,7 @@ from omni.core.run_state import (
     save_training_state,
     using_state,
 )
-from omni.core.storage import atomic_torch, atomic_write_bytes, file_record
+from omni.core.storage import atomic_copy, atomic_torch, atomic_write_bytes, file_record
 from omni.core.trainer import BatchPlan, assert_base_unchanged, freeze_base, seed_all, submodule, validate_fit_args
 from omni.core.worker import ReportWorker
 from omni.depth.core.checkpoint import save_depth_head
@@ -472,12 +472,13 @@ def _run_epoch(
     payload = _head_payload(
         recipe, provenance, model, head, objects.ema, epoch, run.best, stage, diagnostics
     )
+    epoch_checkpoint = checkpoint_path(run.output, epoch)
+    atomic_torch(epoch_checkpoint, payload)
+    atomic_copy(epoch_checkpoint, epoch_task_head_path(run.output, epoch, DEPTH_HEAD))
     if improved:
-        atomic_torch(best_head_path(run.output), payload)
-        atomic_torch(best_task_head_path(run.output, DEPTH_HEAD), payload)
-    atomic_torch(checkpoint_path(run.output, epoch), payload)
-    atomic_torch(epoch_task_head_path(run.output, epoch, DEPTH_HEAD), payload)
-    checkpoint = file_record(run.output, checkpoint_path(run.output, epoch))
+        atomic_copy(epoch_checkpoint, best_head_path(run.output))
+        atomic_copy(epoch_checkpoint, best_task_head_path(run.output, DEPTH_HEAD))
+    checkpoint = file_record(run.output, epoch_checkpoint)
     artifact_paths = _validation_artifact_paths(epoch)
     _write_validation_artifacts(
         run.output,
@@ -1043,8 +1044,20 @@ def _prune_stale_validation_artifacts(output: Path, start_epoch: int) -> None:
     )
     latest = root / "latest.json"
     if remaining and remaining[-1][0] < start_epoch:
-        payload = json.loads(remaining[-1][1].read_text())
-        write_json(latest, payload)
+        last_epoch = remaining[-1][0]
+        artifact_paths = _validation_artifact_paths(last_epoch)
+        write_json(
+            latest,
+            {
+                "schema": 1,
+                "kind": "omni-depth-validation-latest",
+                "epoch": last_epoch,
+                "metrics": artifact_paths["validation_metrics"],
+                "per_image": artifact_paths["validation_per_image"],
+                "failures": artifact_paths["validation_failures"],
+                "plot": artifact_paths["validation_plot"],
+            },
+        )
     elif latest.exists() and not remaining:
         latest.unlink(missing_ok=True)
 

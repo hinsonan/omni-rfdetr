@@ -42,7 +42,7 @@ def command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
     trainer = Mock(side_effect=train)
     monkeypatch.setattr(cli, "_device_precision", lambda args: (torch.device("cpu"), "fp32"))
     monkeypatch.setattr(cli, "_depth_layout", lambda args: (False, 0))
-    monkeypatch.setattr("omni.model.OmniRFDETR", Mock())
+    monkeypatch.setattr("omni.models.rfdetr.OmniRFDETR", Mock())
     monkeypatch.setattr("omni.depth.training.train.train_depth", trainer)
     argv = ["train", "depth", "--images", str(root), "--allow-low-disk"]
     return root, holdout, output, grouped_resume, argv, trainer
@@ -104,7 +104,7 @@ def test_verify_bytes_restores_current_stats_without_ignoring_explicit_split(com
 def test_interrupted_images_run_keeps_snapshot_for_early_checkpoint(command, monkeypatch: pytest.MonkeyPatch) -> None:
     _root, holdout, output, _resume, argv, _trainer = command
     snapshot = output / SPLIT_SNAPSHOT
-    monkeypatch.setattr("omni.model.OmniRFDETR", Mock(return_value=ProbeModel()))
+    monkeypatch.setattr("omni.models.rfdetr.OmniRFDETR", Mock(return_value=ProbeModel()))
     monkeypatch.setattr("omni.depth.training.train.train_depth", train_depth)
     interrupt = True
 

@@ -766,11 +766,11 @@ def _render_validation_snapshots(output: Path, rows: list[dict[str, Any]]) -> li
     epochs = sorted({int(row["epoch"]) for row in rows if "epoch" in row})
     written: list[Path] = []
     for epoch in epochs:
-        subset = [row for row in rows if "epoch" in row and int(row["epoch"]) <= epoch]
-        if not _has_validation_series(subset):
-            continue
         path = output / "validation" / f"epoch-{epoch:04d}" / "metrics.png"
         if path.is_file():
+            continue
+        subset = [row for row in rows if "epoch" in row and int(row["epoch"]) <= epoch]
+        if not _has_validation_series(subset):
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
         if _draw_figure(path, subset, _snapshot_drawer(epoch)):

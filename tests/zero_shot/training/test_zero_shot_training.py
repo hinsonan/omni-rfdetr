@@ -23,7 +23,8 @@ from factories import (
 from torch.nn import functional as F  # noqa: N812
 
 from omni.core.optim import ModelEMA, WarmupCosine
-from omni.prompts import SIGLIP_DIM, fingerprint
+from omni.core.runtime import fingerprint
+from omni.models.prompts import SIGLIP_DIM
 from omni.zero_shot.core.checkpoint import load_zero_shot_head
 from omni.zero_shot.core.matching import match_queries
 from omni.zero_shot.core.text import load_text_bank
@@ -151,7 +152,7 @@ def test_validation_rejects_bad_ranges(changes: dict[str, float]) -> None:
 
 
 def test_prompt_head_improvements_start_as_base_path_then_update() -> None:
-    from omni.prompts import PromptHead
+    from omni.models.prompts import PromptHead
 
     torch.manual_seed(0)
     head = PromptHead(dropout=0.0)
@@ -179,7 +180,7 @@ def test_prompt_head_improvements_start_as_base_path_then_update() -> None:
 
 
 def test_multi_level_pooling_starts_as_deepest_and_trains_fusion() -> None:
-    from omni.prompts import PromptHead
+    from omni.models.prompts import PromptHead
 
     torch.manual_seed(1)
     head = PromptHead(dropout=0.0)
@@ -203,7 +204,7 @@ def test_multi_level_pooling_starts_as_deepest_and_trains_fusion() -> None:
 
 
 def test_text_adapter_and_template_weights_fold_and_train() -> None:
-    from omni.prompts import PromptHead
+    from omni.models.prompts import PromptHead
 
     torch.manual_seed(2)
     head = PromptHead(dropout=0.0)

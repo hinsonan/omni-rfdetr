@@ -156,6 +156,7 @@ def train_zero_shot(
             run.output,
             identity=identity,
             environment=environment_state(device),
+            provenance=provenance,
             arguments=arguments,
         )
     else:

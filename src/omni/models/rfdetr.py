@@ -21,15 +21,15 @@ from torch.nn import functional as F  # noqa: N812
 from torchvision.ops import batched_nms  # type: ignore[import-untyped]
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
-from omni.depth.encoder import EncoderAdapters, depth_encoder_features
-from omni.depth.head import DA_V2_CHANNELS, DepthHead
-from omni.prompts import (
+from omni.core.runtime import fingerprint
+from omni.models.depth_encoder import EncoderAdapters, depth_encoder_features
+from omni.models.depth_head import DA_V2_CHANNELS, DepthHead
+from omni.models.prompts import (
     SIGLIP_DIM,
     SIGLIP_MODEL,
     PromptHead,
     PromptSupport,
     encode_siglip_text,
-    fingerprint,
     prepare_text_support,
 )
 

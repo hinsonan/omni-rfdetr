@@ -233,3 +233,4 @@ evals/
 *.cache/
 *.export/
 runs/
+/checkpoints/

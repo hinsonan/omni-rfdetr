@@ -296,13 +296,16 @@ def _dense_metrics(predicted: NDArray[np.float64], target: NDArray[np.float64]) 
         ``delta`` accuracies, all as floats.
     """
     difference = predicted - target
-    ratio = np.maximum(predicted / target, target / predicted)
+    sq_difference = difference**2
+    ratio_ab = predicted / target
+    ratio = np.maximum(ratio_ab, target / predicted)
+    log_ratio = np.log(ratio_ab)
     return {
         "abs_rel": float(np.mean(np.abs(difference) / target)),
-        "sq_rel": float(np.mean(difference**2 / target)),
-        "rmse": float(np.sqrt(np.mean(difference**2))),
-        "rmse_log": float(np.sqrt(np.mean((np.log(predicted) - np.log(target)) ** 2))),
-        "log10": float(np.mean(np.abs(np.log10(predicted) - np.log10(target)))),
+        "sq_rel": float(np.mean(sq_difference / target)),
+        "rmse": float(np.sqrt(np.mean(sq_difference))),
+        "rmse_log": float(np.sqrt(np.mean(log_ratio**2))),
+        "log10": float(np.mean(np.abs(log_ratio)) / np.log(10.0)),
         **{f"delta{power}": float(np.mean(ratio < 1.25**power)) for power in (1, 2, 3)},
     }
 

@@ -168,7 +168,7 @@ def run_train(args: argparse.Namespace) -> int:
         recipe = _detect_recipe(args)
         output = resolve_run_output(args.output, args.resume)
         from omni.core.trainer import seed_all
-        from omni.model import OmniRFDETR
+        from omni.models.rfdetr import OmniRFDETR
         from omni.zero_shot.core.dataset import DetectionDataset
         from omni.zero_shot.core.text import build_text_bank
         from omni.zero_shot.training.train import train_zero_shot
@@ -569,7 +569,12 @@ def run_eval(args: argparse.Namespace) -> int:
     Returns:
         ``0`` when every requested benchmark completed, otherwise ``1``.
     """
-    return _run_eval_detect(_detect_config(args))
+    try:
+        config = _detect_config(args)
+    except ValueError as error:
+        print(f"Zero-shot evaluation error: {error}", file=sys.stderr)
+        return 1
+    return _run_eval_detect(config)
 
 
 def _detect_config(args: argparse.Namespace) -> ZeroShotEvalConfig:

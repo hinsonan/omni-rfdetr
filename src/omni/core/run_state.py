@@ -348,8 +348,9 @@ def save_training_state(
         "torch_rng": torch.get_rng_state(),
         "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
     }
-    atomic_torch(training_state_path(output), payload)
-    atomic_torch(state_checkpoint_path(output, epoch), payload)
+    latest = training_state_path(output)
+    atomic_torch(latest, payload)
+    atomic_copy(latest, state_checkpoint_path(output, epoch))
 
 
 def restore_rng(state: dict[str, Any]) -> None:

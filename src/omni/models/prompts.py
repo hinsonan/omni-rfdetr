@@ -1,6 +1,5 @@
 """Small region encoder and cached prompts; no second deployed image encoder."""
 
-import hashlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -11,6 +10,8 @@ from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
 from torchvision.ops import roi_align  # type: ignore[import-untyped]
 
+from omni.core.runtime import fingerprint
+
 SIGLIP_MODEL = "google/siglip2-base-patch16-224"
 SIGLIP_DIM = 768
 TEXT_ATTENTION_BOTTLENECK = 64
@@ -18,15 +19,6 @@ TEXT_ADAPTER_BOTTLENECK = 128
 TEMPLATE_WEIGHT_HIDDEN = 32
 ENCODER_LEVELS = 4
 LEVEL_FUSION_BOTTLENECK = 64
-
-
-def fingerprint(module: nn.Module) -> str:
-    """Identify exact weights/buffers, including changes after adapter optimization."""
-    digest = hashlib.sha256()
-    for name, value in module.state_dict().items():
-        digest.update(name.encode())
-        digest.update(value.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
-    return digest.hexdigest()
 
 
 @dataclass(frozen=True)

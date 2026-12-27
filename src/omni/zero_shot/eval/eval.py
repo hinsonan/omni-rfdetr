@@ -38,7 +38,7 @@ from omni.zero_shot.eval.common import (
 from omni.zero_shot.eval.lvis import LVIS_MAX_DETS, evaluate_lvis_boxes, to_lvis_results
 
 if TYPE_CHECKING:
-    from omni.prompts import PromptSupport
+    from omni.models.prompts import PromptSupport
 
 #: A text bank and a visual prototype bank must share this label order to blend.
 BLEND_BANKS = frozenset({"text", "visual"})
@@ -678,7 +678,7 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
             file=sys.stderr,
         )
     from omni.core.runtime import resolve_device_precision
-    from omni.model import OmniRFDETR
+    from omni.models.rfdetr import OmniRFDETR
 
     device, precision = resolve_device_precision(config.device, config.precision, purpose="detection evaluation")
     model = OmniRFDETR(
@@ -785,7 +785,7 @@ def _jobs(
     """
     import torch
 
-    from omni.prompts import prepare_text_support
+    from omni.models.prompts import prepare_text_support
     from omni.zero_shot.core.text import build_text_bank
 
     prompt_head = getattr(model, "prompt_head", None)

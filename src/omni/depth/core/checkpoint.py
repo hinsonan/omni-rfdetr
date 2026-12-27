@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.core.storage import sha256
-from omni.depth.head import (
+from omni.models.depth_head import (
     ADAPTER_PREFIX,
     ATTENTION_PREFIX,
     CROSS_STAGE_PREFIX,
@@ -18,12 +18,18 @@ from omni.depth.head import (
 )
 
 
-def save_depth_head(model: Any, *, trained: bool, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+def save_depth_head(
+    model: Any,
+    *,
+    trained: bool,
+    metadata: dict[str, Any] | None = None,
+    base_fingerprint: str | None = None,
+) -> dict[str, Any]:
     """Construct the compact format accepted by evaluation (no optimizer/base copy).
 
     ``metadata`` must be JSON-safe; additional training fields may contain tensors.
     """
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     if model.depth_head is None:
         raise ValueError("Model has no depth head.")
@@ -40,7 +46,7 @@ def save_depth_head(model: Any, *, trained: bool, metadata: dict[str, Any] | Non
         "kind": "omni-depth-head",
         "variant": model.variant,
         "target": "relative_inverse_depth",
-        "base_fingerprint": fingerprint(model.base),
+        "base_fingerprint": fingerprint(model.base) if base_fingerprint is None else base_fingerprint,
         "training_status": "trained" if trained else "untrained",
         "head_architecture": architecture,
         "depth_head_state_dict": {k: v.detach().cpu().clone() for k, v in state.items()},
@@ -58,7 +64,7 @@ def load_depth_head(model: Any, path: Path, *, allow_untrained: bool = False) ->
     """
     import torch
 
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     checkpoint = _read_checkpoint(torch, path)
     if (

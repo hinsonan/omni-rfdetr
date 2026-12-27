@@ -14,7 +14,6 @@ the pinned DA3MONO-LARGE teacher run under the same protocol file.
 from __future__ import annotations
 
 import json
-import random
 from pathlib import Path
 from typing import Any
 
@@ -420,14 +419,26 @@ def bootstrap_pairs(
 def bootstrap_ci(differences: list[float], *, samples: int, seed: int) -> dict[str, Any]:
     if not differences or samples <= 0:
         return {}
-    mean = sum(differences) / len(differences)
-    generator = random.Random(seed)
-    count = len(differences)
-    means = sorted(sum(generator.choices(differences, k=count)) / count for _ in range(samples))
+    import numpy as np
+
+    values = np.asarray(differences, dtype=np.float64)
+    mean = float(values.mean())
+    rng = np.random.default_rng(seed)
+    count = values.size
+    # Resample in chunks to keep peak memory bounded for large pair sets (e.g. DA-2K).
+    chunk = max(1, min(samples, 4_000_000 // max(1, count)))
+    sample_means: list[np.ndarray] = []
+    remaining = samples
+    while remaining > 0:
+        take = min(chunk, remaining)
+        indices = rng.integers(0, count, size=(take, count))
+        sample_means.append(values[indices].mean(axis=1))
+        remaining -= take
+    means = np.sort(np.concatenate(sample_means))
     return {
         "mean_difference": mean,
-        "ci95_low": means[int(0.025 * samples)],
-        "ci95_high": means[int(0.975 * samples) - 1],
+        "ci95_low": float(means[int(0.025 * samples)]),
+        "ci95_high": float(means[max(0, int(0.975 * samples) - 1)]),
     }
 
 
@@ -505,10 +516,12 @@ def _from_primary(
     gates: dict[str, Any] = {}
     reported: dict[str, Any] = {}
     for key in (*GATES, *REPORTED):
-        if key not in student_metrics or key not in teacher_metrics:
+        student_value = student_metrics.get(key)
+        teacher_value = teacher_metrics.get(key)
+        if student_value is None or teacher_value is None:
             continue
         spec = GATES.get(key) or REPORTED[key]
-        row = metric_gap(float(student_metrics[key]), float(teacher_metrics[key]), spec)
+        row = metric_gap(float(student_value), float(teacher_value), spec)
         (gates if key in GATES else reported)[key] = row
     passed = bool(gates) and all(bool(row["passed"]) for row in gates.values())
     return {

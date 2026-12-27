@@ -169,7 +169,7 @@ also requires that paired coverage to reach the threshold before `passed` can be
 
 ## Depth-only layers
 
-`omni.depth.head.DepthHead` is the trainable part of the model: a transferred
+`omni.models.depth_head.DepthHead` is the trainable part of the model: a transferred
 Depth Anything V2 Small DPT decoder on four frozen RF-DETR encoder maps. Optional
 depth-only capacity keeps the shared detector/segmentation base untouched:
 
@@ -181,7 +181,7 @@ depth-only capacity keeps the shared detector/segmentation base untouched:
 - `SceneAttention` (with 2D RoPE), `CrossStageMixer` and `GlobalFiLM` — pre-norm
   transformer blocks over the deepest stage with 2D rotary position and cross-stage
   channel context, plus a global-token FiLM modulation of the fused decoder maps.
-- `EncoderAdapters` (`omni.depth.encoder`) — optional depth-only side stream through the
+- `EncoderAdapters` (`omni.models.depth_encoder`) — optional depth-only side stream through the
   frozen windowed DINOv2 blocks: zero-initialized mergeable low-rank deltas on
   q/k/v/o and MLP projections plus affine residual bottleneck adapters. The detector
   and segmentation path always runs the original encoder weights.

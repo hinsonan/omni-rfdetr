@@ -219,7 +219,7 @@ def run(args: argparse.Namespace) -> int:
         from omni.core.trainer import seed_all
         from omni.depth.training.build import build_datasets
         from omni.depth.training.train import train_depth
-        from omni.model import OmniRFDETR
+        from omni.models.rfdetr import OmniRFDETR
 
         device, precision = _device_precision(args)
         # Seed before construction so `--random-head` initialization is reproducible.
@@ -333,7 +333,7 @@ def _head_options(args: argparse.Namespace) -> dict[str, Any]:
         args: Parsed ``omni train depth`` flags; missing optional flags use defaults.
 
     Returns:
-        Keyword arguments for :class:`omni.model.OmniRFDETR`'s depth head.
+        Keyword arguments for :class:`omni.models.rfdetr.OmniRFDETR`'s depth head.
     """
     attention_dim = getattr(args, "depth_attention_dim", None)
     pyramid = int(getattr(args, "depth_rgb_pyramid", 4))
@@ -547,7 +547,7 @@ def _run_images(args: argparse.Namespace, recipe: DepthRecipe) -> int:
     from omni.depth.training.fill import attach_teacher, make_teacher_factory
     from omni.depth.training.imgdir import build_imgdir_datasets
     from omni.depth.training.train import train_depth
-    from omni.model import OmniRFDETR
+    from omni.models.rfdetr import OmniRFDETR
 
     device, precision = _device_precision(args)
     teacher_device = _device_or_none(args.teacher_device)
@@ -639,8 +639,8 @@ def _validate_image_args(args: argparse.Namespace) -> None:
     if args.teacher_resolution < 14:
         raise ValueError("--teacher-resolution must be at least 14 (the DA3 patch size).")
     if args.teacher_device:
-        chosen = _device_or_none(args.teacher_device)
-        if chosen is not None and chosen.type != "cuda":
+        name = str(args.teacher_device).strip()
+        if not (name == "cuda" or (name.startswith("cuda:") and name[5:].isdigit())):
             raise ValueError("--teacher-device must name a CUDA device; there is no CPU teacher path.")
     if str(args.device) == "cpu":
         raise ValueError("Depth training with --images needs a CUDA device for the in-loop teacher.")
@@ -927,6 +927,8 @@ def _device_or_none(name: str | None) -> torch.device | None:
     """
     if not name:
         return None
+    import torch
+
     device = torch.device(name)
     if device.type != "cuda":
         raise ValueError("--teacher-device must name a CUDA device; there is no CPU teacher path.")

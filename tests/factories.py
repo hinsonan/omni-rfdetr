@@ -21,7 +21,7 @@ from omni.core.storage import file_record
 from omni.data.depth.teacher import PreparedImage
 from omni.data.detection.labels import DetectionConfig
 from omni.depth.training.recipe import DepthRecipe
-from omni.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead, PromptSupport
+from omni.models.prompts import SIGLIP_DIM, SIGLIP_MODEL, PromptHead, PromptSupport
 from omni.zero_shot.core.text import TextBank
 from omni.zero_shot.training.recipe import ZeroShotRecipe
 

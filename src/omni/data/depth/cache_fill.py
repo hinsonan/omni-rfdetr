@@ -87,6 +87,7 @@ def fill_cache(
         sky_threshold=sky_threshold,
         preprocess=f"da3-upper-bound-{teacher_resolution}",
         verify_bytes=verify_bytes,
+        root_is_resolved=True,
     )
     rows = list_images(root)
     if max_images is not None:

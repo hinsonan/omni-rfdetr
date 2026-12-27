@@ -473,7 +473,9 @@ def publish_collection(
     def plan() -> Iterator[tuple[str, Any]]:
         for name, data in payloads:
             yield name, data
+        published_by_split: dict[str, list[dict[str, Any]]] = {}
         for split, rows in splits:
+            published_rows: list[dict[str, Any]] = []
             for row in rows:
                 stem = hashlib.sha256(row["sample_id"].encode()).hexdigest()
                 image = row["image"]
@@ -482,14 +484,24 @@ def publish_collection(
                 depth_path = f"{split}/depth/{stem}.npz"
                 source_image = safe_path(root, image["path"])
                 source_depth = safe_path(root, depth["path"])
-                row["partition"] = split
-                image["path"], depth["path"] = image_path, depth_path
+                published_row = {
+                    **row,
+                    "partition": split,
+                    "image": {**image, "path": image_path},
+                    "targets": {
+                        **row["targets"],
+                        "depth": {**row["targets"]["depth"], "asset": {**depth, "path": depth_path}},
+                    },
+                }
+                published_rows.append(published_row)
                 yield image_path, Source(source_image)
                 yield depth_path, Source(source_depth)
-            yield f"{split}/depth.jsonl", Generated(_write_index(rows))
+            published_by_split[split] = published_rows
+            yield f"{split}/depth.jsonl", Generated(_write_index(published_rows))
         for name, path, rows, kind in annotations:
             source = verify_record(root, contents.annotation_sets[name], checked)
-            yield path, Generated(_write_annotation_document(source, rows, kind))
+            split_key = path.split("/", 1)[0]
+            yield path, Generated(_write_annotation_document(source, published_by_split.get(split_key, rows), kind))
         yield "DATACARD.md", depth_datacard(
             metadata,
             contents.report,
