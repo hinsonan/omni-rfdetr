@@ -151,3 +151,23 @@ def test_benchmark_onnx_matches_eager(tmp_path: Path) -> None:
 def test_benchmark_serialized_runtime_requires_export_dir() -> None:
     with pytest.raises(ValueError, match="export_dir"):
         benchmark_paths(_FakeOmni(), runtimes=("torchscript",), device="cpu")
+
+
+def test_dtype_artifact_naming_and_bf16_benchmark(tmp_path: Path) -> None:
+    assert artifact_path(tmp_path, ("depth",), "torchscript", "dynamic", dtype="fp32").name == "depth_dynamic.pt"
+    assert artifact_path(tmp_path, ("depth",), "torchscript", "dynamic", dtype="fp16").name == "depth_fp16_dynamic.pt"
+    assert artifact_path(tmp_path, ("depth",), "onnx", 4, dtype="bf16").name == "depth_bf16_b4.onnx"
+    report = benchmark_paths(
+        _FakeOmni(),
+        groups=(("depth",),),
+        runtimes=("raw", "torchscript"),
+        device="cpu",
+        batch_sizes=(1, 2),
+        dynamic_batch=True,
+        warmup=1,
+        iterations=2,
+        export_dir=tmp_path / "exports",
+        dtype="bf16",
+    )
+    assert report["settings"]["dtype"] == "bf16"
+    assert all(row["status"] == "ok" for row in report["results"])

@@ -20,6 +20,7 @@ from omni.inference.wrappers import (
     build_path_module,
     make_inputs,
     normalize_groups,
+    resolve_dtype,
     wrapper_input_names,
 )
 from omni.models.rfdetr import OmniRFDETR, tensor_path_names
@@ -29,30 +30,40 @@ EXPORT_FORMATS: tuple[str, ...] = ("torchscript", "onnx")
 MANIFEST_KIND = "omni-inference-manifest"
 
 
-def artifact_path(out_dir: Path, paths: Sequence[str], fmt: str, batch_size: int | str) -> Path:
-    """Return the deterministic artifact path for a path group, format and batch mode.
+def artifact_path(
+    out_dir: Path,
+    paths: Sequence[str],
+    fmt: str,
+    batch_size: int | str,
+    *,
+    dtype: str = "fp32",
+) -> Path:
+    """Return the deterministic artifact path for a path group, format, dtype and batch mode.
 
     Args:
         out_dir: Export directory.
         paths: Path group, e.g. ``("depth", "prompt_det")``.
         fmt: ``torchscript`` or ``onnx``.
         batch_size: Static integer batch size or ``"dynamic"``.
+        dtype: Precision name (``fp32``, ``fp16`` or ``bf16``).
 
     Returns:
         Artifact path under ``out_dir``.
 
     Raises:
-        ValueError: If the format or batch label is invalid.
+        ValueError: If the format, dtype or batch label is invalid.
     """
     if fmt not in EXPORT_FORMATS:
         raise ValueError(f"Unsupported export format {fmt!r}; choose from {EXPORT_FORMATS}.")
+    dtype_name, _ = resolve_dtype(dtype)
     if isinstance(batch_size, bool) or (
         batch_size != "dynamic" and (not isinstance(batch_size, int) or batch_size < 1)
     ):
         raise ValueError("batch_size must be a positive integer or 'dynamic'.")
     label = "dynamic" if batch_size == "dynamic" else f"b{batch_size}"
+    dtype_suffix = "" if dtype_name == "fp32" else f"_{dtype_name}"
     extension = ".pt" if fmt == "torchscript" else ".onnx"
-    return Path(out_dir) / f"{artifact_stem(paths)}_{label}{extension}"
+    return Path(out_dir) / f"{artifact_stem(paths)}{dtype_suffix}_{label}{extension}"
 
 
 def export_paths(
@@ -65,12 +76,15 @@ def export_paths(
     dynamic_batch: bool = False,
     num_classes: int = 1203,
     opset: int = 17,
+    dtype: str = "fp32",
 ) -> list[dict[str, Any]]:
     """Export one or more path groups to TorchScript and/or ONNX artifacts.
 
-    Serialization runs on CPU for portable artifacts and leaves the model on its
-    original device. Prompt vocabulary width is fixed to ``num_classes``; batch
-    and spatial shapes follow the static size or dynamic-batch mode.
+    Serialization runs on CPU for portable fp32 ONNX artifacts (or the model
+    device for TorchScript and reduced-precision ONNX) and restores the model's
+    original device and dtype afterward. Prompt vocabulary width is fixed to
+    ``num_classes``; batch and spatial shapes follow the static size or
+    dynamic-batch mode.
 
     Args:
         model: Combined or single-head eval-mode ``OmniRFDETR``.
@@ -81,6 +95,7 @@ def export_paths(
         dynamic_batch: Also export one dynamic-batch artifact per group.
         num_classes: Prompt vocabulary width used for tracing.
         opset: ONNX opset version.
+        dtype: Export precision (``fp32``, ``fp16`` or ``bf16``).
 
     Returns:
         Manifest entry dictionaries for the artifacts written.
@@ -99,9 +114,12 @@ def export_paths(
         raise ValueError("Provide at least one static batch size or dynamic_batch=True.")
     if num_classes < 1 or opset < 1:
         raise ValueError("num_classes and opset must be positive.")
+    dtype_name, target_dtype = resolve_dtype(dtype)
     output_dir = Path(out_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    original_device = next(model.parameters()).device
+    first_param = next(model.parameters())
+    original_device = first_param.device
+    original_dtype = first_param.dtype
     model.eval()
     _prepare_backbones(model, int(model.config.resolution))
     manifest_path = output_dir / "export_manifest.json"
@@ -118,9 +136,11 @@ def export_paths(
                 dynamic_batch=dynamic_batch,
                 num_classes=num_classes,
                 opset=opset,
+                dtype_name=dtype_name,
+                target_dtype=target_dtype,
             )
         finally:
-            model.to(original_device)
+            model.to(device=original_device, dtype=original_dtype)
     manifest["model"] = {
         "variant": model.variant,
         "resolution": int(model.config.resolution),
@@ -143,14 +163,19 @@ def _export_groups(
     dynamic_batch: bool,
     num_classes: int,
     opset: int,
+    dtype_name: str,
+    target_dtype: torch.dtype,
 ) -> list[dict[str, Any]]:
     """Trace/export every path group and batch mode into manifest entries."""
     entries: list[dict[str, Any]] = []
     for fmt in chosen_formats:
-        format_device = original_device if fmt == "torchscript" else torch.device("cpu")
-        model.to(format_device)
+        if fmt == "torchscript" or (target_dtype != torch.float32 and original_device.type == "cuda"):
+            format_device = original_device
+        else:
+            format_device = torch.device("cpu")
+        model.to(device=format_device, dtype=target_dtype)
         for paths in normalized_groups:
-            wrapper = build_path_module(model, paths).to(format_device).eval()
+            wrapper = build_path_module(model, paths).to(device=format_device, dtype=target_dtype).eval()
             input_names = wrapper_input_names(paths)
             output_names = tensor_path_names(paths)
             modes: list[int | str] = list(sizes)
@@ -164,8 +189,9 @@ def _export_groups(
                     resolution=int(model.config.resolution),
                     num_classes=num_classes,
                     device=format_device,
+                    dtype=target_dtype,
                 )
-                path = artifact_path(output_dir, paths, fmt, mode)
+                path = artifact_path(output_dir, paths, fmt, mode, dtype=dtype_name)
                 if path.exists():
                     path.unlink()
                 if fmt == "torchscript":
@@ -187,6 +213,7 @@ def _export_groups(
                 entry = {
                     "paths": list(paths),
                     "format": fmt,
+                    "dtype": dtype_name,
                     "batch_size": mode,
                     "file": path.relative_to(output_dir).as_posix(),
                     "bytes": path.stat().st_size,
@@ -276,9 +303,14 @@ def _read_manifest(path: Path, model: OmniRFDETR) -> dict[str, Any]:
 
 
 def _merge_entries(existing: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Replace matching path/format/batch entries and sort deterministically."""
-    merged: dict[tuple[tuple[str, ...], str, str], dict[str, Any]] = {}
+    """Replace matching path/format/batch/dtype entries and sort deterministically."""
+    merged: dict[tuple[tuple[str, ...], str, str, str], dict[str, Any]] = {}
     for entry in [*existing, *new]:
-        key = (tuple(entry.get("paths", ())), str(entry.get("format")), str(entry.get("batch_size")))
+        key = (
+            tuple(entry.get("paths", ())),
+            str(entry.get("format")),
+            str(entry.get("batch_size")),
+            str(entry.get("dtype", "fp32")),
+        )
         merged[key] = entry
     return [merged[key] for key in sorted(merged)]

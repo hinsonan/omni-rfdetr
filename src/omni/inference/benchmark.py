@@ -18,6 +18,7 @@ from omni.inference.wrappers import (
     build_path_module,
     make_inputs,
     normalize_groups,
+    resolve_dtype,
     wrapper_input_names,
 )
 from omni.models.rfdetr import OmniRFDETR, tensor_path_names
@@ -42,6 +43,7 @@ def benchmark_paths(
     export_dir: Path | None = None,
     compile_mode: str = "default",
     opset: int = 17,
+    dtype: str = "fp32",
 ) -> dict[str, Any]:
     """Benchmark one or more inference path groups across selected runtimes.
 
@@ -61,6 +63,7 @@ def benchmark_paths(
         export_dir: Directory for TorchScript/ONNX artifacts; required for those runtimes.
         compile_mode: ``torch.compile`` mode.
         opset: ONNX export opset.
+        dtype: Inference precision (``fp32``, ``fp16`` or ``bf16``).
 
     Returns:
         JSON-serializable benchmark report with one row per
@@ -69,6 +72,10 @@ def benchmark_paths(
     Raises:
         ValueError: If arguments are invalid or serialized runtimes lack ``export_dir``.
     """
+    first_param = next(model.parameters())
+    original_device = first_param.device
+    original_dtype = first_param.dtype
+    dtype_name, target_dtype = resolve_dtype(dtype)
     normalized_groups, chosen_runtimes, sizes, target_device, export_root = _benchmark_setup(
         model,
         groups=groups,
@@ -81,87 +88,103 @@ def benchmark_paths(
         iterations=iterations,
         export_dir=export_dir,
         opset=opset,
+        dtype=dtype_name,
     )
     rows: list[dict[str, Any]] = []
-    for paths in normalized_groups:
-        wrapper = build_path_module(model, paths).to(target_device).eval()
-        input_names = wrapper_input_names(paths)
-        output_names = tensor_path_names(paths)
-        inputs_by_batch = {
-            size: make_inputs(
-                paths,
-                batch_size=size,
-                resolution=int(model.config.resolution),
-                num_classes=num_classes,
-                device=target_device,
-                seed=size,
-            )
-            for size in sizes
-        }
-        references: dict[int, tuple[Tensor, ...]] = {}
-        reference_errors: dict[int, str] = {}
-        for size, inputs in inputs_by_batch.items():
-            try:
-                references[size] = _reference_outputs(wrapper, inputs)
-            except Exception as exc:
-                reference_errors[size] = f"{type(exc).__name__}: {exc}"
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-        onnx_provider = _onnx_provider(target_device) if "onnx" in chosen_runtimes else None
-        cpu_references: dict[int, tuple[Tensor, ...]] = {}
-        if onnx_provider == "CPUExecutionProvider" and target_device.type != "cpu":
-            wrapper.to("cpu")
-            try:
-                for size in sizes:
-                    if size not in references:
-                        continue
-                    cpu_inputs = make_inputs(
-                        paths,
-                        batch_size=size,
-                        resolution=int(model.config.resolution),
-                        num_classes=num_classes,
-                        device="cpu",
-                        seed=size,
-                    )
-                    cpu_references[size] = _reference_outputs(wrapper, cpu_inputs)
-            finally:
-                wrapper.to(target_device)
-        for runtime in chosen_runtimes:
-            compiled, runtime_error = _prepare_compile(
-                runtime, wrapper, compile_mode, dynamic=bool(dynamic_batch or len(sizes) > 1)
-            )
-            for size, inputs in inputs_by_batch.items():
-                if size in reference_errors:
-                    reference: tuple[Tensor, ...] = ()
-                    row_error: Exception | None = RuntimeError(f"eager reference failed: {reference_errors[size]}")
-                else:
-                    reference = (
-                        cpu_references[size]
-                        if runtime == "onnx" and onnx_provider == "CPUExecutionProvider" and size in cpu_references
-                        else references[size]
-                    )
-                    row_error = runtime_error
-                settings = {
-                    "export_root": export_root,
-                    "paths": paths,
-                    "batch_size": size,
-                    "dynamic_batch": dynamic_batch,
-                    "target_device": target_device,
-                    "warmup": warmup,
-                    "iterations": iterations,
-                }
-                row = _run_row(
-                    runtime,
-                    wrapper=wrapper,
-                    compiled=compiled,
-                    runtime_error=row_error,
-                    inputs=inputs,
-                    reference=reference,
-                    input_names=input_names,
-                    output_names=output_names,
-                    settings=settings,
+    try:
+        for paths in normalized_groups:
+            wrapper = build_path_module(model, paths).to(device=target_device, dtype=target_dtype).eval()
+            input_names = wrapper_input_names(paths)
+            output_names = tensor_path_names(paths)
+            inputs_by_batch = {
+                size: make_inputs(
+                    paths,
+                    batch_size=size,
+                    resolution=int(model.config.resolution),
+                    num_classes=num_classes,
+                    device=target_device,
+                    dtype=target_dtype,
+                    seed=size,
                 )
-                rows.append(row)
+                for size in sizes
+            }
+            references: dict[int, tuple[Tensor, ...]] = {}
+            reference_errors: dict[int, str] = {}
+            for size, inputs in inputs_by_batch.items():
+                try:
+                    references[size] = _reference_outputs(wrapper, inputs)
+                except Exception as exc:
+                    reference_errors[size] = f"{type(exc).__name__}: {exc}"
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+            onnx_provider = _onnx_provider(target_device) if "onnx" in chosen_runtimes else None
+            cpu_references: dict[int, tuple[Tensor, ...]] = {}
+            if (
+                onnx_provider == "CPUExecutionProvider"
+                and target_device.type != "cpu"
+                and target_dtype == torch.float32
+            ):
+                wrapper.to(device="cpu", dtype=target_dtype)
+                try:
+                    for size in sizes:
+                        if size not in references:
+                            continue
+                        cpu_inputs = make_inputs(
+                            paths,
+                            batch_size=size,
+                            resolution=int(model.config.resolution),
+                            num_classes=num_classes,
+                            device="cpu",
+                            dtype=target_dtype,
+                            seed=size,
+                        )
+                        cpu_references[size] = _reference_outputs(wrapper, cpu_inputs)
+                finally:
+                    wrapper.to(device=target_device, dtype=target_dtype)
+            artifact_cache: dict[Path, Any] = {}
+            for runtime in chosen_runtimes:
+                compiled, runtime_error = _prepare_compile(
+                    runtime, wrapper, compile_mode, dynamic=bool(dynamic_batch or len(sizes) > 1)
+                )
+                for size, inputs in inputs_by_batch.items():
+                    if size in reference_errors:
+                        reference: tuple[Tensor, ...] = ()
+                        row_error: Exception | None = RuntimeError(f"eager reference failed: {reference_errors[size]}")
+                    else:
+                        reference = (
+                            cpu_references[size]
+                            if runtime == "onnx" and onnx_provider == "CPUExecutionProvider" and size in cpu_references
+                            else references[size]
+                        )
+                        row_error = runtime_error
+                    settings = {
+                        "export_root": export_root,
+                        "paths": paths,
+                        "batch_size": size,
+                        "dynamic_batch": dynamic_batch,
+                        "target_device": target_device,
+                        "dtype": dtype_name,
+                        "warmup": warmup,
+                        "iterations": iterations,
+                        "artifact_cache": artifact_cache,
+                    }
+                    row = _run_row(
+                        runtime,
+                        wrapper=wrapper,
+                        compiled=compiled,
+                        runtime_error=row_error,
+                        inputs=inputs,
+                        reference=reference,
+                        input_names=input_names,
+                        output_names=output_names,
+                        settings=settings,
+                    )
+                    rows.append(row)
+            artifact_cache.clear()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        model.to(device=original_device, dtype=original_dtype)
     return {
         "schema": 1,
         "kind": "omni-inference-benchmark",
@@ -173,6 +196,7 @@ def benchmark_paths(
         },
         "settings": {
             "device": str(target_device),
+            "dtype": dtype_name,
             "runtimes": list(chosen_runtimes),
             "groups": [list(group) for group in normalized_groups],
             "batch_sizes": list(sizes),
@@ -202,6 +226,7 @@ def _benchmark_setup(
     iterations: int,
     export_dir: Path | None,
     opset: int,
+    dtype: str,
 ) -> tuple[tuple[tuple[str, ...], ...], tuple[str, ...], tuple[int, ...], torch.device, Path | None]:
     """Validate benchmark options, export needed artifacts and return normalized settings."""
     normalized_groups = normalize_groups(groups)
@@ -214,6 +239,7 @@ def _benchmark_setup(
     if num_classes < 1 or opset < 1 or warmup < 0 or iterations < 1:
         raise ValueError("num_classes, opset and iterations must be positive; warmup must be nonnegative.")
     target_device = torch.device(device) if device is not None else next(model.parameters()).device
+    model.to(target_device)
     model.eval()
     serialized = tuple(fmt for fmt in EXPORT_FORMATS if fmt in chosen_runtimes)
     export_root = Path(export_dir).expanduser().resolve() if export_dir is not None else None
@@ -229,14 +255,15 @@ def _benchmark_setup(
             dynamic_batch=dynamic_batch,
             num_classes=num_classes,
             opset=opset,
+            dtype=dtype,
         )
     return normalized_groups, chosen_runtimes, sizes, target_device, export_root
 
 
 def _reference_outputs(wrapper: Any, inputs: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
-    """Run the eager wrapper once and detach outputs for parity checks."""
+    """Run the eager wrapper once and move detached outputs to CPU for parity checks."""
     with torch.inference_mode():
-        return tuple(value.detach() for value in wrapper(*inputs))
+        return tuple(value.detach().cpu() for value in wrapper(*inputs))
 
 
 def _import_onnxruntime() -> Any:
@@ -311,7 +338,7 @@ def _run_row(
             raise runtime_error
         if runtime == "onnx" and torch.cuda.is_available():
             torch.cuda.empty_cache()
-        callback, synchronize, provider, artifact = _make_callback(
+        callback, parity_callback, synchronize, provider, artifact = _make_callback(
             runtime,
             wrapper=wrapper,
             compiled=compiled,
@@ -323,9 +350,11 @@ def _run_row(
             batch_size=settings["batch_size"],
             dynamic_batch=settings["dynamic_batch"],
             target_device=settings["target_device"],
+            dtype=settings["dtype"],
+            artifact_cache=settings["artifact_cache"],
         )
         with torch.inference_mode():
-            outputs = callback()
+            outputs = parity_callback()
         tolerance = PARITY_TOLERANCE if runtime in {"raw", "torchscript"} else APPROX_PARITY_TOLERANCE
         parity_ok, diff, relative = _parity(reference, outputs, tolerance=tolerance)
         if not parity_ok:
@@ -370,42 +399,94 @@ def _make_callback(
     batch_size: int,
     dynamic_batch: bool,
     target_device: torch.device,
-) -> tuple[Callable[[], Any], bool, str | None, str | None]:
-    """Build the zero-argument callable and metadata for one runtime configuration."""
+    dtype: str,
+    artifact_cache: dict[Path, Any],
+) -> tuple[Callable[[], Any], Callable[[], Any], bool, str | None, str | None]:
+    """Build timed/parity callables and metadata for one runtime configuration."""
     if runtime == "raw":
-        return (lambda: wrapper(*inputs)), target_device.type == "cuda", None, None
+        call = lambda: wrapper(*inputs)  # noqa: E731
+        return call, call, target_device.type == "cuda", None, None
     if runtime == "compile":
         assert compiled is not None
-        return (lambda: compiled(*inputs)), target_device.type == "cuda", None, None
+        call = lambda: compiled(*inputs)  # noqa: E731
+        return call, call, target_device.type == "cuda", None, None
     if export_root is None:
         raise ValueError("export_dir is required for serialized runtimes.")
     batch_label: int | str = "dynamic" if dynamic_batch else batch_size
     serialized_format = "torchscript" if runtime == "torchscript" else "onnx"
-    path = artifact_path(export_root, paths, serialized_format, batch_label)
+    path = artifact_path(export_root, paths, serialized_format, batch_label, dtype=dtype)
     if not path.is_file():
         raise FileNotFoundError(f"Missing {runtime} artifact: {path}")
     artifact = path.relative_to(export_root).as_posix()
     if runtime == "torchscript":
-        module = torch.jit.load(str(path), map_location=target_device)  # type: ignore[no-untyped-call]
-        module.eval()
-        return (lambda: module(*inputs)), target_device.type == "cuda", None, artifact
+        module = artifact_cache.get(path)
+        if module is None:
+            module = torch.jit.load(str(path), map_location=target_device)  # type: ignore[no-untyped-call]
+            module.eval()
+            artifact_cache[path] = module
+        call = lambda: module(*inputs)  # noqa: E731
+        return call, call, target_device.type == "cuda", None, artifact
     try:
         ort = _import_onnxruntime()
     except ImportError as exc:  # pragma: no cover - optional dependency
         raise ImportError("Install onnxruntime to benchmark the onnx runtime.") from exc
-    available = ort.get_available_providers()
-    providers = ["CPUExecutionProvider"]
-    if target_device.type == "cuda" and "CUDAExecutionProvider" in available:
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    session = ort.InferenceSession(str(path), providers=providers)
+    session = artifact_cache.get(path)
+    if session is None:
+        available = ort.get_available_providers()
+        providers = ["CPUExecutionProvider"]
+        if target_device.type == "cuda" and "CUDAExecutionProvider" in available:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        session = ort.InferenceSession(str(path), providers=providers)
+        artifact_cache[path] = session
     active = session.get_providers()[0]
+    if active == "CUDAExecutionProvider" and target_device.type == "cuda":
+        bound_call, parity_call = _onnx_io_binding(session, input_names, output_names, inputs, target_device)
+        return bound_call, parity_call, True, active, artifact
     feeds = {name: value.detach().cpu().numpy() for name, value in zip(input_names, inputs, strict=True)}
-    return (
-        lambda: session.run(list(output_names), feeds),
-        active == "CUDAExecutionProvider",
-        active,
-        artifact,
-    )
+    call = lambda: session.run(list(output_names), feeds)  # noqa: E731
+    return call, call, active == "CUDAExecutionProvider", active, artifact
+
+
+def _onnx_io_binding(
+    session: Any,
+    input_names: tuple[str, ...],
+    output_names: tuple[str, ...],
+    inputs: tuple[Tensor, ...],
+    target_device: torch.device,
+) -> tuple[Callable[[], Any], Callable[[], Any]]:
+    """Bind CUDA tensors directly to an ONNX Runtime session to avoid host-device copies."""
+    numpy_dtypes: dict[torch.dtype, Any] = {
+        torch.float32: np.float32,
+        torch.float16: np.float16,
+    }
+    device_id = int(target_device.index or 0)
+    contiguous_inputs = tuple(value.contiguous() for value in inputs)
+    io_binding = session.io_binding()
+    for name, tensor in zip(input_names, contiguous_inputs, strict=True):
+        np_dtype = numpy_dtypes.get(tensor.dtype)
+        if np_dtype is None:
+            raise ValueError(f"ONNX CUDA io_binding does not support dtype {tensor.dtype}; use fp32 or fp16.")
+        io_binding.bind_input(
+            name=name,
+            device_type="cuda",
+            device_id=device_id,
+            element_type=np_dtype,
+            shape=tuple(tensor.shape),
+            buffer_ptr=int(tensor.data_ptr()),
+        )
+    for name in output_names:
+        io_binding.bind_output(name=name, device_type="cuda", device_id=device_id)
+
+    def run_bound() -> None:
+        _ = contiguous_inputs
+        session.run_with_iobinding(io_binding)
+
+    def run_parity() -> list[Any]:
+        _ = contiguous_inputs
+        session.run_with_iobinding(io_binding)
+        return list(io_binding.copy_outputs_to_cpu())
+
+    return run_bound, run_parity
 
 
 def _parity(reference: Sequence[Tensor], outputs: Any, *, tolerance: float) -> tuple[bool, float, float]:

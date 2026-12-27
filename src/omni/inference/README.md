@@ -84,7 +84,14 @@ Export behavior:
 - DINOv2 position encodings are frozen for the export grid and mask depthwise
   custom-autograd blocks use plain `conv2d` during tracing; training/inference
   math is unchanged.
-- Export leaves the model on its original device.
+- Depth encoder adapters (`EncoderAdapters`) fold automatically into depth-only
+  linear weights during `eval()` + `no_grad()` inference and export, leaving the
+  frozen RF-DETR base weights untouched for all other paths.
+- Use `--dtype {fp32,fp16,bf16}` to export or benchmark in reduced precision
+  (non-`fp32` artifacts include `_fp16`/`_bf16` before the batch suffix; prefer
+  `bf16` for PyTorch/TorchScript on Ampere+ GPUs since `fp16` can overflow in
+  some depth layers).
+- Export leaves the model on its original device and dtype.
 
 ## Benchmark
 
@@ -105,8 +112,10 @@ Runtimes:
 - `raw`: eager PyTorch wrapper under `inference_mode`.
 - `compile`: `torch.compile(wrapper, mode=..., dynamic=...)`.
 - `torchscript`: loaded `<group>_*.pt` artifact.
-- `onnx`: `onnxruntime.InferenceSession`; CUDA provider when installed and
-  `--device cuda`, otherwise CPU fallback is recorded in `provider`.
+- `onnx`: `onnxruntime.InferenceSession`; on CUDA, uses `CUDAExecutionProvider`
+  with GPU `io_binding` so timed iterations exclude CPU↔GPU copies, and reuses
+  loaded artifacts across batch sizes in `--dynamic-batch` mode. Otherwise CPU
+  fallback is recorded in `provider`.
 
 Methodology:
 

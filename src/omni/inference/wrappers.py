@@ -12,6 +12,27 @@ from omni.models.rfdetr import TENSOR_PATHS, OmniRFDETR
 
 #: Friendly path aliases expanded to model tensor path names.
 PATH_ALIASES: dict[str, str] = {"zsd": "prompt_det"}
+#: Supported inference precision names mapped to PyTorch dtypes.
+DTYPE_MAP: dict[str, torch.dtype] = {
+    "fp32": torch.float32,
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+}
+#: Canonical precision names accepted by export and benchmark APIs.
+DTYPES: tuple[str, ...] = tuple(DTYPE_MAP)
+
+
+def resolve_dtype(dtype: str | torch.dtype) -> tuple[str, torch.dtype]:
+    """Validate a precision name or torch dtype and return ``(name, torch_dtype)``."""
+    if isinstance(dtype, torch.dtype):
+        for name, value in DTYPE_MAP.items():
+            if value == dtype:
+                return name, value
+        raise ValueError(f"Unsupported dtype {dtype!r}; choose from {DTYPES}.")
+    normalized = str(dtype).strip().lower()
+    if normalized not in DTYPE_MAP:
+        raise ValueError(f"Unsupported dtype {dtype!r}; choose from {DTYPES}.")
+    return normalized, DTYPE_MAP[normalized]
 
 
 def normalize_paths(paths: Sequence[str] | str) -> tuple[str, ...]:
@@ -141,6 +162,7 @@ def make_inputs(
     resolution: int,
     num_classes: int = 1203,
     device: str | torch.device = "cpu",
+    dtype: str | torch.dtype = "fp32",
     seed: int = 0,
 ) -> tuple[Tensor, ...]:
     """Return deterministic normalized example inputs for one path group.
@@ -151,6 +173,7 @@ def make_inputs(
         resolution: Square input resolution.
         num_classes: Number of placeholder prompt class vectors.
         device: Device for the returned tensors.
+        dtype: Tensor precision (``fp32``, ``fp16`` or ``bf16``).
         seed: Deterministic CPU RNG seed.
 
     Returns:
@@ -161,11 +184,14 @@ def make_inputs(
     """
     if batch_size < 1 or resolution < 1 or num_classes < 1:
         raise ValueError("batch_size, resolution and num_classes must be positive.")
+    _, target_dtype = resolve_dtype(dtype)
     generator = torch.Generator(device="cpu").manual_seed(seed)
     target = torch.device(device)
-    images = torch.randn(batch_size, 3, resolution, resolution, generator=generator).to(target)
+    images = torch.randn(batch_size, 3, resolution, resolution, generator=generator).to(
+        device=target, dtype=target_dtype
+    )
     if not is_prompt_group(normalize_paths(paths)):
         return (images,)
     prototypes = torch.randn(num_classes, SIGLIP_DIM, generator=generator)
-    prototypes = torch.nn.functional.normalize(prototypes, dim=-1).to(target)
+    prototypes = torch.nn.functional.normalize(prototypes, dim=-1).to(device=target, dtype=target_dtype)
     return images, prototypes

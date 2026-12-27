@@ -11,6 +11,7 @@ from omni.core.runtime import NATIVE_RESOLUTION
 
 FORMATS = ("torchscript", "onnx")
 RUNTIMES = ("raw", "compile", "torchscript", "onnx")
+DTYPES = ("fp32", "fp16", "bf16")
 DEFAULT_GROUPS = (("depth",), ("zsd",))
 
 
@@ -52,6 +53,7 @@ def _add_export_parser(commands: Any) -> None:
     parser.add_argument("--dynamic-batch", action="store_true", help="Also export a dynamic-batch artifact")
     parser.add_argument("--num-classes", type=int, default=1203, help="Placeholder prompt vocabulary size")
     parser.add_argument("--opset", type=int, default=17, help="ONNX opset version")
+    parser.add_argument("--dtype", choices=DTYPES, default="fp32", help="Export tensor precision")
 
 
 def _add_benchmark_parser(commands: Any) -> None:
@@ -67,6 +69,7 @@ def _add_benchmark_parser(commands: Any) -> None:
     parser.add_argument("--export-dir", type=Path, default=Path("exports"), help="Artifact directory")
     parser.add_argument("--compile-mode", default="default", help="torch.compile mode")
     parser.add_argument("--opset", type=int, default=17, help="ONNX export opset")
+    parser.add_argument("--dtype", choices=DTYPES, default="fp32", help="Inference tensor precision")
     parser.add_argument("--out", type=Path, help="Optional JSON report path")
 
 
@@ -150,6 +153,7 @@ def _run_export(args: argparse.Namespace, groups: tuple[tuple[str, ...], ...]) -
         dynamic_batch=args.dynamic_batch,
         num_classes=args.num_classes,
         opset=args.opset,
+        dtype=args.dtype,
     )
     for entry in entries:
         print(f"{entry['file']}  paths={','.join(entry['paths'])}  batch={entry['batch_size']}  {entry['format']}")
@@ -177,6 +181,7 @@ def _run_benchmark(args: argparse.Namespace, groups: tuple[tuple[str, ...], ...]
         export_dir=args.export_dir,
         compile_mode=args.compile_mode,
         opset=args.opset,
+        dtype=args.dtype,
     )
     for row in report["results"]:
         label = "+".join(row["paths"])

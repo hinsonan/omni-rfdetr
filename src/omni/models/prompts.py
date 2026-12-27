@@ -282,7 +282,7 @@ class PromptHead(nn.Module):
         )
         rois = torch.cat((indices.unsqueeze(1), flat), dim=1)
         regions = roi_align(feature.float(), rois, 7, aligned=True)
-        return regions.mean(dim=(-2, -1))  # type: ignore[no-any-return]
+        return regions.mean(dim=(-2, -1)).to(dtype=feature.dtype)  # type: ignore[no-any-return]
 
     def pool_regions_batched(self, features: Tensor | Sequence[Tensor], boxes: Tensor) -> Tensor:
         """Pool normalized ``[B, N, 4]`` boxes across encoder maps for tracing/export.
@@ -416,14 +416,16 @@ class PromptHead(nn.Module):
         Returns:
             L2-normalized refined region embeddings in float32.
         """
+        attn_dtype = next(self.text_cross_attn.parameters()).dtype
+        work = embeddings.to(dtype=attn_dtype)
         if prepared:
             text = F.normalize(
-                text_embeddings.to(device=embeddings.device, dtype=embeddings.dtype),
+                text_embeddings.to(device=work.device, dtype=attn_dtype),
                 dim=-1,
             )
         else:
-            text = self.prepare_text(text_embeddings).to(device=embeddings.device, dtype=embeddings.dtype)
-        updated = self.text_cross_attn(embeddings, text)
+            text = self.prepare_text(text_embeddings).to(device=work.device, dtype=attn_dtype)
+        updated = self.text_cross_attn(work, text)
         return F.normalize(updated.float(), dim=-1)
 
     def score(
@@ -456,7 +458,7 @@ class PromptHead(nn.Module):
         else:
             text = self.prepare_text(text_embeddings, template_embeddings).to(device=features.device)
         refined = self.refine(self.forward(features, queries=queries), text, prepared=True)
-        return refined, refined @ text.T
+        return refined, refined @ text.to(dtype=refined.dtype).T
 
 
 def _level_fusion(feature_dim: int) -> nn.Module:
