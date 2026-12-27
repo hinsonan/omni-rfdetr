@@ -53,7 +53,7 @@ dynamic as selected below.
 omni inference export --out-dir exports/ \
   --paths depth --paths zsd --paths depth,zsd \
   --formats torchscript onnx \
-  --batch-sizes 1 8 16 32 64 --dynamic-batch \
+  --batch-sizes 1 8 16 32 --dynamic-batch \
   --variant seg-large \
   --depth-checkpoint checkpoints/v4-large-enc/best_model.pt \
   --prompt-checkpoint runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20/checkpoints/best_model/best_model.pt
@@ -95,7 +95,7 @@ omni inference benchmark \
   --prompt-checkpoint runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20/checkpoints/best_model/best_model.pt \
   --paths depth --paths zsd \
   --runtimes raw compile torchscript onnx \
-  --batch-sizes 1 8 16 32 64 --dynamic-batch \
+  --batch-sizes 1 8 16 32 --dynamic-batch \
   --num-classes 1203 --warmup 10 --iterations 50 \
   --export-dir exports/ --out runs/inference/benchmark.json
 ```

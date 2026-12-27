@@ -309,6 +309,8 @@ def _run_row(
     try:
         if runtime_error is not None:
             raise runtime_error
+        if runtime == "onnx" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         callback, synchronize, provider, artifact = _make_callback(
             runtime,
             wrapper=wrapper,
