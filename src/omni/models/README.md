@@ -14,12 +14,12 @@ self-describing.
 | `depth_head.py`, `depth_encoder.py` | Depth decoder and mergeable depth-only encoder adapters |
 | `prompts.py` | Prompt regions, SigLIP 2 text encoding, `PromptHead` |
 | `loader.py` | `load_omni_model`, `LoadedModel`, `read_checkpoint` |
-| `bundle.py` | Build combined model bundles and standalone adapter bundles; load bundles |
+| `bundle.py` | Build, verify and load self-contained model bundles |
 | `provenance.py` | Sanitized training, dataset and evaluation snapshots + source links |
-| `card.py` | Hugging Face-style model/adapter card renderer |
+| `card.py` | Hugging Face-style model card renderer |
 | `examples.py` | Runnable Python and ONNX inference examples embedded in bundles |
 | `upload.py` | Validate and upload a bundle to a Hugging Face model repository |
-| `cli.py` | `omni model merge`, `omni model adapter`, `omni model upload` |
+| `cli.py` | `omni model merge`, `omni model upload` |
 
 ## Bundle formats
 
@@ -35,21 +35,9 @@ Combined model folder (`omni model merge`):
 └── provenance/               # training recipes/runs, dataset snapshots, evaluation protocols
 ```
 
-One combined folder is self-sufficient: it carries every trained adapter checkpoint,
-the combined ONNX graph, runnable combined examples, and README sections for each
-included adapter with attach-only and export-only snippets. Separate adapter bundles
-(`omni model adapter`) remain optional when only one small head should be published.
-
-Standalone adapter folder (`omni model adapter`):
-
-```text
-<adapter-folder>/
-├── README.md                 # attach, export-to-ONNX and inference instructions
-├── adapter.json
-├── depth_head.pt | prompt_head.pt
-├── examples/
-└── provenance/
-```
+One folder is self-sufficient: it carries every trained adapter checkpoint,
+the combined ONNX graph, runnable examples, and README sections for each included
+adapter with attach-only and export-only snippets.
 
 All bundles record `https://github.com/hinsonan/omni-rfdetr` and can optionally
 record a Hugging Face link. Frozen base weights are referenced by variant by
@@ -68,9 +56,6 @@ omni model merge --out releases/omni-seg-large-all \
   --dataset-link depth=https://huggingface.co/datasets/<owner>/<repo> \
   --dataset-link lvis=https://huggingface.co/datasets/<owner>/<repo>
 
-omni model adapter --out releases/depth-adapter-seg-large \
-  --checkpoint checkpoints/v4-large-enc/best_model.pt
-
 # Build the card/manifest plan without writing or touching the network:
 omni model upload releases/omni-seg-large-all --repo-id <owner>/<name> --dry-run
 
@@ -79,7 +64,7 @@ omni model upload releases/omni-seg-large-all --repo-id <owner>/<name>
 ```
 
 `omni model upload` uses `huggingface_hub.HfApi` and the normal `HF_TOKEN`
-credential flow. It updates `model.json`/`adapter.json` and `README.md` with the
+credential flow. It updates `model.json` and `README.md` with the
 real Hugging Face URL before uploading.
 
 ## Python API
@@ -102,7 +87,7 @@ model = loaded.model
 
 ## Dataset and training traceability
 
-- The combined README includes every adapter's checkpoint hash, attach snippet,
+- The README includes every adapter's checkpoint hash, attach snippet,
   adapter-only ONNX export command and ONNX input/output note in addition to the
   combined Python/ONNX snippets.
 - Training recipes, original commands, environment/git metadata, selection

@@ -46,7 +46,6 @@ HELP_CASES = [
     (["inference", "benchmark", "--help"], "--runtimes"),
     (["model", "--help"], "upload"),
     (["model", "merge", "--help"], "--onnx"),
-    (["model", "adapter", "--help"], "--checkpoint"),
     (["model", "upload", "--help"], "--repo-id"),
 ]
 

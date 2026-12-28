@@ -370,6 +370,6 @@ In the top-level `notebooks/` directory:
 
 ## Packaged prompt adapters
 
-`omni model adapter --checkpoint <detection_head.pt>` creates a standalone
-adapter folder with text-prototype setup, attach, ONNX export and inference
-instructions. See [models/README.md](../models/README.md).
+`omni model merge --prompt-checkpoint <detection_head.pt>` packages the prompt
+adapter inside the complete model folder with text-prototype setup, attach, ONNX
+export and inference instructions. See [models/README.md](../models/README.md).

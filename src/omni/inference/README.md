@@ -162,10 +162,11 @@ missing raises `ValueError`. A merged depth + ZSD model requires checkpoints
 built on the same frozen base and resolution (for example `seg-large` 504px
 `v4-large-enc` plus the 504px ZSD checkpoint).
 
-## Packaged models and standalone adapters
+## Packaged models
 
-`omni model merge` wraps this exporter into a complete model folder with a
-Hugging Face model card, provenance snapshots and Python/ONNX examples; see
+`omni model merge` wraps this exporter into one complete model folder with a
+Hugging Face model card, base weights, adapter checkpoints, provenance snapshots
+and Python/ONNX examples; see
 [models/README.md](../models/README.md). Dynamic ONNX prompt exports keep the
 prototype class dimension symbolic, so one graph supports any vocabulary size.
 

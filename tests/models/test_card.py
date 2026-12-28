@@ -1,10 +1,10 @@
-"""Model and adapter card rendering, links and generated example scripts."""
+"""Model card rendering, links and generated example scripts."""
 
 from __future__ import annotations
 
 import ast
 
-from omni.models.card import GITHUB_URL, example_script, render_adapter_card, render_model_card
+from omni.models.card import GITHUB_URL, example_script, render_model_card
 
 
 def _model_manifest() -> dict:
@@ -106,30 +106,6 @@ def _model_manifest() -> dict:
     }
 
 
-def _adapter_manifest() -> dict:
-    """Return a compact standalone adapter manifest for card tests."""
-    return {
-        "schema": 1,
-        "kind": "omni-adapter-bundle",
-        "name": "omni-depth-adapter-seg-large",
-        "created_utc": "2026-01-01T00:00:00Z",
-        "links": {"github": GITHUB_URL, "huggingface": None},
-        "license": "apache-2.0",
-        "tags": ["depth"],
-        "adapter": {
-            "kind": "depth",
-            "checkpoint": "depth_head.pt",
-            "sha256": "c" * 64,
-            "bytes": 12,
-            "variant": "seg-large",
-            "resolution": 504,
-            "base_fingerprint": "abc123",
-        },
-        "provenance": {"training": {"depth": None, "prompt": None}, "datasets": [], "evaluations": []},
-        "files": [{"path": "depth_head.pt", "bytes": 12, "sha256": "c" * 64}],
-    }
-
-
 def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     card = render_model_card(_model_manifest())
     assert "library_name: omni-rfdetr" in card
@@ -155,25 +131,9 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "prepare_text_support" in card
 
 
-def test_adapter_card_has_attach_export_and_examples() -> None:
-    card = render_adapter_card(_adapter_manifest())
-    assert "load_omni_model" in card
-    assert "omni inference export" in card
-    assert "--depth-checkpoint depth_head.pt" in card
-    assert "examples/python_inference.py" in card
-    assert "examples/onnx_inference.py" in card
-    assert GITHUB_URL in card
-    assert "## Compatibility" in card
-
-
 def test_generated_examples_are_valid_python() -> None:
-    for manifest in (_model_manifest(), _adapter_manifest()):
-        for filename in ("python_inference.py", "onnx_inference.py"):
-            source = example_script(manifest, filename)
-            ast.parse(source)
-            assert "torch" not in source or "from omni" in source
-    prompt_adapter = _adapter_manifest()
-    prompt_adapter["adapter"]["kind"] = "prompt"
-    prompt_adapter["adapter"]["checkpoint"] = "prompt_head.pt"
-    ast.parse(example_script(prompt_adapter, "python_inference.py"))
-    ast.parse(example_script(prompt_adapter, "onnx_inference.py"))
+    manifest = _model_manifest()
+    for filename in ("python_inference.py", "onnx_inference.py"):
+        source = example_script(manifest, filename)
+        ast.parse(source)
+        assert "torch" not in source or "from omni" in source

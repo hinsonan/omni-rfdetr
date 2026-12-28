@@ -1,4 +1,4 @@
-"""Build, validate and load packaged Omni model and adapter bundles."""
+"""Build, validate and load packaged Omni model bundles."""
 
 from __future__ import annotations
 
@@ -10,13 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from omni.core.storage import sha256, utc_now
-from omni.models.card import GITHUB_URL, example_script, render_adapter_card, render_model_card
-from omni.models.provenance import collect_provenance, sanitize_public
+from omni.models.card import GITHUB_URL, example_script, render_model_card
+from omni.models.provenance import collect_provenance
 
 MODEL_BUNDLE_KIND = "omni-model-bundle"
-ADAPTER_BUNDLE_KIND = "omni-adapter-bundle"
 MANIFEST_NAME = "model.json"
-ADAPTER_MANIFEST_NAME = "adapter.json"
 
 
 def build_model_bundle(
@@ -174,124 +172,11 @@ def build_model_bundle(
         raise
 
 
-def build_adapter_bundle(
-    out: str | Path,
-    *,
-    checkpoint: str | Path,
-    variant: str | None = None,
-    weights: str | Path | None = None,
-    resolution: int | None = None,
-    run: str | Path | None = None,
-    evals: Sequence[str | Path] = (),
-    dataset_links: Mapping[str, str] | None = None,
-    dataset_paths: Mapping[str, str | Path] | None = None,
-    name: str | None = None,
-    license: str = "apache-2.0",
-    hf_repo: str | None = None,
-    repo_url: str = GITHUB_URL,
-    tags: Sequence[str] = (),
-) -> dict[str, Any]:
-    """Build a standalone depth or prompt adapter bundle.
-
-    Args:
-        out: New output directory for the adapter bundle.
-        checkpoint: Depth-head or prompt-head checkpoint.
-        variant: RF-DETR Seg variant; inferred from the checkpoint when omitted.
-        weights: Optional local base weights checkpoint.
-        resolution: Optional square input resolution override.
-        run: Optional run directory or ``run.json`` override.
-        evals: Evaluation directories or summary files for this adapter task.
-        dataset_links: Optional label-to-URL dataset links.
-        dataset_paths: Optional label-to-dataset path overrides.
-        name: Optional human-readable bundle name.
-        license: SPDX-style license label for card frontmatter.
-        hf_repo: Optional Hugging Face repo id (``owner/name``) to link in the card.
-        repo_url: GitHub repository URL shown in the card.
-        tags: Additional card tags.
-
-    Returns:
-        The written adapter manifest dictionary.
-
-    Raises:
-        ValueError: If the checkpoint is not a recognized Omni head checkpoint.
-    """
-    from omni.models.loader import load_omni_model, read_checkpoint
-
-    checkpoint_path = _existing(checkpoint, "checkpoint")
-    if checkpoint_path is None:
-        raise ValueError("checkpoint is required.")
-    payload = read_checkpoint(checkpoint_path)
-    kind = _adapter_kind(payload)
-    base_path = _existing(weights, "base weights")
-    output = _new_output(out)
-    loaded = load_omni_model(
-        variant,
-        weights=base_path,
-        device="cpu",
-        resolution=resolution,
-        depth_checkpoint=checkpoint_path if kind == "depth" else None,
-        prompt_checkpoint=checkpoint_path if kind == "prompt" else None,
-    )
-    model = loaded.model
-    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
-    try:
-        filename = "depth_head.pt" if kind == "depth" else "prompt_head.pt"
-        staging.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(checkpoint_path, staging / filename)
-        provenance, snapshot_files = collect_provenance(
-            depth_checkpoint=checkpoint_path if kind == "depth" else None,
-            prompt_checkpoint=checkpoint_path if kind == "prompt" else None,
-            depth_run=run if kind == "depth" else None,
-            prompt_run=run if kind == "prompt" else None,
-            depth_evals=evals if kind == "depth" else (),
-            prompt_evals=evals if kind == "prompt" else (),
-            dataset_links=dataset_links,
-            dataset_paths=dataset_paths,
-        )
-        _write_snapshots(staging, snapshot_files)
-        adapter: dict[str, Any] = {
-            "kind": kind,
-            "checkpoint": filename,
-            "sha256": sha256(checkpoint_path),
-            "bytes": checkpoint_path.stat().st_size,
-            "variant": model.variant,
-            "resolution": int(model.config.resolution),
-            "base_fingerprint": _base_fingerprint(loaded),
-        }
-        if kind == "depth":
-            adapter["head_architecture"] = sanitize_public(payload.get("head_architecture", {}))
-        else:
-            adapter["logit_scale"] = _plain_float(payload.get("logit_scale"))
-            adapter["logit_bias"] = _plain_float(payload.get("logit_bias"))
-            adapter["text"] = sanitize_public(payload.get("text", {}))
-        manifest: dict[str, Any] = {
-            "schema": 1,
-            "kind": ADAPTER_BUNDLE_KIND,
-            "name": name or f"omni-{kind}-adapter-{model.variant}",
-            "created_utc": utc_now(),
-            "links": _links(repo_url, hf_repo),
-            "library_name": "omni-rfdetr",
-            "license": license,
-            "tags": list(dict.fromkeys(tags)),
-            "adapter": adapter,
-            "provenance": provenance,
-        }
-        _write_examples(staging, manifest)
-        manifest["files"] = _file_records(staging)
-        _write_json(staging / ADAPTER_MANIFEST_NAME, manifest)
-        (staging / "README.md").write_text(render_adapter_card(manifest), encoding="utf-8")
-        _publish(staging, output)
-        return manifest
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-
-
 def read_bundle_manifest(path: str | Path) -> dict[str, Any]:
-    """Read a model or adapter bundle manifest from its folder or file.
+    """Read a model bundle manifest from its folder or ``model.json`` file.
 
     Args:
-        path: Bundle folder, ``model.json`` or ``adapter.json``.
+        path: Bundle folder or ``model.json``.
 
     Returns:
         Parsed manifest mapping.
@@ -302,9 +187,7 @@ def read_bundle_manifest(path: str | Path) -> dict[str, Any]:
     """
     source = Path(path).expanduser().resolve()
     if source.is_dir():
-        model_manifest = source / MANIFEST_NAME
-        adapter_manifest = source / ADAPTER_MANIFEST_NAME
-        source = model_manifest if model_manifest.is_file() else adapter_manifest
+        source = source / MANIFEST_NAME
     if not source.is_file():
         raise FileNotFoundError(f"Bundle manifest not found: {path}")
     try:
@@ -313,7 +196,7 @@ def read_bundle_manifest(path: str | Path) -> dict[str, Any]:
         raise ValueError(f"Bundle manifest is not valid JSON: {source}") from error
     if not isinstance(payload, dict) or payload.get("schema") != 1:
         raise ValueError(f"Unsupported bundle manifest: {source}")
-    if payload.get("kind") not in {MODEL_BUNDLE_KIND, ADAPTER_BUNDLE_KIND}:
+    if payload.get("kind") != MODEL_BUNDLE_KIND:
         raise ValueError(f"Unknown bundle kind in {source}: {payload.get('kind')!r}")
     return payload
 
@@ -503,16 +386,6 @@ def _plain_float(value: Any) -> float | None:
     return float(value)
 
 
-def _adapter_kind(payload: Mapping[str, Any]) -> str:
-    """Map a checkpoint kind to a bundle adapter kind."""
-    kind = payload.get("kind")
-    if kind == "omni-depth-head":
-        return "depth"
-    if kind == "omni-zero-shot-head":
-        return "prompt"
-    raise ValueError(f"Unrecognized adapter checkpoint kind: {kind!r}")
-
-
 def _file_records(root: Path) -> list[dict[str, Any]]:
     """Scan staging files and return sorted path/size/sha256 records."""
     records: list[dict[str, Any]] = []
@@ -520,7 +393,7 @@ def _file_records(root: Path) -> list[dict[str, Any]]:
         if not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
-        if relative in {MANIFEST_NAME, ADAPTER_MANIFEST_NAME, "README.md"}:
+        if relative in {MANIFEST_NAME, "README.md"}:
             continue
         records.append(
             {

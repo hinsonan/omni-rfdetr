@@ -1,4 +1,4 @@
-"""Combined model and standalone adapter bundle build, verify and load tests."""
+"""Model bundle build, verify and load tests."""
 
 from __future__ import annotations
 
@@ -12,9 +12,7 @@ from torch import nn
 
 from omni.models import loader
 from omni.models.bundle import (
-    ADAPTER_BUNDLE_KIND,
     MODEL_BUNDLE_KIND,
-    build_adapter_bundle,
     build_model_bundle,
     load_model_bundle,
     read_bundle_manifest,
@@ -189,39 +187,6 @@ def test_bundle_verification_detects_tampering(tmp_path: Path, monkeypatch: pyte
     target.write_bytes(target.read_bytes() + b"tamper")
     with pytest.raises(ValueError, match="checksum|size"):
         verify_bundle_files(out)
-
-
-def test_build_adapter_bundle_layout_and_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    prompt = _prompt_checkpoint(tmp_path / "prompt.pt")
-    monkeypatch.setattr(
-        loader,
-        "load_omni_model",
-        lambda *args, **kwargs: SimpleNamespace(
-            model=_FakeModel(depth=False, prompt=True, resolution=504),
-            prompt={"metadata": {"recipe": {"templates": ["a photo of a {class}"]}}},
-        ),
-    )
-    out = tmp_path / "prompt-adapter"
-    manifest = build_adapter_bundle(
-        out,
-        checkpoint=prompt,
-        dataset_links={"prompt": "https://huggingface.co/datasets/hinsonan/lvis"},
-    )
-    assert manifest["kind"] == ADAPTER_BUNDLE_KIND
-    assert manifest["adapter"]["kind"] == "prompt"
-    assert manifest["adapter"]["checkpoint"] == "prompt_head.pt"
-    assert (out / "prompt_head.pt").is_file()
-    assert (out / "adapter.json").is_file()
-    assert (out / "examples" / "python_inference.py").is_file()
-    assert (out / "examples" / "onnx_inference.py").is_file()
-    card = (out / "README.md").read_text()
-    assert "omni inference export" in card
-    assert "--prompt-checkpoint prompt_head.pt" in card
-    assert "prepare_text_support" in card
-    assert "https://github.com/hinsonan/omni-rfdetr" in card
-    verify_bundle_files(out)
-    with pytest.raises(ValueError, match="combined model bundle"):
-        load_model_bundle(out)
 
 
 def test_build_model_bundle_rejects_bad_arguments(tmp_path: Path) -> None:

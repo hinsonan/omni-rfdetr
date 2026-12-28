@@ -238,6 +238,6 @@ depth-only view used by the trainer.
 
 ## Packaged depth adapters
 
-`omni model adapter --checkpoint <depth_head.pt>` creates a standalone adapter
-folder with attach, ONNX export and Python/ONNX inference instructions. See
-[models/README.md](../models/README.md).
+`omni model merge --depth-checkpoint <depth_head.pt>` packages the depth adapter
+inside the complete model folder with attach, ONNX export and Python/ONNX
+inference instructions. See [models/README.md](../models/README.md).

@@ -14,7 +14,6 @@ _LAZY_EXPORTS = {
     "OmniDataset": "omni.depth.training.dataset",
     "load_omni_model": "omni.models.loader",
     "build_model_bundle": "omni.models.bundle",
-    "build_adapter_bundle": "omni.models.bundle",
     "load_model_bundle": "omni.models.bundle",
 }
 

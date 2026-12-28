@@ -1,15 +1,11 @@
-"""Render Hugging Face-style model cards for bundled models and adapters."""
+"""Render Hugging Face-style model cards for bundled models."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
 
-from omni.models.examples import (
-    render_adapter_python_example,
-    render_onnx_example,
-    render_python_example,
-)
+from omni.models.examples import render_onnx_example, render_python_example
 
 #: Canonical source repository shown on every generated card.
 GITHUB_URL = "https://github.com/hinsonan/omni-rfdetr"
@@ -122,109 +118,11 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_adapter_card(manifest: Mapping[str, Any]) -> str:
-    """Render a standalone depth or prompt adapter card from its manifest.
-
-    Args:
-        manifest: Schema-1 adapter bundle manifest.
-
-    Returns:
-        Complete Markdown document for ``README.md``.
-    """
-    adapter = manifest.get("adapter") or {}
-    kind = str(adapter.get("kind", "adapter"))
-    title = "Depth adapter" if kind == "depth" else "Prompt (open-vocabulary) adapter"
-    lines: list[str] = [
-        *_frontmatter(manifest, extra_tags=(kind, "adapter")),
-        f"# {manifest.get('name', title)}",
-        "",
-        *_link_lines(manifest),
-        "",
-        "## What this adapter is",
-        "",
-        _adapter_summary(adapter, kind),
-        "",
-        "## Compatibility",
-        "",
-        "| Field | Value |",
-        "|---|---|",
-        f"| Variant | `{adapter.get('variant')}` |",
-        f"| Input resolution | `{adapter.get('resolution')}` |",
-        f"| Base fingerprint | `{adapter.get('base_fingerprint')}` |",
-        f"| Checkpoint | `{adapter.get('checkpoint')}` |",
-        f"| Checkpoint SHA-256 | `{adapter.get('sha256')}` |",
-        "",
-        "## Attach in Python",
-        "",
-        "```python",
-        _attach_snippet(adapter),
-        "```",
-        "",
-        "## Export to ONNX",
-        "",
-        "An adapter is a small sibling head: it is fully usable when attached to its",
-        "matching frozen base. Export a complete self-contained ONNX graph with:",
-        "",
-        "```bash",
-        _adapter_export_command(adapter),
-        "```",
-        "",
-        "Add `--batch-sizes 1 8 16` for static-batch files or `--dynamic-batch` for one",
-        "dynamic-batch graph. ONNX stays fp32; PyTorch supports bf16 on Ampere+ GPUs.",
-        "",
-        "## Python inference",
-        "",
-        "```python",
-        _adapter_python_snippet(adapter),
-        "```",
-        "",
-        "The complete runnable script is in [`examples/python_inference.py`](examples/python_inference.py).",
-        "",
-        "## ONNX inference",
-        "",
-        _adapter_onnx_notes(adapter),
-        "",
-        "```python",
-        _adapter_onnx_snippet(adapter),
-        "```",
-        "",
-        "The complete runnable script is in [`examples/onnx_inference.py`](examples/onnx_inference.py).",
-        "",
-        "## Metrics",
-        "",
-        *_metrics_section(manifest),
-        "",
-        "## Datasets",
-        "",
-        *_dataset_section(manifest),
-        "",
-        "## Training details",
-        "",
-        *_training_section(manifest),
-        "",
-        "## Files",
-        "",
-        *_files_table(manifest),
-        "",
-        "## Provenance and limitations",
-        "",
-        *_limitation_lines(manifest),
-        "",
-        "## Links",
-        "",
-        f"- Source code and training/evaluation tooling: [{GITHUB_URL}]({GITHUB_URL})",
-        f"- Export and benchmark guide: [{GITHUB_URL}/blob/main/src/omni/inference/README.md]"
-        f"({GITHUB_URL}/blob/main/src/omni/inference/README.md)",
-        "",
-    ]
-    return "\n".join(lines)
-
-
 def example_script(manifest: Mapping[str, Any], filename: str) -> str:
-    """Return one generated example script's source for a bundle.
+    """Return one generated example script's source for a model bundle.
 
     Args:
-        manifest: Combined or adapter bundle manifest.
+        manifest: Model bundle manifest.
         filename: Either ``python_inference.py`` or ``onnx_inference.py``.
 
     Returns:
@@ -236,8 +134,6 @@ def example_script(manifest: Mapping[str, Any], filename: str) -> str:
     if filename == "onnx_inference.py":
         return render_onnx_example(manifest)
     if filename == "python_inference.py":
-        if manifest.get("kind") == "omni-adapter-bundle":
-            return render_adapter_python_example(manifest)
         return render_python_example(manifest)
     raise ValueError(f"Unknown example script: {filename}")
 
@@ -901,8 +797,7 @@ def _files_table(manifest: Mapping[str, Any]) -> list[str]:
     lines = ["| File | Bytes | SHA-256 |", "|---|---:|---|"]
     for entry in manifest.get("files") or []:
         lines.append(f"| `{entry['path']}` | {entry.get('bytes', 0)} | `{entry.get('sha256', '')}` |")
-    manifest_name = "adapter.json" if manifest.get("kind") == "omni-adapter-bundle" else "model.json"
-    lines.extend([f"| `{manifest_name}` | — | manifest for every file, link and input/output shape |"])
+    lines.extend(["| `model.json` | — | manifest for every file, link and input/output shape |"])
     return lines
 
 
@@ -910,10 +805,9 @@ def _limitation_lines(manifest: Mapping[str, Any]) -> list[str]:
     """Render provenance references and safety/behavioral limitations."""
     model = manifest.get("model") or {}
     modes = model.get("modes") or []
-    manifest_name = "adapter.json" if manifest.get("kind") == "omni-adapter-bundle" else "model.json"
     lines = [
         "- Training recipes, commands, split digests and evaluation protocols are snapshotted under "
-        f"[`provenance/`](provenance/) and hashed in [`{manifest_name}`]({manifest_name}).",
+        "[`provenance/`](provenance/) and hashed in [`model.json`](model.json).",
         "- The frozen RF-DETR base is shared; depth and prompt adapters do not alter closed-set detector weights.",
         "- Pose estimation is not implemented. Prompt scores depend on the supplied class prototype bank and "
         "cannot recover objects the frozen detector never proposes.",
@@ -929,133 +823,6 @@ def _limitation_lines(manifest: Mapping[str, Any]) -> list[str]:
         )
     lines.append("- Dataset and upstream model licenses/terms remain those of their sources; review links above.")
     return lines
-
-
-def _adapter_summary(adapter: Mapping[str, Any], kind: str) -> str:
-    """Describe a standalone adapter and how it interacts with its base."""
-    if kind == "prompt":
-        return (
-            "This is a checkpoint-only open-vocabulary prompt adapter trained on top of a frozen RF-DETR base. "
-            "It projects pooled region features and decoder query context into frozen SigLIP 2 text space, enables "
-            "query-to-text cross-attention, template weighting and calibration, and can be attached to any matching "
-            "base without changing the base weights. Swapping the prototype bank changes the vocabulary; visual "
-            "support boxes can provide few-shot prototypes."
-        )
-    return (
-        "This is a checkpoint-only depth adapter for a frozen RF-DETR base. It adds a DPT-style relative inverse "
-        "depth head (plus any optional RGB refiner, scene attention and mergeable depth-only encoder adapters) "
-        "without modifying the frozen detector weights. During eval/export the encoder adapter deltas fold into "
-        "depth-only linear weights automatically."
-    )
-
-
-def _attach_snippet(adapter: Mapping[str, Any]) -> str:
-    """Render Python code that attaches this adapter to its base."""
-    kind = adapter.get("kind")
-    variant = adapter.get("variant")
-    if kind == "prompt":
-        return "\n".join(
-            [
-                "from omni import load_omni_model",
-                "",
-                f"loaded = load_omni_model({variant!r}, device='cuda', prompt_checkpoint='prompt_head.pt')",
-                "model = loaded.model  # eval mode; calibration restored",
-            ]
-        )
-    return "\n".join(
-        [
-            "from omni import load_omni_model",
-            "",
-            f"loaded = load_omni_model({variant!r}, device='cuda', depth_checkpoint='depth_head.pt')",
-            "model = loaded.model",
-        ]
-    )
-
-
-def _adapter_export_command(adapter: Mapping[str, Any]) -> str:
-    """Render the shell command exporting this adapter to ONNX."""
-    kind = adapter.get("kind")
-    variant = adapter.get("variant")
-    if kind == "prompt":
-        return (
-            "omni inference export --out-dir exports/ --paths zsd --formats onnx --dynamic-batch \\\n"
-            f"  --variant {variant} --prompt-checkpoint prompt_head.pt"
-        )
-    return (
-        "omni inference export --out-dir exports/ --paths depth --formats onnx --dynamic-batch \\\n"
-        f"  --variant {variant} --depth-checkpoint depth_head.pt"
-    )
-
-
-def _adapter_python_snippet(adapter: Mapping[str, Any]) -> str:
-    """Render the adapter card's Python inference snippet."""
-    if adapter.get("kind") == "prompt":
-        return "\n".join(
-            [
-                "from omni import load_omni_model",
-                "from omni.models.prompts import prepare_text_support",
-                "from omni.zero_shot.core.text import build_text_bank",
-                "",
-                f"loaded = load_omni_model({adapter.get('variant')!r}, device='cuda',",
-                "                          prompt_checkpoint='prompt_head.pt')",
-                "model = loaded.model",
-                "recipe = loaded.prompt['metadata']['recipe']",
-                "bank = build_text_bank(['person', 'bicycle'], templates=recipe.get('templates'))",
-                "support = prepare_text_support(bank.support(model), model.prompt_head)",
-                "prediction = model.predict('image.jpg', tasks={'prompt_det', 'prompt_seg'}, support=support)",
-                "print({k: tuple(v.shape) for k, v in prediction.items()})",
-            ]
-        )
-    return "\n".join(
-        [
-            "from omni import load_omni_model",
-            "",
-            f"loaded = load_omni_model({adapter.get('variant')!r}, device='cuda', depth_checkpoint='depth_head.pt')",
-            "prediction = loaded.model.predict('image.jpg', tasks={'depth'})",
-            "print(prediction['depth'].shape, prediction['depth'].min(), prediction['depth'].max())",
-        ]
-    )
-
-
-def _adapter_onnx_notes(adapter: Mapping[str, Any]) -> str:
-    """Return ONNX usage notes tailored to the adapter kind."""
-    if adapter.get("kind") == "prompt":
-        return (
-            "After exporting, prompt graphs require `prototypes` as a `[C, 768]` prepared text bank or "
-            "`[C, 384]` raw visual bank. Build prototypes with "
-            "`prepare_text_support(build_text_bank(labels).support(model), model.prompt_head)` "
-            "and save them once, or let `examples/onnx_inference.py --labels ...` do it."
-        )
-    return (
-        "After exporting, depth graphs take only `images` shaped `[B, 3, S, S]` and return a `[B, S, S]` "
-        "relative inverse depth tensor. Preprocessing and output resizing are outside the graph."
-    )
-
-
-def _adapter_onnx_snippet(adapter: Mapping[str, Any]) -> str:
-    """Render the adapter card's ONNX Runtime snippet."""
-    resolution = int(adapter.get("resolution") or 504)
-    if adapter.get("kind") == "prompt":
-        return "\n".join(
-            [
-                "import numpy as np, onnxruntime as ort",
-                "session = ort.InferenceSession('exports/prompt_det_dynamic.onnx',",
-                "                           providers=['CUDAExecutionProvider'])",
-                f"images = np.zeros((1, 3, {resolution}, {resolution}), dtype=np.float32)",
-                "prototypes = np.load('prototypes.npy').astype(np.float32)  # prepared [C, 768]",
-                "prompt_boxes, prompt_scores = session.run(None, {'images': images, 'prototypes': prototypes})",
-                "print(prompt_boxes.shape, prompt_scores.shape)",
-            ]
-        )
-    return "\n".join(
-        [
-            "import numpy as np, onnxruntime as ort",
-            "session = ort.InferenceSession('exports/depth_dynamic.onnx', providers=['CUDAExecutionProvider'])",
-            f"images = np.zeros((1, 3, {resolution}, {resolution}), dtype=np.float32)",
-            "(depth,) = session.run(None, {'images': images})",
-            "print(depth.shape)  # [B, S, S] relative inverse depth",
-        ]
-    )
 
 
 def _basename(path: str) -> str:

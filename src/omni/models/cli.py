@@ -1,4 +1,4 @@
-"""``omni model`` CLI: package combined models, standalone adapters and upload."""
+"""``omni model`` CLI: package complete models and upload them."""
 
 from __future__ import annotations
 
@@ -11,15 +11,14 @@ from omni.models.card import GITHUB_URL
 
 
 def add_parser(subparsers: Any) -> None:
-    """Register ``omni model merge``, ``adapter`` and ``upload`` commands.
+    """Register ``omni model merge`` and ``upload`` commands.
 
     Args:
         subparsers: Top-level argparse subparser group.
     """
-    parser = subparsers.add_parser("model", help="Package and upload Omni model and adapter bundles")
+    parser = subparsers.add_parser("model", help="Package and upload complete Omni model bundles")
     commands = parser.add_subparsers(dest="model_command", required=True)
     _add_merge_parser(commands)
-    _add_adapter_parser(commands)
     _add_upload_parser(commands)
 
 
@@ -35,8 +34,6 @@ def run(args: argparse.Namespace) -> int:
     try:
         if args.model_command == "merge":
             return _run_merge(args)
-        if args.model_command == "adapter":
-            return _run_adapter(args)
         if args.model_command == "upload":
             return _run_upload(args)
         raise ValueError(f"Unknown model command: {args.model_command!r}")
@@ -98,28 +95,14 @@ def _add_merge_parser(commands: Any) -> None:
     _add_common_bundle_arguments(parser)
 
 
-def _add_adapter_parser(commands: Any) -> None:
-    """Register the standalone adapter bundle command.
-
-    Args:
-        commands: ``omni model`` subcommand group.
-    """
-    parser = commands.add_parser("adapter", help="Package one depth or prompt adapter as a standalone folder")
-    parser.add_argument("--out", type=Path, required=True, help="New output adapter folder")
-    parser.add_argument("--checkpoint", type=Path, required=True, help="Depth-head or prompt-head checkpoint")
-    parser.add_argument("--run", type=Path, help="Optional run directory or run.json")
-    parser.add_argument("--eval", action="append", type=Path, default=[], help="Eval dir/summary; repeatable")
-    _add_common_bundle_arguments(parser)
-
-
 def _add_upload_parser(commands: Any) -> None:
     """Register the Hugging Face upload command.
 
     Args:
         commands: ``omni model`` subcommand group.
     """
-    parser = commands.add_parser("upload", help="Upload a model or adapter folder to a Hugging Face model repo")
-    parser.add_argument("bundle", type=Path, help="Bundle folder containing model.json or adapter.json")
+    parser = commands.add_parser("upload", help="Upload a model bundle folder to a Hugging Face model repo")
+    parser.add_argument("bundle", type=Path, help="Bundle folder containing model.json")
     parser.add_argument("--repo-id", required=True, help="Hugging Face model repository id (owner/name)")
     parser.add_argument("--private", action="store_true", help="Create the repository as private")
     parser.add_argument("--revision", default=None, help="Optional target revision or branch")
@@ -198,37 +181,6 @@ def _run_merge(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_adapter(args: argparse.Namespace) -> int:
-    """Build a standalone adapter bundle and print its manifest summary.
-
-    Args:
-        args: Parsed adapter flags.
-
-    Returns:
-        Process exit status.
-    """
-    from omni.models.bundle import build_adapter_bundle
-
-    manifest = build_adapter_bundle(
-        args.out,
-        checkpoint=args.checkpoint,
-        variant=args.variant,
-        weights=args.base_weights,
-        resolution=args.resolution,
-        run=args.run,
-        evals=args.eval,
-        dataset_links=_parse_mapping(args.dataset_link, "--dataset-link"),
-        dataset_paths=_parse_mapping(args.dataset_path, "--dataset-path"),
-        name=args.name,
-        license=args.license,
-        hf_repo=args.hf_repo,
-        repo_url=args.repo_url,
-        tags=args.tag,
-    )
-    _print_bundle_summary(manifest)
-    return 0
-
-
 def _run_upload(args: argparse.Namespace) -> int:
     """Upload a bundle or print its dry-run plan.
 
@@ -260,23 +212,18 @@ def _run_upload(args: argparse.Namespace) -> int:
 
 
 def _print_bundle_summary(manifest: dict[str, Any]) -> None:
-    """Print a short summary of a newly built model or adapter bundle.
+    """Print a short summary of a newly built model bundle.
 
     Args:
         manifest: Written bundle manifest.
     """
-    out_kind = "model" if manifest.get("kind") == "omni-model-bundle" else "adapter"
-    print(f"Built Omni {out_kind} bundle: {manifest.get('name')}")
-    if out_kind == "model":
-        model = manifest.get("model", {})
-        modes = ",".join(model.get("modes", []))
-        print(f"  variant={model.get('variant')} resolution={model.get('resolution')} modes={modes}")
-        onnx_entries = (manifest.get("onnx") or {}).get("entries") or []
-        for entry in onnx_entries:
-            print(f"  ONNX: {entry.get('file')} -> {', '.join(entry.get('output_names', []))}")
-    else:
-        adapter = manifest.get("adapter", {})
-        print(f"  kind={adapter.get('kind')} variant={adapter.get('variant')} resolution={adapter.get('resolution')}")
+    print(f"Built Omni model bundle: {manifest.get('name')}")
+    model = manifest.get("model", {})
+    modes = ",".join(model.get("modes", []))
+    print(f"  variant={model.get('variant')} resolution={model.get('resolution')} modes={modes}")
+    onnx_entries = (manifest.get("onnx") or {}).get("entries") or []
+    for entry in onnx_entries:
+        print(f"  ONNX: {entry.get('file')} -> {', '.join(entry.get('output_names', []))}")
     files = len(manifest.get("files", []))
     snapshots = len(manifest.get("provenance", {}).get("snapshot_files", []))
     print(f"  files={files} provenance_snapshots={snapshots}")

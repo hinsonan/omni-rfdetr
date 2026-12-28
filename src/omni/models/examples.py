@@ -1,4 +1,4 @@
-"""Generate runnable inference examples embedded in model and adapter bundles."""
+"""Generate runnable inference examples embedded in model bundles."""
 
 from __future__ import annotations
 
@@ -82,95 +82,22 @@ def render_python_example(manifest: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_adapter_python_example(manifest: Mapping[str, Any]) -> str:
-    """Render the runnable Python example for a standalone adapter bundle.
-
-    Args:
-        manifest: Adapter bundle manifest.
-
-    Returns:
-        Python source text for ``examples/python_inference.py``.
-    """
-    adapter = manifest["adapter"]
-    kind = adapter["kind"]
-    variant = adapter["variant"]
-    lines = [
-        PYTHON_DATA_HEADER.replace("from omni import load_model_bundle", "from omni import load_omni_model").rstrip(),
-        "",
-        'BUNDLE_DIR = Path(__file__).resolve().parents[1]',
-        "",
-        "",
-        "def main() -> None:",
-        '    parser = argparse.ArgumentParser(description=__doc__)',
-        '    parser.add_argument("--image", default="image.jpg", help="Input image path")',
-        '    parser.add_argument("--device", default="cpu", help="cpu or cuda")',
-    ]
-    if kind == "prompt":
-        lines.extend(
-            [
-                '    parser.add_argument("--labels", nargs="+", default=["person", "bicycle", "car"])',
-                '    parser.add_argument("--prompt-threshold", type=float, default=0.35)',
-                "    args = parser.parse_args()",
-                "    loaded = load_omni_model(",
-                f"        {variant!r},",
-                "        device=args.device,",
-                "        prompt_checkpoint=BUNDLE_DIR / 'prompt_head.pt',",
-                "    )",
-                "    recipe = (loaded.prompt or {}).get('metadata', {}).get('recipe', {})",
-                "    templates = recipe.get('templates') or [recipe.get('template', 'a photo of a {class}')]",
-                "    bank = build_text_bank(args.labels, templates=templates)",
-                "    support = prepare_text_support(bank.support(loaded.model), loaded.model.prompt_head)",
-                "    prediction = loaded.model.predict(",
-                "        args.image,",
-                "        tasks={'prompt_det', 'prompt_seg'},",
-                "        support=support,",
-                "        prompt_threshold=args.prompt_threshold,",
-                "    )",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "    args = parser.parse_args()",
-                "    loaded = load_omni_model(",
-                f"        {variant!r},",
-                "        device=args.device,",
-                "        depth_checkpoint=BUNDLE_DIR / 'depth_head.pt',",
-                "    )",
-                "    prediction = loaded.model.predict(args.image, tasks={'depth'})",
-            ]
-        )
-    lines.extend(
-        [
-            "    for key, value in prediction.items():",
-            "        print(f'{key:16s} shape={tuple(value.shape)} dtype={value.dtype}')",
-            "",
-            "",
-            "if __name__ == '__main__':",
-            "    main()",
-            "",
-        ]
-    )
-    return "\n".join(lines)
-
-
 def render_onnx_example(manifest: Mapping[str, Any]) -> str:
-    """Render the runnable ONNX Runtime example shared by bundle kinds.
+    """Render the runnable ONNX Runtime example for a model bundle.
 
     Args:
-        manifest: Combined model or adapter bundle manifest.
+        manifest: Model bundle manifest.
 
     Returns:
         Python source text for ``examples/onnx_inference.py``.
     """
     model_info = manifest.get("model") or {}
-    resolution = model_info.get("resolution") or manifest.get("adapter", {}).get("resolution") or 504
+    resolution = model_info.get("resolution") or 504
     preprocessing = model_info.get("preprocessing") or {}
     mean = preprocessing.get("mean") or [0.485, 0.456, 0.406]
     std = preprocessing.get("std") or [0.229, 0.224, 0.225]
     onnx_entries = (manifest.get("onnx") or {}).get("entries") or []
     default_onnx = onnx_entries[0]["file"] if onnx_entries else ""
-    is_adapter = manifest.get("kind") == "omni-adapter-bundle"
     lines = [
         '"""Run an exported ONNX graph with ONNX Runtime and print tensor outputs.',
         "",
@@ -203,28 +130,12 @@ def render_onnx_example(manifest: Mapping[str, Any]) -> str:
         "",
         "def prepare_prototypes(bundle: Path, labels: list[str]) -> np.ndarray:",
         '    """Build prepared prompt prototypes with the Python bundle path."""',
+        "    from omni import load_model_bundle",
+        "    from omni.models.prompts import prepare_text_support",
+        "    from omni.zero_shot.core.text import build_text_bank",
+        "",
+        "    loaded = load_model_bundle(bundle, device='cpu')",
     ]
-    if is_adapter:
-        lines.extend(
-            [
-                "    from omni import load_omni_model",
-                "    from omni.models.prompts import prepare_text_support",
-                "    from omni.zero_shot.core.text import build_text_bank",
-                "",
-                f"    loaded = load_omni_model({manifest.get('adapter', {}).get('variant', 'seg-nano')!r}, "
-                "device='cpu', prompt_checkpoint=bundle / 'prompt_head.pt')",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "    from omni import load_model_bundle",
-                "    from omni.models.prompts import prepare_text_support",
-                "    from omni.zero_shot.core.text import build_text_bank",
-                "",
-                "    loaded = load_model_bundle(bundle, device='cpu')",
-            ]
-        )
     lines.extend(
         [
             "    recipe = (loaded.prompt or {}).get('metadata', {}).get('recipe', {})",
@@ -244,7 +155,7 @@ def render_onnx_example(manifest: Mapping[str, Any]) -> str:
             '    parser.add_argument("--labels", nargs="+", default=["person", "bicycle", "car"])',
             "    args = parser.parse_args()",
             '    if args.onnx is None:',
-            '        raise SystemExit("Pass --onnx PATH (for adapter bundles, export first).")',
+            '        raise SystemExit("Pass --onnx PATH.")',
             "    import onnxruntime as ort",
             "",
             "    preload = getattr(ort, 'preload_dlls', None)",
