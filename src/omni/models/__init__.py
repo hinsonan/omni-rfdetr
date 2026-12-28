@@ -10,6 +10,10 @@ from typing import Any
 
 _LAZY_EXPORTS = {
     "DepthHead": "omni.models.depth_head",
+    "build_adapter_bundle": "omni.models.bundle",
+    "build_model_bundle": "omni.models.bundle",
+    "load_model_bundle": "omni.models.bundle",
+    "read_bundle_manifest": "omni.models.bundle",
     "EncoderAdapters": "omni.models.depth_encoder",
     "LoadedModel": "omni.models.loader",
     "OmniRFDETR": "omni.models.rfdetr",

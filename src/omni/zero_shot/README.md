@@ -367,3 +367,9 @@ In the top-level `notebooks/` directory:
 - The CLI seeds Python, NumPy and Torch before it builds the randomly initialized adapter, so `--seed` fixes the initial weights.
 - Resume checks the recipe, variant, precision, base fingerprint and saved text-bank embeddings. It restores RNG and gradient-scaler state but cannot verify the original split. Use identical data and settings. Experimental.
 - `omni/zero_shot` imports shared helpers from `omni.core`.
+
+## Packaged prompt adapters
+
+`omni model adapter --checkpoint <detection_head.pt>` creates a standalone
+adapter folder with text-prototype setup, attach, ONNX export and inference
+instructions. See [models/README.md](../models/README.md).

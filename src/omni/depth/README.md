@@ -235,3 +235,9 @@ depth-only view used by the trainer.
   (`sky_weight > 0`) currently requires collection labels carrying `sky_mask`.
 - `omni train depth --dry-run` checks metadata and, with `--images`, scans the directory (writing
   nothing). Use `omni data prepare depth --dry-run` or `omni data verify` for full data preflight.
+
+## Packaged depth adapters
+
+`omni model adapter --checkpoint <depth_head.pt>` creates a standalone adapter
+folder with attach, ONNX export and Python/ONNX inference instructions. See
+[models/README.md](../models/README.md).

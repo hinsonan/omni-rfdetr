@@ -12,7 +12,7 @@ from torch import Tensor, nn
 
 from omni.inference.benchmark import benchmark_paths
 from omni.inference.export import artifact_path, export_paths
-from omni.inference.wrappers import normalize_groups, normalize_paths
+from omni.inference.wrappers import make_inputs, normalize_groups, normalize_paths
 from omni.models.prompts import PromptHead
 from omni.models.rfdetr import tensor_path_names
 
@@ -171,3 +171,26 @@ def test_dtype_artifact_naming_and_bf16_benchmark(tmp_path: Path) -> None:
     )
     assert report["settings"]["dtype"] == "bf16"
     assert all(row["status"] == "ok" for row in report["results"])
+
+
+def test_onnx_dynamic_prompt_class_count_matches_different_vocabularies(tmp_path: Path) -> None:
+    ort = pytest.importorskip("onnxruntime")
+    model = _FakeOmni()
+    out = tmp_path / "exports"
+    export_paths(
+        model,
+        out,
+        groups=(("zsd",),),
+        formats=("onnx",),
+        batch_sizes=(),
+        dynamic_batch=True,
+        num_classes=4,
+    )
+    session = ort.InferenceSession(str(out / "prompt_det_dynamic.onnx"), providers=["CPUExecutionProvider"])
+    for classes in (2, 5):
+        inputs = make_inputs(("zsd",), batch_size=3, resolution=8, num_classes=classes)
+        images = inputs[0].numpy()
+        prototypes = inputs[1].numpy()
+        boxes, scores = session.run(None, {"images": images, "prototypes": prototypes})
+        assert boxes.shape == (3, 2, 4)
+        assert scores.shape == (3, 2, classes)

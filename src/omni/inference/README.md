@@ -162,6 +162,13 @@ missing raises `ValueError`. A merged depth + ZSD model requires checkpoints
 built on the same frozen base and resolution (for example `seg-large` 504px
 `v4-large-enc` plus the 504px ZSD checkpoint).
 
+## Packaged models and standalone adapters
+
+`omni model merge` wraps this exporter into a complete model folder with a
+Hugging Face model card, provenance snapshots and Python/ONNX examples; see
+[models/README.md](../models/README.md). Dynamic ONNX prompt exports keep the
+prototype class dimension symbolic, so one graph supports any vocabulary size.
+
 ## Extras
 
 TorchScript runs with PyTorch alone. ONNX export/benchmark uses the existing

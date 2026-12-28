@@ -289,13 +289,17 @@ def _traceable_depthwise_conv(block: DepthwiseConvBlock, x: torch.Tensor) -> tor
 
 
 def _dynamic_axes(input_names: Sequence[str], output_names: Sequence[str]) -> dict[str, dict[int, str]]:
-    """Return ONNX dynamic-axis maps for the batch dimension only."""
+    """Return ONNX dynamic-axis maps for batch and prompt class dimensions."""
     axes: dict[str, dict[int, str]] = {}
     for name in input_names:
         if name == "images":
             axes[name] = {0: "batch"}
+        elif name == "prototypes":
+            axes[name] = {0: "classes"}
     for name in output_names:
         axes[name] = {0: "batch"}
+        if name == "prompt_scores":
+            axes[name][2] = "classes"
     return axes
 
 

@@ -89,10 +89,35 @@ omni inference benchmark --paths depth --paths zsd \
 See [src/omni/inference/README.md](src/omni/inference/README.md) for path names,
 artifact naming, dynamic/static batch modes, methodology and limitations.
 
+
+## Packaged models, adapters and ONNX
+
+Merge trained heads into one self-contained model folder with a Hugging
+Face-ready model card, provenance snapshots and combined ONNX graph:
+
+```bash
+omni model merge --out releases/omni-seg-large-all \
+  --depth-checkpoint checkpoints/v4-large-enc/best_model.pt \
+  --prompt-checkpoint runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20/checkpoints/best_model/best_model.pt \
+  --prompt-eval runs/eval/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20-zsd
+
+omni model adapter --out releases/depth-adapter-seg-large \
+  --checkpoint checkpoints/v4-large-enc/best_model.pt
+
+omni model upload releases/omni-seg-large-all --repo-id <owner>/<name> --dry-run
+```
+
+Every bundle links to [https://github.com/hinsonan/omni-rfdetr](https://github.com/hinsonan/omni-rfdetr),
+contains Python and ONNX inference examples, and records training recipes,
+dataset snapshots, evaluation metrics and file hashes. See
+[src/omni/models/README.md](src/omni/models/README.md) for the folder layout,
+standalone adapter workflow and upload behavior.
+
 ## Other docs
 
 - Data: [src/omni/data/README.md](src/omni/data/README.md)
 - Depth: [src/omni/depth/README.md](src/omni/depth/README.md)
+- Model bundles and standalone adapters: [src/omni/models/README.md](src/omni/models/README.md)
 - Inference export & benchmarking: [src/omni/inference/README.md](src/omni/inference/README.md)
 - Zero-shot: [src/omni/zero_shot/README.md](src/omni/zero_shot/README.md)
 - Full depth runbook: [src/omni/depth/training/FULL_RUN.md](src/omni/depth/training/FULL_RUN.md)

@@ -88,8 +88,8 @@ def load_omni_model(
     if prompt_path is not None and not enable_prompts:
         raise ValueError("prompt_checkpoint was provided with prompts=False.")
 
-    depth_meta = _peek_checkpoint(depth_path) if depth_path is not None else None
-    prompt_meta = _peek_checkpoint(prompt_path) if prompt_path is not None else None
+    depth_meta = read_checkpoint(depth_path) if depth_path is not None else None
+    prompt_meta = read_checkpoint(prompt_path) if prompt_path is not None else None
     resolved_variant = _resolve_variant(variant, depth_meta, prompt_meta)
     resolved_resolution = _resolve_resolution(resolution, prompt_meta)
 
@@ -141,12 +141,23 @@ def _resolve_checkpoint(path: str | Path | None, label: str) -> Path | None:
     return resolved
 
 
-def _peek_checkpoint(path: Path) -> dict[str, Any]:
-    """Read a checkpoint's top-level dictionary under weights-only loading."""
+def read_checkpoint(path: str | Path) -> dict[str, Any]:
+    """Read a checkpoint's top-level mapping under weights-only loading.
+
+    Args:
+        path: Checkpoint file written by an Omni training run.
+
+    Returns:
+        The deserialized top-level dictionary.
+
+    Raises:
+        ValueError: If the file does not contain a mapping.
+    """
+    resolved = Path(path).expanduser().resolve()
     with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
-        payload = torch.load(path, map_location="cpu", weights_only=True)
+        payload = torch.load(resolved, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict):
-        raise ValueError(f"Checkpoint is not a mapping: {path}")
+        raise ValueError(f"Checkpoint is not a mapping: {resolved}")
     return payload
 
 
