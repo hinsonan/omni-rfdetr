@@ -82,7 +82,7 @@ print(prediction["boxes"])    # Pixel xyxy, CPU tensor.
 print(prediction["masks"])    # Optional bool masks, (N, H, W).
 ```
 
-Available Seg variants: `seg-nano`, `seg-small`, `seg-medium`, `seg-large`, `seg-xlarge`, `seg-2xlarge`. Use `device="cpu" | "cuda"` and `weights=` for a local checkpoint.
+Released Omni variants: `seg-nano` and `seg-large`. Use `device="cpu" | "cuda"` and `weights=` for a local checkpoint.
 
 For a walkthrough with visuals and outputs, open [notebooks/inference.ipynb](notebooks/inference.ipynb). For the exported ONNX graph, open [notebooks/inference-onnx.ipynb](notebooks/inference-onnx.ipynb).
 

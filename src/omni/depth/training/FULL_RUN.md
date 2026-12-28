@@ -74,13 +74,14 @@ root, the split digests and a digest of every image's `(path, size, mtime)`.
 
 `--variant` sets the student grid from the same cache:
 
+The released variants are `seg-nano` and `seg-large`:
+
 | Variant | Input | Cache at 504 is… |
 |---|---|---|
 | `seg-nano` | 312 | downsampled |
 | `seg-large` | 504 | 1:1 on the max side |
-| `seg-2xlarge` | 768 | upsampled |
 
-A warm cache serves every size, so a variant sweep costs no new labels. Larger variants
+A warm cache serves both sizes, so a variant comparison costs no new labels. Larger variants
 need more VRAM; `--teacher-device cuda:1` keeps an in-loop teacher off the student's card.
 `--teacher-resolution 630` or `770` is the opt-in if the student is finer than the
 teacher. Teacher resolution is part of the cache key, so a different resolution is a
