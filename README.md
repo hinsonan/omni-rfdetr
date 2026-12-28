@@ -28,7 +28,7 @@ boxes_only = model.predict("image.jpg", tasks={"det"})  # Skips the mask head.
 - Variants: `seg-nano`, `seg-small`, `seg-medium`, `seg-large`, `seg-xlarge`, `seg-2xlarge`.
 - Options: `device="cpu"|"cuda"`, `weights=` for a local Seg checkpoint.
 - Base parameters stay frozen. Use `omni.load_omni_model(...)` to attach trained depth and/or prompt head checkpoints to one base.
-- Demo: [notebooks/inference.ipynb](notebooks/inference.ipynb).
+- Demo: [notebooks/inference.ipynb](notebooks/inference.ipynb); ONNX version: [notebooks/inference-onnx.ipynb](notebooks/inference-onnx.ipynb).
 
 ## Experimental depth
 
@@ -116,8 +116,10 @@ use. The primary combined ONNX graph
 is `onnx/omni_rfdetr.onnx`. Every bundle links to
 [https://github.com/hinsonan/omni-rfdetr](https://github.com/hinsonan/omni-rfdetr),
 and records training recipes, dataset snapshots, evaluation metrics and file
-hashes. See [src/omni/models/README.md](src/omni/models/README.md) for the folder
-layout and upload behavior.
+hashes. See [notebooks/inference-onnx.ipynb](notebooks/inference-onnx.ipynb)
+for a notebook walkthrough of the exported ONNX graph, and
+[src/omni/models/README.md](src/omni/models/README.md) for the folder layout and
+upload behavior.
 
 ## Other docs
 
