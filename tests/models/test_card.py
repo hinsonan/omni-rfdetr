@@ -112,6 +112,10 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "library_name: omni-rfdetr" in card
     assert GITHUB_URL in card
     assert "https://huggingface.co/hinsonan/omni-seg-large-all" in card
+    assert "## Quick start" in card
+    assert card.index("## Quick start") < card.index("## Why this model is unique")
+    assert "**Detect & segment · Relative depth · Open-vocabulary prompting**" in card
+    assert "| `pytorch_models/omni_rfdetr.pt` | `onnx/omni_rfdetr.onnx` |" in card
     assert "## Why this model is unique" in card
     assert "## What you can use it for" in card
     assert "lvis-v1-ovd-benchmark" in card

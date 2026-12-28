@@ -46,27 +46,17 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         *_frontmatter(manifest, extra_tags=("object-detection", "instance-segmentation", "depth-estimation", "onnx")),
         f"# {manifest.get('name', model.get('variant', 'omni-model'))}",
         "",
-        *_link_lines(manifest),
+        *_tagline(model, modes),
         "",
-        "## Why this model is unique",
+        *_at_a_glance(manifest),
         "",
-        _uniqueness_paragraph(model, modes),
+        _top_link_line(manifest),
         "",
-        "## What you can use it for",
-        "",
-        *_use_case_lines(modes),
-        "",
-        "## Modes and outputs",
-        "",
-        "| Mode | Output | Enabled by |",
-        "|---|---|---|",
-        *_mode_rows(modes),
-        "",
-        "## Install and download",
+        "## Quick start",
         "",
         *_download_lines(manifest),
         "",
-        "## Python inference",
+        "### Python",
         "",
         "```python",
         _python_snippet(manifest),
@@ -83,6 +73,20 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         "```",
         "",
         "The complete runnable script is in [`examples/onnx_inference.py`](examples/onnx_inference.py).",
+        "",
+        "## Why this model is unique",
+        "",
+        *_uniqueness_lines(model, modes),
+        "",
+        "## What you can use it for",
+        "",
+        *_use_case_lines(modes),
+        "",
+        "## Modes and outputs",
+        "",
+        "| Mode | Output | Enabled by |",
+        "|---|---|---|",
+        *_mode_rows(modes),
         "",
         "## Included adapter checkpoints",
         "",
@@ -109,10 +113,11 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         "",
         "## Links",
         "",
-        f"- Source code and training/evaluation tooling: [{GITHUB_URL}]({GITHUB_URL})",
+        *_link_lines(manifest),
         f"- Depth and zero-shot docs: [{GITHUB_URL}/tree/main/src/omni]({GITHUB_URL}/tree/main/src/omni)",
         f"- Inference export docs: [{GITHUB_URL}/blob/main/src/omni/inference/README.md]"
         f"({GITHUB_URL}/blob/main/src/omni/inference/README.md)",
+        "---",
         "",
     ]
     return "\n".join(lines)
@@ -136,6 +141,57 @@ def example_script(manifest: Mapping[str, Any], filename: str) -> str:
     if filename == "python_inference.py":
         return render_python_example(manifest)
     raise ValueError(f"Unknown example script: {filename}")
+
+
+def _tagline(model: Mapping[str, Any], modes: list[str]) -> list[str]:
+    """Render a short capability hook under the title."""
+    capabilities: list[str] = []
+    if {"det", "seg"} <= set(modes):
+        capabilities.append("Detect & segment")
+    elif "det" in modes:
+        capabilities.append("Detect objects")
+    elif "seg" in modes:
+        capabilities.append("Segment objects")
+    if "depth" in modes:
+        capabilities.append("Relative depth")
+    if any(name.startswith("prompt_") for name in modes):
+        capabilities.append("Open-vocabulary prompting")
+    hook = " · ".join(capabilities) or "Object detection & segmentation"
+    variant = model.get("variant", "seg-large")
+    return [
+        f"**{hook}**",
+        "",
+        f"One frozen RF-DETR `{variant}` backbone, packaged as one portable model folder.",
+    ]
+
+
+def _at_a_glance(manifest: Mapping[str, Any]) -> list[str]:
+    """Render the compact model/artifact summary table shown at the top."""
+    model = manifest.get("model") or {}
+    checkpoints = manifest.get("checkpoints") or {}
+    combined = (checkpoints.get("combined") or {}).get("path") or "pytorch_models/omni_rfdetr.pt"
+    entries = (manifest.get("onnx") or {}).get("entries") or []
+    onnx_file = entries[0].get("file") if entries else None
+    onnx_path = f"onnx/{onnx_file}" if onnx_file and not str(onnx_file).startswith("onnx/") else onnx_file
+    onnx_cell = f"`{onnx_path}`" if onnx_path else "not included"
+    resolution = model.get("resolution", 504)
+    return [
+        "| Full PyTorch model | Combined ONNX | Backbone | Input |",
+        "|---|---|---|---|",
+        f"| `{combined}` | {onnx_cell} | `{model.get('variant', 'seg-large')}` | "
+        f"{resolution} × {resolution} RGB |",
+    ]
+
+
+def _top_link_line(manifest: Mapping[str, Any]) -> str:
+    """Render one concise link line under the summary table."""
+    links = manifest.get("links") or {}
+    github = links.get("github") or GITHUB_URL
+    parts = [f"[Source & training tooling]({github})"]
+    huggingface = links.get("huggingface")
+    if huggingface:
+        parts.append(f"[Hugging Face model]({huggingface})")
+    return " · ".join(parts)
 
 
 def _frontmatter(manifest: Mapping[str, Any], *, extra_tags: tuple[str, ...]) -> list[str]:
@@ -169,71 +225,62 @@ def _link_lines(manifest: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _uniqueness_paragraph(model: Mapping[str, Any], modes: list[str]) -> str:
-    """Explain what distinguishes this bundled model from separate task models."""
+def _uniqueness_lines(model: Mapping[str, Any], modes: list[str]) -> list[str]:
+    """Explain what makes this single-folder model distinct."""
     variant = model.get("variant", "seg-large")
     prompt = any(name.startswith("prompt_") for name in modes)
     depth = "depth" in modes
-    parts = [
-        f"This bundle packages one frozen RF-DETR `{variant}` Seg backbone with task-specific sibling heads "
-        "in a single model folder. The frozen backbone is shared; adapters modify only small attached heads "
-        "and never rewrite the detector weights.",
-        "It exposes closed-set object detection and instance segmentation directly from the RF-DETR base.",
+    if {"det", "seg"} <= set(modes):
+        detector = "closed-set boxes, class logits, and instance masks"
+    elif "seg" in modes or "det" in modes:
+        detector = "closed-set boxes, class logits, and instance masks"
+    else:
+        detector = "the frozen detector path"
+    lines = [
+        f"- **One frozen backbone, every head.** RF-DETR `{variant}` supplies {detector}; the sibling heads "
+        "attach beside it and never rewrite the detector weights.",
     ]
     if depth:
-        parts.append(
-            "The depth head adds dense relative inverse depth from the same encoder, including mergeable "
-            "depth-only encoder adapters that fold automatically for inference and export without changing "
-            "the frozen detector path."
+        lines.append(
+            "- **Depth from the same encoder.** The depth head adds dense relative inverse depth, including "
+            "mergeable depth-only encoder adapters that fold away for inference and export."
         )
     if prompt:
-        parts.append(
-            "The prompt head projects pooled regions and decoder query context into frozen SigLIP 2 text space, "
-            "so the class vocabulary can be swapped at inference time (text prototypes) or supplied from visual "
-            "support boxes, with checkpoint calibration restored for probabilities."
+        lines.append(
+            "- **Change the vocabulary, not the weights.** Swap SigLIP 2 text prototypes at inference time or "
+            "supply boxed visual examples, with checkpoint calibration restored for probabilities."
         )
-    parts.append(
-        "Both adapter checkpoints, the precombined `pytorch_models/omni_rfdetr.pt` full model, "
-        "runnable inference examples, adapter attach/export snippets, provenance snapshots and "
-        "the combined `onnx/omni_rfdetr.onnx` graph live in this single folder."
+    lines.append(
+        "- **Self-contained and traceable.** One precombined PyTorch model, one dynamic ONNX graph, runnable "
+        "examples, dataset snapshots, training recipes and evaluation summaries all live in this folder."
     )
-    return " ".join(parts)
+    return lines
 
 
 def _use_case_lines(modes: list[str]) -> list[str]:
-    """Render task-oriented use-case bullets for the enabled modes."""
+    """Render concise task-oriented use cases for the enabled modes."""
     lines: list[str] = []
     if "det" in modes or "seg" in modes:
-        lines.extend(
-            [
-                "- Standard object detection and instance segmentation on the frozen detector's known categories.",
-                "- Batch or single-image inference where boxes and masks anchor downstream "
-                "counting, tracking or masking.",
-            ]
+        lines.append(
+            "- **Read the scene:** get boxes and instance masks for the frozen detector's known categories."
         )
     if "depth" in modes:
-        lines.extend(
-            [
-                "- Relative scene depth ordering, occlusion cues, 3D layout or foreground/background analysis.",
-                "- Augmenting detection/segmentation with dense relative depth in one forward pass.",
-                "- Note: output is relative inverse depth, not calibrated metric distance.",
-            ]
+        lines.append(
+            "- **Judge distance and occlusion:** add relative scene depth in the same forward pass "
+            "(note: relative inverse depth, not metres)."
         )
     if any(name.startswith("prompt_") for name in modes):
         lines.extend(
             [
-                "- Open-vocabulary detection and segmentation: change class names by supplying a new prototype bank.",
-                "- Few-shot visual prompting: supply boxed example regions for new object names "
-                "without retraining the base.",
-                "- Rapid dataset annotation, retrieval and custom-vocabulary prototyping "
-                "using the same frozen backbone.",
+                "- **Search for anything:** swap class names through text prototypes or visual prompts, "
+                "with no retraining.",
+                "- **Teach by example:** supply boxed regions for new object names in a few-shot setting.",
+                "- **Bootstrap labels:** prototype open-vocabulary detection and annotation workflows.",
             ]
         )
-    lines.extend(
-        [
-            "- Deployment via ONNX Runtime (fp32, dynamic batch) or PyTorch (including bf16 on supported GPUs).",
-            "- Reproducible research: the folder embeds recipes, dataset snapshots and evaluation summaries.",
-        ]
+    lines.append(
+        "- **Ship and reproduce:** run with PyTorch (including bf16 GPUs) or ONNX Runtime (fp32), and inspect "
+        "the embedded recipes, datasets and evaluation protocols."
     )
     return lines
 
@@ -276,28 +323,27 @@ def _download_lines(manifest: Mapping[str, Any]) -> list[str]:
             ]
         )
     checkpoints = manifest.get("checkpoints") or {}
-    combined = checkpoints.get("combined") or {}
-    combined_path = combined.get("path") or "pytorch_models/omni_rfdetr.pt"
-    lines.extend(
-        [
-            "",
-            f"The complete precombined full model is at `{combined_path}`. "
-            "`load_model_bundle` verifies the folder and loads it, or call "
-            f"`load_omni_checkpoint(\"{combined_path}\")` to load just that file. "
-            "The ONNX graph embeds the whole model as well.",
-        ]
-    )
+    combined_path = (checkpoints.get("combined") or {}).get("path") or "pytorch_models/omni_rfdetr.pt"
+    entries = (manifest.get("onnx") or {}).get("entries") or []
+    onnx_file = entries[0].get("file") if entries else None
+    onnx_path = f"onnx/{onnx_file}" if onnx_file and not str(onnx_file).startswith("onnx/") else onnx_file
+    artifacts = f"`{combined_path}` is the precombined PyTorch model"
+    if onnx_path:
+        artifacts += f" and `{onnx_path}` is the combined ONNX graph"
+    lines.extend(["", f"Everything needed is in this folder: {artifacts}."])
     base_included = (manifest.get("model") or {}).get("base_weights_included", False)
     if base_included:
         base_path = (checkpoints.get("base") or {}).get("path") or "pytorch_models/base.pt"
         lines.append(
-            f"The individual frozen base checkpoint is also included at `{base_path}` "
-            "for the attach-only snippets."
+            f"The separate frozen base is at `{base_path}` for attach-only snippets; "
+            "`load_model_bundle` verifies and loads the folder, while "
+            f"`load_omni_checkpoint(\"{combined_path}\")` loads just the full model file."
         )
     else:
         lines.append(
-            "The individual frozen base checkpoint (`pytorch_models/base.pt`) is not duplicated; "
-            "the precombined model already contains it."
+            "The precombined model already contains the frozen base; no separate base file or download is needed. "
+            "`load_model_bundle` verifies and loads the folder, while "
+            f"`load_omni_checkpoint(\"{combined_path}\")` loads just the full model file."
         )
     return lines
 
