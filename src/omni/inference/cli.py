@@ -10,8 +10,7 @@ from typing import Any
 from omni.core.runtime import NATIVE_RESOLUTION
 
 FORMATS = ("torchscript", "onnx")
-RUNTIMES = ("raw", "compile", "torchscript", "onnx", "tensorrt")
-DEFAULT_RUNTIMES = ("raw", "compile", "torchscript", "onnx")
+RUNTIMES = ("raw", "compile", "torchscript", "onnx")
 DTYPES = ("fp32", "fp16", "bf16")
 DEFAULT_GROUPS = (("depth",), ("zsd",))
 
@@ -61,7 +60,7 @@ def _add_benchmark_parser(commands: Any) -> None:
     """Register benchmark subcommand arguments."""
     parser = commands.add_parser("benchmark", help="Measure latency and throughput across runtimes")
     _add_model_arguments(parser)
-    parser.add_argument("--runtimes", nargs="+", choices=RUNTIMES, default=list(DEFAULT_RUNTIMES))
+    parser.add_argument("--runtimes", nargs="+", choices=RUNTIMES, default=list(RUNTIMES))
     parser.add_argument("--batch-sizes", nargs="+", type=int, help="Batch sizes to benchmark")
     parser.add_argument("--dynamic-batch", action="store_true", help="Benchmark dynamic-batch artifacts")
     parser.add_argument("--num-classes", type=int, default=1203, help="Placeholder prompt vocabulary size")

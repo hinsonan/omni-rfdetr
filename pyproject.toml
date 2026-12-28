@@ -99,11 +99,6 @@ export = [
     "onnx>=1.16",
     "onnxconverter-common>=1.14",
 ]
-# GPU ONNX Runtime + TensorRT 10.x (CUDA 13) for CUDA/TensorRT inference benchmarks.
-tensorrt = [
-    "onnxruntime-gpu>=1.32,<2",
-    "tensorrt-cu13>=10.13,<11",
-]
 # Stage 4 alternative. nncf is not in rfdetr's openvino extra.
 openvino = [
     "rfdetr[openvino]>=1.11.2,<1.13",
@@ -195,7 +190,6 @@ overrides = [
         "onnx", "onnx.*",
         "onnxruntime", "onnxruntime.*",
         "onnxconverter_common", "onnxconverter_common.*",
-        "tensorrt", "tensorrt.*",
         "openvino", "openvino.*",
         "nncf", "nncf.*",
         "pycocotools", "pycocotools.*",

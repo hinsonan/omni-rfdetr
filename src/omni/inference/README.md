@@ -116,9 +116,6 @@ Runtimes:
   with GPU `io_binding` so timed iterations exclude CPU↔GPU copies, and reuses
   loaded artifacts across batch sizes in `--dynamic-batch` mode. Otherwise CPU
   fallback is recorded in `provider`.
-- `tensorrt`: `onnxruntime.InferenceSession` with `TensorrtExecutionProvider`
-  (reusing the exported `.onnx` artifact, GPU `io_binding`, and caching built
-  engines under `<export_dir>/trt_cache`). Requires the `tensorrt` extra.
 
 Methodology:
 
