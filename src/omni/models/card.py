@@ -10,6 +10,21 @@ from omni.models.examples import render_onnx_example, render_python_example
 #: Canonical source repository shown on every generated card.
 GITHUB_URL = "https://github.com/hinsonan/omni-rfdetr"
 
+_TOC_HEADINGS = (
+    "Quick start",
+    "ONNX inference",
+    "Why this model is unique",
+    "What you can use it for",
+    "Modes and outputs",
+    "Included adapter checkpoints",
+    "Metrics",
+    "Datasets",
+    "Training details",
+    "Files",
+    "Provenance and limitations",
+    "Links",
+)
+
 _MODE_DESCRIPTIONS = {
     "det": ("det", "Closed-set object boxes and class logits", "Frozen RF-DETR Seg base"),
     "seg": ("seg", "Closed-set boxes, logits and instance masks", "Frozen RF-DETR Seg base"),
@@ -51,6 +66,8 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         *_at_a_glance(manifest),
         "",
         _top_link_line(manifest),
+        "",
+        *_table_of_contents(),
         "",
         "## Quick start",
         "",
@@ -141,6 +158,15 @@ def example_script(manifest: Mapping[str, Any], filename: str) -> str:
     if filename == "python_inference.py":
         return render_python_example(manifest)
     raise ValueError(f"Unknown example script: {filename}")
+
+
+def _table_of_contents() -> list[str]:
+    """Render the linked section list placed before the quick start."""
+    lines = ["## Table of contents", ""]
+    for heading in _TOC_HEADINGS:
+        anchor = heading.lower().replace(" ", "-")
+        lines.append(f"- [{heading}](#{anchor})")
+    return lines
 
 
 def _bundle_title(model: Mapping[str, Any]) -> str:
