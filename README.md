@@ -588,7 +588,7 @@ The trainer freezes the base and fine-tunes the zero-shot prompt head, including
 
 ## Merge separately trained adapters
 
-Depth and zero-shot heads are independent sibling adapters on the same frozen RF-DETR base, so you can train them separately — on different datasets, schedules and resolutions — with the commands above. Neither run modifies the base or the other head, and each produces its own small checkpoint under `checkpoints/best_model/best_model.pt`. Merging requires only that both checkpoints belong to the same Seg variant and frozen base; `omni model merge` checks that compatibility and fails on a base mismatch.
+Depth and zero-shot heads are independent sibling adapters on the same frozen RF-DETR base, so you can train them separately on different datasets, schedules and resolutions with the commands above. Neither run modifies the base or the other head, and each produces its own small checkpoint under `checkpoints/best_model/best_model.pt`. Merging requires only that both checkpoints belong to the same Seg variant and frozen base; `omni model merge` checks that compatibility and fails on a base mismatch.
 
 Combine the two checkpoints (plus optional evaluation directories and dataset links) into one portable bundle:
 
