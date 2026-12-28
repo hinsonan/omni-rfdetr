@@ -22,12 +22,16 @@ def _model_manifest() -> dict:
             "resolution": 504,
             "modes": ["det", "seg", "depth", "prompt_det", "prompt_seg"],
             "base_fingerprint": "abc123",
-            "base_weights_included": False,
+            "base_weights_included": True,
             "prompt_logit_scale": 3.2,
             "prompt_logit_bias": -4.5,
             "preprocessing": {"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
         },
-        "checkpoints": {"depth": {"path": "checkpoints/depth_head.pt", "bytes": 12, "sha256": "d" * 64}},
+        "checkpoints": {
+            "depth": {"path": "checkpoints/depth_head.pt", "bytes": 12, "sha256": "d" * 64},
+            "prompt": {"path": "checkpoints/prompt_head.pt", "bytes": 8, "sha256": "c" * 64},
+            "base": {"path": "checkpoints/base.pt", "bytes": 20, "sha256": "b" * 64},
+        },
         "onnx": {
             "dir": "onnx",
             "dtype": "fp32",
@@ -141,6 +145,14 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "onnxruntime" in card
     assert "hf download hinsonan/omni-seg-large-all" in card
     assert str(GITHUB_URL) in card
+    assert "## Included adapter checkpoints" in card
+    assert "### Depth adapter" in card
+    assert "### Prompt (open-vocabulary) adapter" in card
+    assert "checkpoints/base.pt" in card
+    assert "checkpoints/depth_head.pt" in card
+    assert "checkpoints/prompt_head.pt" in card
+    assert "--paths depth" in card and "--paths zsd" in card
+    assert "prepare_text_support" in card
 
 
 def test_adapter_card_has_attach_export_and_examples() -> None:

@@ -27,13 +27,18 @@ Combined model folder (`omni model merge`):
 
 ```text
 <model-folder>/
-├── README.md                 # model card: uniqueness, use cases, metrics, datasets, snippets
+├── README.md                 # model card: uniqueness, use cases, metrics, datasets, all snippets
 ├── model.json                # manifest: links, variant, checkpoints, ONNX I/O, file hashes
-├── checkpoints/              # depth_head.pt and/or prompt_head.pt copied verbatim
+├── checkpoints/              # depth_head.pt, prompt_head.pt and optional base.pt copied verbatim
 ├── onnx/                     # fp32 combined graph + export_manifest.json
 ├── examples/                 # python_inference.py, onnx_inference.py
 └── provenance/               # training recipes/runs, dataset snapshots, evaluation protocols
 ```
+
+One combined folder is self-sufficient: it carries every trained adapter checkpoint,
+the combined ONNX graph, runnable combined examples, and README sections for each
+included adapter with attach-only and export-only snippets. Separate adapter bundles
+(`omni model adapter`) remain optional when only one small head should be published.
 
 Standalone adapter folder (`omni model adapter`):
 
@@ -48,9 +53,9 @@ Standalone adapter folder (`omni model adapter`):
 
 All bundles record `https://github.com/hinsonan/omni-rfdetr` and can optionally
 record a Hugging Face link. Frozen base weights are referenced by variant by
-default (and embedded inside the ONNX graph); `--include-base --base-weights`
-copies an explicit base checkpoint into the folder if a fully offline Python
-bundle is needed.
+default (and embedded inside the ONNX graph); pass `--include-base --base-weights
+<path>` to copy the explicit base checkpoint to `checkpoints/base.pt` so the one
+folder is also fully self-contained for offline Python loading.
 
 ## Commands
 
@@ -58,6 +63,7 @@ bundle is needed.
 omni model merge --out releases/omni-seg-large-all \
   --depth-checkpoint checkpoints/v4-large-enc/best_model.pt \
   --prompt-checkpoint runs/detection/.../best_model.pt \
+  --base-weights ~/.roboflow/models/rf-detr-seg-large.pt --include-base \
   --prompt-eval runs/eval/... \
   --dataset-link depth=https://huggingface.co/datasets/<owner>/<repo> \
   --dataset-link lvis=https://huggingface.co/datasets/<owner>/<repo>
@@ -96,6 +102,9 @@ model = loaded.model
 
 ## Dataset and training traceability
 
+- The combined README includes every adapter's checkpoint hash, attach snippet,
+  adapter-only ONNX export command and ONNX input/output note in addition to the
+  combined Python/ONNX snippets.
 - Training recipes, original commands, environment/git metadata, selection
   rules, image counts, teacher pins and evaluation protocols are captured from
   checkpoint metadata and associated run files.

@@ -88,6 +88,9 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         "",
         "The complete runnable script is in [`examples/onnx_inference.py`](examples/onnx_inference.py).",
         "",
+        "## Included adapter checkpoints",
+        "",
+        *_adapter_reference_section(manifest),
         "## Metrics",
         "",
         *_metrics_section(manifest),
@@ -294,8 +297,8 @@ def _uniqueness_paragraph(model: Mapping[str, Any], modes: list[str]) -> str:
             "support boxes, with checkpoint calibration restored for probabilities."
         )
     parts.append(
-        "One combined ONNX graph can execute every enabled path, and standalone depth or prompt adapter bundles "
-        "are available for attaching to a matching base."
+        "Both adapter checkpoints, runnable inference examples, adapter attach/export snippets, "
+        "provenance snapshots and one combined ONNX graph live in this single folder."
     )
     return " ".join(parts)
 
@@ -508,6 +511,185 @@ def _onnx_snippet(manifest: Mapping[str, Any]) -> str:
         ]
     )
     return "\n".join(lines)
+
+
+def _adapter_reference_section(manifest: Mapping[str, Any]) -> list[str]:
+    """Render attach, export and note snippets for every included adapter head.
+
+    Args:
+        manifest: Combined bundle manifest.
+
+    Returns:
+        Markdown lines, including the blank line after the final adapter block.
+    """
+    checkpoints = manifest.get("checkpoints") or {}
+    present = [
+        (kind, record)
+        for kind in ("depth", "prompt")
+        if isinstance(record := checkpoints.get(kind), Mapping)
+    ]
+    if not present:
+        return []
+    lines = [
+        "This is the only bundle you need: every trained sibling head is copied into the same folder with its",
+        "hashes, provenance and attach/export instructions. The combined model and ONNX snippets above use all",
+        "heads together; each adapter can also be loaded or re-exported on its own as shown below.",
+        "",
+    ]
+    for kind, record in present:
+        title = "Depth adapter" if kind == "depth" else "Prompt (open-vocabulary) adapter"
+        lines.extend(
+            [
+                f"### {title}",
+                "",
+                f"- Checkpoint: `{record.get('path')}` (SHA-256 `{record.get('sha256')}`)",
+                f"- Variant: `{(manifest.get('model') or {}).get('variant')}`; "
+                f"resolution: `{(manifest.get('model') or {}).get('resolution')}`; "
+                f"base fingerprint: `{(manifest.get('model') or {}).get('base_fingerprint')}`",
+            ]
+        )
+        model = manifest.get("model") or {}
+        if kind == "prompt" and model.get("prompt_logit_scale") is not None:
+            lines.append(
+                f"- Calibration restored by the loader: `logit_scale={model.get('prompt_logit_scale')}`, "
+                f"`logit_bias={model.get('prompt_logit_bias')}`"
+            )
+        lines.extend(
+            [
+                "",
+                "Attach and run only this adapter:",
+                "",
+                "```python",
+                _bundle_adapter_attach_snippet(manifest, kind),
+                "```",
+                "",
+                "Export only this adapter to ONNX:",
+                "",
+                "```bash",
+                _bundle_adapter_export_command(manifest, kind),
+                "```",
+                "",
+                _bundle_adapter_onnx_note(kind),
+                "",
+            ]
+        )
+    return lines
+
+
+def _bundle_adapter_attach_snippet(manifest: Mapping[str, Any], kind: str) -> str:
+    """Render a Python snippet loading only one adapter from the combined bundle.
+
+    Args:
+        manifest: Combined bundle manifest.
+        kind: Either ``"depth"`` or ``"prompt"``.
+
+    Returns:
+        Python source text.
+    """
+    model = manifest.get("model") or {}
+    variant = model.get("variant")
+    filename = "depth_head.pt" if kind == "depth" else "prompt_head.pt"
+    argument = "depth_checkpoint" if kind == "depth" else "prompt_checkpoint"
+    lines = [
+        "from pathlib import Path",
+        "from omni import load_omni_model",
+        "",
+        'BUNDLE = Path("path/to/this/model-folder")',
+        "loaded = load_omni_model(",
+        f"    {variant!r},",
+    ]
+    if model.get("base_weights_included"):
+        lines.append('    weights=BUNDLE / "checkpoints" / "base.pt",')
+    lines.extend(
+        [
+            '    device="cuda",',
+            f"    {argument}=BUNDLE / 'checkpoints' / {filename!r},",
+            ")",
+            "model = loaded.model",
+        ]
+    )
+    if kind == "prompt":
+        lines.extend(
+            [
+                "",
+                "from omni.models.prompts import prepare_text_support",
+                "from omni.zero_shot.core.text import build_text_bank",
+                "",
+                'labels = ["person", "bicycle", "car"]',
+                "recipe = loaded.prompt['metadata']['recipe']",
+                "templates = recipe.get('templates') or [recipe.get('template', 'a photo of a {class}')]",
+                "bank = build_text_bank(labels, templates=templates)",
+                "support = prepare_text_support(bank.support(model), model.prompt_head)",
+                "prediction = model.predict(",
+                '    "image.jpg",',
+                '    tasks={"prompt_det", "prompt_seg"},',
+                "    support=support,",
+                "    prompt_threshold=0.35,",
+                ")",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "prediction = model.predict(",
+                '    "image.jpg",',
+                '    tasks={"depth"},',
+                ")",
+            ]
+        )
+    lines.extend(
+        [
+            "for key, value in prediction.items():",
+            "    print(key, tuple(value.shape))",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _bundle_adapter_export_command(manifest: Mapping[str, Any], kind: str) -> str:
+    """Render the adapter-only ONNX export command using bundled checkpoints.
+
+    Args:
+        manifest: Combined bundle manifest.
+        kind: Either ``"depth"`` or ``"prompt"``.
+
+    Returns:
+        Shell command text.
+    """
+    model = manifest.get("model") or {}
+    variant = model.get("variant")
+    checkpoint = "depth_head.pt" if kind == "depth" else "prompt_head.pt"
+    path_group = "depth" if kind == "depth" else "zsd"
+    flag = "--depth-checkpoint" if kind == "depth" else "--prompt-checkpoint"
+    command = (
+        f"omni inference export --out-dir exports/{kind} --paths {path_group} --formats onnx --dynamic-batch \\\n"
+        f"  --variant {variant}"
+    )
+    if model.get("base_weights_included"):
+        command += " --base-weights path/to/this/model-folder/checkpoints/base.pt"
+    command += f" \\\n  {flag} path/to/this/model-folder/checkpoints/{checkpoint}"
+    return command
+
+
+def _bundle_adapter_onnx_note(kind: str) -> str:
+    """Describe adapter-specific ONNX inputs and outputs.
+
+    Args:
+        kind: Either ``"depth"`` or ``"prompt"``.
+
+    Returns:
+        One Markdown paragraph.
+    """
+    if kind == "prompt":
+        return (
+            "The exported prompt graph needs `images [B, 3, S, S]` and `prototypes [C, 768]` prepared text "
+            "vectors (or `[C, 384]` raw visual prototypes); build them with `prepare_text_support`, or reuse "
+            "the combined graph already in `onnx/`."
+        )
+    return (
+        "The exported depth graph needs only `images [B, 3, S, S]` and returns relative inverse depth "
+        "`[B, S, S]`; the combined graph in `onnx/` already contains this path too."
+    )
 
 
 def _metrics_section(manifest: Mapping[str, Any]) -> list[str]:

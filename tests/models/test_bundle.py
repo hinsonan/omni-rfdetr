@@ -134,6 +134,48 @@ def test_build_model_bundle_copies_files_renders_card_and_verifies(
         build_model_bundle(out, depth_checkpoint=depth, onnx=False)
 
 
+def test_build_model_bundle_can_include_base_and_adapter_snippets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    depth = _depth_checkpoint(tmp_path / "depth.pt")
+    prompt = _prompt_checkpoint(tmp_path / "prompt.pt")
+    base = tmp_path / "base.pt"
+    base.write_bytes(b"base-weights")
+    calls: list[dict] = []
+
+    def fake_loader(*args, **kwargs):
+        calls.append({"args": args, "kwargs": kwargs})
+        return SimpleNamespace(
+            model=_FakeModel(
+                depth=kwargs.get("depth_checkpoint") is not None,
+                prompt=kwargs.get("prompt_checkpoint") is not None,
+            ),
+            depth={},
+            prompt={"metadata": {"recipe": {"templates": ["a photo of a {class}"]}}},
+        )
+
+    monkeypatch.setattr(loader, "load_omni_model", fake_loader)
+    out = tmp_path / "bundle"
+    manifest = build_model_bundle(
+        out,
+        depth_checkpoint=depth,
+        prompt_checkpoint=prompt,
+        weights=base,
+        include_base=True,
+        onnx=False,
+    )
+    assert manifest["model"]["base_weights_included"] is True
+    assert manifest["checkpoints"]["base"]["path"] == "checkpoints/base.pt"
+    assert (out / "checkpoints" / "base.pt").read_bytes() == b"base-weights"
+    card = (out / "README.md").read_text()
+    assert "## Included adapter checkpoints" in card
+    assert "checkpoints/base.pt" in card
+    assert "prompt_checkpoint=BUNDLE / 'checkpoints' / 'prompt_head.pt'" in card
+    calls.clear()
+    load_model_bundle(out, verify=False)
+    assert calls[0]["kwargs"]["weights"] == out / "checkpoints" / "base.pt"
+
+
 def test_bundle_verification_detects_tampering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     depth = _depth_checkpoint(tmp_path / "depth.pt")
     monkeypatch.setattr(
