@@ -212,6 +212,7 @@ def _export_groups(
                         do_constant_folding=True,
                         dynamo=False,
                     )
+                    _infer_onnx_shapes(path)
                     if target_dtype != torch.float32:
                         _convert_onnx_mixed_fp16(path)
                 entry = {
@@ -232,6 +233,15 @@ def _export_groups(
                 }
                 entries.append(entry)
     return entries
+
+
+def _infer_onnx_shapes(path: Path) -> None:
+    """Populate static tensor shapes in an exported ONNX graph when onnx is available."""
+    try:
+        from onnx import shape_inference
+    except ImportError:
+        return
+    shape_inference.infer_shapes_path(str(path), str(path))
 
 
 def _convert_onnx_mixed_fp16(path: Path) -> None:

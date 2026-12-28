@@ -256,17 +256,44 @@ def _benchmark_setup(
     if serialized and export_root is None:
         raise ValueError("export_dir is required when benchmarking torchscript, onnx or tensorrt.")
     if serialized and export_root is not None:
-        export_paths(
-            model,
-            export_root,
-            groups=normalized_groups,
-            formats=serialized,
-            batch_sizes=() if dynamic_batch else sizes,
-            dynamic_batch=dynamic_batch,
-            num_classes=num_classes,
-            opset=opset,
-            dtype=dtype,
-        )
+        need_static_onnx = "tensorrt" in chosen_runtimes
+        if need_static_onnx and dynamic_batch:
+            non_trt = tuple(fmt for fmt in serialized if fmt != "onnx" or "onnx" in chosen_runtimes)
+            if non_trt:
+                export_paths(
+                    model,
+                    export_root,
+                    groups=normalized_groups,
+                    formats=non_trt,
+                    batch_sizes=(),
+                    dynamic_batch=True,
+                    num_classes=num_classes,
+                    opset=opset,
+                    dtype=dtype,
+                )
+            export_paths(
+                model,
+                export_root,
+                groups=normalized_groups,
+                formats=("onnx",),
+                batch_sizes=sizes,
+                dynamic_batch=False,
+                num_classes=num_classes,
+                opset=opset,
+                dtype=dtype,
+            )
+        else:
+            export_paths(
+                model,
+                export_root,
+                groups=normalized_groups,
+                formats=serialized,
+                batch_sizes=() if dynamic_batch else sizes,
+                dynamic_batch=dynamic_batch,
+                num_classes=num_classes,
+                opset=opset,
+                dtype=dtype,
+            )
     return normalized_groups, chosen_runtimes, sizes, target_device, export_root
 
 
@@ -451,7 +478,7 @@ def _make_callback(
         return call, call, target_device.type == "cuda", None, None
     if export_root is None:
         raise ValueError("export_dir is required for serialized runtimes.")
-    batch_label: int | str = "dynamic" if dynamic_batch else batch_size
+    batch_label: int | str = batch_size if runtime == "tensorrt" or not dynamic_batch else "dynamic"
     serialized_format = "torchscript" if runtime == "torchscript" else "onnx"
     path = artifact_path(export_root, paths, serialized_format, batch_label, dtype=dtype)
     if not path.is_file():
