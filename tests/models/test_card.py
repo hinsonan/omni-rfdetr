@@ -112,6 +112,8 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "library_name: omni-rfdetr" in card
     assert GITHUB_URL in card
     assert "https://huggingface.co/hinsonan/omni-seg-large-all" in card
+    assert "# omni-rfdetr-large" in card
+    assert "# omni-seg-large-all" not in card
     assert "## Quick start" in card
     assert card.index("## Quick start") < card.index("## Why this model is unique")
     assert "**Detect & segment · Relative depth · Open-vocabulary prompting**" in card

@@ -44,7 +44,7 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
     modes = list(model.get("modes") or [])
     lines: list[str] = [
         *_frontmatter(manifest, extra_tags=("object-detection", "instance-segmentation", "depth-estimation", "onnx")),
-        f"# {manifest.get('name', model.get('variant', 'omni-model'))}",
+        f"# {_bundle_title(model)}",
         "",
         *_tagline(model, modes),
         "",
@@ -141,6 +141,13 @@ def example_script(manifest: Mapping[str, Any], filename: str) -> str:
     if filename == "python_inference.py":
         return render_python_example(manifest)
     raise ValueError(f"Unknown example script: {filename}")
+
+
+def _bundle_title(model: Mapping[str, Any]) -> str:
+    """Return the bundle heading ``omni-rfdetr-<size>`` from the variant."""
+    variant = str(model.get("variant") or "seg-nano")
+    size = variant.removeprefix("seg-")
+    return f"omni-rfdetr-{size}"
 
 
 def _tagline(model: Mapping[str, Any], modes: list[str]) -> list[str]:
