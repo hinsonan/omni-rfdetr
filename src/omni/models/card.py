@@ -193,8 +193,9 @@ def _uniqueness_paragraph(model: Mapping[str, Any], modes: list[str]) -> str:
             "support boxes, with checkpoint calibration restored for probabilities."
         )
     parts.append(
-        "Both adapter checkpoints, runnable inference examples, adapter attach/export snippets, "
-        "provenance snapshots and one combined ONNX graph live in this single folder."
+        "Both adapter checkpoints, the precombined `pytorch_models/omni_rfdetr.pt` full model, "
+        "runnable inference examples, adapter attach/export snippets, provenance snapshots and "
+        "the combined `onnx/omni_rfdetr.onnx` graph live in this single folder."
     )
     return " ".join(parts)
 
@@ -274,20 +275,29 @@ def _download_lines(manifest: Mapping[str, Any]) -> list[str]:
                 "```",
             ]
         )
+    checkpoints = manifest.get("checkpoints") or {}
+    combined = checkpoints.get("combined") or {}
+    combined_path = combined.get("path") or "pytorch_models/omni_rfdetr.pt"
+    lines.extend(
+        [
+            "",
+            f"The complete precombined full model is at `{combined_path}`. "
+            "`load_model_bundle` verifies the folder and loads it, or call "
+            f"`load_omni_checkpoint(\"{combined_path}\")` to load just that file. "
+            "The ONNX graph embeds the whole model as well.",
+        ]
+    )
     base_included = (manifest.get("model") or {}).get("base_weights_included", False)
-    if not base_included:
-        lines.extend(
-            [
-                "",
-                "The frozen base weights are not duplicated in this folder; loading downloads or reuses the "
-                "official RF-DETR weights for the recorded variant. The ONNX graph already embeds the whole model.",
-            ]
+    if base_included:
+        base_path = (checkpoints.get("base") or {}).get("path") or "pytorch_models/base.pt"
+        lines.append(
+            f"The individual frozen base checkpoint is also included at `{base_path}` "
+            "for the attach-only snippets."
         )
     else:
-        lines.append("")
         lines.append(
-            "The frozen base checkpoint is included at `checkpoints/base.pt`, so Python "
-            "loading is self-contained."
+            "The individual frozen base checkpoint (`pytorch_models/base.pt`) is not duplicated; "
+            "the precombined model already contains it."
         )
     return lines
 
@@ -304,10 +314,15 @@ def _python_snippet(manifest: Mapping[str, Any]) -> str:
     modes = (manifest.get("model") or {}).get("modes") or ["det", "seg"]
     tasks = ", ".join(repr(mode) for mode in modes)
     prompt = "prompt_det" in modes or "prompt_seg" in modes
+    combined = ((manifest.get("checkpoints") or {}).get("combined") or {}).get("path")
+    combined = combined or "pytorch_models/omni_rfdetr.pt"
     lines = [
         "from omni import load_model_bundle",
         "",
         'loaded = load_model_bundle("path/to/this/model-folder", device="cuda")',
+        "# Or load only the precombined checkpoint:",
+        "# from omni import load_omni_checkpoint",
+        f"# loaded = load_omni_checkpoint(\"path/to/this/model-folder/{combined}\", device=\"cuda\")",
         "model = loaded.model",
         "",
     ]
@@ -427,9 +442,10 @@ def _adapter_reference_section(manifest: Mapping[str, Any]) -> list[str]:
     if not present:
         return []
     lines = [
-        "This is the only bundle you need: every trained sibling head is copied into the same folder with its",
-        "hashes, provenance and attach/export instructions. The combined model and ONNX snippets above use all",
-        "heads together; each adapter can also be loaded or re-exported on its own as shown below.",
+        "This is the only bundle you need: all packaged PyTorch weights live under `pytorch_models/`, including",
+        "the precombined `omni_rfdetr.pt` model and each trained sibling head with its hashes, provenance and",
+        "attach/export instructions. The combined model and ONNX snippets above use all heads together; each",
+        "adapter can also be loaded or re-exported on its own as shown below.",
         "",
     ]
     for kind, record in present:
@@ -495,11 +511,11 @@ def _bundle_adapter_attach_snippet(manifest: Mapping[str, Any], kind: str) -> st
         f"    {variant!r},",
     ]
     if model.get("base_weights_included"):
-        lines.append('    weights=BUNDLE / "checkpoints" / "base.pt",')
+        lines.append('    weights=BUNDLE / "pytorch_models" / "base.pt",')
     lines.extend(
         [
             '    device="cuda",',
-            f"    {argument}=BUNDLE / 'checkpoints' / {filename!r},",
+            f"    {argument}=BUNDLE / 'pytorch_models' / {filename!r},",
             ")",
             "model = loaded.model",
         ]
@@ -562,8 +578,8 @@ def _bundle_adapter_export_command(manifest: Mapping[str, Any], kind: str) -> st
         f"  --variant {variant}"
     )
     if model.get("base_weights_included"):
-        command += " --base-weights path/to/this/model-folder/checkpoints/base.pt"
-    command += f" \\\n  {flag} path/to/this/model-folder/checkpoints/{checkpoint}"
+        command += " --base-weights path/to/this/model-folder/pytorch_models/base.pt"
+    command += f" \\\n  {flag} path/to/this/model-folder/pytorch_models/{checkpoint}"
     return command
 
 

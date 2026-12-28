@@ -371,5 +371,8 @@ In the top-level `notebooks/` directory:
 ## Packaged prompt adapters
 
 `omni model merge --prompt-checkpoint <detection_head.pt>` packages the prompt
-adapter inside the complete model folder with text-prototype setup, attach, ONNX
-export and inference instructions. See [models/README.md](../models/README.md).
+adapter inside the complete model folder under `pytorch_models/` (including the
+precombined `pytorch_models/omni_rfdetr.pt` model and
+`pytorch_models/prompt_head.pt`) with text-prototype setup, attach, ONNX export
+and inference instructions. The primary combined graph is
+`onnx/omni_rfdetr.onnx`. See [models/README.md](../models/README.md).

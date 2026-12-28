@@ -28,9 +28,10 @@ def _model_manifest() -> dict:
             "preprocessing": {"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
         },
         "checkpoints": {
-            "depth": {"path": "checkpoints/depth_head.pt", "bytes": 12, "sha256": "d" * 64},
-            "prompt": {"path": "checkpoints/prompt_head.pt", "bytes": 8, "sha256": "c" * 64},
-            "base": {"path": "checkpoints/base.pt", "bytes": 20, "sha256": "b" * 64},
+            "depth": {"path": "pytorch_models/depth_head.pt", "bytes": 12, "sha256": "d" * 64},
+            "prompt": {"path": "pytorch_models/prompt_head.pt", "bytes": 8, "sha256": "c" * 64},
+            "base": {"path": "pytorch_models/base.pt", "bytes": 20, "sha256": "b" * 64},
+            "combined": {"path": "pytorch_models/omni_rfdetr.pt", "bytes": 30, "sha256": "a" * 64},
         },
         "onnx": {
             "dir": "onnx",
@@ -38,7 +39,7 @@ def _model_manifest() -> dict:
             "dynamic_batch": True,
             "entries": [
                 {
-                    "file": "onnx/det_seg_depth_prompt_det_prompt_seg_dynamic.onnx",
+                    "file": "onnx/omni_rfdetr.onnx",
                     "paths": ["det", "seg", "depth", "prompt_det", "prompt_seg"],
                     "batch_size": "dynamic",
                     "dtype": "fp32",
@@ -100,7 +101,7 @@ def _model_manifest() -> dict:
             ],
         },
         "files": [
-            {"path": "checkpoints/depth_head.pt", "bytes": 12, "sha256": "d" * 64},
+            {"path": "pytorch_models/depth_head.pt", "bytes": 12, "sha256": "d" * 64},
             {"path": "examples/python_inference.py", "bytes": 100, "sha256": "a" * 64},
         ],
     }
@@ -124,9 +125,9 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "## Included adapter checkpoints" in card
     assert "### Depth adapter" in card
     assert "### Prompt (open-vocabulary) adapter" in card
-    assert "checkpoints/base.pt" in card
-    assert "checkpoints/depth_head.pt" in card
-    assert "checkpoints/prompt_head.pt" in card
+    assert "pytorch_models/base.pt" in card
+    assert "pytorch_models/depth_head.pt" in card
+    assert "pytorch_models/prompt_head.pt" in card
     assert "--paths depth" in card and "--paths zsd" in card
     assert "prepare_text_support" in card
 

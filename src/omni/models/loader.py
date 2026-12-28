@@ -7,6 +7,8 @@ single ``OmniRFDETR`` ready for inference across any combination of modes.
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,8 @@ import torch
 from omni.depth.core.checkpoint import depth_head_architecture, load_depth_head
 from omni.models.rfdetr import OmniRFDETR
 from omni.zero_shot.core.checkpoint import load_zero_shot_head
+
+COMBINED_CHECKPOINT_KIND = "omni-rfdetr-model"
 
 
 @dataclass(frozen=True)
@@ -129,6 +133,243 @@ def load_omni_model(
         logit_scale=logit_scale,
         logit_bias=logit_bias,
     )
+
+
+def save_omni_checkpoint(
+    model: Any,
+    path: str | Path,
+    *,
+    depth: dict[str, Any] | None = None,
+    prompt: dict[str, Any] | None = None,
+) -> None:
+    """Save one self-contained PyTorch checkpoint with the base and attached heads.
+
+    Args:
+        model: Eval-mode ``OmniRFDETR`` whose complete state is written.
+        path: Destination ``.pt`` file, typically ``pytorch_models/omni_rfdetr.pt``.
+        depth: Optional metadata returned by ``load_depth_head``.
+        prompt: Optional metadata returned by ``load_zero_shot_head``.
+    """
+    depth_info = _checkpoint_head_info(depth) if model.depth_head is not None else None
+    if depth_info is not None and not isinstance(depth_info.get("head_architecture"), dict):
+        from omni.depth.core.checkpoint import head_architecture
+
+        architecture = head_architecture(model.depth_head.state_dict())
+        declared = getattr(model.depth_head, "architecture", None)
+        if isinstance(declared, dict):
+            architecture = {**architecture, **declared}
+        depth_info["head_architecture"] = architecture
+    prompt_info = _checkpoint_head_info(prompt) if model.prompt_head is not None else None
+    payload = {
+        "schema": 1,
+        "kind": COMBINED_CHECKPOINT_KIND,
+        "variant": model.variant,
+        "resolution": int(model.config.resolution),
+        "modes": _enabled_modes(model),
+        "base_fingerprint": _base_fingerprint(model),
+        "prompt_logit_scale": _optional_float(getattr(model, "prompt_logit_scale", None)),
+        "prompt_logit_bias": _optional_float(getattr(model, "prompt_logit_bias", None)),
+        "depth": depth_info,
+        "prompt": prompt_info,
+        "state_dict": {
+            name: value.detach().cpu().clone()
+            for name, value in model.state_dict().items()
+        },
+    }
+    destination = Path(path).expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, destination)
+
+
+def load_omni_checkpoint(
+    path: str | Path,
+    *,
+    device: str | torch.device | None = None,
+    base_weights: str | Path | None = None,
+) -> LoadedModel:
+    """Load one precombined ``omni_rfdetr.pt`` checkpoint without separate heads.
+
+    Args:
+        path: Combined checkpoint written by :func:`save_omni_checkpoint`.
+        device: Target torch device or ``"cpu"``/``"cuda"``.
+        base_weights: Optional local RF-DETR base checkpoint used while building
+            the model; by default the base tensors inside the combined checkpoint
+            are materialized temporarily, so no download is needed.
+
+    Returns:
+        A ``LoadedModel`` with the merged eval-mode model and recorded head metadata.
+
+    Raises:
+        FileNotFoundError: If the checkpoint does not exist.
+        ValueError: If the payload is malformed, incompatible with its model, or
+            its frozen base fingerprint does not match the stored base tensors.
+    """
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Combined checkpoint does not exist: {resolved}")
+    payload = read_checkpoint(resolved)
+    variant, resolution, state_dict, depth_info, prompt_info = _combined_checkpoint_parts(payload, resolved)
+    depth_kwargs: dict[str, Any] = {}
+    if depth_info is not None:
+        architecture = depth_info.get("head_architecture")
+        depth_kwargs = _depth_kwargs_from_architecture(architecture if isinstance(architecture, dict) else {})
+        depth_kwargs["depth_pretrained"] = False
+    weights_path = _resolve_checkpoint(base_weights, "base_weights") if base_weights is not None else None
+    temporary_dir: Path | None = None
+    if weights_path is None:
+        weights_path, temporary_dir = _materialize_base_checkpoint(state_dict)
+    try:
+        model = OmniRFDETR(
+            variant,
+            weights=weights_path,
+            device=device,
+            resolution=resolution,
+            depth=depth_info is not None,
+            prompts=prompt_info is not None,
+            **depth_kwargs,
+        )
+    finally:
+        if temporary_dir is not None:
+            shutil.rmtree(temporary_dir, ignore_errors=True)
+    _configure_prompt_head(model, prompt_info)
+    try:
+        model.load_state_dict(state_dict, strict=True)
+    except RuntimeError as error:
+        raise ValueError(f"Combined checkpoint does not fit this model: {resolved}") from error
+    if payload.get("base_fingerprint") != _base_fingerprint(model):
+        raise ValueError("Combined checkpoint base fingerprint does not match its stored base weights.")
+    logit_scale, logit_bias = _combined_calibration(payload, prompt_info)
+    if prompt_info is not None and logit_scale is not None and logit_bias is not None:
+        model.set_prompt_calibration(logit_scale, logit_bias)
+    for info in (depth_info, prompt_info):
+        if info is not None:
+            info["checkpoint"] = str(resolved)
+    model.eval()
+    return LoadedModel(
+        model=model,
+        depth=depth_info,
+        prompt=prompt_info,
+        logit_scale=logit_scale,
+        logit_bias=logit_bias,
+    )
+
+
+def _combined_checkpoint_parts(
+    payload: dict[str, Any], path: Path
+) -> tuple[str, int, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Validate one combined checkpoint payload and return its model fields."""
+    if payload.get("schema") != 1 or payload.get("kind") != COMBINED_CHECKPOINT_KIND:
+        raise ValueError(f"Not an Omni combined model checkpoint: {path}")
+    variant = payload.get("variant")
+    resolution = payload.get("resolution")
+    state_dict = payload.get("state_dict")
+    depth_raw = payload.get("depth")
+    prompt_raw = payload.get("prompt")
+    if not isinstance(variant, str) or not variant:
+        raise ValueError("Combined checkpoint is missing its variant.")
+    if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution < 1:
+        raise ValueError("Combined checkpoint has an invalid resolution.")
+    if not isinstance(state_dict, dict) or not state_dict:
+        raise ValueError("Combined checkpoint is missing its state dict.")
+    if depth_raw is not None and not isinstance(depth_raw, dict):
+        raise ValueError("Combined checkpoint has malformed depth metadata.")
+    if prompt_raw is not None and not isinstance(prompt_raw, dict):
+        raise ValueError("Combined checkpoint has malformed prompt metadata.")
+    return (
+        variant,
+        resolution,
+        state_dict,
+        dict(depth_raw) if depth_raw is not None else None,
+        dict(prompt_raw) if prompt_raw is not None else None,
+    )
+
+
+def _configure_prompt_head(model: Any, prompt_info: dict[str, Any] | None) -> None:
+    """Apply saved prompt component flags before loading the combined state dict."""
+    if prompt_info is None:
+        return
+    metadata = prompt_info.get("metadata")
+    recipe = metadata.get("recipe") if isinstance(metadata, dict) else None
+    configure = getattr(model.prompt_head, "configure", None)
+    if callable(configure) and isinstance(recipe, dict):
+        configure(
+            multi_level=bool(recipe.get("multi_level", True)),
+            text_adapter=bool(recipe.get("text_adapter", True)),
+            template_weighting=bool(recipe.get("template_weighting", True)),
+        )
+
+
+def _combined_calibration(
+    payload: dict[str, Any], prompt_info: dict[str, Any] | None
+) -> tuple[float | None, float | None]:
+    """Return prompt calibration from head metadata with payload-level fallback."""
+    raw_scale = prompt_info.get("logit_scale") if prompt_info is not None else None
+    raw_bias = prompt_info.get("logit_bias") if prompt_info is not None else None
+    if raw_scale is None:
+        raw_scale = payload.get("prompt_logit_scale")
+    if raw_bias is None:
+        raw_bias = payload.get("prompt_logit_bias")
+    return (
+        None if raw_scale is None else float(raw_scale),
+        None if raw_bias is None else float(raw_bias),
+    )
+
+
+def _checkpoint_head_info(info: dict[str, Any] | None) -> dict[str, Any]:
+    """Return portable head metadata without local paths or conflicting hashes."""
+    source = dict(info or {})
+    checkpoint = source.pop("checkpoint", None)
+    if checkpoint:
+        source["source_checkpoint"] = Path(str(checkpoint)).name
+    if "sha256" in source:
+        source["source_sha256"] = source.pop("sha256")
+    return source
+
+
+def _enabled_modes(model: Any) -> list[str]:
+    """Return canonical modes enabled by the attached heads."""
+    modes = ["det", "seg"]
+    if getattr(model, "depth_head", None) is not None:
+        modes.append("depth")
+    if getattr(model, "prompt_head", None) is not None:
+        modes.extend(("prompt_det", "prompt_seg"))
+    return modes
+
+
+def _base_fingerprint(model: Any) -> str:
+    """Return the frozen base fingerprint for a model or wrapper."""
+    from omni.core.runtime import fingerprint
+
+    base = getattr(model, "base", model)
+    return fingerprint(base)
+
+
+def _optional_float(value: Any) -> float | None:
+    """Convert an optional scalar to a plain float."""
+    if value is None:
+        return None
+    if hasattr(value, "item"):
+        value = value.item()
+    return float(value)
+
+
+def _materialize_base_checkpoint(state_dict: dict[str, Any]) -> tuple[Path, Path]:
+    """Write temporary RF-DETR base weights so the model can initialize offline."""
+    base_state = {
+        name[len("base.") :]: value
+        for name, value in state_dict.items()
+        if name.startswith("base.")
+    }
+    if not base_state:
+        raise ValueError("Combined checkpoint does not contain base weights.")
+    directory = Path(tempfile.mkdtemp(prefix="omni-rfdetr-base-"))
+    path = directory / "base.pt"
+    try:
+        torch.save({"model": base_state}, path)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return path, directory
 
 
 def _resolve_checkpoint(path: str | Path | None, label: str) -> Path | None:

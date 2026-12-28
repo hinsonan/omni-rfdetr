@@ -13,7 +13,7 @@ self-describing.
 | `rfdetr.py` | `OmniRFDETR`: frozen base, tensor paths, `predict`, prompt/depth forward |
 | `depth_head.py`, `depth_encoder.py` | Depth decoder and mergeable depth-only encoder adapters |
 | `prompts.py` | Prompt regions, SigLIP 2 text encoding, `PromptHead` |
-| `loader.py` | `load_omni_model`, `LoadedModel`, `read_checkpoint` |
+| `loader.py` | `load_omni_model`, `load_omni_checkpoint`, `save_omni_checkpoint`, `LoadedModel`, `read_checkpoint` |
 | `bundle.py` | Build, verify and load self-contained model bundles |
 | `provenance.py` | Sanitized training, dataset and evaluation snapshots + source links |
 | `card.py` | Hugging Face-style model card renderer |
@@ -27,23 +27,37 @@ Combined model folder (`omni model merge`):
 
 ```text
 <model-folder>/
-├── README.md                 # model card: uniqueness, use cases, metrics, datasets, all snippets
-├── model.json                # manifest: links, variant, checkpoints, ONNX I/O, file hashes
-├── checkpoints/              # depth_head.pt, prompt_head.pt and optional base.pt copied verbatim
-├── onnx/                     # fp32 combined graph + export_manifest.json
-├── examples/                 # python_inference.py, onnx_inference.py
-└── provenance/               # training recipes/runs, dataset snapshots, evaluation protocols
+├── README.md                      # model card: uniqueness, use cases, metrics, datasets, all snippets
+├── model.json                     # manifest: links, variant, checkpoints, ONNX I/O, file hashes
+├── pytorch_models/
+│   ├── omni_rfdetr.pt             # precombined full model: base + all attached heads
+│   ├── depth_head.pt              # adapter checkpoint (when supplied)
+│   ├── prompt_head.pt             # adapter checkpoint (when supplied)
+│   └── base.pt                    # optional explicit base copied with --include-base
+├── onnx/
+│   ├── omni_rfdetr.onnx           # fp32 combined graph (dynamic batch by default)
+│   └── export_manifest.json       # ONNX inputs, outputs, hashes and metadata
+├── examples/                      # python_inference.py, onnx_inference.py
+└── provenance/                    # training recipes/runs, dataset snapshots, evaluation protocols
 ```
 
-One folder is self-sufficient: it carries every trained adapter checkpoint,
-the combined ONNX graph, runnable examples, and README sections for each included
-adapter with attach-only and export-only snippets.
+One folder is self-sufficient: `pytorch_models/omni_rfdetr.pt` always contains
+the full combined model (base plus every attached head), and the primary
+combined ONNX graph is always named `onnx/omni_rfdetr.onnx`. The folder also
+carries every individual trained adapter checkpoint, runnable examples, and
+README sections for each included adapter with attach-only and export-only
+snippets.
 
 All bundles record `https://github.com/hinsonan/omni-rfdetr` and can optionally
-record a Hugging Face link. Frozen base weights are referenced by variant by
-default (and embedded inside the ONNX graph); pass `--include-base --base-weights
-<path>` to copy the explicit base checkpoint to `checkpoints/base.pt` so the one
-folder is also fully self-contained for offline Python loading.
+record a Hugging Face link. Pass `--include-base --base-weights <path>` to also
+copy the explicit frozen base checkpoint to `pytorch_models/base.pt` for
+adapter-only loading; the precombined `omni_rfdetr.pt` already embeds those base
+weights, so loading it does not need the separate base file or a download.
+
+When multiple ONNX graphs are requested with `--paths`, static batch sizes or
+non-fp32 dtypes, the primary graph (dynamic batch, fp32, largest path group) is
+named `onnx/omni_rfdetr.onnx` and the remaining artifacts keep their descriptive
+path/batch/dtype names.
 
 ## Commands
 
@@ -70,7 +84,7 @@ real Hugging Face URL before uploading.
 ## Python API
 
 ```python
-from omni import build_model_bundle, load_model_bundle
+from omni import build_model_bundle, load_model_bundle, load_omni_checkpoint
 
 manifest = build_model_bundle(
     "releases/omni-seg-large-all",
@@ -80,10 +94,20 @@ manifest = build_model_bundle(
 )
 loaded = load_model_bundle("releases/omni-seg-large-all", device="cuda")
 model = loaded.model
+
+# Or load the precombined full-model file directly:
+loaded = load_omni_checkpoint(
+    "releases/omni-seg-large-all/pytorch_models/omni_rfdetr.pt",
+    device="cuda",
+)
 ```
 
-`load_model_bundle` verifies file sizes and SHA-256 digests, then calls
-`load_omni_model` with the bundled checkpoints and recorded variant/resolution.
+`load_model_bundle` verifies every file size and SHA-256 digest recorded in
+`model.json`, then loads the precombined `pytorch_models/omni_rfdetr.pt` through
+`load_omni_checkpoint`. That checkpoint stores the complete model state plus
+variant, resolution, depth-head architecture, prompt calibration and training
+metadata; it is weights-only safe and falls back to the bundled `base.pt` or
+temporary extraction of the stored base tensors when constructing the model.
 
 ## Dataset and training traceability
 
@@ -105,7 +129,8 @@ model = loaded.model
 
 ## ONNX notes
 
-- The default export is one fp32 dynamic-batch graph for `all` paths.
+- The default export is one fp32 dynamic-batch graph for `all` paths, written as
+  `onnx/omni_rfdetr.onnx` in the model bundle.
 - Prompt inputs are `images [B,3,S,S]` and `prototypes [C,D]`; dynamic exports
   keep the class dimension symbolic, so one graph accepts any vocabulary size.
 - `prototypes` must be prepared text banks (`prepare_text_support`) with width

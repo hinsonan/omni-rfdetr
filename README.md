@@ -108,7 +108,12 @@ omni model upload releases/omni-seg-large-all --repo-id <owner>/<name> --dry-run
 
 One bundle holds the full model (base plus every adapter head), combined ONNX
 graph, runnable Python/ONNX examples, per-adapter attach/export snippets and
-provenance. Every bundle links to
+provenance. Packaged PyTorch weights live under `pytorch_models/`: the
+self-contained `pytorch_models/omni_rfdetr.pt` combines the base and every
+attached head, with individual `depth_head.pt` and `prompt_head.pt` checkpoints
+(and `base.pt` when built with `--include-base`) alongside it for adapter-only
+use. The primary combined ONNX graph
+is `onnx/omni_rfdetr.onnx`. Every bundle links to
 [https://github.com/hinsonan/omni-rfdetr](https://github.com/hinsonan/omni-rfdetr),
 and records training recipes, dataset snapshots, evaluation metrics and file
 hashes. See [src/omni/models/README.md](src/omni/models/README.md) for the folder

@@ -43,10 +43,10 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _add_common_bundle_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add dataset, provenance and linking flags shared by merge and adapter.
+    """Add dataset, provenance and linking flags shared by merge.
 
     Args:
-        parser: ``merge`` or ``adapter`` subparser.
+        parser: ``merge`` subparser.
     """
     parser.add_argument("--variant", help="RF-DETR Seg variant; inferred from checkpoints when omitted")
     parser.add_argument("--base-weights", type=Path, help="Optional local RF-DETR Seg base checkpoint")
@@ -81,7 +81,9 @@ def _add_merge_parser(commands: Any) -> None:
         "--prompt-eval", action="append", type=Path, default=[], help="Prompt eval dir/summary; repeatable"
     )
     parser.add_argument(
-        "--include-base", action="store_true", help="Copy explicit --base-weights into checkpoints/base.pt"
+        "--include-base",
+        action="store_true",
+        help="Copy explicit --base-weights into pytorch_models/base.pt",
     )
     parser.add_argument("--onnx", action=argparse.BooleanOptionalAction, default=True, help="Export fp32 ONNX")
     parser.add_argument("--paths", action="append", default=None,

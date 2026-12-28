@@ -165,10 +165,13 @@ built on the same frozen base and resolution (for example `seg-large` 504px
 ## Packaged models
 
 `omni model merge` wraps this exporter into one complete model folder with a
-Hugging Face model card, base weights, adapter checkpoints, provenance snapshots
-and Python/ONNX examples; see
-[models/README.md](../models/README.md). Dynamic ONNX prompt exports keep the
-prototype class dimension symbolic, so one graph supports any vocabulary size.
+Hugging Face model card, a precombined `pytorch_models/omni_rfdetr.pt` full
+model, individual PyTorch weight files under `pytorch_models/`, provenance
+snapshots and Python/ONNX examples; see
+[models/README.md](../models/README.md). In a model bundle the default combined
+graph is written as `onnx/omni_rfdetr.onnx`. Dynamic ONNX prompt exports keep
+the prototype class dimension symbolic, so one graph supports any vocabulary
+size.
 
 ## Extras
 

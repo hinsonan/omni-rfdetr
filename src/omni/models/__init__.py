@@ -19,6 +19,7 @@ _LAZY_EXPORTS = {
     "PromptHead": "omni.models.prompts",
     "PromptSupport": "omni.models.prompts",
     "load_omni_model": "omni.models.loader",
+    "load_omni_checkpoint": "omni.models.loader",
 }
 
 

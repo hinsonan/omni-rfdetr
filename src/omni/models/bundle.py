@@ -11,10 +11,13 @@ from typing import Any
 
 from omni.core.storage import sha256, utc_now
 from omni.models.card import GITHUB_URL, example_script, render_model_card
-from omni.models.provenance import collect_provenance
+from omni.models.provenance import collect_provenance, sanitize_public
 
 MODEL_BUNDLE_KIND = "omni-model-bundle"
 MANIFEST_NAME = "model.json"
+PYTORCH_MODELS_DIR = "pytorch_models"
+COMBINED_CHECKPOINT_NAME = "omni_rfdetr.pt"
+COMBINED_ONNX_NAME = "omni_rfdetr.onnx"
 
 
 def build_model_bundle(
@@ -45,7 +48,7 @@ def build_model_bundle(
     repo_url: str = GITHUB_URL,
     tags: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Build a complete model bundle with card, checkpoints, provenance and ONNX.
+    """Build a complete model bundle with card, PyTorch weights, provenance and ONNX.
 
     Args:
         out: New output directory for the bundle.
@@ -67,7 +70,7 @@ def build_model_bundle(
         dtype: ONNX export precision name (default fp32).
         num_classes: Placeholder prompt vocabulary size for tracing.
         opset: ONNX opset version.
-        include_base: Copy explicit ``weights`` into the bundle as ``base.pt``.
+        include_base: Copy explicit ``weights`` into ``pytorch_models/base.pt``.
         name: Optional human-readable bundle name.
         license: SPDX-style license label for card frontmatter.
         hf_repo: Optional Hugging Face repo id (``owner/name``) to link in the card.
@@ -80,7 +83,7 @@ def build_model_bundle(
     Raises:
         ValueError: If arguments are invalid or an output directory exists.
     """
-    from omni.models.loader import load_omni_model
+    from omni.models.loader import load_omni_model, save_omni_checkpoint
 
     if depth_checkpoint is None and prompt_checkpoint is None:
         raise ValueError("Provide at least one of depth_checkpoint or prompt_checkpoint.")
@@ -105,6 +108,18 @@ def build_model_bundle(
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
     try:
         checkpoints = _copy_checkpoints(staging, depth_path, prompt_path, base_path if include_base else None)
+        combined_path = staging / PYTORCH_MODELS_DIR / COMBINED_CHECKPOINT_NAME
+        save_omni_checkpoint(
+            model,
+            combined_path,
+            depth=sanitize_public(loaded.depth) if isinstance(loaded.depth, Mapping) else loaded.depth,
+            prompt=sanitize_public(loaded.prompt) if isinstance(loaded.prompt, Mapping) else loaded.prompt,
+        )
+        checkpoints["combined"] = {
+            "path": f"{PYTORCH_MODELS_DIR}/{COMBINED_CHECKPOINT_NAME}",
+            "bytes": combined_path.stat().st_size,
+            "sha256": sha256(combined_path),
+        }
         provenance, snapshot_files = collect_provenance(
             depth_checkpoint=depth_path,
             prompt_checkpoint=prompt_path,
@@ -236,6 +251,11 @@ def load_model_bundle(
     weights = _bundle_path(root, base_weights) if base_weights is not None else None
     if weights is None and (checkpoints.get("base") or {}).get("path"):
         weights = _resolve_relative(root, checkpoints["base"]["path"])
+    combined_path = _bundle_path(root, (checkpoints.get("combined") or {}).get("path"))
+    if combined_path is not None and combined_path.is_file():
+        from omni.models.loader import load_omni_checkpoint
+
+        return load_omni_checkpoint(combined_path, device=device, base_weights=weights)
     depth_path = _bundle_path(root, (checkpoints.get("depth") or {}).get("path"))
     prompt_path = _bundle_path(root, (checkpoints.get("prompt") or {}).get("path"))
     model = manifest.get("model") or {}
@@ -299,8 +319,8 @@ def _copy_checkpoints(
     prompt_path: Path | None,
     base_path: Path | None,
 ) -> dict[str, dict[str, Any]]:
-    """Copy source checkpoints verbatim into the staging folder."""
-    directory = staging / "checkpoints"
+    """Copy source checkpoints verbatim into ``pytorch_models/``."""
+    directory = staging / PYTORCH_MODELS_DIR
     directory.mkdir(parents=True, exist_ok=True)
     records: dict[str, dict[str, Any]] = {}
     for role, source, filename in (
@@ -312,7 +332,11 @@ def _copy_checkpoints(
             continue
         target = directory / filename
         shutil.copy2(source, target)
-        records[role] = {"path": f"checkpoints/{filename}", "bytes": target.stat().st_size, "sha256": sha256(target)}
+        records[role] = {
+            "path": f"{PYTORCH_MODELS_DIR}/{filename}",
+            "bytes": target.stat().st_size,
+            "sha256": sha256(target),
+        }
     return records
 
 
@@ -355,7 +379,7 @@ def _export_onnx(
 
     groups = normalize_groups(tuple(onnx_paths) or (("all",),))
     sizes = tuple(batch_sizes) if batch_sizes else (() if dynamic_batch else (1,))
-    return export_paths(
+    entries = export_paths(
         model,
         out_dir,
         groups=groups,
@@ -366,6 +390,40 @@ def _export_onnx(
         opset=opset,
         dtype=dtype,
     )
+    return _name_primary_onnx(out_dir, entries)
+
+
+def _name_primary_onnx(out_dir: Path, entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rename the primary ONNX artifact to ``omni_rfdetr.onnx`` and update manifests."""
+    if not entries:
+        return []
+    records = [dict(entry) for entry in entries]
+    primary = max(
+        range(len(records)),
+        key=lambda index: (
+            records[index].get("batch_size") == "dynamic",
+            records[index].get("dtype", "fp32") == "fp32",
+            len(records[index].get("paths") or []),
+            -index,
+        ),
+    )
+    entry = records[primary]
+    source = out_dir / str(entry["file"])
+    target = out_dir / COMBINED_ONNX_NAME
+    if source != target:
+        if target.exists():
+            target.unlink()
+        source.rename(target)
+    entry["file"] = COMBINED_ONNX_NAME
+    entry["bytes"] = target.stat().st_size
+    entry["sha256"] = sha256(target)
+    records[primary] = entry
+    manifest_path = out_dir / "export_manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["entries"] = records
+        _write_json(manifest_path, manifest)
+    return records
 
 
 def _float_list(value: Any) -> list[float]:
