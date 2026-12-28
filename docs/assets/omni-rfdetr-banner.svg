@@ -1,0 +1,195 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 440" width="1280" height="440" role="img" aria-labelledby="title desc">
+  <title id="title">omni-rfdetr</title>
+  <desc id="desc">A robot with a frozen RF-DETR detector head and an Omni adapter body and legs for depth, zero-shot detection, and few-shot prompting.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1280" y2="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#070F1C"/>
+      <stop offset="0.5" stop-color="#0A1526"/>
+      <stop offset="1" stop-color="#0E1B30"/>
+    </linearGradient>
+    <radialGradient id="bgGlowLeft" cx="230" cy="190" r="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2DD4BF" stop-opacity="0.10"/>
+      <stop offset="0.55" stop-color="#2DD4BF" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#2DD4BF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bgGlowRight" cx="1060" cy="280" r="370" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#818CF8" stop-opacity="0.10"/>
+      <stop offset="0.55" stop-color="#38BDF8" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="floorGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#5EEAD4" stop-opacity="0.13"/>
+      <stop offset="1" stop-color="#5EEAD4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="halo" cx="900" cy="220" r="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2DD4BF" stop-opacity="0.13"/>
+      <stop offset="0.55" stop-color="#38BDF8" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="head" x1="820" y1="54" x2="980" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2A4164"/>
+      <stop offset="1" stop-color="#0F1B30"/>
+    </linearGradient>
+    <linearGradient id="torso" x1="810" y1="190" x2="990" y2="322" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1D3150"/>
+      <stop offset="1" stop-color="#0C1729"/>
+    </linearGradient>
+    <linearGradient id="leg" x1="850" y1="342" x2="850" y2="376" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1A2D49"/>
+      <stop offset="1" stop-color="#0C1729"/>
+    </linearGradient>
+    <linearGradient id="ice" x1="900" y1="28" x2="900" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ECFEFF"/>
+      <stop offset="0.5" stop-color="#A5F3FC"/>
+      <stop offset="1" stop-color="#38BDF8"/>
+    </linearGradient>
+    <radialGradient id="lens" cx="0.42" cy="0.38" r="0.65">
+      <stop offset="0" stop-color="#ECFEFF"/>
+      <stop offset="0.45" stop-color="#5EEAD4"/>
+      <stop offset="1" stop-color="#14B8A6"/>
+    </radialGradient>
+    <filter id="soft" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="blur8" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed background -->
+  <rect width="1280" height="440" fill="url(#bg)"/>
+  <ellipse cx="230" cy="190" rx="430" ry="300" fill="url(#bgGlowLeft)"/>
+  <ellipse cx="1060" cy="280" rx="370" ry="290" fill="url(#bgGlowRight)"/>
+
+  <!-- Left: wordmark and tagline -->
+  <text x="64" y="99" fill="#5EEAD4" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13" font-weight="700" letter-spacing="2.4">FROZEN RF-DETR · SNAP-ON ADAPTERS</text>
+
+  <text x="60" y="203" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="86" font-weight="800" letter-spacing="-3.8">
+    <tspan fill="#F8FAFC">omni</tspan><tspan fill="#5EEAD4">-rfdetr</tspan>
+  </text>
+
+  <text x="64" y="260" fill="#E2E8F0" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="26" font-weight="600">One frozen base.</text>
+  <text x="64" y="297" fill="#94A3B8" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="22" font-weight="400">Snap-on depth, zero-shot, and few-shot adapters.</text>
+
+  <text x="64" y="351" fill="#8FA3BD" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14" font-weight="600" letter-spacing="0.3">PyTorch  ·  ONNX  ·  Hugging Face</text>
+  <g>
+    <rect x="64" y="372" width="24" height="4" rx="2" fill="#F59E0B" fill-opacity="0.85"/>
+    <rect x="94" y="372" width="24" height="4" rx="2" fill="#38BDF8" fill-opacity="0.85"/>
+    <rect x="124" y="372" width="24" height="4" rx="2" fill="#A78BFA" fill-opacity="0.85"/>
+  </g>
+
+  <!-- Ground glow under the robot -->
+  <ellipse cx="984" cy="404" rx="270" ry="34" fill="url(#floorGlow)"/>
+
+  <!-- Robot -->
+  <g transform="translate(84, 14)">
+    <!-- Soft halo behind the robot -->
+    <ellipse cx="900" cy="218" rx="280" ry="225" fill="url(#halo)"/>
+
+      <!-- Robot: RF-DETR head -->
+      <g>
+        <line x1="900" y1="31" x2="900" y2="54" stroke="#4D6A93" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="900" cy="24" r="15" fill="#2DD4BF" opacity="0.14"/>
+        <circle cx="900" cy="24" r="7" fill="#5EEAD4" stroke="#CCFBF1" stroke-width="1.4" filter="url(#soft)"/>
+
+        <circle cx="785" cy="112" r="12" fill="#0E1B2E" stroke="#4F6D94" stroke-width="1.5"/>
+        <circle cx="785" cy="112" r="4" fill="#38BDF8"/>
+        <circle cx="1015" cy="112" r="12" fill="#0E1B2E" stroke="#4F6D94" stroke-width="1.5"/>
+        <circle cx="1015" cy="112" r="4" fill="#38BDF8"/>
+
+        <rect x="790" y="50" width="220" height="120" rx="46" fill="url(#head)" stroke="#7393BD" stroke-width="1.8"/>
+        <rect x="796" y="56" width="208" height="108" rx="41" fill="none" stroke="#B8D4F5" stroke-opacity="0.12"/>
+
+        <text x="900" y="79" text-anchor="middle" fill="#F1F7FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="19" font-weight="800" letter-spacing="1.8">RF-DETR</text>
+
+        <!-- Ice cap and icicles: the head is frozen -->
+        <path d="M804 68 C818 56 836 47 854 43 L864 31 L874 42 L888 34 L897 43 L914 28 L924 42 L940 36 L948 45 C968 49 986 57 996 68 C978 61 962 58 946 58 L938 64 L930 57 C912 54 890 54 872 57 L864 64 L856 58 C840 57 822 61 804 68 Z" fill="url(#ice)" fill-opacity="0.9" stroke="#E0F2FE" stroke-opacity="0.7" stroke-width="1.2" stroke-linejoin="round"/>
+        <g fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M822 59l8-5 5 2M846 48l7-3 5 2M884 39l6-3M930 38l6 2 4-2M964 52l8 5 4 2"/>
+        </g>
+
+        <rect x="812" y="90" width="176" height="48" rx="22" fill="#06111F" stroke="#2DD4BF" stroke-opacity="0.5" stroke-width="1.5"/>
+        <path d="M822 101v-7h7M978 127v7h-7M822 127v7h7M978 101v-7h-7" fill="none" stroke="#5EEAD4" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="860" cy="114" r="15" fill="#082031" stroke="#2DD4BF" stroke-width="2"/>
+        <circle cx="860" cy="114" r="8" fill="url(#lens)" filter="url(#soft)"/>
+        <circle cx="856.5" cy="110.5" r="2.4" fill="#FFFFFF" opacity="0.9"/>
+        <circle cx="940" cy="114" r="15" fill="#082031" stroke="#2DD4BF" stroke-width="2"/>
+        <circle cx="940" cy="114" r="8" fill="url(#lens)" filter="url(#soft)"/>
+        <circle cx="936.5" cy="110.5" r="2.4" fill="#FFFFFF" opacity="0.9"/>
+
+        <path d="M818 162 C842 168 862 170 900 170 C938 170 958 168 982 162" fill="none" stroke="url(#ice)" stroke-width="4" stroke-linecap="round" opacity="0.85"/>
+        <g fill="#7DD3FC" fill-opacity="0.82" stroke="#E0F2FE" stroke-opacity="0.5" stroke-width="1" stroke-linejoin="round">
+          <path d="M822 164 L832 166 L826 178 Z"/>
+          <path d="M838 167 L846 168 L842 183 Z"/>
+          <path d="M852 169 L860 169 L857 177 Z"/>
+          <path d="M940 169 L948 169 L944 177 Z"/>
+          <path d="M954 168 L962 167 L958 183 Z"/>
+          <path d="M968 166 L978 164 L974 178 Z"/>
+        </g>
+        <g fill="none" stroke="#A5F3FC" stroke-opacity="0.55" stroke-width="1.3" stroke-linecap="round">
+          <path d="M824 147v8M820.5 149l7 4M827.5 149l-7 4"/>
+          <path d="M976 147v8M972.5 149l7 4M979.5 149l-7 4"/>
+        </g>
+
+      </g>
+
+      <!-- Neck -->
+      <rect x="874" y="168" width="52" height="24" rx="4" fill="#0B1626" stroke="#3F5A7A" stroke-width="1.4"/>
+      <rect x="860" y="181" width="80" height="10" rx="5" fill="#1B2D48" stroke="#5B7A9F" stroke-width="1.3"/>
+
+      <!-- Robot: Omni adapter body -->
+      <g>
+        <rect x="766" y="188" width="268" height="136" rx="30" fill="url(#torso)" stroke="#5B7A9F" stroke-width="1.8"/>
+        <rect x="772" y="194" width="256" height="124" rx="25" fill="none" stroke="#A9C9EE" stroke-opacity="0.11"/>
+        <circle cx="784" cy="202" r="3.5" fill="#5EEAD4" opacity="0.75"/>
+        <circle cx="1016" cy="202" r="3.5" fill="#5EEAD4" opacity="0.75"/>
+
+        <text x="900" y="218" text-anchor="middle" fill="#F8FAFC" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="27" font-weight="800" letter-spacing="4">OMNI</text>
+        <text x="900" y="230.5" text-anchor="middle" fill="#7DD3FC" fill-opacity="0.85" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="8.2" font-weight="750" letter-spacing="1.8">ADAPTER BODY</text>
+
+        <!-- Depth adapter bay -->
+        <rect x="782" y="237" width="236" height="22" rx="8" fill="#2A1D0B" stroke="#F59E0B" stroke-opacity="0.5"/>
+        <path d="M791 253l5-6 3 3 2-3 4 6z" fill="none" stroke="#FBBF24" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+        <circle cx="795" cy="243.5" r="1.5" fill="#FBBF24"/>
+        <text x="813" y="252.5" fill="#FEF3C7" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800" letter-spacing="0.5">DEPTH</text>
+        <text x="1009" y="252" text-anchor="end" fill="#D6B77A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="8.8" font-weight="600">relative inverse depth</text>
+
+        <!-- Zero-shot adapter bay -->
+        <rect x="782" y="264" width="236" height="22" rx="8" fill="#072737" stroke="#38BDF8" stroke-opacity="0.55"/>
+        <text x="798" y="280" text-anchor="middle" fill="#7DD3FC" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" font-weight="800">Aa</text>
+        <text x="813" y="279.5" fill="#E0F2FE" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800" letter-spacing="0.5">ZERO-SHOT</text>
+        <text x="1009" y="279" text-anchor="end" fill="#7FB6D0" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="8.8" font-weight="600">class names only</text>
+
+        <!-- Few-shot adapter bay -->
+        <rect x="782" y="291" width="236" height="22" rx="8" fill="#21173A" stroke="#A78BFA" stroke-opacity="0.55"/>
+        <rect x="790" y="296.5" width="9" height="9" rx="2" fill="none" stroke="#C4B5FD" stroke-width="1.4"/>
+        <rect x="797.5" y="302.5" width="9" height="9" rx="2" fill="#C4B5FD" fill-opacity="0.45" stroke="#C4B5FD" stroke-width="1.4"/>
+        <text x="813" y="306.5" fill="#EDE9FE" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800" letter-spacing="0.5">FEW-SHOT</text>
+        <text x="1009" y="306" text-anchor="end" fill="#B5A8D4" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="8.8" font-weight="600">boxed examples</text>
+      </g>
+
+      <!-- Pelvis -->
+      <rect x="780" y="324" width="240" height="18" rx="9" fill="#12233B" stroke="#46658A" stroke-width="1.4"/>
+      <circle cx="882" cy="333" r="3.2" fill="#F59E0B"/>
+      <circle cx="900" cy="333" r="3.2" fill="#38BDF8"/>
+      <circle cx="918" cy="333" r="3.2" fill="#A78BFA"/>
+
+      <!-- Robot: adapter legs -->
+      <g>
+        <rect x="816" y="342" width="52" height="34" rx="11" fill="url(#leg)" stroke="#54749A" stroke-width="1.5"/>
+        <rect x="824" y="349" width="36" height="9" rx="4.5" fill="#F59E0B" fill-opacity="0.8"/>
+        <rect x="932" y="342" width="52" height="34" rx="11" fill="url(#leg)" stroke="#54749A" stroke-width="1.5"/>
+        <rect x="940" y="349" width="36" height="9" rx="4.5" fill="#A78BFA" fill-opacity="0.8"/>
+      </g>
+      <g>
+        <rect x="800" y="374" width="78" height="14" rx="7" fill="#1A2D49" stroke="#6384AB" stroke-width="1.5"/>
+        <line x1="812" y1="381" x2="846" y2="381" stroke="#F59E0B" stroke-width="2.5" stroke-linecap="round"/>
+        <rect x="922" y="374" width="78" height="14" rx="7" fill="#1A2D49" stroke="#6384AB" stroke-width="1.5"/>
+        <line x1="954" y1="381" x2="988" y2="381" stroke="#A78BFA" stroke-width="2.5" stroke-linecap="round"/>
+      </g>
+  </g>
+</svg>
