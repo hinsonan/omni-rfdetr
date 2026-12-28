@@ -13,7 +13,7 @@ GITHUB_URL = "https://github.com/hinsonan/omni-rfdetr"
 _TOC_HEADINGS = (
     "Quick start",
     "ONNX inference",
-    "Why this model is unique",
+    "Model tasks",
     "What you can use it for",
     "Modes and outputs",
     "Included adapter checkpoints",
@@ -24,6 +24,30 @@ _TOC_HEADINGS = (
     "Provenance and limitations",
     "Links",
 )
+
+_TASK_DESCRIPTIONS = {
+    "det": (
+        "Closed-set object detection",
+        "Finds boxes, class labels, and scores for the frozen detector's known categories.",
+    ),
+    "seg": (
+        "Closed-set instance segmentation",
+        "Adds a per-instance mask to each closed-set detection.",
+    ),
+    "depth": (
+        "Relative inverse depth",
+        "Predicts a dense depth-order map from the same encoder; larger values are nearer, "
+        "and units are relative rather than metres.",
+    ),
+    "prompt_det": (
+        "Open-vocabulary detection",
+        "Finds arbitrary classes described by supplied text prototypes or boxed visual examples, without retraining.",
+    ),
+    "prompt_seg": (
+        "Open-vocabulary segmentation",
+        "Adds a query-linked mask to each open-vocabulary detection.",
+    ),
+}
 
 _MODE_DESCRIPTIONS = {
     "det": ("det", "Closed-set object boxes and class logits", "Frozen RF-DETR Seg base"),
@@ -91,9 +115,9 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         "",
         "The complete runnable script is in [`examples/onnx_inference.py`](examples/onnx_inference.py).",
         "",
-        "## Why this model is unique",
+        "## Model tasks",
         "",
-        *_uniqueness_lines(model, modes),
+        *_model_task_lines(modes),
         "",
         "## What you can use it for",
         "",
@@ -258,63 +282,53 @@ def _link_lines(manifest: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _uniqueness_lines(model: Mapping[str, Any], modes: list[str]) -> list[str]:
-    """Explain what makes this single-folder model distinct."""
-    variant = model.get("variant", "seg-large")
-    prompt = any(name.startswith("prompt_") for name in modes)
-    depth = "depth" in modes
-    if {"det", "seg"} <= set(modes):
-        detector = "closed-set boxes, class logits, and instance masks"
-    elif "seg" in modes or "det" in modes:
-        detector = "closed-set boxes, class logits, and instance masks"
-    else:
-        detector = "the frozen detector path"
+def _model_task_lines(modes: list[str]) -> list[str]:
+    """List the enabled task modes with a short explanation of each."""
     lines = [
-        f"- **One frozen backbone, every head.** RF-DETR `{variant}` supplies {detector}; the sibling heads "
-        "attach beside it and never rewrite the detector weights.",
+        "Task names below match the `tasks={...}` argument to `model.predict(...)` and the ONNX path groups.",
+        "",
     ]
-    if depth:
-        lines.append(
-            "- **Depth from the same encoder.** The depth head adds dense relative inverse depth, including "
-            "mergeable depth-only encoder adapters that fold away for inference and export."
-        )
-    if prompt:
-        lines.append(
-            "- **Change the vocabulary, not the weights.** Swap SigLIP 2 text prototypes at inference time or "
-            "supply boxed visual examples, with checkpoint calibration restored for probabilities."
-        )
-    lines.append(
-        "- **Self-contained and traceable.** One precombined PyTorch model, one dynamic ONNX graph, runnable "
-        "examples, dataset snapshots, training recipes and evaluation summaries all live in this folder."
-    )
+    for mode in modes or ["det", "seg"]:
+        title, description = _TASK_DESCRIPTIONS.get(mode, (mode, f"Runs the `{mode}` task path."))
+        lines.append(f"- **`{mode}` — {title}.** {description}")
     return lines
 
 
 def _use_case_lines(modes: list[str]) -> list[str]:
-    """Render concise task-oriented use cases for the enabled modes."""
+    """Render task-oriented use cases for the enabled modes."""
     lines: list[str] = []
-    if "det" in modes or "seg" in modes:
+    if "det" in modes:
         lines.append(
-            "- **Read the scene:** get boxes and instance masks for the frozen detector's known categories."
+            "- **Closed-set detection (`det`):** count, track, crop, or index objects from the "
+            "detector's known categories."
+        )
+    if "seg" in modes:
+        lines.append(
+            "- **Closed-set segmentation (`seg`):** produce per-object masks for masking, region analysis, "
+            "or annotation."
         )
     if "depth" in modes:
         lines.append(
-            "- **Judge distance and occlusion:** add relative scene depth in the same forward pass "
-            "(note: relative inverse depth, not metres)."
+            "- **Relative depth (`depth`):** rank near versus far, reason about occlusion and layout, or add "
+            "depth cues to detections. Output is relative inverse depth, not metric distance."
         )
-    if any(name.startswith("prompt_") for name in modes):
-        lines.extend(
-            [
-                "- **Search for anything:** swap class names through text prototypes or visual prompts, "
-                "with no retraining.",
-                "- **Teach by example:** supply boxed regions for new object names in a few-shot setting.",
-                "- **Bootstrap labels:** prototype open-vocabulary detection and annotation workflows.",
-            ]
+    if "prompt_det" in modes:
+        lines.append(
+            "- **Open-vocabulary detection (`prompt_det`):** search images for custom class lists supplied "
+            "as text prototypes or boxed visual examples, with no retraining."
         )
-    lines.append(
-        "- **Ship and reproduce:** run with PyTorch (including bf16 GPUs) or ONNX Runtime (fp32), and inspect "
-        "the embedded recipes, datasets and evaluation protocols."
-    )
+    if "prompt_seg" in modes:
+        lines.append(
+            "- **Open-vocabulary segmentation (`prompt_seg`):** produce text- or example-prompted masks for "
+            "custom classes, useful for labeling and custom segmentation."
+        )
+    if len(modes) > 1:
+        lines.append(
+            "- **Combined runs:** execute any enabled subset together in one forward pass for scene "
+            "understanding or multi-task annotation."
+        )
+    if not lines:
+        lines.append("- Run the enabled task paths for detection, segmentation, or prompt inference.")
     return lines
 
 

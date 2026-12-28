@@ -136,7 +136,7 @@ def test_build_model_bundle_copies_files_renders_card_and_verifies(
     assert (out / "provenance" / "datasets" / "depth" / "depth-training-images" / "summary.json").is_file()
     assert not (out / "onnx").exists()
     card = (out / "README.md").read_text()
-    assert "Why this model is unique" in card
+    assert "Model tasks" in card
     assert "https://huggingface.co/hinsonan/omni-seg-large-all" in card
     assert "https://github.com/hinsonan/omni-rfdetr" in card
     assert "https://huggingface.co/datasets/hinsonan/depth" in card

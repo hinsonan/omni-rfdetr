@@ -116,14 +116,23 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "# omni-seg-large-all" not in card
     assert "## Table of contents" in card
     assert "- [Quick start](#quick-start)" in card
+    assert "- [Model tasks](#model-tasks)" in card
     assert "- [Included adapter checkpoints](#included-adapter-checkpoints)" in card
     assert "- [Provenance and limitations](#provenance-and-limitations)" in card
     assert "## Quick start" in card
-    assert card.index("## Quick start") < card.index("## Why this model is unique")
+    assert card.index("## Quick start") < card.index("## Model tasks")
     assert "**Detect & segment · Relative depth · Open-vocabulary prompting**" in card
     assert "| `pytorch_models/omni_rfdetr.pt` | `onnx/omni_rfdetr.onnx` |" in card
-    assert "## Why this model is unique" in card
+    assert "## Model tasks" in card
+    assert "## Why this model is unique" not in card
+    assert "**`det` — Closed-set object detection.**" in card
+    assert "**`seg` — Closed-set instance segmentation.**" in card
+    assert "**`depth` — Relative inverse depth.**" in card
+    assert "**`prompt_det` — Open-vocabulary detection.**" in card
+    assert "**`prompt_seg` — Open-vocabulary segmentation.**" in card
     assert "## What you can use it for" in card
+    assert "**Closed-set detection (`det`):**" in card
+    assert "**Open-vocabulary segmentation (`prompt_seg`):**" in card
     assert "lvis-v1-ovd-benchmark" in card
     assert "https://huggingface.co/datasets/hinsonan/lvis" in card
     assert "0.2500" in card and "0.2900" in card
