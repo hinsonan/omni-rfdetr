@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from omni.inference.export import EXPORT_FORMATS, artifact_path, export_paths
+from omni.inference.export import artifact_path, export_paths
 from omni.inference.wrappers import (
     build_path_module,
     make_inputs,
@@ -24,7 +24,8 @@ from omni.inference.wrappers import (
 from omni.models.rfdetr import OmniRFDETR, tensor_path_names
 
 #: Runtimes compared by :func:`benchmark_paths`.
-RUNTIMES: tuple[str, ...] = ("raw", "compile", "torchscript", "onnx")
+RUNTIMES: tuple[str, ...] = ("raw", "compile", "torchscript", "onnx", "tensorrt")
+DEFAULT_RUNTIMES: tuple[str, ...] = ("raw", "compile", "torchscript", "onnx")
 PARITY_TOLERANCE = 2e-2
 APPROX_PARITY_TOLERANCE = 0.75
 
@@ -33,7 +34,7 @@ def benchmark_paths(
     model: OmniRFDETR,
     *,
     groups: Sequence[Sequence[str] | str] = (("depth",), ("zsd",)),
-    runtimes: Sequence[str] = RUNTIMES,
+    runtimes: Sequence[str] = DEFAULT_RUNTIMES,
     device: str | torch.device | None = None,
     batch_sizes: Sequence[int] = (1,),
     dynamic_batch: bool = False,
@@ -145,7 +146,7 @@ def benchmark_paths(
                         cpu_references[size] = _reference_outputs(wrapper, cpu_inputs)
                 finally:
                     wrapper.to(device=target_device, dtype=target_dtype)
-            artifact_cache: dict[Path, Any] = {}
+            artifact_cache: dict[tuple[str, Path], Any] = {}
             for runtime in chosen_runtimes:
                 compiled, runtime_error = _prepare_compile(
                     runtime, wrapper, compile_mode, dynamic=bool(dynamic_batch or len(sizes) > 1)
@@ -245,10 +246,15 @@ def _benchmark_setup(
     target_device = torch.device(device) if device is not None else next(model.parameters()).device
     model.to(target_device)
     model.eval()
-    serialized = tuple(fmt for fmt in EXPORT_FORMATS if fmt in chosen_runtimes)
+    serialized_list: list[str] = []
+    if "torchscript" in chosen_runtimes:
+        serialized_list.append("torchscript")
+    if "onnx" in chosen_runtimes or "tensorrt" in chosen_runtimes:
+        serialized_list.append("onnx")
+    serialized = tuple(serialized_list)
     export_root = Path(export_dir).expanduser().resolve() if export_dir is not None else None
     if serialized and export_root is None:
-        raise ValueError("export_dir is required when benchmarking torchscript or onnx.")
+        raise ValueError("export_dir is required when benchmarking torchscript, onnx or tensorrt.")
     if serialized and export_root is not None:
         export_paths(
             model,
@@ -280,7 +286,11 @@ def _reference_outputs(
 
 
 def _import_onnxruntime() -> Any:
-    """Import ONNX Runtime and preload bundled CUDA/cuDNN libraries when present."""
+    """Import ONNX Runtime and preload bundled CUDA/cuDNN/TensorRT libraries when present."""
+    try:
+        import tensorrt  # noqa: F401
+    except ImportError:
+        pass
     import onnxruntime as ort
 
     preload = getattr(ort, "preload_dlls", None)
@@ -349,7 +359,7 @@ def _run_row(
     try:
         if runtime_error is not None:
             raise runtime_error
-        if runtime == "onnx" and torch.cuda.is_available():
+        if runtime in {"onnx", "tensorrt"} and torch.cuda.is_available():
             torch.cuda.empty_cache()
         callback, parity_callback, synchronize, provider, artifact = _make_callback(
             runtime,
@@ -417,7 +427,7 @@ def _make_callback(
     dynamic_batch: bool,
     target_device: torch.device,
     dtype: str,
-    artifact_cache: dict[Path, Any],
+    artifact_cache: dict[tuple[str, Path], Any],
 ) -> tuple[Callable[[], Any], Callable[[], Any], bool, str | None, str | None]:
     """Build timed/parity callables and metadata for one runtime configuration."""
     _, target_dtype = resolve_dtype(dtype)
@@ -447,34 +457,65 @@ def _make_callback(
     if not path.is_file():
         raise FileNotFoundError(f"Missing {runtime} artifact: {path}")
     artifact = path.relative_to(export_root).as_posix()
+    cache_key = (runtime, path)
     if runtime == "torchscript":
-        module = artifact_cache.get(path)
+        module = artifact_cache.get(cache_key)
         if module is None:
             module = torch.jit.load(str(path), map_location=target_device)  # type: ignore[no-untyped-call]
             module.eval()
-            artifact_cache[path] = module
+            artifact_cache[cache_key] = module
         ts_inputs = tuple(value.to(dtype=target_dtype) for value in inputs)
         call = lambda: module(*ts_inputs)  # noqa: E731
         return call, call, target_device.type == "cuda", None, artifact
     try:
         ort = _import_onnxruntime()
     except ImportError as exc:  # pragma: no cover - optional dependency
-        raise ImportError("Install onnxruntime to benchmark the onnx runtime.") from exc
-    session = artifact_cache.get(path)
-    if session is None:
-        available = ort.get_available_providers()
-        providers = ["CPUExecutionProvider"]
-        if target_device.type == "cuda" and "CUDAExecutionProvider" in available:
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        session = ort.InferenceSession(str(path), providers=providers)
-        artifact_cache[path] = session
+        raise ImportError(f"Install onnxruntime to benchmark the {runtime} runtime.") from exc
+    session = _onnx_session(ort, runtime, path, export_root, target_device, artifact_cache)
     active = session.get_providers()[0]
-    if active == "CUDAExecutionProvider" and target_device.type == "cuda":
+    if active in {"CUDAExecutionProvider", "TensorrtExecutionProvider"} and target_device.type == "cuda":
         bound_call, parity_call = _onnx_io_binding(session, input_names, output_names, inputs, target_device)
         return bound_call, parity_call, True, active, artifact
     feeds = {name: value.detach().cpu().numpy() for name, value in zip(input_names, inputs, strict=True)}
     call = lambda: session.run(list(output_names), feeds)  # noqa: E731
-    return call, call, active == "CUDAExecutionProvider", active, artifact
+    return call, call, active in {"CUDAExecutionProvider", "TensorrtExecutionProvider"}, active, artifact
+
+
+def _onnx_session(
+    ort: Any,
+    runtime: str,
+    path: Path,
+    export_root: Path,
+    target_device: torch.device,
+    artifact_cache: dict[tuple[str, Path], Any],
+) -> Any:
+    """Load or reuse an ONNX Runtime session for CUDA, CPU or TensorRT."""
+    cache_key = (runtime, path)
+    session = artifact_cache.get(cache_key)
+    if session is not None:
+        return session
+    available = ort.get_available_providers()
+    providers: list[Any]
+    if runtime == "tensorrt":
+        if target_device.type != "cuda" or "TensorrtExecutionProvider" not in available:
+            raise RuntimeError("TensorrtExecutionProvider requires CUDA and the tensorrt extra.")
+        trt_cache = export_root / "trt_cache"
+        trt_cache.mkdir(parents=True, exist_ok=True)
+        providers = [
+            (
+                "TensorrtExecutionProvider",
+                {"trt_engine_cache_enable": True, "trt_engine_cache_path": str(trt_cache)},
+            ),
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ]
+    elif target_device.type == "cuda" and "CUDAExecutionProvider" in available:
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    else:
+        providers = ["CPUExecutionProvider"]
+    session = ort.InferenceSession(str(path), providers=providers)
+    artifact_cache[cache_key] = session
+    return session
 
 
 def _onnx_io_binding(
