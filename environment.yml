@@ -32,5 +32,5 @@ dependencies:
       - torch==2.14.1+cu132
       - torchvision==0.29.1+cu132
       # Editable so head code changes take effect without a reinstall. Use a plain
-      # `.[train,eval,depth,export]` for a frozen, non-development machine.
-      - -e .[train,eval,depth,export,dev]
+      # `.[train,eval,depth,export,tensorrt]` for a frozen, non-development machine.
+      - -e .[train,eval,depth,export,tensorrt,dev]
