@@ -163,9 +163,10 @@ optional `previews/` and `predictions/`.
 
 ### `omni eval compare`
 
-Compares a student run with a same-protocol teacher run. Gates use paired images;
-`publication_ready` also needs full-benchmark coverage. `--min-coverage` (default 0.99)
-also requires that paired coverage to reach the threshold before `passed` can be true.
+Compares a student run with a same-protocol teacher run on paired images (or
+complete-set metrics when per-image records are absent). Reports each metric's
+student and teacher values, their difference, coverage and paired bootstrap
+intervals. No pass/fail gates or allowances are applied.
 
 ## Depth-only layers
 

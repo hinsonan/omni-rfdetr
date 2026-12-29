@@ -121,7 +121,9 @@ overwrites an existing output.
 These are **relative-depth** results after per-image ground-truth-assisted inverse-depth
 alignment, not metric depth. If any selected sample fails, complete-set metrics are
 `null`; successful-only metrics are diagnostic, and `--min-coverage` (default 1.0) sets the
-success fraction that still exits 0. Do not select or tune checkpoints on these numbers.
+success fraction that still exits 0. `omni eval compare` reports paired student/teacher
+metric values, their differences, coverage and bootstrap intervals without pass/fail
+gates. Do not select or tune checkpoints on these numbers.
 
 ## 4. Publish
 

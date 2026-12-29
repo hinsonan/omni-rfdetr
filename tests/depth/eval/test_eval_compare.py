@@ -1,4 +1,4 @@
-"""Coverage-aware teacher-gap comparison and CLI behavior."""
+"""Coverage-aware depth metric comparison and CLI behavior."""
 
 from __future__ import annotations
 
@@ -113,36 +113,32 @@ def _degraded_runs(root: Path) -> tuple[Path, Path]:
 
 def test_paired_subset_is_used_when_each_run_has_failures(tmp_path: Path) -> None:
     student, teacher = _degraded_runs(tmp_path)
-    report = compare_runs(load_run(student), load_run(teacher), bootstrap=100, min_coverage=0.3)
+    report = compare_runs(load_run(student), load_run(teacher), bootstrap=100)
     assert report["comparable"]
-    assert report["passed"]
-    assert not report["publication_ready"]
+    assert "passed" not in report
     dataset = report["datasets"]["nyuv2"]
     assert dataset["paired_images"] == 1
     assert dataset["coverage"]["student_successful"] == 2
     assert dataset["coverage"]["teacher_successful"] == 2
     assert dataset["source"] == "paired"
-    assert dataset["coverage_passed"]
     assert dataset["paired_coverage"] == pytest.approx(1 / 3, rel=0, abs=5e-8)
     assert dataset["paired_metrics"]["student"]["abs_rel"] == pytest.approx(0.11, rel=0, abs=5e-8)
     assert "ci95_low" in dataset["bootstrap"]["abs_rel"]
     assert dataset["bootstrap"]["abs_rel"]["student_better_share"] == 0.0
 
 
-def test_low_paired_coverage_fails_even_when_gates_pass(tmp_path: Path) -> None:
+def test_low_paired_coverage_is_reported_without_gating(tmp_path: Path) -> None:
     student, teacher = _degraded_runs(tmp_path)
     report = compare_runs(load_run(student), load_run(teacher), bootstrap=0)
     dataset = report["datasets"]["nyuv2"]
-    assert dataset["gates"]["abs_rel"]["passed"]
-    assert not dataset["coverage_passed"]
-    assert dataset["min_coverage"] == 0.99
-    assert not dataset["passed"]
-    assert not report["passed"]
-    assert not report["publication_ready"]
-    assert "below min_coverage" in dataset["reason"]
+    assert dataset["paired_coverage"] == pytest.approx(1 / 3, rel=0, abs=5e-8)
+    assert dataset["comparison"]["abs_rel"]["difference"] == pytest.approx(0.01, rel=0, abs=5e-8)
+    assert "coverage_passed" not in dataset
+    assert "passed" not in dataset
+    assert "passed" not in report
 
 
-def test_paired_coverage_at_threshold_passes(tmp_path: Path) -> None:
+def test_partial_paired_coverage_is_reported_without_gating(tmp_path: Path) -> None:
     rows = [_dense_row(f"nyuv2:{index}", 0.10, 0.90) for index in range(100)]
     degraded = [*rows[:99], _dense_row("nyuv2:99", 0.0, 0.0, status="failed")]
     student = _write_run(tmp_path / "student", rows, complete=True)
@@ -150,36 +146,34 @@ def test_paired_coverage_at_threshold_passes(tmp_path: Path) -> None:
     report = compare_runs(load_run(student), load_run(teacher), bootstrap=0)
     dataset = report["datasets"]["nyuv2"]
     assert dataset["paired_images"] == 99
-    assert dataset["coverage_passed"]
-    assert dataset["passed"]
-    assert report["passed"]
+    assert dataset["paired_coverage"] == pytest.approx(0.99)
+    assert dataset["comparison"]["abs_rel"]["difference"] == pytest.approx(0.0, abs=5e-8)
+    assert report["comparable"]
 
 
-@pytest.mark.parametrize("value", [0.0, -0.1, 1.5])
-def test_min_coverage_must_be_a_fraction(tmp_path: Path, value: float) -> None:
-    rows = [_dense_row("nyuv2:a", 0.10, 0.90)]
-    student = load_run(_write_run(tmp_path / "student", rows, complete=True))
-    teacher = load_run(_write_run(tmp_path / "teacher", rows, complete=True))
-    with pytest.raises(ValueError):
-        compare_runs(student, teacher, min_coverage=value)
-
-
-def test_complete_full_runs_become_publication_ready(tmp_path: Path) -> None:
+def test_complete_full_runs_report_comparable_metrics(tmp_path: Path) -> None:
     rows = [_dense_row("nyuv2:a", 0.10, 0.90), _dense_row("nyuv2:b", 0.12, 0.88)]
     student = _write_run(tmp_path / "student", rows, complete=True)
     teacher = _write_run(tmp_path / "teacher", rows, complete=True)
     report = compare_runs(load_run(student), load_run(teacher), bootstrap=50)
-    assert report["passed"]
-    assert report["publication_ready"]
+    assert report["comparable"]
+    assert "publication_ready" not in report
+    dataset = report["datasets"]["nyuv2"]
+    assert dataset["complete_both"]
+    assert dataset["full_benchmark"]
+    assert dataset["comparison"]["abs_rel"]["difference"] == pytest.approx(0.0, abs=5e-8)
 
 
-def test_far_student_misses_gates(tmp_path: Path) -> None:
+def test_far_student_metrics_show_the_difference(tmp_path: Path) -> None:
     student = _write_run(tmp_path / "student", [_dense_row("nyuv2:a", 0.20, 0.80)], complete=True)
     teacher = _write_run(tmp_path / "teacher", [_dense_row("nyuv2:a", 0.10, 0.90)], complete=True)
     report = compare_runs(load_run(student), load_run(teacher), bootstrap=0)
-    assert not report["passed"]
-    assert not report["publication_ready"]
-    assert not report["datasets"]["nyuv2"]["gates"]["abs_rel"]["passed"]
+    comparison = report["datasets"]["nyuv2"]["comparison"]
+    assert comparison["abs_rel"]["student"] == pytest.approx(0.20)
+    assert comparison["abs_rel"]["teacher"] == pytest.approx(0.10)
+    assert comparison["abs_rel"]["difference"] == pytest.approx(0.10)
+    assert comparison["delta1"]["difference"] == pytest.approx(-0.10)
+    assert "passed" not in report
 
 
 def test_protocol_mismatch_is_refused(tmp_path: Path) -> None:
@@ -189,7 +183,7 @@ def test_protocol_mismatch_is_refused(tmp_path: Path) -> None:
     teacher = _write_run(tmp_path / "teacher", rows, complete=True, protocol_payload=garg)
     report = compare_runs(load_run(student), load_run(teacher))
     assert not report["comparable"]
-    assert not report["passed"]
+    assert "Protocols differ" in report["reason"]
     assert protocol_identity(SETTINGS) != protocol_identity(garg)
 
 
@@ -200,7 +194,8 @@ def test_da2k_pairs_are_summed_on_the_paired_subset(tmp_path: Path) -> None:
     dataset = report["datasets"]["da2k"]
     assert dataset["paired_metrics"]["student"]["pair_accuracy"] == pytest.approx(0.5, rel=0, abs=5e-8)
     assert dataset["paired_metrics"]["teacher"]["pair_accuracy"] == pytest.approx(1.0, rel=0, abs=5e-8)
-    assert not dataset["passed"]
+    assert dataset["comparison"]["pair_accuracy"]["difference"] == pytest.approx(-0.5)
+    assert "passed" not in dataset
 
 
 def test_fallback_to_complete_set_metrics_without_per_image_records(tmp_path: Path) -> None:
@@ -210,8 +205,8 @@ def test_fallback_to_complete_set_metrics_without_per_image_records(tmp_path: Pa
     report = compare_runs(load_run(student), load_run(teacher))
     dataset = report["datasets"]["nyuv2"]
     assert dataset["source"] == "primary"
-    assert dataset["passed"]
-    assert report["publication_ready"]
+    assert dataset["comparison"]["abs_rel"]["difference"] == pytest.approx(0.0)
+    assert "passed" not in report
 
 
 def test_cli_writes_a_report_and_refuses_overwrite(tmp_path: Path) -> None:
@@ -224,5 +219,11 @@ def test_cli_writes_a_report_and_refuses_overwrite(tmp_path: Path) -> None:
         "--output", str(output), "--bootstrap", "50",
     ]
     assert main(argv) == 0
-    assert json.loads(output.read_text())["passed"]
+    assert json.loads(output.read_text())["comparable"]
     assert main(argv) == 1
+
+
+def test_cli_exits_zero_when_student_metrics_are_worse(tmp_path: Path) -> None:
+    student = _write_run(tmp_path / "student", [_dense_row("nyuv2:a", 0.20, 0.80)], complete=True)
+    teacher = _write_run(tmp_path / "teacher", [_dense_row("nyuv2:a", 0.10, 0.90)], complete=True)
+    assert main(["eval", "compare", "--student", str(student), "--teacher", str(teacher), "--bootstrap", "0"]) == 0

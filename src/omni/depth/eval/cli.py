@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.core.runtime import NATIVE_RESOLUTION
-from omni.depth.eval.config import MIN_PAIRED_COVERAGE, CompareConfig, EvalConfig
+from omni.depth.eval.config import CompareConfig, EvalConfig
 from omni.depth.eval.preflight import BENCHMARKS
 
 #: Same variants the trainer accepts, so the two commands cannot drift.
@@ -112,12 +112,6 @@ def _add_compare_parser(commands: Any) -> None:
     parser.add_argument("--output", type=Path, help="New JSON report path; omitted prints only")
     parser.add_argument("--bootstrap", type=int, default=2000, help="Paired bootstrap resamples (0 disables)")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--min-coverage",
-        type=float,
-        default=MIN_PAIRED_COVERAGE,
-        help="Minimum paired coverage per benchmark for a passing comparison",
-    )
 
 
 def _eval_config(args: argparse.Namespace) -> EvalConfig:
@@ -174,7 +168,6 @@ def _compare_config(args: argparse.Namespace) -> CompareConfig:
         output=args.output,
         bootstrap=args.bootstrap,
         seed=args.seed,
-        min_coverage=args.min_coverage,
     )
 
 
@@ -193,7 +186,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _run_compare(config: CompareConfig) -> int:
-    """Print the teacher-gap report, optionally write it, and report the outcome.
+    """Print the comparison report, optionally write it, and report the outcome.
 
     Failures are turned into a non-zero exit code instead of propagating, so the
     command stays scriptable.
@@ -202,7 +195,7 @@ def _run_compare(config: CompareConfig) -> int:
         config: Student and teacher runs plus the bootstrap settings.
 
     Returns:
-        ``0`` when every gate passed, otherwise ``1``.
+        ``0`` when the runs could be compared, otherwise ``1``.
     """
     from omni.core.storage import atomic_json
     from omni.depth.eval.compare import compare_runs, load_run
@@ -218,7 +211,6 @@ def _run_compare(config: CompareConfig) -> int:
             teacher,
             bootstrap=config.bootstrap,
             seed=config.seed,
-            min_coverage=config.min_coverage,
         )
         print(format_report(report))
         if config.output is not None:
@@ -227,7 +219,7 @@ def _run_compare(config: CompareConfig) -> int:
                 raise ValueError(f"Refusing to overwrite {output}.")
             atomic_json(output, report, sort_keys=True, allow_nan=False)
             print(f"Wrote {output}")
-        return 0 if report["passed"] else 1
+        return 0 if report["comparable"] else 1
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as error:
         print(f"Compare error: {error}", file=sys.stderr)
         return 1
