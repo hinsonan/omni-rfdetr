@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import MethodType
-from typing import Any
+from typing import Any, cast
 
 import torch
 from rfdetr.models.backbone.dinov2 import DinoV2
@@ -121,7 +122,8 @@ def export_paths(
     original_device = first_param.device
     original_dtype = first_param.dtype
     model.eval()
-    _prepare_backbones(model, int(model.config.resolution))
+    depth_resolution = int(getattr(model, "depth_resolution", int(model.config.resolution)))
+    _prepare_backbones(model, int(model.config.resolution), depth_resolution)
     manifest_path = output_dir / "export_manifest.json"
     manifest = _read_manifest(manifest_path, model)
     with _export_safe_segmentation(model):
@@ -144,6 +146,7 @@ def export_paths(
     manifest["model"] = {
         "variant": model.variant,
         "resolution": int(model.config.resolution),
+        "depth_resolution": depth_resolution,
         "prompt_logit_scale": model.prompt_logit_scale,
         "prompt_logit_bias": model.prompt_logit_bias,
     }
@@ -254,12 +257,68 @@ def _convert_onnx_mixed_fp16(path: Path) -> None:
     onnx.save(converted, str(path))
 
 
-def _prepare_backbones(model: OmniRFDETR, resolution: int) -> None:
-    """Freeze DINOv2 position encodings at the export grid to avoid bicubic AA ops."""
+def _prepare_backbones(model: OmniRFDETR, resolution: int, depth_resolution: int | None = None) -> None:
+    """Freeze DINOv2 position encodings at the export grids to avoid bicubic AA ops."""
+    other = depth_resolution if depth_resolution is not None and depth_resolution != resolution else None
     for module in model.modules():
-        if isinstance(module, DinoV2):
+        if not isinstance(module, DinoV2):
+            continue
+        if other is None:
             module.shape = (resolution, resolution)
             module.export()
+        else:
+            _freeze_two_grid_backbone(module, resolution, other)
+
+
+def _freeze_two_grid_backbone(module: Any, resolution: int, depth_resolution: int) -> None:
+    """Install static position tables for a backbone used at two input sizes."""
+    embeddings = module.encoder.embeddings
+    source = embeddings.position_embeddings.detach()
+    patch_size = int(module.encoder.config.patch_size)
+    names: dict[int, str] = {}
+    for size in (resolution, depth_resolution):
+        name = f"_export_pos_{size}"
+        table = _resized_position_embeddings(source, patch_size, size)
+        embeddings.register_buffer(name, table, persistent=False)
+        names[size] = name
+    old = embeddings.interpolate_pos_encoding
+
+    def interpolate(
+        self_mod: Any, tokens: torch.Tensor, height: int, width: int
+    ) -> torch.Tensor:
+        """Return the precomputed table for either export grid, else interpolate."""
+        key = (int(height), int(width))
+        for size, name in names.items():
+            if key == (size, size):
+                result: torch.Tensor = getattr(self_mod, name)
+                return result
+        return cast(torch.Tensor, old(tokens, height, width))
+
+    embeddings.interpolate_pos_encoding = MethodType(interpolate, embeddings)
+    module.__dict__["_export"] = True
+    module.shape = (resolution, resolution)
+
+
+def _resized_position_embeddings(
+    position_embeddings: torch.Tensor, patch_size: int, size: int
+) -> torch.Tensor:
+    """Bicubically resize one DINOv2 position table to a square input size."""
+    grid = int(math.isqrt(position_embeddings.shape[1] - 1))
+    target = size // patch_size
+    if grid * grid == position_embeddings.shape[1] - 1 and grid == target:
+        return position_embeddings
+    dim = position_embeddings.shape[-1]
+    class_position = position_embeddings[:, 0]
+    patch_position = position_embeddings[:, 1:].reshape(1, grid, grid, dim).permute(0, 3, 1, 2)
+    resized = functional.interpolate(
+        patch_position.float(),
+        size=(target, target),
+        mode="bicubic",
+        align_corners=False,
+        antialias=True,
+    ).to(position_embeddings.dtype)
+    resized = resized.permute(0, 2, 3, 1).reshape(1, target * target, dim)
+    return torch.cat((class_position.unsqueeze(0), resized), dim=1)
 
 
 @contextmanager

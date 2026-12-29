@@ -28,6 +28,7 @@ class _FakeModel(nn.Module):
         self.base = nn.Linear(2, 2)
         self.variant = "seg-large"
         self.config = SimpleNamespace(resolution=resolution)
+        self.depth_resolution = resolution
         self.depth_head = nn.Identity() if depth else None
         self.prompt_head = nn.Identity() if prompt else None
         self.prompt_logit_scale = 3.2 if prompt else None
@@ -123,6 +124,7 @@ def test_build_model_bundle_copies_files_renders_card_and_verifies(
     )
     assert manifest["kind"] == MODEL_BUNDLE_KIND
     assert manifest["model"]["modes"] == ["det", "seg", "depth", "prompt_det", "prompt_seg"]
+    assert manifest["model"]["depth_resolution"] == 504
     assert manifest["links"]["github"] == "https://github.com/hinsonan/omni-rfdetr"
     assert manifest["links"]["huggingface"] == "https://huggingface.co/hinsonan/omni-seg-large-all"
     assert (out / "pytorch_models" / "depth_head.pt").is_file()
@@ -351,6 +353,7 @@ def test_save_and_load_combined_checkpoint_round_trip(
     from omni.models.loader import load_omni_checkpoint, save_omni_checkpoint
 
     source = _TinyMergedModel("seg-large", resolution=504, depth=True, prompts=True)
+    source.depth_resolution = 312
     source.depth_head.weight.data.fill_(2.0)
     source.prompt_head.weight.data.fill_(3.0)
     source.set_prompt_calibration(3.2, -4.5)
@@ -398,3 +401,10 @@ def test_save_and_load_combined_checkpoint_round_trip(
     assert loaded.prompt["metadata"]["recipe"]["templates"] == ["a photo of a {class}"]
     assert model.init_weights is not None and model.init_weights.exists() is False
     assert model.init_kwargs["depth_adapters"] is True
+    assert model.init_kwargs["depth_resolution"] == 312
+
+
+def test_depth_resolution_defaults_to_variant_native_size() -> None:
+    assert loader._resolve_depth_resolution({}, "seg-nano") == 312  # noqa: SLF001
+    assert loader._resolve_depth_resolution({"resolution": 384}, "seg-nano") == 384  # noqa: SLF001
+    assert loader._resolve_depth_resolution({}, "unknown") is None  # noqa: SLF001

@@ -84,6 +84,7 @@ class OmniRFDETR(nn.Module):
         resolution: int | None = None,
         depth: bool = False,
         depth_pretrained: bool = True,
+        depth_resolution: int | None = None,
         depth_adapters: bool = False,
         depth_attention: int = 0,
         depth_rgb_refiner: bool = True,
@@ -116,7 +117,9 @@ class OmniRFDETR(nn.Module):
         pretrained open-vocabulary detector. ``resolution`` optionally overrides
         the variant's native square input size while keeping the same pretrained
         weights; it must be divisible by the variant's patch size times its window
-        count (12 for seg-nano, 24 for the other Seg variants).
+        count (12 for seg-nano, 24 for the other Seg variants). ``depth_resolution``
+        optionally runs the depth path at a different square input size on the same
+        frozen encoder weights.
         """
         super().__init__()
         # Seg models already contain trained box/class AND mask heads. Use their
@@ -140,17 +143,19 @@ class OmniRFDETR(nn.Module):
             options["pretrain_weights"] = str(Path(weights).resolve())
         if device is not None:
             options["device"] = str(device)
+        config_class = getattr(variants[variant], "_model_config_class", None)
+        step = None
+        if config_class is not None:
+            defaults = config_class()
+            step = int(defaults.patch_size) * int(defaults.num_windows)
+        for label, value in (("resolution", resolution), ("depth_resolution", depth_resolution)):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{label} must be a positive integer.")
+            if step is not None and value % step:
+                raise ValueError(f"{label} must be a multiple of {step} for {variant}; got {value}.")
         if resolution is not None:
-            if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution < 1:
-                raise ValueError("resolution must be a positive integer.")
-            config_class = getattr(variants[variant], "_model_config_class", None)
-            if config_class is not None:
-                defaults = config_class()
-                step = int(defaults.patch_size) * int(defaults.num_windows)
-                if resolution % step:
-                    raise ValueError(
-                        f"resolution must be a multiple of {step} for {variant}; got {resolution}."
-                    )
             options["resolution"] = resolution
         # RF-DETR checkpoints may include TorchVersion as harmless version
         # metadata. PyTorch's weights-only loader (the default since 2.6) rejects it
@@ -165,6 +170,9 @@ class OmniRFDETR(nn.Module):
         self.base = loaded.model.model
         self.postprocess = loaded.model.postprocess
         self.config = loaded.model_config
+        self.depth_resolution = (
+            int(depth_resolution) if depth_resolution is not None else int(self.config.resolution)
+        )
         # Retain the checkpoint's input normalization and original output decoder.
         self.means, self.stds = loaded.means, loaded.stds
         self.variant = variant
@@ -178,8 +186,9 @@ class OmniRFDETR(nn.Module):
             or depth_encoder_adapter_rank != 32
             or not depth_encoder_residual_adapters
             or depth_encoder_checkpointing
+            or depth_resolution is not None
         ):
-            raise ValueError("Depth encoder adapter options require depth=True.")
+            raise ValueError("Depth encoder adapter options and depth_resolution require depth=True.")
         if depth_encoder_lora_rank < 1 or depth_encoder_adapter_rank < 1:
             raise ValueError("Depth encoder adapter ranks must be positive.")
         encoder_adapters = None
@@ -236,6 +245,7 @@ class OmniRFDETR(nn.Module):
         resolution: int | None = None,
         depth: bool = False,
         depth_pretrained: bool = True,
+        depth_resolution: int | None = None,
         depth_adapters: bool = False,
         depth_attention: int = 0,
         depth_rgb_refiner: bool = True,
@@ -261,6 +271,7 @@ class OmniRFDETR(nn.Module):
             resolution=resolution,
             depth=depth,
             depth_pretrained=depth_pretrained,
+            depth_resolution=depth_resolution,
             depth_adapters=depth_adapters,
             depth_attention=depth_attention,
             depth_rgb_refiner=depth_rgb_refiner,
@@ -531,38 +542,24 @@ class OmniRFDETR(nn.Module):
         elif support is not None:
             raise ValueError("Support was provided without requesting a prompt task.")
         size = self.config.resolution
-        if images.ndim != 4 or images.shape[1:] != (3, size, size):
+        if images.ndim != 4 or images.shape[1] != 3 or images.shape[2] != images.shape[3]:
             raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
-        adapting = (
-            "depth" in tasks
-            and self.depth_head is not None
-            and self.depth_head.encoder_adapters is not None
-        )
-        if adapting:
-            assert self.depth_head is not None and self.depth_head.encoder_adapters is not None
-            detector_tasks = bool(tasks & {"det", "seg", "prompt_det", "prompt_seg"})
-            if detector_tasks:
-                # Detector/segmentation always read the unmodified frozen encoder.
-                out, raw_features = self._frozen_forward(images, tasks)
-            else:
-                out, raw_features = {}, []
-            backbone: Any = self.base.backbone[0]
-            # Deliberately outside no_grad(): adapter deltas train on the side stream
-            # while the frozen base parameters stay untouched.
-            adapted = depth_encoder_features(
-                backbone.encoder,
-                images,
-                self.depth_head.encoder_adapters,
-                checkpoint=self.depth_encoder_checkpointing,
+        detector_tasks = bool(tasks & {"det", "seg", "prompt_det", "prompt_seg"})
+        image_size = int(images.shape[-1])
+        if detector_tasks and image_size != size:
+            raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
+        if "depth" in tasks and image_size not in {size, self.depth_resolution}:
+            raise ValueError(
+                f"Expected normalized images shaped [B, 3, {size}, {size}] or "
+                f"[B, 3, {self.depth_resolution}, {self.depth_resolution}]."
             )
-            out["pred_depth"] = self.depth_head(adapted, (size, size), rgb=images)
-        else:
+        out: dict[str, Tensor] = {}
+        raw_features: list[Tensor] = []
+        if detector_tasks:
+            # Detector/segmentation always read the unmodified frozen encoder.
             out, raw_features = self._frozen_forward(images, tasks)
-            if "depth" in tasks:
-                assert self.depth_head is not None
-                # Deliberately outside no_grad(): frozen encoder features are constants,
-                # but decoder parameters must receive gradients during head training.
-                out["pred_depth"] = self.depth_head(raw_features, (size, size), rgb=images)
+        if "depth" in tasks:
+            out["pred_depth"] = self._depth_prediction(images, raw_features, detector_tasks=detector_tasks)
         if prompting:
             assert self.prompt_head is not None and support is not None
             center, extent = out["pred_boxes"].chunk(2, dim=-1)
@@ -646,20 +643,11 @@ class OmniRFDETR(nn.Module):
         if selected & {"seg", "prompt_seg"}:
             outputs["masks"] = out["pred_masks"]
         if "depth" in selected:
-            assert self.depth_head is not None
-            if self.depth_head.encoder_adapters is not None:
-                backbone: Any = self.base.backbone[0]
-                adapted = depth_encoder_features(
-                    backbone.encoder,
-                    images,
-                    self.depth_head.encoder_adapters,
-                    checkpoint=self.depth_encoder_checkpointing,
-                )
-                depth = self.depth_head(adapted, (size, size), rgb=images)
-            else:
-                if not detector_paths:
-                    _, raw_features = self._frozen_forward(images, set())
-                depth = self.depth_head(raw_features, (size, size), rgb=images)
+            depth = self._depth_prediction(images, raw_features, detector_tasks=bool(detector_paths))
+            if self.depth_resolution != size:
+                depth = F.interpolate(
+                    depth.unsqueeze(1), size=(size, size), mode="bilinear", align_corners=False
+                )[:, 0]
             outputs["depth"] = depth
         if prompt:
             assert prototypes is not None
@@ -696,6 +684,57 @@ class OmniRFDETR(nn.Module):
         pooled = self.prompt_head.pool_regions_batched(raw_features[-1], boxes)
         embeddings = F.normalize(pooled.float(), dim=-1).reshape(batch, box_count, -1)
         return boxes, (embeddings @ bank.T).clamp(-1, 1)
+
+    def _depth_images(self, images: Tensor, depth_size: int) -> Tensor:
+        """Resize a normalized batch to the depth input size when needed.
+
+        Args:
+            images: Normalized ``[B,3,S,S]`` batch.
+            depth_size: Target square depth input size.
+
+        Returns:
+            ``images`` unchanged at the target size, otherwise bilinearly resized.
+        """
+        if int(images.shape[-1]) == depth_size:
+            return images
+        return F.interpolate(images, size=(depth_size, depth_size), mode="bilinear", align_corners=False)
+
+    def _depth_prediction(
+        self, images: Tensor, raw_features: list[Tensor], *, detector_tasks: bool
+    ) -> Tensor:
+        """Run the depth branch at ``depth_resolution`` on the frozen encoder.
+
+        Args:
+            images: Normalized ``[B,3,S,S]`` batch at the model or depth resolution.
+            raw_features: Encoder maps from a same-size detector pass, when available.
+            detector_tasks: Whether the caller also ran detector/prompt tasks.
+
+        Returns:
+            Raw relative inverse depth at the depth resolution.
+        """
+        assert self.depth_head is not None
+        depth_size = self.depth_resolution
+        depth_images = self._depth_images(images, depth_size)
+        if self.depth_head.encoder_adapters is not None:
+            backbone: Any = self.base.backbone[0]
+            # Deliberately outside no_grad(): adapter deltas train on the side stream
+            # while the frozen base parameters stay untouched.
+            adapted = depth_encoder_features(
+                backbone.encoder,
+                depth_images,
+                self.depth_head.encoder_adapters,
+                checkpoint=self.depth_encoder_checkpointing,
+            )
+            prediction: Tensor = self.depth_head(adapted, (depth_size, depth_size), rgb=depth_images)
+            return prediction
+        if detector_tasks and int(images.shape[-1]) == depth_size and raw_features:
+            depth_features = raw_features
+        else:
+            _, depth_features = self._frozen_forward(depth_images, set())
+        # Deliberately outside no_grad(): frozen encoder features are constants,
+        # but decoder parameters must receive gradients during head training.
+        prediction = self.depth_head(depth_features, (depth_size, depth_size), rgb=depth_images)
+        return prediction
 
     @torch.no_grad()
     def _frozen_forward(self, images: Tensor, tasks: set[str]) -> tuple[dict[str, Tensor], list[Tensor]]:
@@ -856,9 +895,18 @@ class OmniRFDETR(nn.Module):
                 f"Use prompt_threshold in {range_message}, prompt_nms_iou in [0,1] and prompt_top_k >= 0."
             )
         tasks = {tasks} if isinstance(tasks, str) else set(tasks)
-        image, tensor = self._prepare_image(image)
-        device = tensor.device
-        outputs = self(tensor.unsqueeze(0), tasks=tasks, support=support)
+        if "depth" in tasks and self.depth_resolution != self.config.resolution:
+            image, tensor = self._prepare_image(image)
+            _, depth_tensor = self._prepare_image(image, resolution=self.depth_resolution)
+            device = tensor.device
+            other_tasks = tasks - {"depth"}
+            outputs = self(tensor.unsqueeze(0), tasks=other_tasks, support=support) if other_tasks else {}
+            depth_outputs = self(depth_tensor.unsqueeze(0), tasks={"depth"})
+            outputs["pred_depth"] = depth_outputs["pred_depth"]
+        else:
+            image, tensor = self._prepare_image(image)
+            device = tensor.device
+            outputs = self(tensor.unsqueeze(0), tasks=tasks, support=support)
         sizes = torch.tensor([[image.height, image.width]], device=device)
         # Independent selection: prompt-only requests must not return COCO-selected
         # objects, and prompt masks must not accidentally change COCO boxes-only routing.
@@ -930,8 +978,10 @@ class OmniRFDETR(nn.Module):
         """Prepare one image exactly as inference does; return the PIL image and normalized tensor."""
         return self._prepare_image(image)
 
-    def _prepare_image(self, image: Image.Image | str | Path) -> tuple[Image.Image, Tensor]:
-        """Use identical image loading/geometry/normalization for support and query."""
+    def _prepare_image(
+        self, image: Image.Image | str | Path, *, resolution: int | None = None
+    ) -> tuple[Image.Image, Tensor]:
+        """Use identical image loading, geometry and normalization at one square size."""
         # Convert grayscale/RGBA images to three RGB channels. The context manager
         # closes files opened here without closing a caller-owned PIL image.
         if not isinstance(image, Image.Image):
@@ -945,7 +995,7 @@ class OmniRFDETR(nn.Module):
         # to the native square resolution without letterboxing, then normalize channels.
         # antialias=False is intentional and matches RF-DETR's tensor resize.
         tensor = tvf.to_tensor(image).to(device)
-        size = self.config.resolution
+        size = self.config.resolution if resolution is None else int(resolution)
         tensor = tvf.normalize(tvf.resize(tensor, [size, size], antialias=False), self.means, self.stds)
         return image, tensor
 

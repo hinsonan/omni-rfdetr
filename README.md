@@ -27,9 +27,34 @@ Omni-RF-DETR wraps a **frozen RF-DETR Seg checkpoint** and adds trainable siblin
 
 One self-contained model folder can carry the base plus every adapter, a combined ONNX graph, runnable Python/ONNX examples, metrics, and provenance.
 
+## Inference examples
+
+Each strip shows five inference examples using the `seg-large` bundle with its frozen RF-DETR base and attached adapters.
+
+<p align="center">
+  <img src="docs/images/detection-segmentation.png" alt="Five frozen RF-DETR detection and instance segmentation examples from LVIS test and COCO" width="75%">
+</p>
+<p align="center"><em>Frozen base: detection and instance segmentation with unchanged RF-DETR box and mask outputs.</em></p>
+
+<p align="center">
+  <img src="docs/images/relative-depth.png" alt="Five relative inverse depth maps" width="75%">
+</p>
+<p align="center"><em>Depth adapter: relative inverse depth at the original image size, brighter and warmer = nearer. Experimental and not metric depth.</em></p>
+
+<p align="center">
+  <img src="docs/images/zero-shot.png" alt="Five zero-shot detection and segmentation examples from LVIS test and COCO" width="75%">
+</p>
+<p align="center"><em>Zero-shot adapter: class names only, mixing LVIS test and COCO images. Shown classes are <code>dinghy</code>, <code>roller_skate</code>, <code>dog</code>, and <code>cat</code>.</em></p>
+
+<p align="center">
+  <img src="docs/images/few-shot.png" alt="Five few-shot detection and segmentation examples from LVIS test and COCO" width="75%">
+</p>
+<p align="center"><em>Few-shot adapter: one boxed <code>dog</code> support example, evaluated on a mix of LVIS test and COCO query images.</em></p>
+
 ## Contents
 
 - [Capabilities](#capabilities)
+- [Inference examples](#inference-examples)
 - [Quick start](#quick-start)
 - [Inference](#inference)
   - [Detection and segmentation](#detection-and-segmentation)

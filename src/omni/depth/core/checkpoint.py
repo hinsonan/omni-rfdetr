@@ -41,7 +41,8 @@ def save_depth_head(
         # Rich declarations (for example the zero-parameter RoPE setting) supplement
         # the tensor-inferred layout without contradicting it.
         architecture = {**architecture, **declared}
-    return {
+    resolution = getattr(model, "depth_resolution", getattr(getattr(model, "config", None), "resolution", None))
+    payload: dict[str, Any] = {
         "schema": 1,
         "kind": "omni-depth-head",
         "variant": model.variant,
@@ -52,15 +53,25 @@ def save_depth_head(
         "depth_head_state_dict": {k: v.detach().cpu().clone() for k, v in state.items()},
         "metadata": metadata or {},
     }
+    if isinstance(resolution, int) and not isinstance(resolution, bool) and resolution > 0:
+        payload["resolution"] = resolution
+    return payload
 
 
-def load_depth_head(model: Any, path: Path, *, allow_untrained: bool = False) -> dict[str, Any]:
+def load_depth_head(
+    model: Any,
+    path: Path,
+    *,
+    allow_untrained: bool = False,
+    expected_base_fingerprint: str | None = None,
+) -> dict[str, Any]:
     """Load head-only tensors, defaulting optional layers absent from a checkpoint.
 
     Layers added after a checkpoint was written have zero-initialized outputs, so
     restoring the stored tensors and leaving those absent optional modules at their
     identity initialization reproduces the checkpoint's predictions; any other missing
-    or unexpected tensor is still an error.
+    or unexpected tensor is still an error. ``expected_base_fingerprint`` optionally
+    supplies the compatible base fingerprint when the model runs at another resolution.
     """
     import torch
 
@@ -76,7 +87,8 @@ def load_depth_head(model: Any, path: Path, *, allow_untrained: bool = False) ->
         or model.depth_head is None
     ):
         raise ValueError("Incompatible depth checkpoint schema/target/variant/head.")
-    if checkpoint.get("base_fingerprint") != fingerprint(model.base):
+    expected_fingerprint = expected_base_fingerprint or fingerprint(model.base)
+    if checkpoint.get("base_fingerprint") != expected_fingerprint:
         raise ValueError("Depth checkpoint belongs to different RF-DETR base parameters/buffers.")
     status = checkpoint.get("training_status")
     if status not in {"trained", "untrained"} or (status == "untrained" and not allow_untrained):

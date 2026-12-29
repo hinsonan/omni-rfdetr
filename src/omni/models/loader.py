@@ -15,6 +15,7 @@ from typing import Any
 
 import torch
 
+from omni.core.runtime import NATIVE_RESOLUTION, fingerprint
 from omni.depth.core.checkpoint import depth_head_architecture, load_depth_head
 from omni.models.rfdetr import OmniRFDETR
 from omni.zero_shot.core.checkpoint import load_zero_shot_head
@@ -96,6 +97,7 @@ def load_omni_model(
     prompt_meta = read_checkpoint(prompt_path) if prompt_path is not None else None
     resolved_variant = _resolve_variant(variant, depth_meta, prompt_meta)
     resolved_resolution = _resolve_resolution(resolution, prompt_meta)
+    depth_resolution = _resolve_depth_resolution(depth_meta or {}, resolved_variant) if depth_path is not None else None
 
     depth_kwargs: dict[str, Any] = {}
     if depth_path is not None:
@@ -110,6 +112,7 @@ def load_omni_model(
         resolution=resolved_resolution,
         depth=enable_depth,
         prompts=enable_prompts,
+        depth_resolution=depth_resolution,
         **depth_kwargs,
     )
 
@@ -119,7 +122,28 @@ def load_omni_model(
     logit_bias: float | None = None
 
     if depth_path is not None:
-        depth_info = load_depth_head(model, depth_path, allow_untrained=allow_untrained)
+        expected_fingerprint = fingerprint(model.base)
+        if (
+            depth_meta is not None
+            and depth_meta.get("base_fingerprint") != expected_fingerprint
+            and model.depth_resolution != int(model.config.resolution)
+        ):
+            reference = OmniRFDETR(
+                resolved_variant,
+                weights=weights,
+                device="cpu",
+                resolution=model.depth_resolution,
+                depth=False,
+                prompts=False,
+            )
+            expected_fingerprint = fingerprint(reference.base)
+            del reference
+        depth_info = load_depth_head(
+            model,
+            depth_path,
+            allow_untrained=allow_untrained,
+            expected_base_fingerprint=expected_fingerprint,
+        )
     if prompt_path is not None:
         prompt_info = load_zero_shot_head(model, prompt_path, allow_untrained=allow_untrained)
         logit_scale = float(prompt_info["logit_scale"])
@@ -165,6 +189,7 @@ def save_omni_checkpoint(
         "kind": COMBINED_CHECKPOINT_KIND,
         "variant": model.variant,
         "resolution": int(model.config.resolution),
+        "depth_resolution": int(getattr(model, "depth_resolution", int(model.config.resolution))),
         "modes": _enabled_modes(model),
         "base_fingerprint": _base_fingerprint(model),
         "prompt_logit_scale": _optional_float(getattr(model, "prompt_logit_scale", None)),
@@ -208,7 +233,9 @@ def load_omni_checkpoint(
     if not resolved.is_file():
         raise FileNotFoundError(f"Combined checkpoint does not exist: {resolved}")
     payload = read_checkpoint(resolved)
-    variant, resolution, state_dict, depth_info, prompt_info = _combined_checkpoint_parts(payload, resolved)
+    variant, resolution, depth_resolution, state_dict, depth_info, prompt_info = _combined_checkpoint_parts(
+        payload, resolved
+    )
     depth_kwargs: dict[str, Any] = {}
     if depth_info is not None:
         architecture = depth_info.get("head_architecture")
@@ -226,6 +253,7 @@ def load_omni_checkpoint(
             resolution=resolution,
             depth=depth_info is not None,
             prompts=prompt_info is not None,
+            depth_resolution=depth_resolution if depth_info is not None else None,
             **depth_kwargs,
         )
     finally:
@@ -256,12 +284,13 @@ def load_omni_checkpoint(
 
 def _combined_checkpoint_parts(
     payload: dict[str, Any], path: Path
-) -> tuple[str, int, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+) -> tuple[str, int, int, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
     """Validate one combined checkpoint payload and return its model fields."""
     if payload.get("schema") != 1 or payload.get("kind") != COMBINED_CHECKPOINT_KIND:
         raise ValueError(f"Not an Omni combined model checkpoint: {path}")
     variant = payload.get("variant")
     resolution = payload.get("resolution")
+    depth_resolution = payload.get("depth_resolution", resolution)
     state_dict = payload.get("state_dict")
     depth_raw = payload.get("depth")
     prompt_raw = payload.get("prompt")
@@ -269,6 +298,8 @@ def _combined_checkpoint_parts(
         raise ValueError("Combined checkpoint is missing its variant.")
     if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution < 1:
         raise ValueError("Combined checkpoint has an invalid resolution.")
+    if isinstance(depth_resolution, bool) or not isinstance(depth_resolution, int) or depth_resolution < 1:
+        raise ValueError("Combined checkpoint has an invalid depth resolution.")
     if not isinstance(state_dict, dict) or not state_dict:
         raise ValueError("Combined checkpoint is missing its state dict.")
     if depth_raw is not None and not isinstance(depth_raw, dict):
@@ -278,6 +309,7 @@ def _combined_checkpoint_parts(
     return (
         variant,
         resolution,
+        depth_resolution,
         state_dict,
         dict(depth_raw) if depth_raw is not None else None,
         dict(prompt_raw) if prompt_raw is not None else None,
@@ -435,6 +467,22 @@ def _resolve_resolution(explicit: int | None, prompt_meta: dict[str, Any] | None
         if isinstance(saved, int) and not isinstance(saved, bool) and saved > 0:
             return saved
     return None
+
+
+def _resolve_depth_resolution(depth_meta: dict[str, Any], variant: str) -> int | None:
+    """Use the depth checkpoint's recorded resolution or the variant native size.
+
+    Args:
+        depth_meta: Top-level depth checkpoint mapping.
+        variant: Resolved RF-DETR Seg variant name.
+
+    Returns:
+        Positive square depth input size, or ``None`` when the variant is unknown.
+    """
+    saved = depth_meta.get("resolution")
+    if isinstance(saved, int) and not isinstance(saved, bool) and saved > 0:
+        return saved
+    return NATIVE_RESOLUTION.get(variant)
 
 
 def _depth_kwargs_from_architecture(architecture: dict[str, Any]) -> dict[str, Any]:

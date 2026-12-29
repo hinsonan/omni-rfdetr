@@ -232,11 +232,15 @@ def _at_a_glance(manifest: Mapping[str, Any]) -> list[str]:
     onnx_path = f"onnx/{onnx_file}" if onnx_file and not str(onnx_file).startswith("onnx/") else onnx_file
     onnx_cell = f"`{onnx_path}`" if onnx_path else "not included"
     resolution = model.get("resolution", 504)
+    depth_resolution = model.get("depth_resolution")
+    input_label = f"{resolution} × {resolution} RGB"
+    if isinstance(depth_resolution, int) and depth_resolution != resolution:
+        input_label += f" (depth: {depth_resolution} × {depth_resolution})"
     return [
         "| Full PyTorch model | Combined ONNX | Backbone | Input |",
         "|---|---|---|---|",
         f"| `{combined}` | {onnx_cell} | `{model.get('variant', 'seg-large')}` | "
-        f"{resolution} × {resolution} RGB |",
+        f"{input_label} |",
     ]
 
 
@@ -474,6 +478,17 @@ def _onnx_usage_lines(manifest: Mapping[str, Any]) -> list[str]:
         lines.append(
             f"| `{entry.get('file')}` | {', '.join(entry.get('paths', []))} | {entry.get('batch_size')} | "
             f"{', '.join(entry.get('input_names', []))} | {', '.join(entry.get('output_names', []))} |"
+        )
+    model = manifest.get("model") or {}
+    resolution = model.get("resolution", 504)
+    depth_resolution = model.get("depth_resolution")
+    if isinstance(depth_resolution, int) and depth_resolution != resolution:
+        lines.extend(
+            [
+                "",
+                f"Depth runs internally at {depth_resolution} × {depth_resolution} inside the "
+                f"{resolution} × {resolution} graph, matching its training resolution.",
+            ]
         )
     return lines
 

@@ -46,7 +46,9 @@ the full combined model (base plus every attached head), and the primary
 combined ONNX graph is always named `onnx/omni_rfdetr.onnx`. The folder also
 carries every individual trained adapter checkpoint, runnable examples, and
 README sections for each included adapter with attach-only and export-only
-snippets.
+snippets. `model.json` records both the detector/prompt `resolution` and the
+depth `depth_resolution`; when they differ, the shared frozen base serves
+detector/prompt tasks at the former and depth at the latter.
 
 All bundles record `https://github.com/hinsonan/omni-rfdetr` and can optionally
 record a Hugging Face link. Pass `--include-base --base-weights <path>` to also

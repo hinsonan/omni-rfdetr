@@ -143,6 +143,7 @@ def build_model_bundle(
             "model": {
                 "variant": model.variant,
                 "resolution": int(model.config.resolution),
+                "depth_resolution": int(getattr(model, "depth_resolution", int(model.config.resolution))),
                 "modes": modes,
                 "base_fingerprint": _base_fingerprint(loaded),
                 "base_weights_included": include_base,
