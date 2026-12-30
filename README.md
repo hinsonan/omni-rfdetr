@@ -672,7 +672,15 @@ Federated box AP on the held-out OV-LVIS v1 protocol. Training uses base classes
 | `seg-nano` (v17) | 576 | 20 | 19.20 | 13.98 | 16.77 |
 | `seg-large` (v18) | 504 | 20 | 20.70 | 15.85 | 19.30 |
 
-See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the protocol, resolution sweep, rejected ideas, and comparison with YOLO-World and YOLOE, including their different training data and evaluation splits.
+For context, reported external numbers (author-reported, not locally reproduced; Omni rows are single-seed runs):
+
+| Method | Training data | Eval split | AP | APr |
+|---|---|---|---:|---:|
+| Omni `seg-large` (ours) | LVIS base only, frozen RF-DETR | LVIS v1 val | 20.70 | 15.85 |
+| YOLO-Worldv2 S / M / L | O365 + GoldG | LVIS v1 val | 17.3 / 23.5 / 26.0 | 11.3 / 17.1 / 18.6 |
+| YOLOE-v8/11 S / M / L | O365 + GoldG + GQA/Flickr | LVIS minival | 27.5-35.9 | 21.4-33.2 |
+
+What sets Omni apart is not raw open-vocabulary AP against larger standalone detectors. It keeps the RF-DETR Seg base frozen and adds zero-shot detection and segmentation through a 1.29M-parameter prompt head trained on LVIS base classes only, while preserving bit-identical fixed-class detection and segmentation. The same base and bundle also serve prompted/few-shot detection and segmentation and relative depth. See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the full tables, protocol, resolution sweep, rejected ideas, and YOLO-World/YOLOE caveats.
 
 ### Depth
 

@@ -73,30 +73,57 @@ disturbed prompt-head calibration; their failure was hidden by base-val mAP50.
 The frozen-base guardrails worked throughout: no fixed det/seg regression and
 checkpoints reject base-fingerprint changes.
 
-## Final comparison: similar-size real-time open-vocabulary detectors (box AP)
+## Comparison with YOLO-World and YOLOE
 
-| Method | Backbone / model | Training data | Metric / eval set | AP | APr | APc | APf | Source |
+These are context tables, not a single leaderboard. External rows are reported
+by their authors and have not been reproduced locally; the evaluation splits
+and training budgets differ, and Omni rows are single-seed runs.
+
+### Same-protocol LVIS v1 val comparison (box AP)
+
+| Method | Backbone / model | Training data | Eval set | AP | APr | APc | APf | Source |
 |---|---|---|---|---:|---:|---:|---:|---|
-| **Omni v18 seg-large 504px, 20 ep (ours)** | RF-DETR Seg-large, frozen, 504px | LVIS base only | Box AP / LVIS v1 val | **20.70** | **15.85** | 21.01 | 22.47 | this repo |
-| **Omni v17 seg-nano 576px, 20 ep (ours)** | RF-DETR Seg-nano, frozen, 576px | LVIS base only | Box AP / LVIS v1 val | 19.20 | 13.98 | 19.61 | 21.04 | this repo |
-| YOLO-Worldv2-S | YOLOv8-S, 640px | O365 + GoldG | Box AP / LVIS val 1.0 | 17.3 | 11.3 | 14.9 | 22.7 | YOLO-World repo |
-| YOLO-Worldv2-M | YOLOv8-M, 640px | O365 + GoldG | Box AP / LVIS val 1.0 | 23.5 | 17.1 | 20.0 | 30.1 | YOLO-World repo |
-| YOLO-Worldv2-L | YOLOv8-L, 640px | O365 + GoldG | Box AP / LVIS val 1.0 | 26.0 | 18.6 | 23.0 | 32.6 | YOLO-World repo |
-| YOLO-Worldv2-L | YOLOv8-L, 640px | O365 + GoldG + CC3M-Lite | Box AP / LVIS val 1.0 | 26.6 | 20.3 | 23.2 | 33.2 | YOLO-World repo |
-| YOLO-Worldv2-L (CLIP-Large) | YOLOv8-L, 640px | O365 + GoldG | Box AP / LVIS val 1.0 | 27.1 | 19.9 | 23.9 | 33.9 | YOLO-World repo |
-| YOLOE-v8-S | YOLOE-v8-S, 12M, 640px | O365 + GoldG + GQA/Flickr | Box AP / LVIS minival | 27.9 | 22.3 | 27.8 | 29.0 | YOLOE repo |
-| YOLOE-v8-M | YOLOE-v8-M, 27M, 640px | O365 + GoldG + GQA/Flickr | Box AP / LVIS minival | 32.6 | 26.9 | 31.9 | 34.4 | YOLOE repo |
-| YOLOE-v8-L | YOLOE-v8-L, 45M, 640px | O365 + GoldG + GQA/Flickr | Box AP / LVIS minival | 35.9 | 33.2 | 34.8 | 37.3 | YOLOE repo |
-| YOLOE-11-S | YOLOE-11-S, 10M, 640px | O365 + GoldG + GQA/Flickr | Box AP / LVIS minival | 27.5 | 21.4 | 26.8 | 29.3 | YOLOE repo |
-| YOLOE-11-M | YOLOE-11-M, 21M, 640px | O365 + GoldG + GQA/Flickr | Box AP / LVIS minival | 33.0 | 26.9 | 32.5 | 34.5 | YOLOE repo |
-| YOLOE-11-L | YOLOE-11-L, 26M, 640px | O365 + GoldG + GQA/Flickr | Box AP / LVIS minival | 35.2 | 29.1 | 35.0 | 36.5 | YOLOE repo |
+| Omni v18 seg-large 504px, 20 ep (ours) | RF-DETR Seg-large, frozen, 504px | LVIS base only | LVIS v1 val | 20.70 | 15.85 | 21.01 | 22.47 | this repo |
+| Omni v17 seg-nano 576px, 20 ep (ours) | RF-DETR Seg-nano, frozen, 576px | LVIS base only | LVIS v1 val | 19.20 | 13.98 | 19.61 | 21.04 | this repo |
+| YOLO-Worldv2-S | YOLOv8-S, 640px | O365 + GoldG | LVIS val 1.0 | 17.3 | 11.3 | 14.9 | 22.7 | YOLO-World repo |
+| YOLO-Worldv2-M | YOLOv8-M, 640px | O365 + GoldG | LVIS val 1.0 | 23.5 | 17.1 | 20.0 | 30.1 | YOLO-World repo |
+| YOLO-Worldv2-L | YOLOv8-L, 640px | O365 + GoldG | LVIS val 1.0 | 26.0 | 18.6 | 23.0 | 32.6 | YOLO-World repo |
 
-Caveats: Omni trains only on LVIS base classes with the RF-DETR base frozen
-(~35M backbone params plus 1.29M prompt-head params). YOLO-World and YOLOE train
-end-to-end with large external datasets at 640px. YOLO-World rows are LVIS val
-1.0; YOLOE rows are **LVIS minival** and must not be mixed with LVIS val rows
-without re-evaluation. On the shared LVIS val protocol, Omni beats
-YOLO-Worldv2-S and sits below YOLO-Worldv2-M/L.
+On this shared protocol, Omni sits between YOLO-Worldv2-S and YOLO-Worldv2-M;
+it does not claim to beat the larger standalone models.
+
+### YOLOE reported context (LVIS minival, not directly comparable)
+
+| Method | Backbone / model | Training data | Eval set | AP | APr | APc | APf | Source |
+|---|---|---|---|---:|---:|---:|---:|---|
+| YOLOE-v8-S | YOLOE-v8-S, 12M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 27.9 | 22.3 | 27.8 | 29.0 | YOLOE repo |
+| YOLOE-v8-M | YOLOE-v8-M, 27M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 32.6 | 26.9 | 31.9 | 34.4 | YOLOE repo |
+| YOLOE-v8-L | YOLOE-v8-L, 45M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 35.9 | 33.2 | 34.8 | 37.3 | YOLOE repo |
+| YOLOE-11-S | YOLOE-11-S, 10M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 27.5 | 21.4 | 26.8 | 29.3 | YOLOE repo |
+| YOLOE-11-M | YOLOE-11-M, 21M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 33.0 | 26.9 | 32.5 | 34.5 | YOLOE repo |
+| YOLOE-11-L | YOLOE-11-L, 26M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 35.2 | 29.1 | 35.0 | 36.5 | YOLOE repo |
+
+YOLOE reports higher absolute AP, but on a different split and with end-to-end
+training on much larger external datasets at 640px. Do not mix these rows with
+LVIS v1 val numbers until YOLOE is re-evaluated on the same split and evaluator.
+
+### What makes Omni different
+
+- **Frozen base, preserved outputs.** Open-vocabulary capability is added with a
+  1.29M-parameter trainable prompt head while the RF-DETR Seg base stays frozen;
+  fixed-class detection and segmentation outputs remain bit-identical.
+- **One base, several tasks.** The same model serves fixed-class detection and
+  instance segmentation, zero-shot detection and segmentation, prompted/few-shot
+  detection and segmentation, and relative depth through sibling adapters.
+- **Small training budget.** The retained zero-shot recipe trains only the
+  prompt head on LVIS base classes; YOLO-World and YOLOE train whole detectors
+  end-to-end on O365 + GoldG (and GQA/Flickr for YOLOE).
+- **One deployable bundle.** A single portable folder and combined ONNX graph
+  carry detection, segmentation, depth and prompt paths together, with bf16
+  PyTorch and fp32 ONNX support.
+- **Honest scope.** YOLO-World and YOLOE are stronger standalone open-vocabulary
+  detectors on the reported numbers. Omni's thesis is compositional adaptation
+  on one frozen base, not replacing those detectors on a raw-AP leaderboard.
 
 ## Next steps
 
