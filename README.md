@@ -684,6 +684,16 @@ Held-out relative depth benchmarks. Values are AbsRel / δ1, with DA-2K pair acc
 | `seg-large` + depth adapter | 504 | 0.0718 / 93.80% | 0.0966 / 88.73% | 0.2365 / 79.15% | 92.84% |
 | `DA3MONO-LARGE` teacher | 504 | 0.0592 / 95.17% | 0.0877 / 89.99% | 0.2244 / 81.05% | 95.89% |
 
+### Model size
+
+Depth-path weights in FP32. Omni totals include the frozen RF-DETR base; the adapter column is the trained depth decoder plus encoder adapters. DA3 is a standalone depth model rather than an adapter on the RF-DETR base.
+
+| Model | Input | Total params | Depth adapter params | Weights (FP32) |
+|---|---:|---:|---:|---:|
+| `seg-nano` + depth adapter | 312 | 40.40M | 6.82M | 161.9 MB |
+| `seg-large` + depth adapter | 504 | 43.03M | 6.82M | 172.5 MB |
+| `DA3MONO-LARGE` teacher | 504 | 334.17M | standalone | 1,336.7 MB |
+
 ### Throughput and latency
 
 Raw tensor-forward latency and throughput on an NVIDIA RTX 5090, PyTorch, batch sizes 1 and 16, dynamic batch, 3 warmup iterations and 15 timed iterations. Timings exclude image loading and output postprocessing. Measurements are single-run on a shared GPU and will vary with driver, batch shape and system load.
