@@ -229,7 +229,7 @@ protocols differ.
    - Replace stale `README.md` warnings ("Depth quality is unvalidated", "Not
      pretrained zero-shot detection", "loader does not yet read multitask head
      bundles") with current guidance and caveats.
-   - Strip committed outputs from `notebooks/joint-detection-depth.ipynb` so
+   - Strip committed outputs from `notebooks/detection-segmentation-depth.ipynb` so
      `python -m pytest tests/test_notebooks.py -q` passes cleanly.
    - Publish retained adapter checkpoints (`seg-nano` and `seg-large`, depth and
      ZSD) with SHA256 hashes and base fingerprints.

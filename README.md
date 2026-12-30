@@ -251,7 +251,7 @@ out = dict(zip(names, sess.run(None, {"images": x, "prototypes": zsd_proto})))
 | [inference.ipynb](notebooks/inference.ipynb) | Unified PyTorch inference across detection, segmentation, depth, and prompts |
 | [inference-onnx.ipynb](notebooks/inference-onnx.ipynb) | ONNX Runtime equivalent using a packaged `omni_rfdetr.onnx` bundle |
 | [depth-inference.ipynb](notebooks/depth-inference.ipynb) | Depth-only inference and relative inverse-depth visualization |
-| [joint-detection-depth.ipynb](notebooks/joint-detection-depth.ipynb) | Joint detection, segmentation, and adapted depth gallery |
+| [detection-segmentation-depth.ipynb](notebooks/detection-segmentation-depth.ipynb) | Joint detection, segmentation, and adapted depth gallery |
 | [zero-shot-inference.ipynb](notebooks/zero-shot-inference.ipynb) | Zero-shot open-vocabulary detection and segmentation with a text bank |
 | [zero-shot-comparison.ipynb](notebooks/zero-shot-comparison.ipynb) | Pretrained COCO head vs adapted zero-shot prompt head |
 | [few-shot-inference.ipynb](notebooks/few-shot-inference.ipynb) | Prompted few-shot detection and segmentation from boxed support examples |
