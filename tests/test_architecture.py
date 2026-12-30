@@ -16,7 +16,9 @@ ROOTS = (
     REPO_ROOT / "src/omni/core",
     REPO_ROOT / "src/omni/data",
     REPO_ROOT / "src/omni/depth",
+    REPO_ROOT / "src/omni/inference",
     REPO_ROOT / "src/omni/metrics",
+    REPO_ROOT / "src/omni/models",
     REPO_ROOT / "src/omni/zero_shot",
 )
 MAX_SUMMARY_CHARS = 100

@@ -41,6 +41,12 @@ HELP_CASES = [
     (["train", "detect", "--help"], "--dataset"),
     (["eval", "detect", "--help"], "--checkpoint"),
     (["data", "view", "--help"], "--root"),
+    (["inference", "--help"], "export"),
+    (["inference", "export", "--help"], "--dynamic-batch"),
+    (["inference", "benchmark", "--help"], "--runtimes"),
+    (["model", "--help"], "upload"),
+    (["model", "merge", "--help"], "--onnx"),
+    (["model", "upload", "--help"], "--repo-id"),
 ]
 
 # (arguments without --root/--dry-run, documented exit code). ``{root}`` expands to the fresh root.

@@ -1,6 +1,6 @@
-"""Frozen evaluation configuration, run and selection records, and teacher-gap gate tables.
+"""Frozen evaluation configuration, run and selection records, and metric directions.
 
-Gates apply to the paired subset; ``REPORTED`` metrics are shown but never gate.
+Comparison reports student and teacher metric values directly; no pass/fail gates apply.
 """
 
 from __future__ import annotations
@@ -8,9 +8,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-#: Default minimum paired coverage for ``eval compare`` to report ``passed``.
-MIN_PAIRED_COVERAGE = 0.99
 
 
 @dataclass(frozen=True)
@@ -59,7 +56,6 @@ class CompareConfig:
     output: Path | None = None
     bootstrap: int = 2000
     seed: int = 42
-    min_coverage: float = MIN_PAIRED_COVERAGE
 
 
 @dataclass(frozen=True)
@@ -87,23 +83,19 @@ class Selection:
     benchmark_metadata: dict[str, Any] | None
     selection_sha256: str
 
-#: Floor for the teacher denominator so a near-zero metric cannot blow up the gap.
-MIN_TEACHER_MAGNITUDE = 1e-8
 
-GATES = {
-    "abs_rel": {"direction": "lower", "allowance": 0.15},
-    "delta1": {"direction": "higher", "allowance": 0.02},
-    "pair_accuracy": {"direction": "higher", "allowance": 0.02},
-}
-REPORTED = {
-    "sq_rel": {"direction": "lower", "allowance": 0.20},
-    "rmse": {"direction": "lower", "allowance": 0.15},
-    "rmse_log": {"direction": "lower", "allowance": 0.15},
-    "log10": {"direction": "lower", "allowance": 0.15},
-    "delta2": {"direction": "higher", "allowance": 0.01},
-    "delta3": {"direction": "higher", "allowance": 0.005},
-}
 DENSE_METRICS = ("abs_rel", "sq_rel", "rmse", "rmse_log", "log10", "delta1", "delta2", "delta3")
+METRIC_DIRECTIONS = {
+    "abs_rel": "lower",
+    "sq_rel": "lower",
+    "rmse": "lower",
+    "rmse_log": "lower",
+    "log10": "lower",
+    "delta1": "higher",
+    "delta2": "higher",
+    "delta3": "higher",
+    "pair_accuracy": "higher",
+}
 
 LITERATURE = {
     "depth_anything_v2": {

@@ -13,7 +13,7 @@ import torch
 from PIL import Image
 from torch.nn import functional as F  # noqa: N812
 
-from omni.prompts import SIGLIP_MODEL, PromptSupport
+from omni.models.prompts import SIGLIP_MODEL, PromptSupport
 from omni.zero_shot.eval.common import ZeroShotEvalConfig
 from omni.zero_shot.eval.eval import (
     detect_open_vocab,
@@ -282,7 +282,7 @@ def _config(root: Path, dataset: Path, output: Path, **changes: object) -> ZeroS
 
 def _evaluate(config: ZeroShotEvalConfig, model: _StubModel, payload: dict, bank=_fake_build_text_bank) -> int:
     """Run ``evaluate_detection`` with the detector, checkpoint and text bank stubbed out."""
-    with patch("omni.model.OmniRFDETR", return_value=model), patch(
+    with patch("omni.models.rfdetr.OmniRFDETR", return_value=model), patch(
         "omni.zero_shot.eval.eval.load_zero_shot_head", return_value=payload
     ), patch("omni.zero_shot.core.text.build_text_bank", new=bank):
         return evaluate_detection(config)

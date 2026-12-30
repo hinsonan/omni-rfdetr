@@ -13,8 +13,16 @@ from types import ModuleType
 from omni.data import cli as data_cli
 from omni.depth.eval import cli as eval_cli
 from omni.depth.training import cli as train_cli
+from omni.inference import cli as inference_cli
+from omni.models import cli as model_cli
 
-COMMANDS: dict[str, ModuleType] = {"data": data_cli, "eval": eval_cli, "train": train_cli}
+COMMANDS: dict[str, ModuleType] = {
+    "data": data_cli,
+    "eval": eval_cli,
+    "inference": inference_cli,
+    "model": model_cli,
+    "train": train_cli,
+}
 RUNNERS: dict[str, Callable[[argparse.Namespace], int]] = {name: module.run for name, module in COMMANDS.items()}
 
 

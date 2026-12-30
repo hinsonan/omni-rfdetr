@@ -692,7 +692,7 @@ def _cache_spec(cache: Path, index: dict[str, Any]) -> Any:
     if index.get("kind") != "omni-teacher-cache" or not teacher.get("revision"):
         raise ValueError(f"Not an Omni teacher cache: {cache}")
     return CacheSpec(
-        root=Path(index["image_root"]),
+        root=Path(index["image_root"]).resolve(),
         cache=cache,
         teacher_revision=str(teacher["revision"]),
         code_revision=str(teacher["code_revision"]) if teacher.get("code_revision") is not None else "",
@@ -700,6 +700,7 @@ def _cache_spec(cache: Path, index: dict[str, Any]) -> Any:
         sky_threshold=float(teacher["sky_threshold"]) if teacher.get("sky_threshold") is not None else 0.3,
         preprocess=str(index.get("preprocess") or "da3-upper-bound-504"),
         storage_dtype=str(index["dtype"]) if index.get("dtype") is not None else "float16",
+        root_is_resolved=True,
     )
 
 

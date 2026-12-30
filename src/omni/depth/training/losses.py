@@ -1053,10 +1053,10 @@ def _uniform_pairs(
         Positions into ``index`` for the second pixel of each pair.
     """
     device = index.device
-    first = torch.randint(0, count, (pair_count * 2,), device=device, generator=generator)
-    second = torch.randint(0, count - 1, (pair_count * 2,), device=device, generator=generator)
+    first = torch.randint(0, count, (pair_count,), device=device, generator=generator)
+    second = torch.randint(0, count - 1, (pair_count,), device=device, generator=generator)
     second = second + (second >= first)
-    return first[0::2], second[0::2]
+    return first, second
 
 
 def _local_pairs(
@@ -1097,6 +1097,9 @@ def _local_pairs(
     return base[keep], neighbours[keep]
 
 
+_OFFSET_CACHE: dict[tuple[int, torch.device], Tensor] = {}
+
+
 def _neighbour_offsets(radius: int, device: torch.device) -> Tensor:
     """Enumerate nonzero square-neighbour offsets up to ``radius`` in a stable order.
 
@@ -1107,19 +1110,26 @@ def _neighbour_offsets(radius: int, device: torch.device) -> Tensor:
     Returns:
         Long ``[N,2]`` tensor of row/column offsets; radius one keeps the legacy 8-neighbour order.
     """
+    key = (radius, device)
+    cached = _OFFSET_CACHE.get(key)
+    if cached is not None:
+        return cached
     if radius == 1:
-        return torch.tensor(
+        tensor = torch.tensor(
             [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [-1, 1], [1, -1], [1, 1]],
             dtype=torch.long,
             device=device,
         )
-    offsets = [
-        [row, column]
-        for row in range(-radius, radius + 1)
-        for column in range(-radius, radius + 1)
-        if row != 0 or column != 0
-    ]
-    return torch.tensor(offsets, dtype=torch.long, device=device)
+    else:
+        offsets = [
+            [row, column]
+            for row in range(-radius, radius + 1)
+            for column in range(-radius, radius + 1)
+            if row != 0 or column != 0
+        ]
+        tensor = torch.tensor(offsets, dtype=torch.long, device=device)
+    _OFFSET_CACHE[key] = tensor
+    return tensor
 
 
 def _sky_target(target: Tensor, valid: Tensor, recipe: DepthRecipe) -> Tensor:

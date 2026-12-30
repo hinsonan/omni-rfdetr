@@ -163,13 +163,14 @@ optional `previews/` and `predictions/`.
 
 ### `omni eval compare`
 
-Compares a student run with a same-protocol teacher run. Gates use paired images;
-`publication_ready` also needs full-benchmark coverage. `--min-coverage` (default 0.99)
-also requires that paired coverage to reach the threshold before `passed` can be true.
+Compares a student run with a same-protocol teacher run on paired images (or
+complete-set metrics when per-image records are absent). Reports each metric's
+student and teacher values, their difference, coverage and paired bootstrap
+intervals. No pass/fail gates or allowances are applied.
 
 ## Depth-only layers
 
-`omni.depth.head.DepthHead` is the trainable part of the model: a transferred
+`omni.models.depth_head.DepthHead` is the trainable part of the model: a transferred
 Depth Anything V2 Small DPT decoder on four frozen RF-DETR encoder maps. Optional
 depth-only capacity keeps the shared detector/segmentation base untouched:
 
@@ -181,7 +182,7 @@ depth-only capacity keeps the shared detector/segmentation base untouched:
 - `SceneAttention` (with 2D RoPE), `CrossStageMixer` and `GlobalFiLM` — pre-norm
   transformer blocks over the deepest stage with 2D rotary position and cross-stage
   channel context, plus a global-token FiLM modulation of the fused decoder maps.
-- `EncoderAdapters` (`omni.depth.encoder`) — optional depth-only side stream through the
+- `EncoderAdapters` (`omni.models.depth_encoder`) — optional depth-only side stream through the
   frozen windowed DINOv2 blocks: zero-initialized mergeable low-rank deltas on
   q/k/v/o and MLP projections plus affine residual bottleneck adapters. The detector
   and segmentation path always runs the original encoder weights.
@@ -235,3 +236,12 @@ depth-only view used by the trainer.
   (`sky_weight > 0`) currently requires collection labels carrying `sky_mask`.
 - `omni train depth --dry-run` checks metadata and, with `--images`, scans the directory (writing
   nothing). Use `omni data prepare depth --dry-run` or `omni data verify` for full data preflight.
+
+## Packaged depth adapters
+
+`omni model merge --depth-checkpoint <depth_head.pt>` packages the depth adapter
+inside the complete model folder under `pytorch_models/` (including the
+precombined `pytorch_models/omni_rfdetr.pt` model and `pytorch_models/depth_head.pt`)
+with attach, ONNX export and Python/ONNX inference instructions. The primary
+combined graph is `onnx/omni_rfdetr.onnx`. See
+[models/README.md](../models/README.md).

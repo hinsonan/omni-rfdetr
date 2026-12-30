@@ -338,7 +338,7 @@ def prepare_lvis(config: LvisConfig) -> Path:
         known_novel_in_base=train_rare_in_base + val_rare_in_base,
         skipped_boxes=train_skipped + val_skipped + test_skipped,
     )
-    publish_layout(root, destination, files, storage=config.storage, dry_run=False)
+    publish_layout(root, destination, files, storage=config.storage, dry_run=False, digests=checked)
     return destination
 
 

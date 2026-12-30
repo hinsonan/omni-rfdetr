@@ -166,6 +166,22 @@ class EncoderAdapters(nn.Module):
                 for index in self.layer_indices
             }
         )
+        self._folded_cache: dict[tuple[int, int, torch.device, torch.dtype], dict[str, Tensor | None]] = {}
+
+    def clear_folded_cache(self) -> None:
+        """Drop any cached inference-folded weights."""
+        self._folded_cache.clear()
+
+    def train(self, mode: bool = True) -> EncoderAdapters:
+        """Toggle training mode and clear cached folded weights when entering training."""
+        if mode:
+            self._folded_cache.clear()
+        return super().train(mode)
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        """Invalidate folded weights whenever adapter parameters are loaded."""
+        self._folded_cache.clear()
+        super()._load_from_state_dict(*args, **kwargs)
 
     @classmethod
     def from_encoder(
@@ -346,6 +362,7 @@ def depth_encoder_features(
     stage_names = list(inner_any.stage_names)
     last_stage = out_features[-1] if out_features else None
     early_stop = int(last_stage[5:]) if isinstance(last_stage, str) and last_stage.startswith("stage") else None
+    use_folded = not adapters.training and not torch.is_grad_enabled()
     for index, layer in enumerate(block_list):
         hidden_states.append(hidden)
         if early_stop is not None and index >= early_stop:
@@ -355,6 +372,9 @@ def depth_encoder_features(
         layer_any = cast(Any, layer)
         if adapter is None:
             hidden = cast(tuple[Tensor, ...], layer_any(hidden, False, run_full_attention))[0]
+        elif use_folded:
+            folded = _get_folded_block(adapters, id(encoder), index, layer_any, adapter)
+            hidden = _folded_adapted_block(layer_any, hidden, folded, run_full_attention)
         elif checkpoint and torch.is_grad_enabled():
             hidden = torch.utils.checkpoint.checkpoint(
                 _adapted_block,
@@ -550,6 +570,133 @@ def _adapted_block(
     if isinstance(adapter.mlp_in, _ResidualBottleneck):
         normed_mlp = normed_mlp + adapter.mlp_in(normed_mlp)
     mlp_output = _mlp_with_delta(layer.mlp, normed_mlp, adapter)
+    layer_output = layer.layer_scale2(mlp_output)
+    return cast(Tensor, layer.drop_path(layer_output) + hidden)
+
+
+def _get_folded_block(
+    adapters: EncoderAdapters,
+    encoder_id: int,
+    index: int,
+    layer: Any,
+    adapter: LayerAdapter,
+) -> dict[str, Tensor | None]:
+    """Return cached folded inference weights for one adapted encoder block."""
+    self_attention = layer.attention.attention
+    device = self_attention.query.weight.device
+    dtype = self_attention.query.weight.dtype
+    key = (encoder_id, index, device, dtype)
+    cache = adapters._folded_cache  # noqa: SLF001
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    deltas = adapter.merge_weights()
+    eye = torch.eye(adapter.channels, device=device, dtype=dtype)
+    attn_mix = (
+        eye + deltas["attn_in"].to(device=device, dtype=dtype)
+        if isinstance(adapter.attn_in, _ResidualBottleneck)
+        else None
+    )
+    q_w = self_attention.query.weight + deltas["q"].to(device=device, dtype=dtype)
+    k_w = self_attention.key.weight + deltas["k"].to(device=device, dtype=dtype)
+    v_w = self_attention.value.weight + deltas["v"].to(device=device, dtype=dtype)
+    if attn_mix is not None:
+        q_w = q_w @ attn_mix
+        k_w = k_w @ attn_mix
+        v_w = v_w @ attn_mix
+    qkv_weight = torch.cat((q_w, k_w, v_w), dim=0).detach()
+    q_b, k_b, v_b = self_attention.query.bias, self_attention.key.bias, self_attention.value.bias
+    qkv_bias = (
+        torch.cat((q_b, k_b, v_b), dim=0).detach()
+        if (q_b is not None and k_b is not None and v_b is not None)
+        else None
+    )
+    o_weight = (layer.attention.output.dense.weight + deltas["o"].to(device=device, dtype=dtype)).detach()
+    mlp = layer.mlp
+    mlp_mix = (
+        eye + deltas["mlp_in"].to(device=device, dtype=dtype)
+        if isinstance(adapter.mlp_in, _ResidualBottleneck)
+        else None
+    )
+    if isinstance(getattr(mlp, "fc1", None), nn.Linear) and isinstance(getattr(mlp, "fc2", None), nn.Linear):
+        fc1_base, fc2_base = mlp.fc1, mlp.fc2
+        is_swiglu = False
+    elif isinstance(getattr(mlp, "weights_in", None), nn.Linear) and isinstance(
+        getattr(mlp, "weights_out", None), nn.Linear
+    ):
+        fc1_base, fc2_base = mlp.weights_in, mlp.weights_out
+        is_swiglu = True
+    else:
+        raise ValueError("Unsupported DINOv2 MLP layout for depth encoder adapters.")
+    fc1_weight = fc1_base.weight + deltas["fc1"].to(device=device, dtype=dtype)
+    if mlp_mix is not None:
+        fc1_weight = fc1_weight @ mlp_mix
+    fc2_weight = (fc2_base.weight + deltas["fc2"].to(device=device, dtype=dtype)).detach()
+    folded: dict[str, Tensor | None] = {
+        "qkv_weight": qkv_weight,
+        "qkv_bias": qkv_bias,
+        "o_weight": o_weight,
+        "o_bias": layer.attention.output.dense.bias,
+        "fc1_weight": fc1_weight.detach(),
+        "fc1_bias": fc1_base.bias,
+        "fc2_weight": fc2_weight,
+        "fc2_bias": fc2_base.bias,
+        "is_swiglu": torch.tensor(is_swiglu),
+    }
+    if len(cache) >= 256:
+        cache.clear()
+    cache[key] = folded
+    return folded
+
+
+def _folded_adapted_block(
+    layer: Any,
+    hidden: Tensor,
+    folded: dict[str, Tensor | None],
+    run_full_attention: bool,
+) -> Tensor:
+    """Run one adapted encoder block using folded QKV, output and MLP weights."""
+    shortcut = hidden
+    num_windows_squared = int(getattr(layer, "num_windows", 1)) ** 2
+    if run_full_attention:
+        batch_windows, tokens_per_window, channels = hidden.shape
+        hidden = hidden.view(batch_windows // num_windows_squared, num_windows_squared * tokens_per_window, channels)
+    normed = cast(Tensor, layer.norm1(hidden))
+    self_attention = layer.attention.attention
+    qkv_weight = folded["qkv_weight"]
+    assert qkv_weight is not None
+    qkv = F.linear(normed, qkv_weight, folded["qkv_bias"])
+    query, key, value = qkv.chunk(3, dim=-1)
+    heads = int(self_attention.num_attention_heads)
+    head_size = int(self_attention.attention_head_size)
+    q = query.view(*normed.shape[:-1], heads, head_size).permute(0, 2, 1, 3)
+    k = key.view(*normed.shape[:-1], heads, head_size).permute(0, 2, 1, 3)
+    v = value.view(*normed.shape[:-1], heads, head_size).permute(0, 2, 1, 3)
+    context = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+    context = context.permute(0, 2, 1, 3).contiguous().view(*normed.shape[:-1], heads * head_size)
+    o_weight = folded["o_weight"]
+    assert o_weight is not None
+    attention_output = F.linear(context, o_weight, folded["o_bias"])
+    if run_full_attention:
+        batch_windows, tokens_per_window, channels = context.shape
+        attention_output = attention_output.view(
+            batch_windows * num_windows_squared, tokens_per_window // num_windows_squared, channels
+        )
+    attention_output = layer.layer_scale1(attention_output)
+    hidden = layer.drop_path(attention_output) + shortcut
+    normed_mlp = cast(Tensor, layer.norm2(hidden))
+    fc1_weight = folded["fc1_weight"]
+    fc2_weight = folded["fc2_weight"]
+    assert fc1_weight is not None and fc2_weight is not None
+    first = F.linear(normed_mlp, fc1_weight, folded["fc1_bias"])
+    is_swiglu_flag = folded["is_swiglu"]
+    if is_swiglu_flag is not None and bool(is_swiglu_flag.item()):
+        x1, x2 = first.chunk(2, dim=-1)
+        mlp_hidden = F.silu(x1) * x2
+    else:
+        activation = getattr(layer.mlp, "activation", F.gelu)
+        mlp_hidden = activation(first)
+    mlp_output = F.linear(mlp_hidden, fc2_weight, folded["fc2_bias"])
     layer_output = layer.layer_scale2(mlp_output)
     return cast(Tensor, layer.drop_path(layer_output) + hidden)
 

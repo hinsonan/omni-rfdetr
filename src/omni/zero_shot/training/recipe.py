@@ -60,6 +60,10 @@ class ZeroShotRecipe:
     max_logit_scale: float | None = None
     mixup_weight: float = 0.0
     mixup_alpha: float = 0.4
+    # Real-time prompt-head components (zero-initialized; can be disabled for ablation).
+    multi_level: bool = True
+    text_adapter: bool = True
+    template_weighting: bool = True
     # Validation, selection and optional episodes.
     val_fraction: float = 0.1
     patience: int = 3
@@ -150,6 +154,8 @@ class ZeroShotRecipe:
             raise ValueError("federated_negatives must be positive or omitted.")
         if self.mixup_weight < 0 or self.mixup_alpha <= 0:
             raise ValueError("mixup_weight must be nonnegative and mixup_alpha must be positive.")
+        if not all(isinstance(value, bool) for value in (self.multi_level, self.text_adapter, self.template_weighting)):
+            raise ValueError("multi_level, text_adapter and template_weighting must be booleans.")
 
     def _validate_limits(self) -> None:
         """Allow the sample and batch caps to be omitted but not set below one.

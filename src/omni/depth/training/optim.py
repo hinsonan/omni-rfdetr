@@ -15,7 +15,8 @@ from torch import nn
 from torch.nn import Parameter
 
 from omni.core.optim import decay_parameter
-from omni.depth.head import (
+from omni.depth.training.recipe import DepthRecipe
+from omni.models.depth_head import (
     ADAPTER_PREFIX,
     ATTENTION_PREFIX,
     CROSS_STAGE_PREFIX,
@@ -24,7 +25,6 @@ from omni.depth.head import (
     PYRAMID_PREFIX,
     REFINER_PREFIX,
 )
-from omni.depth.training.recipe import DepthRecipe
 
 #: Prefixes of depth-only layers trained at the adapter learning rate first.
 OPTIONAL_PREFIXES = (

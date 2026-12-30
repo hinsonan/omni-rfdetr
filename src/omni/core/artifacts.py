@@ -192,14 +192,26 @@ def run_identity(
     collection.pop("path", None)
     images = dict((provenance or {}).get("images") or {})
     images.pop("cache", None)
+    identity_payload: dict[str, Any] = {
+        "collection": collection,
+        "data": (provenance or {}).get("data"),
+        "images": images,
+    }
+    if provenance and any(key in provenance for key in ("dataset", "class_split", "text_bank")):
+        dataset = dict(provenance.get("dataset") or {})
+        dataset.pop("path", None)
+        class_split = dict(provenance.get("class_split") or {})
+        class_split.pop("path", None)
+        identity_payload["dataset"] = dataset
+        identity_payload["class_split"] = class_split
+        identity_payload["text_bank"] = provenance.get("text_bank")
+        identity_payload["resolution"] = provenance.get("resolution")
     # These settings affect continuation policy, not the optimization plan itself.
     return {
         "variant": variant,
         "precision": precision,
         "recipe_sha256": _recipe_digest(recipe, RESUME_MUTABLE_RECIPE_KEYS),
-        "collection_sha256": digest(
-            {"collection": collection, "data": (provenance or {}).get("data"), "images": images}
-        ),
+        "collection_sha256": digest(identity_payload),
     }
 
 
@@ -489,7 +501,7 @@ def top_best_epochs(
         raise ValueError("keep_best must be at least 1.")
     by_epoch: dict[int, float] = {}
     for row in history:
-        if "epoch" not in row or metric not in row:
+        if "epoch" not in row or metric not in row or row.get("guard_rejected"):
             continue
         value = row[metric]
         if isinstance(value, bool) or value is None:

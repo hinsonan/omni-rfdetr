@@ -8,6 +8,7 @@ prototypes are blended with text vectors, with no second training run.
 
 - Data preparation & formats: [../data/README.md](../data/README.md#detection-datasets-zero-shot-and-few-shot)
 - Sibling depth head: [../depth/README.md](../depth/README.md) ([training/README.md](../depth/training/README.md))
+- Interactive visual explainer: [../../../docs/zsd-explainer.html](../../../docs/zsd-explainer.html)
 
 ```mermaid
 flowchart TD
@@ -96,7 +97,7 @@ datasets/detection/<name>/
 
 - **Row format (`*.jsonl`):** each line has `sample_id`, `partition`, `source`, `image` (`path`, `sha256`, `width`, `height`), and `targets.detection.boxes[]` (`class`, `class_id`, `bbox`, `iscrowd`).
 - **Box formatting requirements:** `bbox` is **native-pixel `[x, y, width, height]`** with `width > 0`, `height > 0`, and `x + width <= image_width`, `y + height <= image_height`. `train.jsonl` and `valid.jsonl` must contain base classes only; `classes.json` defines the `base` and `novel` split.
-- **Training loader contract (`DetectionDataset`):** converts RGB images to `[3, R, R]` float32 tensors (square-resized to the variant's native resolution without aspect-preserving padding and ImageNet-normalized) and maps `xywh` boxes to normalized, clipped `[0, 1]` `xyxy` tensors with `int64` class IDs.
+- **Training loader contract (`DetectionDataset`):** converts RGB images to `[3, R, R]` float32 tensors (square-resized to the variant's native resolution, or the custom `--resolution`, without aspect-preserving padding and ImageNet-normalized) and maps `xywh` boxes to normalized, clipped `[0, 1]` `xyxy` tensors with `int64` class IDs.
 
 ## Train
 
@@ -112,12 +113,17 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--output` | New run directory (required unless `--resume`) |
 | `--config` | Recipe YAML or JSON; the built-in defaults mirror `training/configs/zsd-adapt.yaml` |
 | `--variant` | Seg variant; must match the checkpoint's frozen base |
+| `--resolution` | Optional custom square input resolution; multiple of 12 for `seg-nano`, 24 for other variants (default: variant native resolution) |
 | `--epochs`, `--batch-size`, `--accumulation` | Run length and effective batch |
 | `--lr`, `--weight-decay`, `--warmup-fraction`, `--min-lr`, `--ema-decay` | Optimizer and schedule |
 | `--template` | Replace the default template set with one prompt containing `{class}` |
 | `--use-synonyms` | Add each class's synonyms as extra prompts |
 | `--match-iou`, `--ignore-iou` | Hungarian assignment band |
 | `--focal-alpha`, `--focal-gamma` | Sigmoid focal loss |
+| `--federated-negatives`, `--max-logit-scale`, `--mixup-weight`, `--mixup-alpha` | Tier 1 OVD regularization |
+| `--no-multi-level` | Ablate encoder-level fusion; pool only the deepest frozen map |
+| `--no-text-adapter` | Ablate the cached residual text adapter |
+| `--no-template-weighting` | Ablate learned per-template folding; use the plain template average |
 | `--patience` | Early stop on the base validation split |
 | `--proto-weight`, `--ways`, `--shots` | Reserved; keep `proto-weight` at 0 |
 | `--limit-samples`, `--limit-batches` | Smoke limits |
@@ -152,6 +158,7 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 | Flag | Meaning |
 |---|---|
 | `--mode {zsd,fsod,standard}` | Partition and class bank to score |
+| `--resolution` | Square input resolution for evaluation; must match the checkpoint's recorded resolution (defaults to the variant native resolution) |
 | `--generalized` | Base ∪ novel bank for `zsd`; requires a test split that retains base annotations |
 | `--alpha` | Text weight in `alpha·text + (1-alpha)·visual` |
 | `--shots` | Few-shot counts reported as one curve |
@@ -165,18 +172,22 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 
 ## Method
 
-The `PromptHead` adapter, a scalar log-temperature and a scalar logit bias train. The
-RF-DETR base never gets gradients, so the checkpoint is a small sibling head like
-`best_model.pt`.
+The `PromptHead` adapter, query-gated region fusion, query-to-text cross-attention,
+multi-level encoder fusion, a residual text adapter, per-template weighting, a
+scalar log-temperature and a scalar logit bias train. The RF-DETR base never
+gets gradients, so the checkpoint is a small sibling head like `best_model.pt`.
+The three real-time upgrades are zero-initialized, so a fresh head and legacy v13
+checkpoints start from the previous behavior; each can be disabled for ablation
+with the `--no-*` flags above.
 
 ```mermaid
 flowchart TD
     A["train.jsonl<br/>base images + boxes"] --> B["DetectionDataset<br/>square resize + normalize + photometric"]
     B --> C["Frozen RF-DETR<br/>encode_queries_with_context"]
-    C --> D["Query boxes<br/>pooled 384-d regions<br/>decoder query vectors"]
+    C --> D["Query boxes<br/>4-level fused 384-d regions<br/>decoder query vectors"]
     D --> E["PromptHead<br/>LayerNorm + gated query fusion<br/>384 -> 512 -> 768"]
     E --> F["L2-normalize"]
-    F --> G["Cosine vs SigLIP 2 text bank"]
+    F --> G["Query-to-text cross-attention<br/>vs folded + adapted text bank"]
     G --> H["Hungarian IoU matching<br/>+ jittered GT-box RoIs<br/>+ sigmoid focal loss"]
     H --> I["AdamW + warmup/cosine"]
     I --> J["EMA adapter, scale, bias"]
@@ -219,11 +230,14 @@ loss = sum(pos * a * (1-p)^g * -log(p) + neg * (1-a) * p^g * -log(1-p)) / normal
 - An incomplete final accumulation group is averaged over its actual microbatch count.
 - Reported loss is the image-weighted mean of batch losses.
 
-### Text bank
+### Text bank and prompt-head components
 
-- `build_text_bank` renders the templates (lowercased, seven defaults), encodes them with the frozen SigLIP 2 text tower, averages templates and synonyms per class, and L2-normalizes.
+- `build_text_bank` renders the templates (lowercased, nine defaults with scene/size/detail variants), encodes them with the frozen SigLIP 2 text tower, stores both the averaged class vector and per-template class vectors, and L2-normalizes them.
+- `PromptHead` fuses all four frozen encoder maps with zero-initialized residual projections from the shallower levels into the deepest map. One encoder forward is still used; the cost is extra tiny ROIAligns plus small projections.
+- The residual text adapter (`768 -> 128 -> 768`, zero-initialized output) and learned template weighter (zero-initialized scorer, uniform average initially) are folded and cached once per class vocabulary through `prepare_text` / `prepare_text_support`. Per-image inference therefore runs only the small cross-attention against cached class vectors.
+- All three components start as the identity and are recorded in the recipe metadata (`multi_level`, `text_adapter`, `template_weighting`), so checkpoints remain ablatable and old v13 checkpoints load with the new modules at their identity initialization.
 - Cached as `text_bank.pt` in the run directory, never under `labels/`.
-- New banks record ordered class names, rendered prompts and embedding bytes. Older banks keep their original digest.
+- New banks record ordered class names, rendered prompts, template embeddings and embedding bytes. Older banks keep their original digest and fall back to the averaged vector.
 
 ### Validation and selection
 
@@ -320,6 +334,17 @@ aliases for federated `AP50` and `AP`. The separate `benchmarks.novel` block sco
 the rare-only vocabulary. Sample-limited runs and runs with image failures are
 partial evaluations.
 
+## Zero-shot ablation record
+
+See [Zero-shot / OV-LVIS ablation record](../../../docs/zero-shot-ablation.md) for
+the historical negative results and external comparison tables. Removed
+experimental code (decoder adapters/LoRA and proposal sidecars) is documented
+there but is no longer part of the runtime or CLI.
+
+The current implementation is the **v13 prompt-head** path: query-gated
+region/query fusion, query-to-text cross-attention, and the 9-template text bank
+(generalized box AP 16.21, APr 13.36 at 5 epochs on `seg-nano`).
+
 ## Notebooks
 
 In the top-level `notebooks/` directory:
@@ -342,3 +367,12 @@ In the top-level `notebooks/` directory:
 - The CLI seeds Python, NumPy and Torch before it builds the randomly initialized adapter, so `--seed` fixes the initial weights.
 - Resume checks the recipe, variant, precision, base fingerprint and saved text-bank embeddings. It restores RNG and gradient-scaler state but cannot verify the original split. Use identical data and settings. Experimental.
 - `omni/zero_shot` imports shared helpers from `omni.core`.
+
+## Packaged prompt adapters
+
+`omni model merge --prompt-checkpoint <detection_head.pt>` packages the prompt
+adapter inside the complete model folder under `pytorch_models/` (including the
+precombined `pytorch_models/omni_rfdetr.pt` model and
+`pytorch_models/prompt_head.pt`) with text-prototype setup, attach, ONNX export
+and inference instructions. The primary combined graph is
+`onnx/omni_rfdetr.onnx`. See [models/README.md](../models/README.md).

@@ -94,13 +94,16 @@ def inverse_dense_metrics(prediction: Any, target: Any, valid: Any) -> tuple[dic
     if np.any(aligned <= 0.0):
         return None, "nonpositive_aligned_depth"
     difference = aligned - y
-    ratio = np.maximum(aligned / y, y / aligned)
+    sq_difference = difference**2
+    ratio_ab = aligned / y
+    ratio = np.maximum(ratio_ab, y / aligned)
+    log_ratio = np.log(ratio_ab)
     return {
         "abs_rel": float(np.mean(np.abs(difference) / y)),
-        "sq_rel": float(np.mean(difference**2 / y)),
-        "rmse": float(np.sqrt(np.mean(difference**2))),
-        "rmse_log": float(np.sqrt(np.mean((np.log(aligned) - np.log(y)) ** 2))),
-        "log10": float(np.mean(np.abs(np.log10(aligned) - np.log10(y)))),
+        "sq_rel": float(np.mean(sq_difference / y)),
+        "rmse": float(np.sqrt(np.mean(sq_difference))),
+        "rmse_log": float(np.sqrt(np.mean(log_ratio**2))),
+        "log10": float(np.mean(np.abs(log_ratio)) / np.log(10.0)),
         "delta1": float(np.mean(ratio < 1.25)),
         "delta2": float(np.mean(ratio < 1.25**2)),
         "delta3": float(np.mean(ratio < 1.25**3)),
@@ -577,8 +580,6 @@ def _sample_local_pairs(
     if requested <= 0 or count < 2 or radius < 1:
         return _empty_indices(), _empty_indices(), 0
     height, width = mask.shape
-    rows = flat_indices // width
-    columns = flat_indices % width
     mask_flat = mask.ravel()
     rng = np.random.default_rng(seed)
     attempts = max(requested * 50, 4096)
@@ -593,15 +594,16 @@ def _sample_local_pairs(
         dr = rng.integers(-radius, radius + 1, size=batch)
         dc = rng.integers(-radius, radius + 1, size=batch)
         proposed += batch
-        row_target = rows[anchor_choice] + dr
-        col_target = columns[anchor_choice] + dc
+        anchor_flat = flat_indices[anchor_choice]
+        anchor_row, anchor_col = np.divmod(anchor_flat, width)
+        row_target = anchor_row + dr
+        col_target = anchor_col + dc
         in_bounds = (row_target >= 0) & (row_target < height) & (col_target >= 0) & (col_target < width)
         spatial = in_bounds & ((dr != 0) | (dc != 0))
         safe_row = np.where(in_bounds, row_target, 0)
         safe_col = np.where(in_bounds, col_target, 0)
         target_flat = safe_row * width + safe_col
         spatial = spatial & mask_flat[target_flat]
-        anchor_flat = flat_indices[anchor_choice]
         gaps = np.abs(inverse_flat[anchor_flat] - inverse_flat[target_flat])
         accepted = spatial & (gaps > gap_threshold)
         near_ties += int(np.count_nonzero(spatial & ~(gaps > gap_threshold)))

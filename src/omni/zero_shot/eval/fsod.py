@@ -47,7 +47,7 @@ from omni.zero_shot.eval.eval import (
 )
 
 if TYPE_CHECKING:
-    from omni.prompts import PromptSupport
+    from omni.models.prompts import PromptSupport
 
 
 def evaluate_fsod(config: ZeroShotEvalConfig, model: Any | None = None) -> int:
@@ -165,7 +165,7 @@ def support_prototypes(
             selected row lacks a non-crowd box of its designated class, or
             ``encode_support`` omits a class.
     """
-    from omni.prompts import PromptSupport
+    from omni.models.prompts import PromptSupport
 
     if space not in {"siglip2", "raw"}:
         raise ValueError("Support space must be 'siglip2' or 'raw'.")
@@ -370,10 +370,16 @@ def _load_model(config: ZeroShotEvalConfig, device: Any) -> tuple[Any, dict[str,
     Returns:
         The loaded model and checkpoint metadata.
     """
-    from omni.model import OmniRFDETR
+    from omni.models.rfdetr import OmniRFDETR
     from omni.zero_shot.core.checkpoint import load_zero_shot_head
 
-    model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
+    model = OmniRFDETR(
+        config.variant,
+        weights=config.base_weights,
+        device=device,
+        resolution=config.resolution,
+        prompts=True,
+    )
     return model, load_zero_shot_head(model, config.checkpoint)
 
 
@@ -418,10 +424,12 @@ def _text_bank(
     Returns:
         A ``siglip2`` text support bank.
     """
+    from omni.models.prompts import prepare_text_support
     from omni.zero_shot.core.text import build_text_bank
 
     template, templates = resolve_eval_templates(config.template, checkpoint)
-    return build_text_bank(classes, template, templates=templates, device=device).support(model)
+    support = build_text_bank(classes, template, templates=templates, device=device).support(model)
+    return prepare_text_support(support, getattr(model, "prompt_head", None))
 
 
 def _absolute_rows(rows: Sequence[dict[str, Any]], root: Path) -> list[dict[str, Any]]:
@@ -556,6 +564,8 @@ def _score_shots(
     Returns:
         Per-benchmark metric blocks keyed ``fsod-<k>shot``, and failure records.
     """
+    import torch
+
     cached = _cache_query_features(model, rows, config.dataset.parent, classes)
     if checkpoint["training_status"] == "caller-provided":
         logit_scale: float | None = None
@@ -572,30 +582,40 @@ def _score_shots(
             banks = {"text": text, "visual": prototypes}
             detections: list[dict[str, Any]] = []
             ground_truth: list[dict[str, Any]] = []
+            prompt_head = getattr(model, "prompt_head", None)
+            head_params = (
+                list(prompt_head.parameters())
+                if prompt_head is not None and hasattr(prompt_head, "parameters")
+                else []
+            )
+            head_device = head_params[0].device if head_params else None
             for index, entry in enumerate(cached):
                 row = entry["row"]
                 if entry["error"] is not None:
                     failures.append({"benchmark": name, "sample_id": sample_id(row), "error": entry["error"]})
                     continue
                 try:
-                    scores, labels = score_banks(
-                        entry["adapted"],
-                        entry["raw"],
-                        banks,
-                        alpha=config.alpha,
-                        calibrate_blend=True,
-                    )
-                    result = decode_query_scores(
-                        entry["boxes"],
-                        entry["image_size"],
-                        scores,
-                        labels,
-                        threshold=config.threshold,
-                        nms_iou=config.nms_iou,
-                        top_k=config.top_k,
-                        logit_scale=logit_scale,
-                        logit_bias=logit_bias,
-                    )
+                    adapted = entry["adapted"].to(head_device) if head_device is not None else entry["adapted"]
+                    with torch.no_grad():
+                        scores, labels = score_banks(
+                            adapted,
+                            entry["raw"],
+                            banks,
+                            alpha=config.alpha,
+                            calibrate_blend=True,
+                            prompt_head=prompt_head,
+                        )
+                        result = decode_query_scores(
+                            entry["boxes"],
+                            entry["image_size"],
+                            scores.cpu(),
+                            labels,
+                            threshold=config.threshold,
+                            nms_iou=config.nms_iou,
+                            top_k=config.top_k,
+                            logit_scale=logit_scale,
+                            logit_bias=logit_bias,
+                        )
                 except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
                     failures.append({"benchmark": name, "sample_id": sample_id(row), "error": str(error)})
                     continue
@@ -639,26 +659,27 @@ def _cache_query_features(
     import torch
 
     cached: list[dict[str, Any]] = []
-    for row in rows:
-        image_path = Path(root) / str(row["image"]["path"])
-        try:
-            image_size, boxes, adapted, raw = encode_image_queries(model, image_path)
-            truth = row_ground_truth(row, torch, keep=classes)
-            cached.append(
-                {
-                    "row": row,
-                    "image_size": image_size,
-                    # Keep the per-image cache on CPU: a full query split at
-                    # [Q,768]+[Q,384] per image would exhaust GPU memory.
-                    "boxes": boxes.detach().cpu(),
-                    "adapted": adapted.detach().cpu(),
-                    "raw": raw.detach().cpu(),
-                    "truth": truth,
-                    "error": None,
-                }
-            )
-        except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
-            cached.append({"row": row, "error": str(error)})
+    with torch.no_grad():
+        for row in rows:
+            image_path = Path(root) / str(row["image"]["path"])
+            try:
+                image_size, boxes, adapted, raw = encode_image_queries(model, image_path)
+                truth = row_ground_truth(row, torch, keep=classes)
+                cached.append(
+                    {
+                        "row": row,
+                        "image_size": image_size,
+                        # Keep the per-image cache on CPU: a full query split at
+                        # [Q,768]+[Q,384] per image would exhaust GPU memory.
+                        "boxes": boxes.detach().cpu(),
+                        "adapted": adapted.detach().cpu(),
+                        "raw": raw.detach().cpu(),
+                        "truth": truth,
+                        "error": None,
+                    }
+                )
+            except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
+                cached.append({"row": row, "error": str(error)})
     return cached
 
 

@@ -46,7 +46,7 @@ class DetectionConfig:
 def detection_labels(
     root: Path,
     selection_manifest: Path,
-    budget: Budget,
+    budget: Budget | None = None,
     *,
     write: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -78,6 +78,8 @@ def detection_labels(
     else:
         raise ValueError(f"Detection labels support COCO and Open Images selections, not {dataset!r}.")
     if write:
+        if budget is None:
+            raise ValueError("budget is required when write=True.")
         relative = detection_label_set(selection_manifest)
         generated_jsonl(f"{relative}/boxes.jsonl", rows, budget)
         generated_json(f"{relative}/classes.json", classes, budget)

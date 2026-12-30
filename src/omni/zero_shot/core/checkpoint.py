@@ -40,12 +40,12 @@ def save_zero_shot_head(
     Raises:
         ValueError: If the model has no prompt head or metadata is not JSON-safe.
     """
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     if model.prompt_head is None:
         raise ValueError("Model has no prompt head.")
     json.dumps(metadata or {}, allow_nan=False)
-    return {
+    payload: dict[str, Any] = {
         "schema": 2,
         "kind": "omni-zero-shot-head",
         "variant": model.variant,
@@ -57,9 +57,18 @@ def save_zero_shot_head(
         "text": _text_provenance(text),
         "metadata": metadata or {},
     }
+    resolution = getattr(getattr(model, "config", None), "resolution", None)
+    if resolution is not None:
+        payload["resolution"] = int(resolution)
+    return payload
 
 
-def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False) -> dict[str, Any]:
+def load_zero_shot_head(
+    model: Any,
+    path: Path,
+    *,
+    allow_untrained: bool = False,
+) -> dict[str, Any]:
     """Strictly load adapter-only tensors; never deserialize arbitrary objects.
 
     Args:
@@ -77,7 +86,7 @@ def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False
     """
     import torch
 
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
@@ -96,6 +105,16 @@ def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False
         raise ValueError("Incompatible zero-shot checkpoint schema/kind/variant/head.")
     if checkpoint.get("base_fingerprint") != fingerprint(model.base):
         raise ValueError("Zero-shot checkpoint belongs to different RF-DETR base parameters/buffers.")
+    resolution = checkpoint.get("resolution")
+    if resolution is not None:
+        model_resolution = getattr(getattr(model, "config", None), "resolution", None)
+        if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution < 1:
+            raise ValueError("Zero-shot checkpoint has an invalid input resolution.")
+        if model_resolution is not None and int(model_resolution) != resolution:
+            raise ValueError(
+                f"Zero-shot checkpoint was trained at resolution {resolution}, "
+                f"but the model is at {model_resolution}."
+            )
     status = checkpoint.get("training_status")
     if status not in {"trained", "untrained"} or (status == "untrained" and not allow_untrained):
         raise ValueError("Checkpoint is untrained/unspecified; use --allow-untrained only for an explicit baseline.")
@@ -113,17 +132,64 @@ def load_zero_shot_head(model: Any, path: Path, *, allow_untrained: bool = False
     ):
         raise ValueError("Zero-shot checkpoint is missing adapter state, logit_scale or logit_bias.")
     json.dumps(checkpoint.get("metadata", {}), allow_nan=False)
-    model.prompt_head.load_state_dict(checkpoint["adapter_state_dict"], strict=True)
+    adapter_state = checkpoint["adapter_state_dict"]
+    adapter_state = _with_legacy_prompt_head_defaults(model.prompt_head, adapter_state)
+    model.prompt_head.load_state_dict(adapter_state, strict=True)
+    metadata = checkpoint.get("metadata", {})
+    recipe = metadata.get("recipe") if isinstance(metadata, dict) else None
+    configure = getattr(model.prompt_head, "configure", None)
+    if callable(configure) and isinstance(recipe, dict):
+        configure(
+            multi_level=bool(recipe.get("multi_level", True)),
+            text_adapter=bool(recipe.get("text_adapter", True)),
+            template_weighting=bool(recipe.get("template_weighting", True)),
+        )
+    logit_scale = _scalar(checkpoint["logit_scale"], "logit_scale")
+    logit_bias = _scalar(checkpoint["logit_bias"], "logit_bias")
+    setter = getattr(model, "set_prompt_calibration", None)
+    if callable(setter):
+        setter(logit_scale, logit_bias)
     return {
         "checkpoint": str(Path(path).resolve()),
         "sha256": sha256(path),
         "training_status": status,
         "base_fingerprint": checkpoint["base_fingerprint"],
-        "logit_scale": _scalar(checkpoint["logit_scale"], "logit_scale"),
-        "logit_bias": _scalar(checkpoint["logit_bias"], "logit_bias"),
+        "resolution": resolution,
+        "logit_scale": logit_scale,
+        "logit_bias": logit_bias,
         "text": text,
         "metadata": checkpoint.get("metadata", {}),
     }
+
+
+def _with_legacy_prompt_head_defaults(head: Any, state: dict[str, Any]) -> dict[str, Any]:
+    """Fill zero-initialized new prompt-head modules for a legacy v13 checkpoint.
+
+    Args:
+        head: Prompt head whose current state defines the expected keys.
+        state: Adapter state dictionary loaded from the checkpoint.
+
+    Returns:
+        The original state when keys match, or a copy with missing new-module keys
+        taken from the head's zero-initialized defaults.
+
+    Raises:
+        ValueError: If keys are extra or a missing key is not a new optional module.
+    """
+    expected = set(head.state_dict())
+    present = set(state)
+    extra = present - expected
+    if extra:
+        raise ValueError(f"Zero-shot checkpoint has unexpected prompt-head keys: {sorted(extra)[:3]}.")
+    missing = expected - present
+    if not missing:
+        return state
+    new_prefixes = ("level_fusions.", "text_adapter.", "template_weighter.")
+    if not all(key.startswith(new_prefixes) for key in missing):
+        raise ValueError(f"Zero-shot checkpoint is missing prompt-head keys: {sorted(missing)[:3]}.")
+    merged = dict(head.state_dict())
+    merged.update(state)
+    return merged
 
 
 def _scalar(value: Any, name: str = "logit_scale") -> float:

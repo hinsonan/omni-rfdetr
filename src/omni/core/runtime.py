@@ -6,6 +6,7 @@ changes the numerical objective; the variant only fixes the input grid.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import platform
 from collections.abc import Sequence
@@ -77,3 +78,14 @@ def runtime_metadata(device: Any, precision: str, seed: int, cpu_threads: int) -
         # Recorded, not asserted: the evaluator disables TF32, the trainer does not.
         "matmul_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
     }
+
+
+def fingerprint(module: Any) -> str:
+    """Identify exact weights/buffers, including changes after adapter optimization."""
+    import torch
+
+    digest = hashlib.sha256()
+    for name, value in module.state_dict().items():
+        digest.update(name.encode())
+        digest.update(value.detach().cpu().contiguous().view(torch.uint8).numpy())
+    return digest.hexdigest()

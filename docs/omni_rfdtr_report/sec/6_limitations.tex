@@ -1,0 +1,11 @@
+\section{Limitations}
+\label{sec:limitations}
+
+\begin{itemize}
+    \item \TODO{No full open-vocabulary SOTA claim; frozen proposals limit novel-class recall.}
+    \item \TODO{ZSD masks are transferred from the frozen COCO segmentation head and are not trained or benchmarked for novel mask quality.}
+    \item \TODO{Depth is relative inverse depth rather than metric depth; teacher/license/provenance caveats must be stated.}
+    \item \TODO{Limited seeds and a 5-epoch main ZSD schedule; report variance is not yet measured.}
+    \item \TODO{Latency and VRAM measurements were taken on a shared desktop GPU and include jitter.}
+    \item \TODO{YOLOE comparison uses LVIS minival rather than LVIS val; state that re-evaluation under identical protocol is future work.}
+\end{itemize}

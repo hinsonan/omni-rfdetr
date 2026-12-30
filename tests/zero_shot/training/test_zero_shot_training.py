@@ -23,7 +23,8 @@ from factories import (
 from torch.nn import functional as F  # noqa: N812
 
 from omni.core.optim import ModelEMA, WarmupCosine
-from omni.prompts import SIGLIP_DIM, fingerprint
+from omni.core.runtime import fingerprint
+from omni.models.prompts import SIGLIP_DIM
 from omni.zero_shot.core.checkpoint import load_zero_shot_head
 from omni.zero_shot.core.matching import match_queries
 from omni.zero_shot.core.text import load_text_bank
@@ -150,6 +151,92 @@ def test_validation_rejects_bad_ranges(changes: dict[str, float]) -> None:
         zero_shot_recipe(**changes)
 
 
+def test_prompt_head_improvements_start_as_base_path_then_update() -> None:
+    from omni.models.prompts import PromptHead
+
+    torch.manual_seed(0)
+    head = PromptHead(dropout=0.0)
+    features = torch.randn(2, 384)
+    queries = torch.randn(2, 256)
+    text = F.normalize(torch.randn(3, SIGLIP_DIM), dim=-1)
+    base = head(features, queries=queries)
+    torch.testing.assert_close(base, head(features))
+    refined, scores = head.score(features, text, queries=queries)
+    torch.testing.assert_close(refined, base)
+    torch.testing.assert_close(scores, base @ text.T)
+    with torch.no_grad():
+        head.text_cross_attn.out_proj.weight.fill_(0.01)
+    refined_context, context_scores = head.score(features, text, queries=queries)
+    assert not torch.allclose(refined_context, base)
+    context_scores.square().mean().backward()
+    for module in (
+        head.text_cross_attn.q_proj,
+        head.text_cross_attn.k_proj,
+        head.text_cross_attn.v_proj,
+        head.text_cross_attn.out_proj,
+    ):
+        assert module.weight.grad is not None
+        assert module.weight.grad.abs().sum() > 0
+
+
+def test_multi_level_pooling_starts_as_deepest_and_trains_fusion() -> None:
+    from omni.models.prompts import PromptHead
+
+    torch.manual_seed(1)
+    head = PromptHead(dropout=0.0)
+    maps = [torch.full((1, 384, 8, 8), float(index)) for index in range(4)]
+    boxes = [torch.tensor([[0.0, 0.0, 1.0, 1.0]])]
+    fused = head.pool_regions(maps, boxes)
+    deepest = head.pool_regions(maps[-1], boxes)
+    torch.testing.assert_close(fused, deepest)
+    head.configure(multi_level=False)
+    torch.testing.assert_close(head.pool_regions(maps, boxes), deepest)
+    head.configure(multi_level=True)
+    last = head.level_fusions[0][2]
+    assert isinstance(last, torch.nn.Linear)
+    with torch.no_grad():
+        last.weight.fill_(0.01)
+        last.bias.fill_(0.1)
+    changed = head.pool_regions(maps, boxes)
+    assert not torch.allclose(changed, deepest)
+    changed.sum().backward()
+    assert last.weight.grad is not None and last.weight.grad.abs().sum() > 0
+
+
+def test_text_adapter_and_template_weights_fold_and_train() -> None:
+    from omni.models.prompts import PromptHead
+
+    torch.manual_seed(2)
+    head = PromptHead(dropout=0.0)
+    classes, templates = 3, 4
+    template_embeddings = torch.stack(
+        [
+            torch.stack(
+                [F.normalize(torch.randn(SIGLIP_DIM), dim=-1) for _ in range(templates)],
+                dim=0,
+            )
+            for _ in range(classes)
+        ]
+    )
+    bank = F.normalize(template_embeddings.mean(dim=1), dim=-1)
+    prepared = head.prepare_text(bank, template_embeddings)
+    torch.testing.assert_close(prepared, bank, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(head.prepare_text(bank), bank, atol=1e-6, rtol=1e-6)
+    head.configure(text_adapter=False, template_weighting=False)
+    torch.testing.assert_close(head.prepare_text(bank, template_embeddings), bank, atol=1e-6, rtol=1e-6)
+    head.configure(text_adapter=True, template_weighting=True)
+    with torch.no_grad():
+        head.text_adapter.up.weight.fill_(0.01)
+        head.template_weighter.up.weight.fill_(0.01)
+    adapted = head.prepare_text(bank, template_embeddings)
+    assert not torch.allclose(adapted, bank)
+    adapted.square().mean().backward()
+    assert head.text_adapter.down.weight.grad is not None
+    assert head.template_weighter.down.weight.grad is not None
+    assert head.text_adapter.down.weight.grad.abs().sum() > 0
+    assert head.template_weighter.down.weight.grad.abs().sum() > 0
+
+
 def test_limits_and_accumulation_shape_the_epoch() -> None:
     plan = plan_epoch(list(range(10)), zero_shot_recipe(limit_samples=6, limit_batches=2, accumulation=2), epochs=3)
     assert (plan.samples, plan.batches, plan.steps) == (6, 2, 3)
@@ -182,7 +269,7 @@ def test_full_accumulation_preserves_microbatch_normalization() -> None:
     text = zero_shot_text_bank(("cat", "dog"))
     for sample in samples:
         boxes, pooled = reference.encode_queries(sample["image"].unsqueeze(0))
-        scores = F.normalize(head.prompt_head(pooled), dim=-1) @ text.embeddings.T
+        scores = head.prompt_head.score(pooled, text.embeddings)[1]
         target, _ = match_queries(boxes[0], sample["boxes"], sample["labels"], 2)
         loss = focal_alignment_loss(head.logit_scale.exp() * scores, target, logit_bias=head.logit_bias).loss
         (loss / 2).backward()
@@ -294,10 +381,15 @@ def test_one_epoch_writes_auditable_artifacts(tmp_path: Path) -> None:
     assert "logit_bias" in state["head"]
     assert "logit_bias" in payload
 
+    seen_calibration: list[tuple[float, float]] = []
+    model.set_prompt_calibration = lambda scale, bias: seen_calibration.append((scale, bias))
     loaded = load_zero_shot_head(model, output / "checkpoints" / "best_model" / "best_model.pt")
     assert loaded["training_status"] == "trained"
     assert loaded["text"]["dim"] == SIGLIP_DIM
     assert loaded["logit_bias"] == pytest.approx(payload["logit_bias"], abs=5e-7)
+    assert len(seen_calibration) == 1
+    assert seen_calibration[0][0] == pytest.approx(float(payload["logit_scale"]), abs=5e-7)
+    assert seen_calibration[0][1] == pytest.approx(float(payload["logit_bias"]), abs=5e-7)
     assert load_text_bank(output / "text_bank.pt").names == ("cat", "dog")
 
     # A checkpoint without logit_bias is rejected: there is no legacy fallback.

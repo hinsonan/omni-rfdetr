@@ -96,7 +96,15 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--resume", type=Path, help="Continue a run from training_state.pt")
     detect.add_argument("--config", type=Path, help="Recipe YAML or JSON; defaults match the zsd-adapt recipe")
     detect.add_argument("--variant", choices=tuple(NATIVE_RESOLUTION), default="seg-nano")
-    detect.add_argument("--base-weights", type=Path, help="Local official RF-DETR Seg weights")
+    detect.add_argument(
+        "--base-weights", type=Path, help="Local official RF-DETR Seg weights"
+    )
+    detect.add_argument(
+        "--resolution",
+        type=int,
+        default=None,
+        help="Custom square input resolution (multiple of 12 for seg-nano, 24 for other variants)",
+    )
     detect.add_argument("--device", default="auto")
     detect.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="fp32")
     detect.add_argument("--epochs", type=int)
@@ -124,6 +132,14 @@ def _add_train_detect_parser(commands: Any) -> None:
     detect.add_argument("--max-logit-scale", type=float)
     detect.add_argument("--mixup-weight", type=float)
     detect.add_argument("--mixup-alpha", type=float)
+    detect.add_argument("--no-multi-level", action="store_true", default=None, help="Pool only the deepest encoder map")
+    detect.add_argument("--no-text-adapter", action="store_true", default=None, help="Disable the cached text adapter")
+    detect.add_argument(
+        "--no-template-weighting",
+        action="store_true",
+        default=None,
+        help="Average templates instead of learning per-template weights",
+    )
     detect.add_argument("--patience", type=int)
     detect.add_argument("--proto-weight", type=float, help="Reserved episodic loss weight; keep zero")
     detect.add_argument("--ways", type=int)
@@ -152,7 +168,7 @@ def run_train(args: argparse.Namespace) -> int:
         recipe = _detect_recipe(args)
         output = resolve_run_output(args.output, args.resume)
         from omni.core.trainer import seed_all
-        from omni.model import OmniRFDETR
+        from omni.models.rfdetr import OmniRFDETR
         from omni.zero_shot.core.dataset import DetectionDataset
         from omni.zero_shot.core.text import build_text_bank
         from omni.zero_shot.training.train import train_zero_shot
@@ -161,7 +177,13 @@ def run_train(args: argparse.Namespace) -> int:
         document, classes, train_rows, val_rows = _detect_inputs(dataset)
         base_classes = _base_classes(classes)
         seed_all(recipe.seed)
-        model = OmniRFDETR(args.variant, weights=args.base_weights, device=device, prompts=True)
+        model = OmniRFDETR(
+            args.variant,
+            weights=args.base_weights,
+            device=device,
+            resolution=args.resolution,
+            prompts=True,
+        )
         synonyms = classes.get("synonyms") if recipe.use_synonyms else None
         text = build_text_bank(
             base_classes,
@@ -245,6 +267,13 @@ def _detect_overrides(args: argparse.Namespace) -> dict[str, Any]:
         for name in _DETECT_RECIPE_FLAGS
         if getattr(args, name) is not None
     }
+    for flag, field in (
+        ("no_multi_level", "multi_level"),
+        ("no_text_adapter", "text_adapter"),
+        ("no_template_weighting", "template_weighting"),
+    ):
+        if getattr(args, flag, None):
+            overrides[field] = False
     if "template" in overrides:
         overrides["templates"] = (overrides["template"],)
     return overrides
@@ -455,6 +484,7 @@ def _detect_provenance(
             "classes": len(text.names),
         },
         "variant": args.variant,
+        "resolution": getattr(args, "resolution", None),
         "base_weights": str(args.base_weights) if args.base_weights is not None else None,
     }
 
@@ -497,6 +527,12 @@ def _add_eval_detect_parser(commands: Any) -> None:
     detect.add_argument(
         "--base-weights", type=Path, help="Local official RF-DETR Seg weights (otherwise upstream default)"
     )
+    detect.add_argument(
+        "--resolution",
+        type=int,
+        default=None,
+        help="Model square input resolution; defaults to the variant native resolution and must match the checkpoint",
+    )
     detect.add_argument("--device", default="auto")
     detect.add_argument("--precision", choices=("fp32", "auto", "fp16", "bf16"), default="auto")
     detect.add_argument("--template", default=None, help="Override checkpoint text template containing {class}")
@@ -533,7 +569,12 @@ def run_eval(args: argparse.Namespace) -> int:
     Returns:
         ``0`` when every requested benchmark completed, otherwise ``1``.
     """
-    return _run_eval_detect(_detect_config(args))
+    try:
+        config = _detect_config(args)
+    except ValueError as error:
+        print(f"Zero-shot evaluation error: {error}", file=sys.stderr)
+        return 1
+    return _run_eval_detect(config)
 
 
 def _detect_config(args: argparse.Namespace) -> ZeroShotEvalConfig:
@@ -561,6 +602,7 @@ def _detect_config(args: argparse.Namespace) -> ZeroShotEvalConfig:
         mode=args.mode,
         variant=args.variant,
         base_weights=args.base_weights,
+        resolution=args.resolution,
         device=args.device,
         precision=args.precision,
         template=args.template,

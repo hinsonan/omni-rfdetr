@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from omni.prompts import SIGLIP_MODEL
+from omni.models.prompts import SIGLIP_MODEL
 from omni.zero_shot.core.text import (
     DEFAULT_TEMPLATES,
     TextBank,
@@ -70,6 +70,9 @@ def test_save_load_round_trips_provenance(bank: TextBank, tmp_path: Path) -> Non
     assert loaded.model == bank.model
     assert loaded.sha256 == bank.sha256
     assert loaded.dim == bank.dim
+    assert loaded.templates == bank.templates
+    assert loaded.template_embeddings is None
+    assert bank.template_embeddings is None
     torch.testing.assert_close(loaded.embeddings, bank.embeddings)
 
 
@@ -118,3 +121,24 @@ def test_build_lowercases_prompts_and_supports_multi_template_ensemble() -> None
     assert len(captured[0]) == len(DEFAULT_TEMPLATES)
     assert all(prompt == prompt.lower() for prompt in captured[0])
     assert float(bank.embeddings[0].norm()) == pytest.approx(1.0, abs=5e-6)
+    assert bank.templates == DEFAULT_TEMPLATES
+    assert bank.template_embeddings is not None
+    assert bank.template_embeddings.shape == (1, len(DEFAULT_TEMPLATES), 768)
+    folded = F.normalize(bank.template_embeddings[0].mean(dim=0), dim=-1)
+    torch.testing.assert_close(folded, bank.embeddings[0])
+
+
+def test_template_embeddings_round_trip_and_support(tmp_path: Path) -> None:
+    with patch("omni.zero_shot.core.text.encode_siglip_text", side_effect=_encode_prompts):
+        bank = build_text_bank(("cat", "dog"), templates=DEFAULT_TEMPLATES)
+    path = tmp_path / "templated.pt"
+    save_text_bank(bank, path)
+    loaded = load_text_bank(path)
+    assert loaded.templates == DEFAULT_TEMPLATES
+    assert loaded.template_embeddings is not None
+    torch.testing.assert_close(loaded.template_embeddings, bank.template_embeddings)
+    support = loaded.support(_StubModel("seg-nano:312:deadbeef"))
+    assert support.templates == DEFAULT_TEMPLATES
+    assert support.template_embeddings is not None
+    torch.testing.assert_close(support.template_embeddings, bank.template_embeddings.cpu())
+    assert not support.prepared

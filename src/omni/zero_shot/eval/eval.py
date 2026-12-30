@@ -38,11 +38,12 @@ from omni.zero_shot.eval.common import (
 from omni.zero_shot.eval.lvis import LVIS_MAX_DETS, evaluate_lvis_boxes, to_lvis_results
 
 if TYPE_CHECKING:
-    from omni.prompts import PromptSupport
+    from omni.models.prompts import PromptSupport
 
 #: A text bank and a visual prototype bank must share this label order to blend.
 BLEND_BANKS = frozenset({"text", "visual"})
 DEFAULT_EVAL_TEMPLATE = "a photo of a {class}"
+SIGLIP_SOURCE = "google/siglip2-base-patch16-224"
 
 
 def encode_image_queries(
@@ -78,15 +79,20 @@ def encode_image_queries(
     context_encoder = getattr(model, "encode_queries_with_context", None)
     with torch.autocast(device_type=tensor.device.type, dtype=dtype, enabled=use_autocast):
         if callable(context_encoder):
-            boxes, pooled, queries, _ = context_encoder(tensor.unsqueeze(0))
+            boxes, pooled, queries, feature_maps = context_encoder(tensor.unsqueeze(0))
         else:
             boxes, pooled = model.encode_queries(tensor.unsqueeze(0))
             queries = None
+            feature_maps = None
         if boxes.shape[0] != 1:
             raise ValueError("detect_open_vocab scores exactly one image per call.")
         adapted = model.prompt_head(pooled, queries=queries) if queries is not None else model.prompt_head(pooled)
+        if isinstance(feature_maps, (list, tuple)) and feature_maps:
+            raw_pooled = model.prompt_head.pool_regions(feature_maps[-1], list(boxes))
+        else:
+            raw_pooled = pooled
     boxes = boxes[0].float()
-    raw_embeddings = F.normalize(pooled.float(), dim=-1)
+    raw_embeddings = F.normalize(raw_pooled.float(), dim=-1)
     adapted_embeddings = F.normalize(adapted.float(), dim=-1)
     return pil_image.size, boxes, adapted_embeddings, raw_embeddings
 
@@ -98,6 +104,7 @@ def score_banks(
     *,
     alpha: float,
     calibrate_blend: bool = False,
+    prompt_head: Any | None = None,
 ) -> tuple[Any, tuple[str, ...]]:
     """Return the score matrix and label order for one bank or a text/visual blend.
 
@@ -108,6 +115,8 @@ def score_banks(
         alpha: Text weight in ``[0, 1]``; ignored for a single bank.
         calibrate_blend: Whether to align visual score mean/std to text scores
             before blending.
+        prompt_head: Optional prompt head used to refine text-bank embeddings with
+            query-to-text cross-attention.
 
     Returns:
         A ``[Q,C]`` score matrix and the class names that index its columns.
@@ -126,10 +135,12 @@ def score_banks(
         text_scores = _bank_scores(
             raw_embeddings if getattr(text, "space", "siglip2") == "raw" else adapted_embeddings,
             text,
+            prompt_head=prompt_head,
         )
         visual_scores = _bank_scores(
             raw_embeddings if getattr(visual, "space", "siglip2") == "raw" else adapted_embeddings,
             visual,
+            prompt_head=prompt_head,
         )
         if calibrate_blend:
             visual_scores = _align_score_distribution(visual_scores, text_scores)
@@ -138,7 +149,7 @@ def score_banks(
         raise ValueError("Provide one prompt bank, or both 'text' and 'visual' banks to blend.")
     bank = next(iter(banks.values()))
     source = raw_embeddings if getattr(bank, "space", "siglip2") == "raw" else adapted_embeddings
-    return _bank_scores(source, bank), tuple(bank.labels)
+    return _bank_scores(source, bank, prompt_head=prompt_head), tuple(bank.labels)
 
 
 def decode_query_scores(
@@ -176,16 +187,14 @@ def decode_query_scores(
     import torch
     from torchvision.ops import batched_nms  # type: ignore[import-untyped]
 
-    values = scores.float()
-    if logit_scale is not None or logit_bias is not None:
-        scale_val = math.exp(logit_scale) if logit_scale is not None else 1.0
-        bias_val = logit_bias if logit_bias is not None else 0.0
-        logits = scale_val * values + bias_val
-        if class_bias is not None:
-            logits = logits + class_bias.to(device=logits.device, dtype=logits.dtype)
-        values = torch.sigmoid(logits)
-    elif class_bias is not None:
-        values = values + class_bias.to(device=values.device, dtype=values.dtype)
+    from omni.models.prompts import calibrate_prompt_scores
+
+    values = calibrate_prompt_scores(
+        scores,
+        logit_scale,
+        logit_bias,
+        class_bias=class_bias,
+    )
     width, height = image_size
     scale = boxes.new_tensor([width, height, width, height], dtype=torch.float32)
     absolute = boxes.float() * scale
@@ -312,6 +321,7 @@ def detect_open_vocab(
         banks,
         alpha=alpha,
         calibrate_blend=calibrate_blend,
+        prompt_head=getattr(model, "prompt_head", None),
     )
     return decode_query_scores(
         boxes,
@@ -495,6 +505,8 @@ def _validate_flags(config: ZeroShotEvalConfig) -> None:
     """
     if config.mode not in {"zsd", "fsod", "standard"}:
         raise ValueError("mode must be 'zsd', 'fsod' or 'standard'.")
+    if config.resolution is not None and config.resolution < 1:
+        raise ValueError("resolution must be a positive integer.")
     if not 0 <= config.alpha <= 1:
         raise ValueError("alpha must lie in [0, 1].")
     if not -1 <= config.threshold <= 1:
@@ -664,10 +676,16 @@ def _evaluate(config: ZeroShotEvalConfig) -> int:
             file=sys.stderr,
         )
     from omni.core.runtime import resolve_device_precision
-    from omni.model import OmniRFDETR
+    from omni.models.rfdetr import OmniRFDETR
 
     device, precision = resolve_device_precision(config.device, config.precision, purpose="detection evaluation")
-    model = OmniRFDETR(config.variant, weights=config.base_weights, device=device, prompts=True)
+    model = OmniRFDETR(
+        config.variant,
+        weights=config.base_weights,
+        device=device,
+        resolution=config.resolution,
+        prompts=True,
+    )
     checkpoint = load_zero_shot_head(model, config.checkpoint)
     jobs = _jobs(config, model, classes, checkpoint, device)
     protocol = _protocol(config, checkpoint)
@@ -765,18 +783,22 @@ def _jobs(
     """
     import torch
 
+    from omni.models.prompts import prepare_text_support
     from omni.zero_shot.core.text import build_text_bank
 
+    prompt_head = getattr(model, "prompt_head", None)
     template, templates = resolve_eval_templates(config.template, checkpoint)
     if config.mode == "zsd":
         novel = tuple(str(name) for name in classes["novel"])
         rows = _partition_rows(config, "test")
         novel_bank = build_text_bank(novel, template, templates=templates, device=device)
-        jobs = [_BenchmarkJob("novel", rows, {"text": novel_bank.support(model)}, novel)]
+        novel_support = prepare_text_support(novel_bank.support(model), prompt_head)
+        jobs = [_BenchmarkJob("novel", rows, {"text": novel_support}, novel)]
         if config.generalized:
             base = tuple(str(name) for name in classes["base"])
             combined = tuple(dict.fromkeys((*base, *novel)))
             combined_bank = build_text_bank(combined, template, templates=templates, device=device)
+            combined_support = prepare_text_support(combined_bank.support(model), prompt_head)
             base_set = set(base)
             bias_vec = (
                 torch.tensor([config.base_bias if name in base_set else 0.0 for name in combined], dtype=torch.float32)
@@ -787,7 +809,7 @@ def _jobs(
                 _BenchmarkJob(
                     "generalized",
                     rows,
-                    {"text": combined_bank.support(model)},
+                    {"text": combined_support},
                     combined,
                     base_classes=base,
                     novel_classes=novel,
@@ -798,7 +820,8 @@ def _jobs(
     base = tuple(str(name) for name in classes["base"])
     rows = _partition_rows(config, "valid")
     base_bank = build_text_bank(base, template, templates=templates, device=device)
-    return [_BenchmarkJob("base", rows, {"text": base_bank.support(model)}, base)]
+    base_support = prepare_text_support(base_bank.support(model), prompt_head)
+    return [_BenchmarkJob("base", rows, {"text": base_support}, base)]
 
 
 def _partition_rows(config: ZeroShotEvalConfig, partition: str) -> list[dict[str, Any]]:
@@ -878,6 +901,7 @@ def _score_jobs(
                             config,
                             logit_scale=logit_scale,
                             logit_bias=logit_bias,
+                            prompt_head=getattr(model, "prompt_head", None),
                         )
                     except (ValueError, OSError, KeyError, RuntimeError, TypeError) as error:
                         failures.append({"benchmark": job.name, "sample_id": sample_id(row), "error": str(error)})
@@ -907,6 +931,7 @@ def _decode_job_image(
     *,
     logit_scale: float,
     logit_bias: float,
+    prompt_head: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Score one encoded image against a single benchmark job's prompt banks.
 
@@ -918,6 +943,7 @@ def _decode_job_image(
         config: Evaluation thresholds and NMS/cap settings.
         logit_scale: Checkpoint log-temperature.
         logit_bias: Checkpoint logit bias.
+        prompt_head: Optional prompt head for text cross-attention refinement.
 
     Returns:
         Detection mapping, ground-truth mapping, and compact per-image record.
@@ -926,7 +952,13 @@ def _decode_job_image(
 
     image_size, boxes, adapted_embeddings, raw_embeddings = encoded
     with torch.no_grad():
-        scores, labels = score_banks(adapted_embeddings, raw_embeddings, job.banks, alpha=config.alpha)
+        scores, labels = score_banks(
+            adapted_embeddings,
+            raw_embeddings,
+            job.banks,
+            alpha=config.alpha,
+            prompt_head=prompt_head,
+        )
         result = decode_query_scores(
             boxes,
             image_size,
@@ -1128,12 +1160,14 @@ def _align_score_distribution(visual_scores: Any, text_scores: Any) -> Any:
     return (visual_scores - visual_scores.mean()) / v_std * t_std + text_scores.mean()
 
 
-def _bank_scores(embeddings: Any, bank: Any) -> Any:
+def _bank_scores(embeddings: Any, bank: Any, *, prompt_head: Any | None = None) -> Any:
     """Return the cosine score matrix between queries and one bank.
 
     Args:
         embeddings: Normalized query embeddings ``[Q,768]``.
         bank: Prompt support whose embeddings are ``[C,768]``.
+        prompt_head: Optional prompt head whose text cross-attention refines
+            query embeddings against text banks.
 
     Returns:
         The ``[Q,C]`` matrix ``embeddings @ bank.embeddings.T``.
@@ -1144,5 +1178,16 @@ def _bank_scores(embeddings: Any, bank: Any) -> Any:
     vectors = bank.embeddings.to(device=embeddings.device, dtype=embeddings.dtype)
     if vectors.ndim != 2 or vectors.shape[1] != embeddings.shape[-1]:
         raise ValueError("Prompt bank embeddings must match the query embedding width.")
+    if (
+        prompt_head is not None
+        and getattr(bank, "source", None) == SIGLIP_SOURCE
+        and getattr(bank, "space", "siglip2") == "siglip2"
+    ):
+        refine = getattr(prompt_head, "refine", None)
+        if callable(refine):
+            if getattr(bank, "prepared", False):
+                embeddings = refine(embeddings, vectors, prepared=True)
+            else:
+                embeddings = refine(embeddings, vectors)
     return embeddings @ vectors.T
 

@@ -1,0 +1,24 @@
+\section{Method}
+\label{sec:method}
+
+\input{fig/overview}
+
+\subsection{Frozen-Base Invariant and Base Fingerprint}
+\label{sec:method:frozen}
+\TODO{Define the 100\% frozen RF-DETR Seg base, list which components are frozen (encoder, decoder, and closed-set heads), and explain the base fingerprint/checksum used to verify provenance and bit-identical closed-set outputs.}
+
+\subsection{Single-Pass Task Routing}
+\label{sec:method:routing}
+\TODO{Describe how det, seg, depth, prompt\_det, and prompt\_seg share one frozen forward pass. State explicitly that there is no second image encoder and no multi-pass inference, and that closed-set det/seg outputs are unchanged.}
+
+\subsection{Depth Adapter}
+\label{sec:method:depth}
+\TODO{Describe the 6.82M trainable depth adaptation stack: transferred DPT decoder, depth-only encoder side-stream adapters (2.51M), RGB refiner/pyramid, scene attention, cross-stage mixing, and FiLM conditioning. Include output type: relative inverse depth, not metric depth.}
+
+\subsection{Open-Vocabulary Prompt Head}
+\label{sec:method:zsd}
+\TODO{Describe the 1.29M trainable prompt head: frozen SigLIP~2 text bank and templates, encoder pooling/fusion, residual text adapter, template weighting, learned calibration (\texttt{logit\_scale}, \texttt{logit\_bias}), and official class-aware NMS decoding.}
+
+\subsection{Checkpoint Selection Protocol}
+\label{sec:method:selection}
+\TODO{State that checkpoints are selected only on the training-data validation split using base-class validation mAP50 (or base validation metric), never on held-out LVIS benchmarks or novel classes. Describe the EMA selection rule and the exact split protocol.}

@@ -11,6 +11,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+import torch
 from torch import Tensor
 from torch.nn import functional as F  # noqa: N812
 
@@ -71,20 +72,25 @@ def focal_alignment_loss(
     if normalizer is not None and (not math.isfinite(normalizer) or normalizer <= 0):
         raise ValueError("normalizer must be finite and positive.")
     bias = logit_bias.float() if isinstance(logit_bias, Tensor) else float(logit_bias)
-    values = logits.float() + bias
     labels = target.float()
     positive = labels == 1.0
     negative = labels == 0.0
-    log_p = F.logsigmoid(values)
-    log_not_p = F.logsigmoid(-values)
+    active = positive | negative
+    positives = int(positive.sum())
+    negatives = int(negative.sum())
+    denom = float(normalizer) if normalizer is not None else float(max(1, positives))
+    if not (positives or negatives):
+        zero = (logits.float() + bias).sum() * 0.0
+        return LossResult(zero / denom, 0, 0)
+    active_values = logits.float()[active] + bias
+    active_pos = positive[active]
+    log_p = F.logsigmoid(active_values)
+    log_not_p = F.logsigmoid(-active_values)
     p = log_p.exp().clamp(min=_EPS, max=1.0 - _EPS)
     not_p = log_not_p.exp().clamp(min=_EPS, max=1.0 - _EPS)
     positive_loss = alpha * not_p.pow(gamma) * -log_p
     negative_loss = (1.0 - alpha) * p.pow(gamma) * -log_not_p
-    total = (positive_loss * positive + negative_loss * negative).sum()
-    positives = int(positive.sum())
-    negatives = int(negative.sum())
-    denom = float(normalizer) if normalizer is not None else float(max(1, positives))
+    total = torch.where(active_pos, positive_loss, negative_loss).sum()
     return LossResult(total / denom, positives, negatives)
 
 

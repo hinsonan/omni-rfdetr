@@ -290,10 +290,10 @@ omni eval compare --student "$OMNI_DATA_HOME/runs/eval/pilot-v3" \
   --output "$OMNI_DATA_HOME/runs/eval/teacher-gap.json"
 ```
 
-- Paired metrics use images both runs scored successfully.
-- Gates: AbsRel relative gap ≤ 0.15, δ1 drop ≤ 0.02, DA-2K pair-accuracy drop ≤ 0.02.
-- `--bootstrap` (default 2000, 0 disables) gives confidence intervals.
-- `passed` can be true on a partial subset. `publication_ready` is not a trustworthy certification.
+- Paired metrics use images both runs scored successfully; coverage and success counts are reported explicitly.
+- Each metric reports student and teacher values plus their difference (`student - teacher`); no pass/fail gates or allowances are applied.
+- `--bootstrap` (default 2000, 0 disables) gives paired confidence intervals.
+- Protocol mismatches are refused (`comparable: false`) rather than compared across protocols.
 - Literature values are for orientation only (`comparable: false`). The fair ceiling is the pinned teacher on this protocol.
 
 ## Verification

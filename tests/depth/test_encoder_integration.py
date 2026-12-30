@@ -17,13 +17,13 @@ from torch import Tensor, nn
 
 from omni.core.trainer import assert_base_unchanged, freeze_base
 from omni.depth.core.checkpoint import depth_head_architecture, load_depth_head, save_depth_head
-from omni.depth.encoder import EncoderAdapters
 from omni.depth.eval.config import EvalConfig
 from omni.depth.eval.predictors import load_predictor
-from omni.depth.head import DepthHead
 from omni.depth.training.optim import adapter_parameter, parameter_groups, set_adaptation_stage
 from omni.depth.training.recipe import DepthRecipe
-from omni.model import OmniRFDETR
+from omni.models.depth_encoder import EncoderAdapters
+from omni.models.depth_head import DepthHead
+from omni.models.rfdetr import OmniRFDETR
 
 
 class _EncoderWrapper(nn.Module):
@@ -181,7 +181,7 @@ def _patch_variant(monkeypatch: pytest.MonkeyPatch, base: nn.Module) -> None:
         "RFDETRSegXLarge",
         "RFDETRSeg2XLarge",
     ):
-        monkeypatch.setattr(f"omni.model.{name}", _fake_variant(base))
+        monkeypatch.setattr(f"omni.models.rfdetr.{name}", _fake_variant(base))
 
 
 def _models(monkeypatch: pytest.MonkeyPatch) -> tuple[OmniRFDETR, OmniRFDETR]:

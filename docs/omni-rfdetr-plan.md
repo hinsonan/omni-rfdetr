@@ -4,7 +4,7 @@ Updated 2026-10-18
 
 ## Overview
 
-v1 adds dense depth, person keypoints and visual-prompt few-shot detection to frozen RF-DETR Seg Nano, Small, Medium and Large checkpoints, targeting an Apache 2.0 release after license verification. Seg checkpoints already predict bounding boxes, classes and instance masks, so no new mask head needs training. Keep all pretrained Seg weights and buffers unchanged, and verify box/mask output parity rather than assuming accuracy is preserved from frozen weights alone.
+v1 adds dense depth, person keypoints and visual-prompt few-shot detection to frozen RF-DETR Seg Nano and Large checkpoints, targeting an Apache 2.0 release after license verification. Seg checkpoints already predict bounding boxes, classes and instance masks, so no new mask head needs training. Keep all pretrained Seg weights and buffers unchanged, and verify box/mask output parity rather than assuming accuracy is preserved from frozen weights alone.
 
 The baseline is the chosen **Seg checkpoint**, not the detection-only checkpoint of the same size. See [the concise architecture plan](model-architecture-plan.md) for the design and verification record: an official pretrained Seg Nano CUDA smoke check confirmed boxes, class logits and masks, and skipping its mask head left box predictions unchanged on the same synthetic input. COCO accuracy and T4 performance still need evaluation.
 
@@ -29,7 +29,7 @@ Numbers marked "starting point" are defaults to try first, not tuned values. Adj
 
 The final weights can be Apache 2.0 only if nothing used to train them forbids it. The licenses below are from memory, so verify each one on its official page before use.
 
-1. Base model: RF-DETR Seg Nano, Small, Medium or Large (verify Apache 2.0 for the chosen code and checkpoint). Do not use XL or 2XL, which carry a separate platform license.
+1. Base model: RF-DETR Seg Nano or Large (verify Apache 2.0 for the chosen code and checkpoint). Do not use XL or 2XL, which carry a separate platform license.
 2. Depth teacher: Depth Anything V2 Small only (Apache 2.0 as I recall). The Base, Large and Giant checkpoints are, as I recall, non-commercial, and labels from them put your weights in a gray area.
 3. Backbone: DINOv2, which RF-DETR already uses. Do not swap in DINOv3, which has its own Meta license.
 4. Text encoder (optional, Stage 3b): SigLIP, not MobileCLIP2, which has an Apple license.
@@ -387,7 +387,7 @@ This stage produces the numbers that justify one shared model over separate spec
 
 **Release contents**
 
-- Weights per size (Nano, Small, Medium, Large) under Apache 2.0, plus ONNX and INT8 exports.
+- Weights for the two release sizes (Nano and Large) under Apache 2.0, plus ONNX and INT8 exports.
 - Training and evaluation scripts, configs, pinned requirements and a Dockerfile.
 - A model card with the provenance table below, intended use, and known limits (for example, weak outdoor depth if you trained only on COCO).
 - Check Roboflow's trademark guidance before using "RF-DETR" in the name, or pick a distinct name.

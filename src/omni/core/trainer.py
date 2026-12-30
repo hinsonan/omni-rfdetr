@@ -67,7 +67,7 @@ def freeze_base(model: nn.Module) -> str | None:
     base = getattr(model, "base", None)
     if not isinstance(base, nn.Module):
         return None
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     base_fingerprint = fingerprint(base)
     for parameter in base.parameters():
@@ -100,7 +100,7 @@ def assert_base_unchanged(model: nn.Module, expected: str | None) -> None:
     base = getattr(model, "base", None)
     if not isinstance(base, nn.Module):
         return
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     if fingerprint(base) != expected:
         raise RuntimeError("Frozen base changed during training; checkpoint is invalid.")

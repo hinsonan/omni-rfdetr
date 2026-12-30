@@ -27,7 +27,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
 
-from omni.depth.encoder import EncoderAdapters
+from omni.models.depth_encoder import EncoderAdapters
 
 __all__ = [
     "ADAPTER_PREFIX",
@@ -718,20 +718,52 @@ def apply_rope_2d(tokens: Tensor, height: int, width: int) -> Tensor:
     pairs = head_dim // 2
     if pairs == 0:
         return tokens
-    doubled = pairs * 2
-    paired = tokens[..., :doubled].reshape(*tokens.shape[:-1], pairs, 2)
-    positions = torch.arange(height * width, device=tokens.device, dtype=torch.float32)
+    cos, sin = _rope_2d_tables(height, width, pairs, tokens.device, tokens.dtype)
+    return _apply_rope_2d_cached(tokens, cos, sin)
+
+
+_ROPE_CACHE: dict[tuple[int, int, int, torch.device, torch.dtype], tuple[Tensor, Tensor]] = {}
+_SOBEL_CACHE: dict[torch.device, tuple[Tensor, Tensor]] = {}
+
+
+def _rope_2d_tables(
+    height: int,
+    width: int,
+    pairs: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[Tensor, Tensor]:
+    """Build or reuse cached 2D rotary cosine/sine tables for one grid and dtype."""
+    key = (height, width, pairs, device, dtype)
+    cached = _ROPE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    positions = torch.arange(height * width, device=device, dtype=torch.float32)
     row = torch.div(positions, width, rounding_mode="floor")
     column = positions - row * width
-    pair_index = torch.arange(pairs, device=tokens.device)
+    pair_index = torch.arange(pairs, device=device)
     axis = pair_index % 2
     frequencies = torch.div(pair_index, 2, rounding_mode="floor").to(torch.float32)
     per_axis = max(1, (pairs + 1) // 2)
     inverse = 1.0 / (10000.0 ** (frequencies / per_axis))
     coordinates = torch.where(axis[None, :] == 0, row[:, None], column[:, None])
     angles = coordinates * inverse[None, :]
-    cos = angles.cos().to(dtype=tokens.dtype)[None, None, :, :]
-    sin = angles.sin().to(dtype=tokens.dtype)[None, None, :, :]
+    cos = angles.cos().to(dtype=dtype)[None, None, :, :]
+    sin = angles.sin().to(dtype=dtype)[None, None, :, :]
+    if len(_ROPE_CACHE) >= 32:
+        _ROPE_CACHE.clear()
+    _ROPE_CACHE[key] = (cos, sin)
+    return cos, sin
+
+
+def _apply_rope_2d_cached(tokens: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    """Apply precomputed 2D rotary cosine/sine tables to ``[B,H,T,D]`` tokens."""
+    head_dim = int(tokens.shape[-1])
+    pairs = head_dim // 2
+    if pairs == 0:
+        return tokens
+    doubled = pairs * 2
+    paired = tokens[..., :doubled].reshape(*tokens.shape[:-1], pairs, 2)
     first = paired[..., 0]
     second = paired[..., 1]
     rotated = torch.stack((first * cos - second * sin, first * sin + second * cos), dim=-1).flatten(-2)
@@ -782,11 +814,16 @@ def _sobel_xy(rgb: Tensor) -> Tensor:
     if rgb.shape[1] != 3:
         raise ValueError("Sobel features require three RGB channels.")
     work = rgb.to(torch.float32)
-    kernel_x = work.new_tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]) * 0.25
-    kernel_y = work.new_tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]]) * 0.25
+    kernels = _SOBEL_CACHE.get(work.device)
+    if kernels is None:
+        kx = work.new_tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]) * 0.25
+        ky = work.new_tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]]) * 0.25
+        kernels = (kx.repeat(3, 1, 1, 1), ky.repeat(3, 1, 1, 1))
+        _SOBEL_CACHE[work.device] = kernels
+    kernel_x, kernel_y = kernels
     padded = F.pad(work, (1, 1, 1, 1), mode="replicate")
-    grad_x = F.conv2d(padded, kernel_x.repeat(3, 1, 1, 1), groups=3).mean(dim=1, keepdim=True)
-    grad_y = F.conv2d(padded, kernel_y.repeat(3, 1, 1, 1), groups=3).mean(dim=1, keepdim=True)
+    grad_x = F.conv2d(padded, kernel_x, groups=3).mean(dim=1, keepdim=True)
+    grad_y = F.conv2d(padded, kernel_y, groups=3).mean(dim=1, keepdim=True)
     return torch.cat((grad_x, grad_y), dim=1).to(dtype=rgb.dtype)
 
 
@@ -867,10 +904,11 @@ class _RotaryAttention(nn.Module):
         key = key.reshape(shape).transpose(1, 2)
         value = value.reshape(shape).transpose(1, 2)
         if self.use_rope:
-            query = apply_rope_2d(query, height, width)
-            key = apply_rope_2d(key, height, width)
-        scores = torch.matmul(query, key.transpose(-2, -1)) / (self.head_dim**0.5)
-        weights = torch.softmax(scores, dim=-1)
-        attended = torch.matmul(weights, value)
+            pairs = self.head_dim // 2
+            if pairs > 0:
+                cos, sin = _rope_2d_tables(height, width, pairs, query.device, query.dtype)
+                query = _apply_rope_2d_cached(query, cos, sin)
+                key = _apply_rope_2d_cached(key, cos, sin)
+        attended = F.scaled_dot_product_attention(query, key, value, dropout_p=0.0, is_causal=False)
         attended = attended.transpose(1, 2).reshape(batch, length, self.dim)
         return cast(Tensor, self.out_proj(attended))

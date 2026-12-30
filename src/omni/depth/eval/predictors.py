@@ -67,9 +67,9 @@ def _load_omni(
     """
     import torch
 
+    from omni.core.runtime import fingerprint
     from omni.depth.core.checkpoint import depth_head_architecture
-    from omni.model import OmniRFDETR
-    from omni.prompts import fingerprint
+    from omni.models.rfdetr import OmniRFDETR
 
     dtype = _autocast_dtype(precision)
     adapters, attention = config.depth_adapters, config.depth_attention
@@ -142,7 +142,7 @@ def _load_omni(
             "depth_head_fingerprint": fingerprint(model.depth_head),
             "depth_head_architecture": model.depth_head.architecture,
             # ``depth/eval/predictors.py`` -> ``eval`` -> ``depth`` -> ``omni``.
-            "model_source_sha256": sha256(Path(__file__).parents[2] / "model.py"),
+            "model_source_sha256": sha256(Path(__file__).parents[2] / "models" / "rfdetr.py"),
             "input_resolution": model.config.resolution,
             "cudnn_tf32": torch.backends.cudnn.allow_tf32,
             "preprocessing": "RF-DETR native square tensor resize antialias=False, checkpoint normalization",

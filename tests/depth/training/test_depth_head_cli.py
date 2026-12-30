@@ -9,9 +9,9 @@ from typing import Any
 import pytest
 
 from omni.core import run_state
-from omni.depth.encoder import EncoderAdapters
-from omni.depth.head import DepthHead
 from omni.depth.training.cli import _depth_layout, _head_options, add_parser
+from omni.models.depth_encoder import EncoderAdapters
+from omni.models.depth_head import DepthHead
 
 
 def _parse(*arguments: str) -> argparse.Namespace:

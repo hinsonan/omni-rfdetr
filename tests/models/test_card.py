@@ -1,0 +1,159 @@
+"""Model card rendering, links and generated example scripts."""
+
+from __future__ import annotations
+
+import ast
+
+from omni.models.card import GITHUB_URL, example_script, render_model_card
+
+
+def _model_manifest() -> dict:
+    """Return a compact combined-model manifest for card tests."""
+    return {
+        "schema": 1,
+        "kind": "omni-model-bundle",
+        "name": "omni-seg-large-all",
+        "created_utc": "2026-01-01T00:00:00Z",
+        "links": {"github": GITHUB_URL, "huggingface": "https://huggingface.co/hinsonan/omni-seg-large-all"},
+        "license": "apache-2.0",
+        "tags": ["open-vocabulary"],
+        "model": {
+            "variant": "seg-large",
+            "resolution": 504,
+            "modes": ["det", "seg", "depth", "prompt_det", "prompt_seg"],
+            "base_fingerprint": "abc123",
+            "base_weights_included": True,
+            "prompt_logit_scale": 3.2,
+            "prompt_logit_bias": -4.5,
+            "preprocessing": {"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
+        },
+        "checkpoints": {
+            "depth": {"path": "pytorch_models/depth_head.pt", "bytes": 12, "sha256": "d" * 64},
+            "prompt": {"path": "pytorch_models/prompt_head.pt", "bytes": 8, "sha256": "c" * 64},
+            "base": {"path": "pytorch_models/base.pt", "bytes": 20, "sha256": "b" * 64},
+            "combined": {"path": "pytorch_models/omni_rfdetr.pt", "bytes": 30, "sha256": "a" * 64},
+        },
+        "onnx": {
+            "dir": "onnx",
+            "dtype": "fp32",
+            "dynamic_batch": True,
+            "entries": [
+                {
+                    "file": "onnx/omni_rfdetr.onnx",
+                    "paths": ["det", "seg", "depth", "prompt_det", "prompt_seg"],
+                    "batch_size": "dynamic",
+                    "dtype": "fp32",
+                    "input_names": ["images", "prototypes"],
+                    "output_names": ["boxes", "logits", "masks", "depth", "prompt_boxes", "prompt_scores"],
+                }
+            ],
+        },
+        "provenance": {
+            "training": {
+                "depth": {
+                    "checkpoint": "best_model.pt",
+                    "sha256": "e" * 64,
+                    "variant": "seg-large",
+                    "training_status": "trained",
+                    "base_fingerprint": "abc123",
+                    "metadata": {"epoch": 10, "selection": "val_abs_rel_macro"},
+                    "recipe": {"epochs": 20, "batch_size": 8},
+                    "run": {"command": {"line": "omni train depth --images images"}},
+                },
+                "prompt": None,
+            },
+            "datasets": [
+                {
+                    "role": "prompt_training",
+                    "name": "lvis-v1-ovd-benchmark",
+                    "sha256": "f" * 64,
+                    "summary": {
+                        "protocol": "zsd",
+                        "counts": {"train": 10, "valid": 2},
+                        "classes": {"base": 866, "novel": 337},
+                    },
+                    "sources": [
+                        {
+                            "name": "lvis",
+                            "version": "v1",
+                            "terms": "https://www.lvisdataset.org/?p=dataset",
+                            "license_note": "Annotations CC BY 4.0",
+                        }
+                    ],
+                    "links": [
+                        {"label": "prompt", "url": "https://huggingface.co/datasets/hinsonan/lvis", "kind": "dataset"}
+                    ],
+                    "snapshot_files": ["provenance/datasets/prompt/lvis-v1-ovd-benchmark/summary.json"],
+                }
+            ],
+            "evaluations": [
+                {
+                    "task": "prompt",
+                    "name": "lvis-zsd",
+                    "snapshot_dir": "provenance/evaluations/prompt/lvis-zsd",
+                    "summary": {
+                        "benchmarks": {
+                            "novel": {"mAP50": 0.25, "mAP50_95": 0.19, "num_images": 100, "num_gt": 1200},
+                            "generalized": {"mAP50": 0.29, "mAP50_95": 0.20, "num_images": 100, "num_gt": 1500},
+                        }
+                    },
+                }
+            ],
+        },
+        "files": [
+            {"path": "pytorch_models/depth_head.pt", "bytes": 12, "sha256": "d" * 64},
+            {"path": "examples/python_inference.py", "bytes": 100, "sha256": "a" * 64},
+        ],
+    }
+
+
+def test_model_card_has_links_metrics_datasets_and_usage() -> None:
+    card = render_model_card(_model_manifest())
+    assert "library_name: omni-rfdetr" in card
+    assert GITHUB_URL in card
+    assert "https://huggingface.co/hinsonan/omni-seg-large-all" in card
+    assert "# omni-rfdetr-large" in card
+    assert "# omni-seg-large-all" not in card
+    assert "## Table of contents" in card
+    assert "- [Quick start](#quick-start)" in card
+    assert "- [Model tasks](#model-tasks)" in card
+    assert "- [Included adapter checkpoints](#included-adapter-checkpoints)" in card
+    assert "- [Provenance and limitations](#provenance-and-limitations)" in card
+    assert "## Quick start" in card
+    assert card.index("## Quick start") < card.index("## Model tasks")
+    assert "**Detect & segment · Relative depth · Open-vocabulary prompting**" in card
+    assert "| `pytorch_models/omni_rfdetr.pt` | `onnx/omni_rfdetr.onnx` |" in card
+    assert "## Model tasks" in card
+    assert "## Why this model is unique" not in card
+    assert "**`det` — Closed-set object detection.**" in card
+    assert "**`seg` — Closed-set instance segmentation.**" in card
+    assert "**`depth` — Relative inverse depth.**" in card
+    assert "**`prompt_det` — Open-vocabulary detection.**" in card
+    assert "**`prompt_seg` — Open-vocabulary segmentation.**" in card
+    assert "## What you can use it for" in card
+    assert "**Closed-set detection (`det`):**" in card
+    assert "**Open-vocabulary segmentation (`prompt_seg`):**" in card
+    assert "lvis-v1-ovd-benchmark" in card
+    assert "https://huggingface.co/datasets/hinsonan/lvis" in card
+    assert "0.2500" in card and "0.2900" in card
+    assert "omni train depth --images images" in card
+    assert "load_model_bundle" in card
+    assert "onnxruntime" in card
+    assert "hf download hinsonan/omni-seg-large-all" in card
+    assert str(GITHUB_URL) in card
+    assert "## Included adapter checkpoints" in card
+    assert "### Depth adapter" in card
+    assert "### Prompt (open-vocabulary) adapter" in card
+    assert "pytorch_models/base.pt" in card
+    assert "pytorch_models/depth_head.pt" in card
+    assert "pytorch_models/prompt_head.pt" in card
+    assert "--paths depth" in card and "--paths zsd" in card
+    assert "prepare_text_support" in card
+
+
+def test_generated_examples_are_valid_python() -> None:
+    manifest = _model_manifest()
+    for filename in ("python_inference.py", "onnx_inference.py"):
+        source = example_script(manifest, filename)
+        ast.parse(source)
+        assert "torch" not in source or "from omni" in source

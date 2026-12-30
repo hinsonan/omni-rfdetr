@@ -289,6 +289,28 @@ PROFILES: dict[str, dict[str, int]] = {
 }
 
 
+def source_reference(dataset: str) -> dict[str, Any]:
+    """Describe the official reference, terms and download sources for one dataset.
+
+    Args:
+        dataset: Dataset key from :data:`DATASETS`.
+
+    Returns:
+        Mapping with ``name``, ``version``, ``terms``, ``license_note`` and
+        ``source_urls``; an unknown key returns a minimal name-only record.
+    """
+    spec = DATASETS.get(dataset)
+    if spec is None:
+        return {"name": dataset, "version": None, "terms": None, "license_note": None, "source_urls": []}
+    return {
+        "name": dataset,
+        "version": spec.version,
+        "terms": spec.terms,
+        "license_note": spec.license_note,
+        "source_urls": sorted({source.url for source in spec.sources.values()}),
+    }
+
+
 def raw_location(dataset: str) -> tuple[str, str]:
     """Return a dataset's short raw version and relative raw prefix.
 

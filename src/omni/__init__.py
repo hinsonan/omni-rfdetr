@@ -8,9 +8,14 @@ from typing import Any
 
 __version__ = "0.1.0.dev0"
 _LAZY_EXPORTS = {
-    "OmniRFDETR": "omni.model",
-    "PromptSupport": "omni.prompts",
+    "LoadedModel": "omni.models.loader",
+    "OmniRFDETR": "omni.models.rfdetr",
+    "PromptSupport": "omni.models.prompts",
     "OmniDataset": "omni.depth.training.dataset",
+    "load_omni_model": "omni.models.loader",
+    "load_omni_checkpoint": "omni.models.loader",
+    "build_model_bundle": "omni.models.bundle",
+    "load_model_bundle": "omni.models.bundle",
 }
 
 

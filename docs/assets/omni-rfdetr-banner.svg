@@ -1,0 +1,148 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 440" width="1280" height="440" role="img" aria-labelledby="title desc">
+  <title id="title">omni-rfdetr</title>
+  <desc id="desc">An armored mecha with a frozen RF-DETR detector head, an Omni adapter chest, and layered armor for depth, zero-shot detection, and few-shot prompting.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1280" y2="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#061120"/>
+      <stop offset="0.5" stop-color="#10233C"/>
+      <stop offset="1" stop-color="#1C3957"/>
+    </linearGradient>
+    <radialGradient id="bgGlowLeft" cx="230" cy="190" r="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#528CC1" stop-opacity="0.10"/>
+      <stop offset="0.55" stop-color="#528CC1" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#528CC1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bgGlowRight" cx="1060" cy="280" r="370" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#80BBE5" stop-opacity="0.10"/>
+      <stop offset="0.55" stop-color="#38BDF8" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="floorGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#83DCFC" stop-opacity="0.13"/>
+      <stop offset="1" stop-color="#83DCFC" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="halo" cx="900" cy="218" r="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#528CC1" stop-opacity="0.13"/>
+      <stop offset="0.55" stop-color="#38BDF8" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ice" x1="900" y1="6" x2="900" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ECFEFF"/>
+      <stop offset="0.5" stop-color="#A5F3FC"/>
+      <stop offset="1" stop-color="#38BDF8"/>
+    </linearGradient>
+    <radialGradient id="lens" cx="0.42" cy="0.38" r="0.65">
+      <stop offset="0" stop-color="#ECFEFF"/>
+      <stop offset="0.45" stop-color="#83DCFC"/>
+      <stop offset="1" stop-color="#14B8A6"/>
+    </radialGradient>
+    <filter id="soft" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="blur8" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed background -->
+  <rect width="1280" height="440" fill="url(#bg)"/>
+  <ellipse cx="230" cy="190" rx="430" ry="300" fill="url(#bgGlowLeft)"/>
+  <ellipse cx="1060" cy="280" rx="370" ry="290" fill="url(#bgGlowRight)"/>
+
+  <!-- Left: wordmark and tagline -->
+  <text x="64" y="99" fill="#BCF2FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13" font-weight="700" letter-spacing="2.4">FROZEN RF-DETR · SNAP-ON ADAPTERS</text>
+
+  <text x="60" y="203" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="86" font-weight="800" letter-spacing="-3.8">
+    <tspan fill="#F3FDFF">omni</tspan><tspan fill="#83DCFC">-rfdetr</tspan>
+  </text>
+
+  <text x="64" y="260" fill="#E9F6FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="26" font-weight="600">One frozen base.</text>
+  <text x="64" y="297" fill="#BCD6EF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="22" font-weight="400">Snap-on depth, zero-shot, and few-shot adapters.</text>
+
+  <text x="64" y="351" fill="#9CB5CE" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14" font-weight="600" letter-spacing="0.3">PyTorch  ·  ONNX  ·  Hugging Face</text>
+  <g>
+    <rect x="64" y="372" width="24" height="4" rx="2" fill="#FFBF47" fill-opacity="0.85"/>
+    <rect x="94" y="372" width="24" height="4" rx="2" fill="#62D6FF" fill-opacity="0.85"/>
+    <rect x="124" y="372" width="24" height="4" rx="2" fill="#C2A4FF" fill-opacity="0.85"/>
+  </g>
+
+  <g transform="translate(960 -16) scale(1.85)" stroke="#061120" color="#ffb438" stroke-width="2" stroke-linejoin="round" fill="#263d59">
+    <ellipse cy="218" rx="280" ry="225" fill="url(#halo)" transform="translate(-900 0)" cx="900" stroke="none"/>
+    <path d="M-31 76H31L71 117 37 181 28 212H-28L-37 181-71 117Z"/>
+    <g id="armor">
+      <!-- Hip guards -->
+      <path d="M-5 211L-51 205-74 253-48 265-16 249Z" fill="#7d97b4"/>
+      <path d="M-10 217L-43 213-57 252-25 242Z" fill="#dfedfa"/>
+      <path d="M-39 222L-19 225" stroke="#34516f" stroke-width="5"/>
+      <!-- Upper arm, elbow, bracer and fist -->
+      <path d="M-102 126L-70 140-88 213-124 208Z"/>
+      <path d="M-108 146L-74 151-84 182-109 188-117 172Z" fill="#9cb5ce"/>
+      <path d="M-126 194L-91 205-98 235-117 258-143 245-142 215Z" fill="#7896b6"/>
+      <path d="M-126 194L-102 207-119 244-138 231Z" fill="#e3f2ff"/>
+      <path d="M-139 247L-112 256-110 275-125 286-147 272Z"/>
+      <path d="M-138 259L-118 268M-140 266L-122 275"/>
+      <!-- Swept shoulder shell -->
+      <path d="M-51 115L-78 87-113 82-142 144-104 136-75 157Z" fill="#6786a9"/>
+      <path d="M-51 115L-78 87-113 82-127 111-91 105-70 129Z" fill="#effaff"/>
+      <path d="M-128 119L-96 112-105 130-136 138Z"/>
+      <path d="M-126 124L-104 119" stroke="currentColor" stroke-width="4"/>
+      <!-- Chest and ribs -->
+      <path d="M0 117L-51 98-79 118-61 160-28 179 0 167Z" fill="#275885"/>
+      <path d="M0 117L-51 98-79 118-40 115 0 137Z" fill="#80bbe5"/>
+      <path d="M-69 124L-42 122-24 134-34 155-60 147Z" fill="#0c2035"/>
+      <path d="M-61 129L-34 136M-57 138L-38 143" stroke="currentColor" stroke-width="4"/>
+      <path d="M-39 170L0 183V208L-29 200Z" fill="#6785a1"/>
+      <path d="M-33 183L0 193"/>
+      <!-- Helmet, ice crest and optics -->
+      <path d="M0 38L-20 45-31 67-26 96-12 91 0 100Z" fill="#accae4"/>
+      <path d="M-30 60L-38 51-34 85-26 96Z" fill="#517497"/>
+      <path d="M-25 63L0 70V88L-20 79Z" fill="#031324"/>
+      <path d="M-23 68L-3 73-6 78-18 75Z" fill="#67fff0" filter="url(#soft)" stroke="none"/>
+      <path d="M0 62L-55 19-39 46-36 58-33 52-14 65Z" fill="url(#ice)" stroke="#caf7ff" stroke-width="1"/>
+      <path d="M-49 26L-15 62" stroke="white" stroke-width="1"/>
+      <!-- Snow settles along the helmet and shoulder ridges. -->
+      <g stroke="#dcfaff" stroke-width="0.65">
+        <!-- Faceted ice hangs from the lower edge of each fin. -->
+        <path d="M-42 40L-38 44-35 43-31 48-26 49-22 55-17 59-24 57-26 64-28 55-31 54-33 67-36 50-38 49-39 56Z" fill="url(#ice)" stroke-width="0.45"/>
+        <path d="M-33 66L-33 50-31 53Z M-26 63V53L-24 56Z M-39 55V46L-38 48Z" fill="#299bda" stroke="none"/>
+        <path d="M-40 42L-38 45-35 44-31 49-26 50-23 54M-35 50L-33.5 60M-27.5 54L-26.5 59" stroke="white" fill="none"/>
+        <path d="M-120 98L-115 84Q-114 79-108 80Q-103 76-96 81Q-89 80-85 84Q-78 82-74 88L-65 99Q-76 95-81 96L-84 102-87 94-97 92-100 98-104 91Q-113 90-120 98Z" fill="#f3fdff"/>
+        <path d="M-120 98Q-112 88-104 91L-100 98-97 92-87 94-84 102-81 96-72 97-82 99-85 107-89 97-96 96-101 105-105 94-110 95-114 110-115 97Z" fill="#83dcfc"/>
+        <path d="M-114 95L-114 103M-101 96L-101 100M-91 87L-100 85" fill="none" stroke="white"/>
+      </g>
+    </g>
+    <use xlink:href="#armor" transform="scale(-1 1)" color="#b197ff"/>
+    <path d="M0 32L8 44 0 67-8 44Z" fill="url(#ice)"/>
+    <path d="M-7 43L-3 34Q0 29 3 34L7 43 3 41 1 47-1 40-4 43Z" fill="url(#ice)" stroke="#edfcff" stroke-width="0.6"/>
+    <path d="M0 75L13 84 9 96 0 102-9 96-13 84Z" fill="#e9f6ff"/>
+    <path d="M-5 86H5M-4 90H4"/>
+    <!-- Recessed adapter rack between the chest vents -->
+    <path d="M-46 121L-24 112H24L46 121 38 168 0 185-38 168Z" fill="#0a192e" stroke="#527699"/>
+    <g stroke="none" text-anchor="middle" font-family="DejaVu Sans,sans-serif" font-weight="bold">
+      <text y="122" fill="#fff" font-size="9" letter-spacing="2">OMNI</text>
+      <g font-size="8" letter-spacing="0.6">
+        <g transform="translate(0 125)">
+          <path d="M-32 0H32L37 6 32 12H-32L-37 6Z" stroke="#ffbf47" stroke-width="0.8" fill="#32220f"/>
+          <text y="9" fill="#ffbf47">DEPTH</text>
+        </g>
+        <g transform="translate(0 140)">
+          <path d="M-32 0H32L37 6 32 12H-32L-37 6Z" stroke="#62d6ff" stroke-width="0.8" fill="#062a40"/>
+          <text y="9" fill="#62d6ff">ZERO-SHOT</text>
+        </g>
+        <g transform="translate(0 155)">
+          <path d="M-32 0H32L37 6 32 12H-32L-37 6Z" stroke="#c2a4ff" stroke-width="0.8" fill="#251a42"/>
+          <text y="9" fill="#c2a4ff">FEW-SHOT</text>
+        </g>
+      </g>
+      <path d="M-12 171L0 177 12 171" fill="none" stroke="#5eead4"/>
+    </g>
+    <path d="M-26 204H26L15 236 0 246-15 236Z"/>
+    <path d="M-15 214H15L0 229Z" fill="#38bdf8"/>
+  </g>
+  <path d="M1038 104H1090" stroke="#99deff"/>
+  <text x="1100" y="110" font-family="DejaVu Sans,sans-serif" font-weight="bold" font-size="16" fill="#bcf2ff">RF-DETR</text>
+</svg>

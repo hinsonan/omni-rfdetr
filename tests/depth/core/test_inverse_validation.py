@@ -71,7 +71,10 @@ def test_stale_validation_artifacts_are_pruned_on_resume(tmp_path) -> None:
     assert (root / "epoch-0000" / "metrics.json").is_file()
     assert not (root / "epoch-0001").exists()
     assert not (root / "epoch-0002").exists()
-    assert json.loads((root / "latest.json").read_text()) == {"epoch": 0}
+    latest = json.loads((root / "latest.json").read_text())
+    assert latest["kind"] == "omni-depth-validation-latest"
+    assert latest["epoch"] == 0
+    assert latest["metrics"] == "validation/epoch-0000/metrics.json"
 
 
 def test_guard_rejected_history_rows_are_skipped_when_reselecting() -> None:

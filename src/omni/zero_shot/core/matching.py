@@ -56,16 +56,27 @@ def match_queries(
     # scipy needs float32 np arrays and rejects non-finite costs; mixed-precision
     # callers can otherwise hand over bf16 or a NaN IoU from a degenerate box.
     ious = torch.nan_to_num(iou_matrix(targets, queries).float(), nan=0.0, posinf=0.0, neginf=0.0)
-    gt_indices, query_indices = linear_sum_assignment(-ious.detach().cpu().numpy())
-    used = torch.zeros(len(queries), dtype=torch.bool, device=queries.device)
+    ious_cpu = ious.detach().cpu().numpy()
+    labels_cpu = labels.detach().cpu().tolist()
+    gt_indices, query_indices = linear_sum_assignment(-ious_cpu)
+    used_cpu = [False] * len(queries)
+    matched_q: list[int] = []
+    matched_c: list[int] = []
     for gt_index, query_index in zip(gt_indices.tolist(), query_indices.tolist(), strict=True):
-        if float(ious[gt_index, query_index]) >= match_iou:
-            target[query_index, int(labels[gt_index])] = 1.0
-            used[query_index] = True
+        if float(ious_cpu[gt_index, query_index]) >= match_iou:
+            matched_q.append(query_index)
+            matched_c.append(int(labels_cpu[gt_index]))
+            used_cpu[query_index] = True
             stats["matched_gt"] += 1
+    if matched_q:
+        target[
+            torch.tensor(matched_q, dtype=torch.long, device=queries.device),
+            torch.tensor(matched_c, dtype=torch.long, device=queries.device),
+        ] = 1.0
+    used = torch.tensor(used_cpu, dtype=torch.bool, device=queries.device)
     best_per_query = ious.max(dim=0).values
     target[(~used) & ~(best_per_query < ignore_iou)] = -1.0
-    stats["matched_queries"] = int(used.sum())
+    stats["matched_queries"] = len(matched_q)
     stats["unmatched_gt"] = len(targets) - stats["matched_gt"]
     stats["background_queries"] = int((best_per_query[~used] < ignore_iou).sum())
     return target, stats

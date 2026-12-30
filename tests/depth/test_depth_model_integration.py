@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 from torch import Tensor, nn
 
-from omni.model import OmniRFDETR
+from omni.models.rfdetr import OmniRFDETR
 
 
 class _FakeEncoder(nn.Module):
@@ -150,7 +150,7 @@ def test_depth_enabled_does_not_change_detector_or_segmentation(monkeypatch) -> 
         "RFDETRSegXLarge",
         "RFDETRSeg2XLarge",
     ):
-        monkeypatch.setattr(f"omni.model.{name}", _fake_variant(base))
+        monkeypatch.setattr(f"omni.models.rfdetr.{name}", _fake_variant(base))
     with_depth = OmniRFDETR(
         "seg-nano",
         depth=True,
@@ -194,7 +194,7 @@ def test_depth_forward_and_predict_use_normalized_rgb(monkeypatch) -> None:  # n
         "RFDETRSegXLarge",
         "RFDETRSeg2XLarge",
     ):
-        monkeypatch.setattr(f"omni.model.{name}", _fake_variant(base))
+        monkeypatch.setattr(f"omni.models.rfdetr.{name}", _fake_variant(base))
     model = OmniRFDETR(
         "seg-nano",
         depth=True,

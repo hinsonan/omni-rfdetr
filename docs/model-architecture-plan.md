@@ -6,7 +6,7 @@ Start from a pretrained **RF-DETR Seg checkpoint**, which already predicts bound
 class scores and instance masks. Add depth, person keypoints and visual-prompt detection while
 keeping the pretrained box and mask paths frozen.
 
-Use `RFDETRSegNano` first, then train separate new-head weights for Seg Small, Medium and Large.
+Use `RFDETRSegNano` first, then train separate new-head weights for Seg Large. The release ships only the Nano and Large variants.
 Our accuracy baseline is the **Seg checkpoint**, not the detection-only checkpoint of the same
 size. Seg and Detect share the model family, but differ in configuration and trained weights.
 

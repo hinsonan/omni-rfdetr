@@ -96,6 +96,7 @@ depth = [
 # ONNX export reuses rfdetr's own [onnx] extra so the onnx/onnxruntime pins track the detector.
 export = [
     "rfdetr[onnx]>=1.11.2,<1.13",
+    "onnx>=1.16",
     "onnxconverter-common>=1.14",
 ]
 # Stage 4 alternative. nncf is not in rfdetr's openvino extra.
@@ -125,11 +126,11 @@ docs = [
 omni = "omni:main"
 
 [project.urls]
-Homepage = "https://github.com/hinson/omni-rfdetr"
-Repository = "https://github.com/hinson/omni-rfdetr"
-Issues = "https://github.com/hinson/omni-rfdetr/issues"
-Changelog = "https://github.com/hinson/omni-rfdetr/blob/main/CHANGELOG.md"
-Documentation = "https://github.com/hinson/omni-rfdetr/blob/main/docs/model-architecture-plan.md"
+Homepage = "https://github.com/hinsonan/omni-rfdetr"
+Repository = "https://github.com/hinsonan/omni-rfdetr"
+Issues = "https://github.com/hinsonan/omni-rfdetr/issues"
+Changelog = "https://github.com/hinsonan/omni-rfdetr/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/hinsonan/omni-rfdetr/blob/main/docs/model-architecture-plan.md"
 
 [tool.hatch.version]
 path = "src/omni/__init__.py"
@@ -176,7 +177,7 @@ max-complexity = 15
 [tool.ruff.lint.per-file-ignores]
 "scripts/*.py" = ["E402"]
 # Deliberate adapter to the upstream RF-DETR backbone internals.
-"src/omni/model.py" = ["SLF001"]
+"src/omni/models/rfdetr.py" = ["SLF001"]
 
 [tool.mypy]
 python_version = "3.10"

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from omni.core.storage import sha256
-from omni.depth.head import (
+from omni.models.depth_head import (
     ADAPTER_PREFIX,
     ATTENTION_PREFIX,
     CROSS_STAGE_PREFIX,
@@ -18,12 +18,18 @@ from omni.depth.head import (
 )
 
 
-def save_depth_head(model: Any, *, trained: bool, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+def save_depth_head(
+    model: Any,
+    *,
+    trained: bool,
+    metadata: dict[str, Any] | None = None,
+    base_fingerprint: str | None = None,
+) -> dict[str, Any]:
     """Construct the compact format accepted by evaluation (no optimizer/base copy).
 
     ``metadata`` must be JSON-safe; additional training fields may contain tensors.
     """
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     if model.depth_head is None:
         raise ValueError("Model has no depth head.")
@@ -35,30 +41,41 @@ def save_depth_head(model: Any, *, trained: bool, metadata: dict[str, Any] | Non
         # Rich declarations (for example the zero-parameter RoPE setting) supplement
         # the tensor-inferred layout without contradicting it.
         architecture = {**architecture, **declared}
-    return {
+    resolution = getattr(model, "depth_resolution", getattr(getattr(model, "config", None), "resolution", None))
+    payload: dict[str, Any] = {
         "schema": 1,
         "kind": "omni-depth-head",
         "variant": model.variant,
         "target": "relative_inverse_depth",
-        "base_fingerprint": fingerprint(model.base),
+        "base_fingerprint": fingerprint(model.base) if base_fingerprint is None else base_fingerprint,
         "training_status": "trained" if trained else "untrained",
         "head_architecture": architecture,
         "depth_head_state_dict": {k: v.detach().cpu().clone() for k, v in state.items()},
         "metadata": metadata or {},
     }
+    if isinstance(resolution, int) and not isinstance(resolution, bool) and resolution > 0:
+        payload["resolution"] = resolution
+    return payload
 
 
-def load_depth_head(model: Any, path: Path, *, allow_untrained: bool = False) -> dict[str, Any]:
+def load_depth_head(
+    model: Any,
+    path: Path,
+    *,
+    allow_untrained: bool = False,
+    expected_base_fingerprint: str | None = None,
+) -> dict[str, Any]:
     """Load head-only tensors, defaulting optional layers absent from a checkpoint.
 
     Layers added after a checkpoint was written have zero-initialized outputs, so
     restoring the stored tensors and leaving those absent optional modules at their
     identity initialization reproduces the checkpoint's predictions; any other missing
-    or unexpected tensor is still an error.
+    or unexpected tensor is still an error. ``expected_base_fingerprint`` optionally
+    supplies the compatible base fingerprint when the model runs at another resolution.
     """
     import torch
 
-    from omni.prompts import fingerprint
+    from omni.core.runtime import fingerprint
 
     checkpoint = _read_checkpoint(torch, path)
     if (
@@ -70,7 +87,8 @@ def load_depth_head(model: Any, path: Path, *, allow_untrained: bool = False) ->
         or model.depth_head is None
     ):
         raise ValueError("Incompatible depth checkpoint schema/target/variant/head.")
-    if checkpoint.get("base_fingerprint") != fingerprint(model.base):
+    expected_fingerprint = expected_base_fingerprint or fingerprint(model.base)
+    if checkpoint.get("base_fingerprint") != expected_fingerprint:
         raise ValueError("Depth checkpoint belongs to different RF-DETR base parameters/buffers.")
     status = checkpoint.get("training_status")
     if status not in {"trained", "untrained"} or (status == "untrained" and not allow_untrained):

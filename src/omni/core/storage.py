@@ -205,7 +205,25 @@ def file_record(root: Path, path: Path) -> dict[str, Any]:
 
 def used_bytes(root: Path) -> int:
     """Count file bytes under a data root without following asset symlinks."""
-    return sum(path.stat().st_size for path in root.rglob("*") if not path.is_symlink() and path.is_file())
+    total = 0
+    stack = [os.fspath(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
 
 
 def verify_record(root: Path, record: dict[str, Any], checked: dict[str, str]) -> Path:
@@ -394,7 +412,7 @@ class Budget:
         with _flock_file(self.ledger_path.with_suffix(".lock"), exclusive=True):
             if self.ledger_path.is_file():
                 state = json.loads(self.ledger_path.read_text(encoding="utf-8"))
-                self.stored = int(state.get("stored", used_bytes(self.root)))
+                self.stored = int(state["stored"]) if "stored" in state else used_bytes(self.root)
                 self.transferred = int(state.get("transferred", 0))
             else:
                 self.stored = used_bytes(self.root)
@@ -454,12 +472,19 @@ def cached_file(path: Path, source: str, root: Path) -> dict[str, Any] | None:
     return record
 
 
-def write_receipt(path: Path, source: str, budget: Budget) -> dict[str, Any]:
+def write_receipt(
+    path: Path,
+    source: str,
+    budget: Budget,
+    *,
+    digest: str | None = None,
+    size: int | None = None,
+) -> dict[str, Any]:
     record = {
         "path": path.relative_to(budget.root).as_posix(),
         "source": source,
-        "bytes": path.stat().st_size,
-        "sha256": sha256(path),
+        "bytes": path.stat().st_size if size is None else size,
+        "sha256": sha256(path) if digest is None else digest,
     }
     atomic_json(receipt_path(path, budget.root), record, budget=budget)
     return record
@@ -471,30 +496,30 @@ def extract_stream(stream: IO[bytes], size: int, relative: str, source: str, bud
     cached = cached_file(target, source, budget.root)
     if cached is not None:
         return cached
-    budget.check(size)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = safe_path(budget.root, relative + ".extracting")
     if temporary.exists():
         raise ValueError(f"Interrupted extraction exists; inspect before retrying: {temporary}")
     copied = 0
-    try:
-        with temporary.open("xb") as output:
-            while chunk := stream.read(CHUNK):
-                if copied + len(chunk) > size:
-                    raise ValueError("Archive member exceeds its declared size.")
-                budget.check(len(chunk))
-                output.write(chunk)
-                copied += len(chunk)
-                budget.spend(stored=len(chunk))
-        if copied != size:
-            raise ValueError("Truncated archive member.")
-        temporary.replace(target)
-    except BaseException:
-        if temporary.exists():
-            budget.spend(stored=-temporary.stat().st_size)
-            temporary.unlink()  # Only our just-created incomplete member.
-        raise
-    return write_receipt(target, source, budget)
+    hasher = hashlib.sha256()
+    with budget.reservation(size):
+        try:
+            with temporary.open("xb") as output:
+                while chunk := stream.read(CHUNK):
+                    if copied + len(chunk) > size:
+                        raise ValueError("Archive member exceeds its declared size.")
+                    output.write(chunk)
+                    hasher.update(chunk)
+                    copied += len(chunk)
+            if copied != size:
+                raise ValueError("Truncated archive member.")
+            temporary.replace(target)
+        except BaseException:
+            if temporary.exists():
+                temporary.unlink()  # Only our just-created incomplete member.
+            raise
+        budget.spend(stored=copied)
+    return write_receipt(target, source, budget, digest=hasher.hexdigest(), size=copied)
 
 
 def save_npy_array(array: Any, relative: str, source: str, budget: Budget) -> dict[str, Any]:

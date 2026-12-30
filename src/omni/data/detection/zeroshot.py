@@ -90,11 +90,12 @@ def prepare_detection(config: DetectionConfig) -> int:
     root = config.root.expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Data root does not exist: {root}")
-    budget = Budget(root, 0, _UNLIMITED_STORAGE, 0)
-    builder = DetectionBuilder(config, root, budget)
+    builder = DetectionBuilder(config, root, None)
     files = builder.build()
     destination = root / "datasets" / "detection" / config.name
-    size = publish_layout(root, destination, files, storage=config.storage, dry_run=config.dry_run)
+    size = publish_layout(
+        root, destination, files, storage=config.storage, dry_run=config.dry_run, digests=builder.checked
+    )
     print(f"{'Would prepare' if config.dry_run else 'Prepared'}: {destination} ({size} physical bytes)")
     print("Base train/valid available; " + ("novel test available" if config.novel_manifest else "no test split"))
     return 0
@@ -103,7 +104,7 @@ def prepare_detection(config: DetectionConfig) -> int:
 class DetectionBuilder:
     """Build authoritative base splits and optional novel test indexes."""
 
-    def __init__(self, config: DetectionConfig, root: Path, budget: Budget) -> None:
+    def __init__(self, config: DetectionConfig, root: Path, budget: Budget | None = None) -> None:
         self.config, self.root, self.budget = config, root, budget
         self.checked: dict[str, str] = {}
         self.sources: dict[str, tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], Path]] = {}
