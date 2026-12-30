@@ -13,8 +13,8 @@
   <a href="https://www.python.org/"><img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white"></a>
   <a href="https://pytorch.org/"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white"></a>
   <a href="https://onnxruntime.ai/"><img alt="ONNX Runtime" src="https://img.shields.io/badge/ONNX%20Runtime-005CED?logo=onnx&logoColor=white"></a>
-  <a href="https://huggingface.co/datasets/hinsonan/omni-rfdetr-depth-images"><img alt="Depth dataset on Hugging Face" src="https://img.shields.io/badge/Depth%20Dataset-Hugging%20Face-FFD21E?logo=huggingface&logoColor=black"></a>
-  <a href="https://huggingface.co/datasets/hinsonan/omni-lvis-v1-ovd-benchmark"><img alt="Zero-shot dataset on Hugging Face" src="https://img.shields.io/badge/Zero--Shot%20Dataset-Hugging%20Face-FFD21E?logo=huggingface&logoColor=black"></a>
+  <a href="https://huggingface.co/datasets/hinsonan/omni-rfdetr-depth-images"><img alt="Depth dataset on Hugging Face" src="https://img.shields.io/badge/Depth%20Dataset-Hugging%20Face-1C3957?logo=huggingface&logoColor=FFD21E&labelColor=0B1220"></a>
+  <a href="https://huggingface.co/datasets/hinsonan/omni-lvis-v1-ovd-benchmark"><img alt="Zero-shot dataset on Hugging Face" src="https://img.shields.io/badge/Zero--Shot%20Dataset-Hugging%20Face-1C3957?logo=huggingface&logoColor=FFD21E&labelColor=0B1220"></a>
   <a href="https://github.com/hinsonan/omni-rfdetr"><img alt="GitHub" src="https://img.shields.io/badge/GitHub-omni--rfdetr-181717?logo=github&logoColor=white"></a>
 </p>
 
