@@ -1,18 +1,22 @@
 \section{Introduction}
 \label{sec:intro}
 
-\TODO{Paragraph 1: motivation. Strong closed-set detectors and segmenters are already deployed, but users need relative depth and open-vocabulary detection without replacing or retraining the base model.}
-
-\TODO{Paragraph 2: gap. Separate specialist models multiply memory and latency and lose exact closed-set parity; full end-to-end open-vocabulary training is expensive and changes closed-set behavior.}
-
-\TODO{Paragraph 3: our approach. Keep an RF-DETR Seg checkpoint 100\% frozen so closed-set detection and instance segmentation remain bit-identical, and attach modular depth and open-vocabulary prompt adapters that share the single frozen forward pass.}
-
-\TODO{Paragraph 4: results preview. Summarize depth distillation accuracy and cost, retained seg-nano/seg-large LVIS results, and the system-level trade-off. Reference \cref{fig:teaser,fig:overview,tab:depth,tab:zsd}.}
-
-\paragraph{Contributions.}
+\subsection{Motivation}
 \begin{itemize}
-    \item \TODO{Frozen-base multi-task architecture with zero-regression closed-set detection/segmentation parity.}
-    \item \TODO{Parameter-efficient depth distillation from a large DA3 teacher with 6.82M trainable adapter parameters.}
-    \item \TODO{Fast base-only open-vocabulary detection with a 1.29M prompt head, plus a transparent ablation and negative-results study.}
-    \item \TODO{Open-source release: code, CLI, notebooks, adapter checkpoints, protocols, and provenance/fingerprints.}
+    \item Deploying separate detector, segmenter, OVD, and depth models multiplies VRAM, weights, and latency.
+    \item Fine-tuning a shared backbone risks catastrophic forgetting on fixed-class detection/segmentation.
+\end{itemize}
+
+\subsection{Core Idea}
+\begin{itemize}
+    \item Parameter-efficient, non-destructive multi-task adaptation on one frozen RF-DETR Seg base.
+    \item Fixed-class \texttt{det} / \texttt{seg} outputs remain bit-identical with adapters attached.
+\end{itemize}
+
+\subsection{Contributions}
+\begin{itemize}
+    \item Frozen RF-DETR Seg base with bit-identical \texttt{det} / \texttt{seg} contract.
+    \item \texttt{6.82M}-param depth side-stream + DPT adapter distilled from \texttt{DA3MONO-LARGE}.
+    \item \texttt{1.29M}-param prompt head for zero-shot (text-only) and few-shot (box-exemplar) detection and segmentation.
+    \item Reproducible provenance, validation-only selection, PyTorch + ONNX bundles, and real-time streaming benchmark.
 \end{itemize}

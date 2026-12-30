@@ -1,24 +1,78 @@
 \section{Method}
 \label{sec:method}
 
-\input{fig/overview}
+\subsection{Frozen Backbone and Non-Destructive Contract}
+\begin{itemize}
+    \item \texttt{seg-nano}: 100 queries, $576\times576$ det/prompt, $312\times312$ depth, $144\times144$ masks.
+    \item \texttt{seg-large}: 200 queries, $504\times504$ all tasks, $126\times126$ masks.
+    \item Zero base parameter updates; fixed-class outputs stay bit-identical.
+\end{itemize}
 
-\subsection{Frozen-Base Invariant and Base Fingerprint}
-\label{sec:method:frozen}
-\TODO{Define the 100\% frozen RF-DETR Seg base, list which components are frozen (encoder, decoder, and closed-set heads), and explain the base fingerprint/checksum used to verify provenance and bit-identical closed-set outputs.}
+\begin{table}[t]
+\centering
+\caption{Model parameter counts and artifact sizes for released bundles.}
+\label{tab:arch_params}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Component & \texttt{seg-nano} & \texttt{seg-large} & Trainable \\
+\midrule
+RF-DETR Seg base (frozen) & 33.58M & 36.21M & No \\
+Depth adapter (DPT + side-stream) & 6.82M & 6.82M & Yes \\
+Prompt head (ZSD / FSOD) & 1.29M & 1.29M & Yes \\
+Queries & 100 & 200 & n/a \\
+Combined ONNX (fp32, opset 17) & 258.2 MB & 263.6 MB & n/a \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-\subsection{Single-Pass Task Routing}
-\label{sec:method:routing}
-\TODO{Describe how det, seg, depth, prompt\_det, and prompt\_seg share one frozen forward pass. State explicitly that there is no second image encoder and no multi-pass inference, and that closed-set det/seg outputs are unchanged.}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig/arch_overview.pdf}
+\caption{Side-by-side architecture of \texttt{seg-nano} (left) and \texttt{seg-large} (right). One frozen DINOv2 windowed backbone feeds three sibling branches: the untouched RF-DETR Seg base (bit-identical fixed-class outputs), the \texttt{1.29M} \texttt{PromptHead}, and the \texttt{6.82M} depth side-stream + DPT adapter.}
+\label{fig:arch}
+\end{figure*}
 
-\subsection{Depth Adapter}
-\label{sec:method:depth}
-\TODO{Describe the 6.82M trainable depth adaptation stack: transferred DPT decoder, depth-only encoder side-stream adapters (2.51M), RGB refiner/pyramid, scene attention, cross-stage mixing, and FiLM conditioning. Include output type: relative inverse depth, not metric depth.}
+\subsection{Depth Adapter (6.82M Parameters)}
+\begin{itemize}
+    \item \texttt{EncoderAdapters}: 12 frozen DINOv2 blocks (384-d, FFN 1536), LoRA $r{=}16$, residual adapter $r{=}64$, folded at eval/ONNX export.
+    \item \texttt{SceneAttention}: 1 block, 8 heads, 384-d, 2D RoPE.
+    \item \texttt{CrossStageMixer}: 4 stages, hidden 32 (29,120 params).
+    \item \texttt{GlobalFiLM}: hidden 32 (17,568 params).
+    \item \texttt{RGBSidePyramid}: 4 neck levels, hidden 32 (37,088 params).
+    \item \texttt{RGBResidualRefiner}: hidden 192 (13,842 params).
+    \item \texttt{FeatureAdapter}: per-stage conv adapter, hidden 96.
+    \item Decoder: transferred DA-V2 Small DPT head.
+\end{itemize}
 
-\subsection{Open-Vocabulary Prompt Head}
-\label{sec:method:zsd}
-\TODO{Describe the 1.29M trainable prompt head: frozen SigLIP~2 text bank and templates, encoder pooling/fusion, residual text adapter, template weighting, learned calibration (\texttt{logit\_scale}, \texttt{logit\_bias}), and official class-aware NMS decoding.}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig/depth_adapter.pdf}
+\caption{Detailed \texttt{6.82M} depth adapter showing parallel \texttt{EncoderAdapters} (LoRA $r{=}16$, residual adapters $r{=}64$, folded at eval/ONNX export), global context modules (\texttt{SceneAttention}, \texttt{CrossStageMixer}, \texttt{GlobalFiLM}), edge-preserving RGB branches (\texttt{RGBSidePyramid}, \texttt{RGBResidualRefiner}), and the transferred DA-V2 Small DPT decoder.}
+\label{fig:depth_arch}
+\end{figure*}
 
-\subsection{Checkpoint Selection Protocol}
-\label{sec:method:selection}
-\TODO{State that checkpoints are selected only on the training-data validation split using base-class validation mAP50 (or base validation metric), never on held-out LVIS benchmarks or novel classes. Describe the EMA selection rule and the exact split protocol.}
+\subsection{Depth Distillation Objective}
+\begin{itemize}
+    \item Normalization: \texttt{\_median\_mad} with $\max(\mathrm{MAD}(d), 10^{-2})$.
+    \item Trimmed SSI L1 (\texttt{ssi\_trim=0.2}).
+    \item Local-patch SSI ($w{=}0.5$, $\sim$8-tile grid, spread floor $0.05$).
+    \item Multi-scale gradient matching ($w{=}2.0$, 4 scales, L1).
+    \item Sampled ordinal ranking ($w{=}0.5$, 4096 pairs, $m{=}0.05$, $\tau{=}0.3$, denom $\tau\sigma_z$).
+    \item Guards: negative penalty ($w{=}1.0$), order hinge ($w{=}0.1$, corr $<0.1$ + variance ramp $<10^{-6}$), native stride loss ($w{=}0.25$, excludes ranking and order penalty).
+\end{itemize}
+
+\subsection{Prompt Head for Zero-Shot and Few-Shot Detection (1.29M Parameters)}
+\begin{itemize}
+    \item Zero-shot: SigLIP2 (768-d) class-name prototypes with learned per-class template weighting.
+    \item Few-shot / prompted: boxed support crops (\texttt{encode\_support(..., space="siglip2")}).
+    \item Head: 4-level ROI + gated query fusion + cross-attention against prototypes.
+    \item Calibration: \texttt{seg-nano} (\texttt{scale=3.2327}, \texttt{bias=-4.5687}); \texttt{seg-large} (\texttt{scale=3.3451}, \texttt{bias=-4.5895}).
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig/prompt_head.pdf}
+\caption{Detailed \texttt{1.29M} \texttt{PromptHead} supporting both zero-shot text prompts (class names + learned template weighting) and few-shot boxed support crops (\texttt{encode\_support(..., space="siglip2")}) with 4-level ROI + gated query fusion, cross-attention, and learned logit calibration.}
+\label{fig:prompt_arch}
+\end{figure*}

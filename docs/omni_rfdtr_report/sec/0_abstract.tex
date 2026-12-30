@@ -1,3 +1,27 @@
-\begin{abstract}
-\TODO{Draft the 150--200 word abstract. State the problem (adding depth and open-vocabulary detection to a deployed closed-set detector without retraining or replacing it), the architecture (one frozen RF-DETR Seg base plus small task adapters), the zero-regression closed-set property, and the main quantitative results: 6.82M depth adapter vs.\ DA3 teacher on NYUv2/KITTI/DIODE/DA-2K; 1.29M prompt head trained on LVIS base classes only in 36--43 minutes on one GPU; 19.06/19.48 LVIS generalized box AP for seg-nano/seg-large. Clearly disclose that this is not a full open-vocabulary SOTA claim, that external comparisons use different training protocols, and that ZSD masks are inherited from the frozen COCO head and not benchmarked for novel mask quality.}
-\end{abstract}
+\vspace{7pt}
+{\large\bf Abstract\par}
+\vspace{3pt}
+\noindent
+\begin{minipage}[t]{0.487\textwidth}
+\small
+\begin{itemize}
+    \setlength{\itemsep}{1pt}
+    \setlength{\parsep}{0pt}
+    \setlength{\topsep}{0pt}
+    \item Problem: multi-task perception (detection, segmentation, open-vocabulary prompting, relative depth) typically requires multiple heavy backbones.
+    \item Method: parameter-efficient, non-destructive multi-task adaptation on one frozen RF-DETR Seg backbone.
+    \item Adapters: \texttt{6.82M} depth adapter (side-stream + DPT) and \texttt{1.29M} prompt head (ZSD / FSOD).
+\end{itemize}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.487\textwidth}
+\small
+\begin{itemize}
+    \setlength{\itemsep}{1pt}
+    \setlength{\parsep}{0pt}
+    \setlength{\topsep}{0pt}
+    \item Headline depth: \texttt{seg-large} within 1.3--1.9 $\delta_1$ points of \texttt{DA3MONO-LARGE} at $\sim$7.7$\times$ smaller FP32 weights.
+    \item Headline speed: \texttt{seg-nano} joint \texttt{det+seg+depth} at 141.4\,FPS forward-only (\texttt{torch.compile bf16}, RTX 5090).
+    \item Scope: relative inverse depth (not metric depth); single-seed runs unless marked \TODO{}.
+\end{itemize}
+\end{minipage}
+\par

@@ -1,18 +1,43 @@
-\section{Ablations and Negative Results}
+\section{Ablation Studies}
 \label{sec:ablations}
 
-\subsection{Zero-Shot Prompt Head}
-\label{sec:abl:zsd}
-\TODO{Summarize the zsd-adapt ablations: decoder adapter rank sweeps, LoRA placement failures, prompt-head components (text adapter, template weighting, multi-level features, calibration), resolution sweeps, and the seg-nano vs.\ seg-large comparison. Explain what was kept and what was rejected.}
-
-\subsection{Frozen-Proposal Recall Ceiling}
-\label{sec:abl:proposals}
-\TODO{Report the fixed proposal-to-GT matching rates on train and validation splits, the unmatched-GT counts, and why longer training cannot increase recall when the frozen query boxes are fixed. Discuss rejected proposal-sidecar approaches.}
-
-\subsection{Zero-Shot Mask Transfer}
-\label{sec:abl:masks}
-\TODO{Explain that ZSD masks come from the frozen class-agnostic COCO segmentation head and are not trained or evaluated for novel mask quality. Report any calibration/overlay observations as exploratory, clearly labeled.}
-
 \subsection{Depth Adapter Components}
-\label{sec:abl:depth}
-\TODO{Mirror the ZSD ablation record: document the rank/side-stream/refiner/attention/FiLM contributions and any rejected depth variants. Link to the depth ablation appendix or companion document.}
+\begin{table*}[t]
+\centering
+\caption{Incremental depth adapter ablation on \texttt{seg-large} (504px).}
+\label{tab:depth_ablation}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Configuration & NYUv2 AbsRel / $\delta_1$ & KITTI AbsRel / $\delta_1$ & DA-2K & Params \\
+\midrule
+DPT decoder only & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
++ Encoder LoRA ($r{=}16$) & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
++ Residual adapters ($r{=}64$) & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
++ RoPE \texttt{SceneAttention} + \texttt{CrossStageMixer} & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
++ \texttt{RGBSidePyramid} + \texttt{RGBResidualRefiner} + \texttt{GlobalFiLM} & 0.0718 / 93.80\% & 0.0966 / 88.73\% & 92.84\% & 6.82M \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Prompt Head and ZSD Ablations}
+\begin{itemize}
+    \item Source: \texttt{docs/zero-shot-ablation.md}.
+    \item Factors: resolution sweep, synonym mapping, federated negatives, mixup weight, logit-scale cap, rejected designs.
+\end{itemize}
+
+\subsection{Multi-Seed Variance}
+\begin{table}[t]
+\centering
+\caption{Multi-seed stability across released configurations.}
+\label{tab:seeds}
+\small
+\begin{tabular}{llcc}
+\toprule
+Task & Model & Seeds & Mean $\pm$ std \\
+\midrule
+Depth & \texttt{seg-nano} / \texttt{seg-large} & \TODO{3 seeds} & \TODO{} \\
+ZSD & \texttt{seg-nano} / \texttt{seg-large} & \TODO{3 seeds} & \TODO{} \\
+\bottomrule
+\end{tabular}
+\end{table}

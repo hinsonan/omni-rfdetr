@@ -403,7 +403,9 @@ Depth-path weights in FP32. Omni totals include the frozen RF-DETR base; the ada
 
 ### Throughput and latency
 
-Raw tensor-forward latency and throughput on an NVIDIA RTX 5090, PyTorch, batch sizes 1 and 16, dynamic batch, 3 warmup iterations and 15 timed iterations. Timings exclude image loading and output postprocessing. Measurements are single-run on a shared GPU and will vary with driver, batch shape and system load.
+Raw tensor-forward latency and throughput, PyTorch, batch sizes 1 and 16, dynamic batch, 3 warmup iterations and 15 timed iterations. Timings exclude image loading and output postprocessing. Measurements are single-run on a shared GPU and will vary with driver, batch shape and system load.
+
+- **Benchmark machine:** NVIDIA GeForce RTX 5090 (32 GB VRAM, driver `620.70.06`), Intel Core Ultra 9 285K (24 cores), 62 GiB RAM, CUDA `13.2`, PyTorch `2.14.1+cu132`.
 
 #### Prompt
 

@@ -25,23 +25,44 @@
 \def\confYear{2027}
 
 %%%%%%%%% TITLE - PLEASE UPDATE
-\title{Omni-RF-DETR: Frozen-Base Multi-Task Adapters for Real-Time Detection, Segmentation, Relative Depth, and Open-Vocabulary Detection}
+\title{Omni-RF-DETR: Parameter-Efficient, Non-Destructive Multi-Task Adaptation of Frozen RF-DETR}
 
 %%%%%%%%% AUTHORS - PLEASE UPDATE
 \author{
-\TODO{Author One}\\
-\TODO{Institution / affiliation}\\
-{\tt\small \TODO{email@example.org}}
-\and
-\TODO{Author Two}\\
-\TODO{Institution / affiliation}\\
-{\tt\small \TODO{email@example.org}}
+Andrew Hinson\\
+Independent Researcher\\
+Adjunct Instructor, Freed-Hardeman University\\
+{\tt\small hinsonan@gmail.com \quad ahinson@fhu.edu}
 }
+
+%%%%%%%%% TITLE HEADER (standard black, top and bottom rules)
+\makeatletter
+\def\@maketitle{%
+  \newpage
+  \null
+  \vskip 0.22in
+  \begin{center}
+    \rule{\textwidth}{0.8pt}\par
+    \vspace{9pt}
+    {\Large\bfseries \@title \par}
+    \vspace{9pt}
+    \rule{\textwidth}{0.8pt}\par
+    \vspace{10pt}
+    {\large\bfseries Andrew Hinson\par}
+    \vspace{3pt}
+    {\small Independent Researcher\par}
+    {\small Adjunct Instructor, Freed-Hardeman University\par}
+    \vspace{2pt}
+    {\small\ttfamily hinsonan@gmail.com \quad ahinson@fhu.edu\par}
+  \end{center}
+  \input{sec/0_abstract}
+  \vspace*{7pt}
+}
+\makeatother
 
 \begin{document}
 \maketitle
 \input{fig/teaser}
-\input{sec/0_abstract}
 \input{sec/1_intro}
 \input{sec/2_related_work}
 \input{sec/3_method}

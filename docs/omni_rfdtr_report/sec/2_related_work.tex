@@ -1,14 +1,22 @@
 \section{Related Work}
 \label{sec:related}
 
-\subsection{RF-DETR and Real-Time Detection/Segmentation}
-\TODO{Position Omni-RF-DETR relative to RF-DETR, DETR-family real-time detectors, and promptable/mask segmentation heads. Emphasize that we preserve the frozen base rather than proposing a new detector.}
+\subsection{Real-Time Transformer Detection and Segmentation}
+\begin{itemize}
+    \item RF-DETR family (frozen \texttt{seg-nano} and \texttt{seg-large} backbones).
+\end{itemize}
 
-\subsection{Parameter-Efficient Adaptation and Multi-Task Systems}
-\TODO{Discuss adapters, LoRA, frozen-backbone multi-task learning, and why zero-regression parity matters in practical deployments.}
+\subsection{Parameter-Efficient and Non-Destructive Adaptation}
+\begin{itemize}
+    \item LoRA, residual side-stream adapters, and inference-time weight folding.
+\end{itemize}
 
-\subsection{Monocular Relative Depth and Foundation-Model Distillation}
-\TODO{Discuss monocular relative depth, depth foundation models, and distillation from a larger teacher into a compact detector-attached adapter.}
+\subsection{Open-Vocabulary and Prompted Detection}
+\begin{itemize}
+    \item YOLO-Worldv2, YOLOE, and SigLIP2 text/visual prototype banks.
+\end{itemize}
 
-\subsection{Open-Vocabulary Detection}
-\TODO{Discuss YOLO-World/YOLOE and LVIS OVD protocols. Explicitly distinguish full end-to-end training on large external grounding data from our frozen-base base-only prompt-head adaptation.}
+\subsection{Monocular Relative Depth Distillation}
+\begin{itemize}
+    \item Depth Anything V2 DPT decoder and Depth Anything 3 (\texttt{DA3MONO-LARGE}) pseudo-label teacher.
+\end{itemize}
