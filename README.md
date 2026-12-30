@@ -29,27 +29,27 @@ One self-contained model folder can carry the base plus every adapter, a combine
 
 ## Inference examples
 
-Each strip shows five inference examples using the `seg-large` bundle with its frozen RF-DETR base and attached adapters.
+Each image shows three inference examples using the `seg-large` bundle with its frozen RF-DETR base and attached adapters. The top row is the original input and the bottom row is the model output.
 
 <p align="center">
-  <img src="docs/images/detection-segmentation.png" alt="Five frozen RF-DETR detection and instance segmentation examples from LVIS test and COCO" width="75%">
+  <img src="docs/images/detection-segmentation.jpg" alt="Three frozen RF-DETR detection and instance segmentation examples from LVIS test and COCO" width="65%">
 </p>
 <p align="center"><em>Frozen base: detection and instance segmentation with unchanged RF-DETR box and mask outputs.</em></p>
 
 <p align="center">
-  <img src="docs/images/relative-depth.png" alt="Five relative inverse depth maps" width="75%">
+  <img src="docs/images/relative-depth.jpg" alt="Three relative inverse depth map pairs" width="65%">
 </p>
 <p align="center"><em>Depth adapter: relative inverse depth at the original image size, brighter and warmer = nearer. Experimental and not metric depth.</em></p>
 
 <p align="center">
-  <img src="docs/images/zero-shot.png" alt="Five zero-shot detection and segmentation examples from LVIS test and COCO" width="75%">
+  <img src="docs/images/zero-shot.jpg" alt="Three zero-shot detection and segmentation examples from LVIS test and COCO" width="65%">
 </p>
-<p align="center"><em>Zero-shot adapter: class names only, mixing LVIS test and COCO images. Shown classes are <code>dinghy</code>, <code>roller_skate</code>, <code>dog</code>, and <code>cat</code>.</em></p>
+<p align="center"><em>Zero-shot adapter: class names only, mixing LVIS test and COCO images. Shown classes are <code>dinghy</code>, <code>roller_skate</code>, and <code>bus</code>.</em></p>
 
 <p align="center">
-  <img src="docs/images/few-shot.png" alt="Five few-shot detection and segmentation examples from LVIS test and COCO" width="75%">
+  <img src="docs/images/few-shot.jpg" alt="Three few-shot detection and segmentation examples from LVIS test and COCO" width="65%">
 </p>
-<p align="center"><em>Few-shot adapter: one boxed <code>dog</code> support example, evaluated on a mix of LVIS test and COCO query images.</em></p>
+<p align="center"><em>Few-shot adapter: one boxed support example per class for <code>train</code>, <code>cat</code>, and <code>pizza</code>, evaluated on a mix of LVIS test and COCO query images.</em></p>
 
 ## Contents
 
@@ -73,7 +73,7 @@ Each strip shows five inference examples using the `seg-large` bundle with its f
   - [Fine-tune the depth adapter](#fine-tune-the-depth-adapter)
   - [Fine-tune a zero-shot adapter](#fine-tune-a-zero-shot-adapter)
 - [Merge separately trained adapters](#merge-separately-trained-adapters)
-- [Results](#results)
+- [Metrics](#metrics)
 - [Documentation map](#documentation-map)
 - [Credits and license](#credits-and-license)
 
@@ -660,16 +660,54 @@ prediction = model.predict("image.jpg", tasks={"det", "seg", "depth"})
 
 The zero-shot prompt head is attached to the same model; call `prompt_det` / `prompt_seg` with a prepared text bank, as in [notebooks/zero-shot-inference.ipynb](notebooks/zero-shot-inference.ipynb). `pytorch_models/omni_rfdetr.pt` can also be loaded alone with `load_omni_checkpoint(...)`. See [Packaged models and ONNX](#packaged-models-and-onnx) and the [model bundle guide](src/omni/models/README.md) for all flags, Python API and upload steps.
 
-## Results
+## Metrics
 
-Verified retained zero-shot checkpoints on the OV-LVIS v1 held-out protocol (federated box AP):
+### LVIS zero-shot detection
+
+Federated box AP on the held-out OV-LVIS v1 protocol. Training uses base classes only, and checkpoint selection uses training-split validation only, never held-out LVIS.
 
 | Model | Input | Epochs | Gen AP | APr | Novel AP |
 |---|---:|---:|---:|---:|---:|
-| v17 `seg-nano` | 576 | 20 | 19.20 | 13.98 | 16.77 |
-| **v18 `seg-large`** | **504** | **20** | **20.70** | **15.85** | **19.30** |
+| `seg-nano` (v17) | 576 | 20 | 19.20 | 13.98 | 16.77 |
+| `seg-large` | TBD | TBD | TBD | TBD | TBD |
 
-The 20-epoch `seg-large` 504px checkpoint is the strongest retained model. See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the protocol, resolution sweep, rejected ideas, and comparison with YOLO-World and YOLOE, including their different training data and evaluation splits.
+The `seg-large` row is a placeholder for the final large-model evaluation. See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the protocol, resolution sweep, rejected ideas, and comparison with YOLO-World and YOLOE, including their different training data and evaluation splits.
+
+### Depth
+
+Held-out relative depth benchmarks. Values are AbsRel / δ1, with DA-2K pair accuracy. Depth is relative inverse depth, not metric depth, and checkpoint selection uses training-split validation only.
+
+| Model | Input | NYUv2 | KITTI | DIODE | DA-2K Pair Acc |
+|---|---:|---:|---:|---:|---:|
+| `seg-nano` + depth adapter | 312 | 0.0753 / 93.38% | 0.1019 / 87.73% | 0.2429 / 78.75% | 90.57% |
+| `seg-large` + depth adapter | 504 | TBD | TBD | TBD | TBD |
+| `DA3MONO-LARGE` teacher | 504 | 0.0592 / 95.17% | 0.0877 / 89.99% | 0.2244 / 81.05% | 95.89% |
+
+### Throughput and latency
+
+Raw tensor-forward latency and throughput on an NVIDIA RTX 5090, PyTorch, batch sizes 1 and 16, dynamic batch, 3 warmup iterations and 15 timed iterations. Timings exclude image loading and output postprocessing. Measurements are single-run on a shared GPU and will vary with driver, batch shape and system load.
+
+#### Prompt
+
+Prepared-text-bank `prompt_det` path:
+
+| Model | Input | Precision | Latency B=1 (ms) | Throughput B=1 (img/s) | Throughput B=16 (img/s) |
+|---|---:|---|---:|---:|---:|
+| `seg-nano` | 576 | fp32 | 9.81 | 100.8 | 191.5 |
+| `seg-nano` | 576 | bf16 | 6.38 | 155.5 | 486.6 |
+| `seg-large` | 504 | fp32 | 6.27 | 156.9 | 375.8 |
+| `seg-large` | 504 | bf16 | 6.84 | 144.4 | 655.3 |
+
+#### Depth
+
+| Model | Input | Precision | Latency B=1 (ms) | Throughput B=1 (img/s) | Throughput B=16 (img/s) |
+|---|---:|---|---:|---:|---:|
+| `seg-nano` | 312 | fp32 | 3.65 | 271.1 | 539.0 |
+| `seg-nano` | 312 | bf16 | 4.26 | 230.7 | 822.8 |
+| `seg-large` | 504 | fp32 | 6.39 | 155.4 | 203.2 |
+| `seg-large` | 504 | bf16 | 4.81 | 206.4 | 322.5 |
+| `DA3MONO-LARGE` | 504 | fp32 | 28.99 | 34.5 | 38.8 |
+| `DA3MONO-LARGE` | 504 | bf16 | 9.06 | 110.4 | 119.4 |
 
 ## Documentation map
 
