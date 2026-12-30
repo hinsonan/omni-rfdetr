@@ -670,9 +670,9 @@ Federated box AP on the held-out OV-LVIS v1 protocol. Training uses base classes
 | Model | Input | Epochs | Gen AP | APr | Novel AP |
 |---|---:|---:|---:|---:|---:|
 | `seg-nano` (v17) | 576 | 20 | 19.20 | 13.98 | 16.77 |
-| `seg-large` | TBD | TBD | TBD | TBD | TBD |
+| `seg-large` (v18) | 504 | 20 | 20.70 | 15.85 | 19.30 |
 
-The `seg-large` row is a placeholder for the final large-model evaluation. See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the protocol, resolution sweep, rejected ideas, and comparison with YOLO-World and YOLOE, including their different training data and evaluation splits.
+See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the protocol, resolution sweep, rejected ideas, and comparison with YOLO-World and YOLOE, including their different training data and evaluation splits.
 
 ### Depth
 
@@ -681,7 +681,7 @@ Held-out relative depth benchmarks. Values are AbsRel / δ1, with DA-2K pair acc
 | Model | Input | NYUv2 | KITTI | DIODE | DA-2K Pair Acc |
 |---|---:|---:|---:|---:|---:|
 | `seg-nano` + depth adapter | 312 | 0.0753 / 93.38% | 0.1019 / 87.73% | 0.2429 / 78.75% | 90.57% |
-| `seg-large` + depth adapter | 504 | TBD | TBD | TBD | TBD |
+| `seg-large` + depth adapter | 504 | 0.0718 / 93.80% | 0.0966 / 88.73% | 0.2365 / 79.15% | 92.84% |
 | `DA3MONO-LARGE` teacher | 504 | 0.0592 / 95.17% | 0.0877 / 89.99% | 0.2244 / 81.05% | 95.89% |
 
 ### Throughput and latency
@@ -696,8 +696,8 @@ Prepared-text-bank `prompt_det` path:
 |---|---:|---|---:|---:|---:|
 | `seg-nano` | 576 | fp32 | 9.81 | 100.8 | 191.5 |
 | `seg-nano` | 576 | bf16 | 6.38 | 155.5 | 486.6 |
-| `seg-large` | 504 | fp32 | 6.27 | 156.9 | 375.8 |
-| `seg-large` | 504 | bf16 | 6.84 | 144.4 | 655.3 |
+| `seg-large` | 504 | fp32 | 6.26 | 157.7 | 363.2 |
+| `seg-large` | 504 | bf16 | 6.92 | 144.1 | 636.8 |
 
 #### Depth
 
@@ -705,8 +705,8 @@ Prepared-text-bank `prompt_det` path:
 |---|---:|---|---:|---:|---:|
 | `seg-nano` | 312 | fp32 | 3.65 | 271.1 | 539.0 |
 | `seg-nano` | 312 | bf16 | 4.26 | 230.7 | 822.8 |
-| `seg-large` | 504 | fp32 | 6.39 | 155.4 | 203.2 |
-| `seg-large` | 504 | bf16 | 4.81 | 206.4 | 322.5 |
+| `seg-large` | 504 | fp32 | 6.64 | 151.0 | 197.4 |
+| `seg-large` | 504 | bf16 | 4.72 | 209.4 | 310.6 |
 | `DA3MONO-LARGE` | 504 | fp32 | 28.99 | 34.5 | 38.8 |
 | `DA3MONO-LARGE` | 504 | bf16 | 9.06 | 110.4 | 119.4 |
 
