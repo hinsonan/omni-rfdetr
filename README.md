@@ -368,7 +368,12 @@ For context, reported external numbers (author-reported, not locally reproduced;
 | YOLO-Worldv2 S / M / L | O365 + GoldG | LVIS v1 val | 17.3 / 23.5 / 26.0 | 11.3 / 17.1 / 18.6 |
 | YOLOE-v8/11 S / M / L | O365 + GoldG + GQA/Flickr | LVIS minival | 27.5-35.9 | 21.4-33.2 |
 
-What sets Omni apart is not raw open-vocabulary AP against larger standalone detectors. It keeps the RF-DETR Seg base frozen and adds zero-shot detection and segmentation through a 1.29M-parameter prompt head trained on LVIS base classes only, while preserving bit-identical fixed-class detection and segmentation. The same base and bundle also serve prompted/few-shot detection and segmentation and relative depth. See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the full tables, protocol, resolution sweep, rejected ideas, and YOLO-World/YOLOE caveats.
+What sets Omni apart is not raw open-vocabulary AP against larger standalone detectors:
+- **Frozen shared backbone:** Keeps the RF-DETR Seg base frozen and preserves bit-identical fixed-class detection and segmentation.
+- **Tiny adapter:** Adds zero-shot detection and segmentation through a 1.29M-parameter prompt head trained on LVIS base classes only.
+- **One bundle, multiple modes:** The same base and bundle also serve prompted/few-shot detection and segmentation and relative depth.
+
+See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the full tables, protocol, resolution sweep, rejected ideas, and YOLO-World/YOLOE caveats.
 
 ### Depth
 
@@ -379,6 +384,12 @@ Held-out relative depth benchmarks. Values are AbsRel / δ1, with DA-2K pair acc
 | `seg-nano` + depth adapter | 312 | 0.0753 / 93.38% | 0.1019 / 87.73% | 0.2429 / 78.75% | 90.57% |
 | `seg-large` + depth adapter | 504 | 0.0718 / 93.80% | 0.0966 / 88.73% | 0.2365 / 79.15% | 92.84% |
 | `DA3MONO-LARGE` teacher | 504 | 0.0592 / 95.17% | 0.0877 / 89.99% | 0.2244 / 81.05% | 95.89% |
+
+What sets Omni apart for depth is efficiency on a shared backbone:
+- **No second large model:** Attaches a 6.82M-parameter depth adapter to the same frozen RF-DETR Seg base already serving detection, segmentation, and zero-shot/few-shot prompting, instead of running a separate 334.17M-parameter depth model alongside your detector.
+- **Lower VRAM footprint:** Shrinks the depth-path weights to 161.9 MB (`seg-nano`) or 172.5 MB (`seg-large`) in FP32 compared to 1,336.7 MB for `DA3MONO-LARGE` (~7.7x to 8.3x smaller), with one shared backbone across all tasks.
+- **Faster inference:** At the same 504px resolution on an RTX 5090, `seg-large` is ~1.9x faster at B=1 and ~2.6x higher throughput at B=16 in bf16 (~4.4x and ~5.1x in fp32).
+- **Strong accuracy retention:** Stays within 1.3 to 1.9 δ1 points of the teacher on NYUv2, KITTI, and DIODE (93.80% / 88.73% / 79.15%) and reaches 92.84% pair accuracy on DA-2K.
 
 ### Model size
 
