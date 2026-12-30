@@ -92,7 +92,7 @@ manifest = build_model_bundle(
     "releases/omni-seg-large-all",
     depth_checkpoint="checkpoints/v4-large-enc/best_model.pt",
     prompt_checkpoint="runs/detection/.../best_model.pt",
-    prompt_evals=["runs/eval/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20-zsd"],
+    prompt_evals=["runs/eval/lvis-v1-ovd-seg-large-prompt-head-e20-zsd"],
 )
 loaded = load_model_bundle("releases/omni-seg-large-all", device="cuda")
 model = loaded.model

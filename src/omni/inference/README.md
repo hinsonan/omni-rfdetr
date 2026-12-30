@@ -56,7 +56,7 @@ omni inference export --out-dir exports/ \
   --batch-sizes 1 8 16 --dynamic-batch \
   --variant seg-large \
   --depth-checkpoint checkpoints/v4-large-enc/best_model.pt \
-  --prompt-checkpoint runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20/checkpoints/best_model/best_model.pt
+  --prompt-checkpoint runs/detection/lvis-v1-ovd-seg-large-prompt-head-e20/checkpoints/best_model/best_model.pt
 ```
 
 Artifacts are named `<path_group>_b<B>.<format>` for static batch sizes and
@@ -99,7 +99,7 @@ Export behavior:
 omni inference benchmark \
   --variant seg-large \
   --depth-checkpoint checkpoints/v4-large-enc/best_model.pt \
-  --prompt-checkpoint runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20/checkpoints/best_model/best_model.pt \
+  --prompt-checkpoint runs/detection/lvis-v1-ovd-seg-large-prompt-head-e20/checkpoints/best_model/best_model.pt \
   --paths depth --paths zsd \
   --runtimes raw compile torchscript onnx \
   --batch-sizes 1 8 16 --dynamic-batch \
@@ -145,7 +145,7 @@ from omni.inference import benchmark_paths, export_paths
 loaded = load_omni_model(
     "seg-large",
     depth_checkpoint="checkpoints/v4-large-enc/best_model.pt",
-    prompt_checkpoint="runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20/checkpoints/best_model/best_model.pt",
+    prompt_checkpoint="runs/detection/lvis-v1-ovd-seg-large-prompt-head-e20/checkpoints/best_model/best_model.pt",
 )
 report = benchmark_paths(
     loaded.model,

@@ -6,9 +6,9 @@ At evaluation the class bank is swapped for novel class names, so no novel
 training image is needed. The same checkpoint serves few-shot evaluation: support
 prototypes are blended with text vectors, with no second training run.
 
-- Data preparation & formats: [../data/README.md](../data/README.md#detection-datasets-zero-shot-and-few-shot)
+- Data preparation & formats: [../data/detection/README.md](../data/detection/README.md)
 - Sibling depth head: [../depth/README.md](../depth/README.md) ([training/README.md](../depth/training/README.md))
-- Interactive visual explainer: [../../../docs/zsd-explainer.html](../../../docs/zsd-explainer.html)
+- Interactive model explorer & guide: [../../../docs/omni-rfdetr-model-explorer-and-guide.html](../../../docs/omni-rfdetr-model-explorer-and-guide.html)
 
 ```mermaid
 flowchart TD
@@ -58,7 +58,7 @@ Only the prompt head (adapter, log-temperature and logit bias) trains. Novel cla
 
 ## Prerequisites
 
-Build a detection dataset first (see [data README](../data/README.md#detection-datasets-zero-shot-and-few-shot)).
+Build a detection dataset first (see [detection data README](../data/detection/README.md)).
 
 - `train/` and `valid/` are base-only and disjoint, each with an index.
 - `test/` (optional) holds novel images. Few-shot datasets also publish `support.jsonl` and `query.jsonl`.
@@ -341,17 +341,21 @@ the historical negative results and external comparison tables. Removed
 experimental code (decoder adapters/LoRA and proposal sidecars) is documented
 there but is no longer part of the runtime or CLI.
 
-The current implementation is the **v13 prompt-head** path: query-gated
-region/query fusion, query-to-text cross-attention, and the 9-template text bank
-(generalized box AP 16.21, APr 13.36 at 5 epochs on `seg-nano`).
+The current implementation uses the prompt-head path: query-gated region/query
+fusion, query-to-text cross-attention, multi-level encoder fusion, a residual text
+adapter, learned per-template weighting, and the 9-template text bank (1.29M
+trainable parameters). See the top-level [README](../../../README.md#metrics) and
+[ablation record](../../../docs/zero-shot-ablation.md) for current `seg-nano`
+and `seg-large` metrics.
 
 ## Notebooks
 
 In the top-level `notebooks/` directory:
+- `inference.ipynb`: unified PyTorch inference across `det`, `seg`, `depth`, `prompt_det`, `prompt_seg`, and combined modes.
+- `inference-onnx.ipynb`: ONNX Runtime equivalent using a packaged `omni_rfdetr.onnx` bundle.
 - `zero-shot-inference.ipynb`: trained adapter, arbitrary class list, generalized.
+- `zero-shot-comparison.ipynb`: pretrained COCO head vs adapted zero-shot prompt head and parameter sweeps.
 - `few-shot-inference.ipynb`: support prototypes, alpha sweep, shots curve.
-- `detection-modes.ipynb`: `det`, `seg`, `depth`, `prompt_det`, `prompt_seg`, combined.
-- `detection-training.ipynb`: `train detect` then `eval detect`.
 
 ## Limitations
 

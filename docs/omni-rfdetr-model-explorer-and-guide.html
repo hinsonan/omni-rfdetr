@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Omni-RF-DETR · Zero-Shot Detection Explorer</title>
+<title>Omni-RF-DETR · Model Explorer &amp; Guide</title>
 <style>
 :root {
   --bg: #0a0f1d;
@@ -367,13 +367,18 @@ button.code-mini, a.code-mini { text-decoration: none; }
     <div class="brand">
       <div class="brand-mark">O</div>
       <div>
-        <h1>Zero-Shot Explorer</h1>
-        <small>Omni-RF-DETR · ZSD / OV-LVIS</small>
+        <h1>Model Explorer</h1>
+        <small>Omni-RF-DETR · Nano &amp; Large · Depth + ZSD</small>
       </div>
     </div>
     <div class="nav-group">Learn the system</div>
     <nav id="nav">
       <button class="nav-link active" data-target="overview"><span class="ico">◎</span> Big picture</button>
+      <button class="nav-link" data-target="models-graph"><span class="ico">◈</span> Nano &amp; Large graphs</button>
+      <div class="nav-group">Depth adapter</div>
+      <button class="nav-link" data-target="depth-arch"><span class="ico">▤</span> Depth architecture</button>
+      <button class="nav-link" data-target="depth-math"><span class="ico">∇</span> Depth loss &amp; math</button>
+      <div class="nav-group">Zero-shot &amp; prompt head</div>
       <button class="nav-link" data-target="pipeline"><span class="ico">→</span> Model flow</button>
       <button class="nav-link" data-target="code-graph"><span class="ico">⌘</span> Graph &amp; code</button>
       <button class="nav-link" data-target="pieces"><span class="ico">⬡</span> Prompt head pieces</button>
@@ -399,7 +404,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
     <section class="section active" id="overview">
       <div class="hero">
         <div class="kicker">Interactive field guide</div>
-        <h2>How Omni-RF-DETR does open-vocabulary detection</h2>
+        <h2>Omni-RF-DETR: one frozen base, snap-on perception heads</h2>
         <p>
           Omni-RF-DETR keeps a pretrained <strong>RF-DETR Seg</strong> detector (Seg-nano or Seg-large) completely frozen,
           then trains a small sibling <strong>prompt head</strong> that aligns its object queries with frozen
@@ -412,11 +417,11 @@ button.code-mini, a.code-mini { text-decoration: none; }
       <div class="grid g4" style="margin-bottom:16px">
         <div class="card">
           <div class="metric" style="color:var(--green)">20.70</div>
-          <div class="metric-label">v18 20-epoch seg-large · 504px · LVIS box AP</div>
+          <div class="metric-label">seg-large · 504px · LVIS Gen AP</div>
         </div>
         <div class="card">
           <div class="metric" style="color:var(--cyan)">15.85</div>
-          <div class="metric-label">v18 20-epoch generalized APr (rare classes)</div>
+          <div class="metric-label">seg-large · generalized APr (rare classes)</div>
         </div>
         <div class="card">
           <div class="metric" style="color:var(--purple)">1.29M</div>
@@ -1474,6 +1479,313 @@ button.code-mini, a.code-mini { text-decoration: none; }
       <span>Omni-RF-DETR · Zero-shot detection explainer · data snapshot from repo runs and <span class="mono">docs/zero-shot-ablation.md</span></span>
       <span>Frozen base · one forward pass · prompt-head only</span>
     </div>
+
+    <!-- NANO & LARGE ARCHITECTURE GRAPHS -->
+    <section class="section" id="models-graph">
+      <div class="kicker">Architecture comparison</div>
+      <h2 class="title">seg-nano &amp; seg-large model graphs</h2>
+      <p class="lede">
+        Both released bundles wrap a frozen <strong>RF-DETR Seg</strong> backbone and attach two independent sibling heads:
+        a <strong>6.82M-param depth adapter</strong> (encoder side-stream + DA-V2 Small DPT decoder) and a
+        <strong>1.29M-param prompt head</strong> (zero-shot &amp; few-shot detection/segmentation).
+        Fixed-class <code>det</code> and <code>seg</code> outputs stay bit-identical.
+      </p>
+
+      <div class="btn-row" style="margin-bottom:14px" id="variant-tabs">
+        <button class="btn active" data-variant="both">Side by side</button>
+        <button class="btn" data-variant="nano">seg-nano (576 / 312px)</button>
+        <button class="btn" data-variant="large">seg-large (504 / 504px)</button>
+      </div>
+
+      <div class="grid g2" id="variant-graphs">
+        <!-- NANO GRAPH -->
+        <div class="card" data-vcard="nano">
+          <h3><span>seg-nano</span> <span class="tag frozen">100 queries</span> <span class="tag trainable">576px det/prompt · 312px depth</span></h3>
+          <svg viewBox="0 0 560 400" width="100%" style="display:block;margin-top:8px">
+            <defs>
+              <marker id="ar-n" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#4dd9ff"/>
+              </marker>
+              <marker id="ar-ng" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#5ce6a0"/>
+              </marker>
+              <marker id="ar-np" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa"/>
+              </marker>
+            </defs>
+            <rect x="150" y="10" width="260" height="44" rx="10" fill="#101a30" stroke="#4dd9ff" stroke-width="1.5"/>
+            <text x="280" y="29" text-anchor="middle" fill="#e8eeff" font-size="12" font-weight="700">Input RGB Image</text>
+            <text x="280" y="45" text-anchor="middle" fill="#9aa9ca" font-size="10">det/prompt: 576×576 · depth: 312×312</text>
+
+            <rect x="170" y="78" width="220" height="58" rx="10" fill="#132440" stroke="#4dd9ff" stroke-width="1.6"/>
+            <text x="280" y="100" text-anchor="middle" fill="#4dd9ff" font-size="10" font-weight="700">FROZEN BASE ENCODER</text>
+            <text x="280" y="116" text-anchor="middle" fill="#e8eeff" font-size="12" font-weight="700">DINOv2 Windowed (12 blocks, 384-d)</text>
+            <text x="280" y="130" text-anchor="middle" fill="#9aa9ca" font-size="10">4 multi-scale maps · patch 12</text>
+            <line x1="280" y1="54" x2="280" y2="76" stroke="#4dd9ff" stroke-width="1.5" marker-end="url(#ar-n)"/>
+
+            <!-- Left branch: Base det/seg -->
+            <rect x="16" y="176" width="160" height="72" rx="10" fill="#101a30" stroke="#4dd9ff" stroke-width="1.2"/>
+            <text x="96" y="196" text-anchor="middle" fill="#4dd9ff" font-size="9.5" font-weight="700">FROZEN HEAD</text>
+            <text x="96" y="213" text-anchor="middle" fill="#e8eeff" font-size="11.5" font-weight="700">RF-DETR Seg Base</text>
+            <text x="96" y="228" text-anchor="middle" fill="#9aa9ca" font-size="9.5">100 queries · 91 COCO logits</text>
+            <text x="96" y="241" text-anchor="middle" fill="#9aa9ca" font-size="9.5">masks: 144×144</text>
+            <path d="M 220 136 L 96 174" stroke="#4dd9ff" stroke-width="1.4" fill="none" marker-end="url(#ar-n)"/>
+
+            <!-- Middle branch: PromptHead -->
+            <rect x="196" y="176" width="168" height="78" rx="10" fill="#141936" stroke="#a78bfa" stroke-width="1.5"/>
+            <text x="280" y="196" text-anchor="middle" fill="#c7b6ff" font-size="9.5" font-weight="700">TRAINABLE · 1.29M</text>
+            <text x="280" y="213" text-anchor="middle" fill="#e8eeff" font-size="11.5" font-weight="700">PromptHead (ZSD / FSOD)</text>
+            <text x="280" y="228" text-anchor="middle" fill="#9aa9ca" font-size="9.5">4-level ROI + gated query fusion</text>
+            <text x="280" y="241" text-anchor="middle" fill="#9aa9ca" font-size="9.5">cross-attn vs 768-d prototypes</text>
+            <line x1="280" y1="136" x2="280" y2="174" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#ar-np)"/>
+
+            <!-- Right branch: DepthHead -->
+            <rect x="384" y="176" width="160" height="78" rx="10" fill="#102420" stroke="#5ce6a0" stroke-width="1.5"/>
+            <text x="464" y="196" text-anchor="middle" fill="#5ce6a0" font-size="9.5" font-weight="700">TRAINABLE · 6.82M</text>
+            <text x="464" y="213" text-anchor="middle" fill="#e8eeff" font-size="11.5" font-weight="700">Depth Side-Stream + DPT</text>
+            <text x="464" y="228" text-anchor="middle" fill="#9aa9ca" font-size="9.5">LoRA r=16 · ResAdapt r=64</text>
+            <text x="464" y="241" text-anchor="middle" fill="#9aa9ca" font-size="9.5">RoPE attn · RGB refiner · FiLM</text>
+            <path d="M 340 136 L 464 174" stroke="#5ce6a0" stroke-width="1.5" fill="none" marker-end="url(#ar-ng)"/>
+
+            <!-- Outputs -->
+            <rect x="16" y="294" width="160" height="58" rx="9" fill="#0b1223" stroke="#263457"/>
+            <text x="96" y="314" text-anchor="middle" fill="#e8eeff" font-size="11" font-weight="700">det / seg outputs</text>
+            <text x="96" y="330" text-anchor="middle" fill="#9aa9ca" font-size="9.5">boxes (B,100,4) · logits (B,100,91)</text>
+            <text x="96" y="343" text-anchor="middle" fill="#9aa9ca" font-size="9.5">masks (B,100,144,144)</text>
+            <line x1="96" y1="248" x2="96" y2="292" stroke="#4dd9ff" stroke-width="1.3" marker-end="url(#ar-n)"/>
+
+            <rect x="196" y="294" width="168" height="58" rx="9" fill="#0b1223" stroke="#263457"/>
+            <text x="280" y="314" text-anchor="middle" fill="#e8eeff" font-size="11" font-weight="700">prompt_det / prompt_seg</text>
+            <text x="280" y="330" text-anchor="middle" fill="#9aa9ca" font-size="9.5">prompt_boxes (B,100,4)</text>
+            <text x="280" y="343" text-anchor="middle" fill="#9aa9ca" font-size="9.5">prompt_scores (B,100,C)</text>
+            <line x1="280" y1="254" x2="280" y2="292" stroke="#a78bfa" stroke-width="1.3" marker-end="url(#ar-np)"/>
+
+            <rect x="384" y="294" width="160" height="58" rx="9" fill="#0b1223" stroke="#263457"/>
+            <text x="464" y="314" text-anchor="middle" fill="#e8eeff" font-size="11" font-weight="700">depth output</text>
+            <text x="464" y="330" text-anchor="middle" fill="#9aa9ca" font-size="9.5">PT: (H,W) original size</text>
+            <text x="464" y="343" text-anchor="middle" fill="#9aa9ca" font-size="9.5">ONNX: (B,576,576) relative inv.</text>
+            <line x1="464" y1="254" x2="464" y2="292" stroke="#5ce6a0" stroke-width="1.3" marker-end="url(#ar-ng)"/>
+
+            <rect x="16" y="366" width="528" height="26" rx="7" fill="#0f182c" stroke="#263457"/>
+            <text x="280" y="383" text-anchor="middle" fill="#9aa9ca" font-size="10">Total depth-path FP32: 40.40M params (161.9 MB) · Combined ONNX: omni_rfdetr.onnx (258.2 MB, opset 17)</text>
+          </svg>
+        </div>
+
+        <!-- LARGE GRAPH -->
+        <div class="card" data-vcard="large">
+          <h3><span>seg-large</span> <span class="tag frozen">200 queries</span> <span class="tag trainable">504px det/prompt &amp; depth</span></h3>
+          <svg viewBox="0 0 560 400" width="100%" style="display:block;margin-top:8px">
+            <defs>
+              <marker id="ar-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#4dd9ff"/>
+              </marker>
+              <marker id="ar-lg" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#5ce6a0"/>
+              </marker>
+              <marker id="ar-lp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa"/>
+              </marker>
+            </defs>
+            <rect x="150" y="10" width="260" height="44" rx="10" fill="#101a30" stroke="#4dd9ff" stroke-width="1.5"/>
+            <text x="280" y="29" text-anchor="middle" fill="#e8eeff" font-size="12" font-weight="700">Input RGB Image</text>
+            <text x="280" y="45" text-anchor="middle" fill="#9aa9ca" font-size="10">shared 504×504 across all tasks</text>
+
+            <rect x="170" y="78" width="220" height="58" rx="10" fill="#132440" stroke="#4dd9ff" stroke-width="1.6"/>
+            <text x="280" y="100" text-anchor="middle" fill="#4dd9ff" font-size="10" font-weight="700">FROZEN BASE ENCODER</text>
+            <text x="280" y="116" text-anchor="middle" fill="#e8eeff" font-size="12" font-weight="700">DINOv2 Windowed (12 blocks, 384-d)</text>
+            <text x="280" y="130" text-anchor="middle" fill="#9aa9ca" font-size="10">4 multi-scale maps · patch 12</text>
+            <line x1="280" y1="54" x2="280" y2="76" stroke="#4dd9ff" stroke-width="1.5" marker-end="url(#ar-l)"/>
+
+            <!-- Left branch -->
+            <rect x="16" y="176" width="160" height="72" rx="10" fill="#101a30" stroke="#4dd9ff" stroke-width="1.2"/>
+            <text x="96" y="196" text-anchor="middle" fill="#4dd9ff" font-size="9.5" font-weight="700">FROZEN HEAD</text>
+            <text x="96" y="213" text-anchor="middle" fill="#e8eeff" font-size="11.5" font-weight="700">RF-DETR Seg Base</text>
+            <text x="96" y="228" text-anchor="middle" fill="#9aa9ca" font-size="9.5">200 queries · 91 COCO logits</text>
+            <text x="96" y="241" text-anchor="middle" fill="#9aa9ca" font-size="9.5">masks: 126×126</text>
+            <path d="M 220 136 L 96 174" stroke="#4dd9ff" stroke-width="1.4" fill="none" marker-end="url(#ar-l)"/>
+
+            <!-- Middle branch -->
+            <rect x="196" y="176" width="168" height="78" rx="10" fill="#141936" stroke="#a78bfa" stroke-width="1.5"/>
+            <text x="280" y="196" text-anchor="middle" fill="#c7b6ff" font-size="9.5" font-weight="700">TRAINABLE · 1.29M</text>
+            <text x="280" y="213" text-anchor="middle" fill="#e8eeff" font-size="11.5" font-weight="700">PromptHead (ZSD / FSOD)</text>
+            <text x="280" y="228" text-anchor="middle" fill="#9aa9ca" font-size="9.5">4-level ROI + gated query fusion</text>
+            <text x="280" y="241" text-anchor="middle" fill="#9aa9ca" font-size="9.5">cross-attn vs 768-d prototypes</text>
+            <line x1="280" y1="136" x2="280" y2="174" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#ar-lp)"/>
+
+            <!-- Right branch -->
+            <rect x="384" y="176" width="160" height="78" rx="10" fill="#102420" stroke="#5ce6a0" stroke-width="1.5"/>
+            <text x="464" y="196" text-anchor="middle" fill="#5ce6a0" font-size="9.5" font-weight="700">TRAINABLE · 6.82M</text>
+            <text x="464" y="213" text-anchor="middle" fill="#e8eeff" font-size="11.5" font-weight="700">Depth Side-Stream + DPT</text>
+            <text x="464" y="228" text-anchor="middle" fill="#9aa9ca" font-size="9.5">LoRA r=16 · ResAdapt r=64 (ckpt)</text>
+            <text x="464" y="241" text-anchor="middle" fill="#9aa9ca" font-size="9.5">RoPE attn · RGB refiner · FiLM</text>
+            <path d="M 340 136 L 464 174" stroke="#5ce6a0" stroke-width="1.5" fill="none" marker-end="url(#ar-lg)"/>
+
+            <!-- Outputs -->
+            <rect x="16" y="294" width="160" height="58" rx="9" fill="#0b1223" stroke="#263457"/>
+            <text x="96" y="314" text-anchor="middle" fill="#e8eeff" font-size="11" font-weight="700">det / seg outputs</text>
+            <text x="96" y="330" text-anchor="middle" fill="#9aa9ca" font-size="9.5">boxes (B,200,4) · logits (B,200,91)</text>
+            <text x="96" y="343" text-anchor="middle" fill="#9aa9ca" font-size="9.5">masks (B,200,126,126)</text>
+            <line x1="96" y1="248" x2="96" y2="292" stroke="#4dd9ff" stroke-width="1.3" marker-end="url(#ar-l)"/>
+
+            <rect x="196" y="294" width="168" height="58" rx="9" fill="#0b1223" stroke="#263457"/>
+            <text x="280" y="314" text-anchor="middle" fill="#e8eeff" font-size="11" font-weight="700">prompt_det / prompt_seg</text>
+            <text x="280" y="330" text-anchor="middle" fill="#9aa9ca" font-size="9.5">prompt_boxes (B,200,4)</text>
+            <text x="280" y="343" text-anchor="middle" fill="#9aa9ca" font-size="9.5">prompt_scores (B,200,C)</text>
+            <line x1="280" y1="254" x2="280" y2="292" stroke="#a78bfa" stroke-width="1.3" marker-end="url(#ar-lp)"/>
+
+            <rect x="384" y="294" width="160" height="58" rx="9" fill="#0b1223" stroke="#263457"/>
+            <text x="464" y="314" text-anchor="middle" fill="#e8eeff" font-size="11" font-weight="700">depth output</text>
+            <text x="464" y="330" text-anchor="middle" fill="#9aa9ca" font-size="9.5">PT: (H,W) original size</text>
+            <text x="464" y="343" text-anchor="middle" fill="#9aa9ca" font-size="9.5">ONNX: (B,504,504) relative inv.</text>
+            <line x1="464" y1="254" x2="464" y2="292" stroke="#5ce6a0" stroke-width="1.3" marker-end="url(#ar-lg)"/>
+
+            <rect x="16" y="366" width="528" height="26" rx="7" fill="#0f182c" stroke="#263457"/>
+            <text x="280" y="383" text-anchor="middle" fill="#9aa9ca" font-size="10">Total depth-path FP32: 43.03M params (172.5 MB) · Combined ONNX: omni_rfdetr.onnx (263.6 MB, opset 17)</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:14px;overflow-x:auto">
+        <h3>Released bundle comparison</h3>
+        <table style="width:100%;border-collapse:collapse;font-size:12.8px">
+          <thead>
+            <tr style="border-bottom:1px solid var(--line);color:var(--muted);text-align:left">
+              <th style="padding:8px">Metric / spec</th>
+              <th style="padding:8px">seg-nano</th>
+              <th style="padding:8px">seg-large</th>
+              <th style="padding:8px">DA3MONO-LARGE teacher</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr style="border-bottom:1px solid #1b2742"><td style="padding:7px 8px">Det / Prompt resolution</td><td style="padding:7px 8px">576×576 (100 queries)</td><td style="padding:7px 8px">504×504 (200 queries)</td><td style="padding:7px 8px">n/a</td></tr>
+            <tr style="border-bottom:1px solid #1b2742"><td style="padding:7px 8px">Depth resolution</td><td style="padding:7px 8px">312×312</td><td style="padding:7px 8px">504×504</td><td style="padding:7px 8px">504×504</td></tr>
+            <tr style="border-bottom:1px solid #1b2742"><td style="padding:7px 8px">LVIS Gen AP / APr / Novel AP</td><td style="padding:7px 8px">19.20 / 13.98 / 16.77</td><td style="padding:7px 8px"><strong>20.70 / 15.85 / 19.30</strong></td><td style="padding:7px 8px">n/a</td></tr>
+            <tr style="border-bottom:1px solid #1b2742"><td style="padding:7px 8px">NYUv2 AbsRel / δ1</td><td style="padding:7px 8px">0.0753 / 93.38%</td><td style="padding:7px 8px">0.0718 / 93.80%</td><td style="padding:7px 8px">0.0592 / 95.17%</td></tr>
+            <tr style="border-bottom:1px solid #1b2742"><td style="padding:7px 8px">KITTI AbsRel / δ1</td><td style="padding:7px 8px">0.1019 / 87.73%</td><td style="padding:7px 8px">0.0966 / 88.73%</td><td style="padding:7px 8px">0.0877 / 89.99%</td></tr>
+            <tr style="border-bottom:1px solid #1b2742"><td style="padding:7px 8px">DIODE AbsRel / δ1</td><td style="padding:7px 8px">0.2429 / 78.75%</td><td style="padding:7px 8px">0.2365 / 79.15%</td><td style="padding:7px 8px">0.2244 / 81.05%</td></tr>
+            <tr style="border-bottom:1px solid #1b2742"><td style="padding:7px 8px">DA-2K pair accuracy</td><td style="padding:7px 8px">90.57%</td><td style="padding:7px 8px">92.84%</td><td style="padding:7px 8px">95.89%</td></tr>
+            <tr style="border-bottom:1px solid #1b2742"><td style="padding:7px 8px">Depth-path total params / FP32 size</td><td style="padding:7px 8px">40.40M (161.9 MB)</td><td style="padding:7px 8px">43.03M (172.5 MB)</td><td style="padding:7px 8px">334.17M (1,336.7 MB)</td></tr>
+            <tr style="border-bottom:1px solid #1b2742"><td style="padding:7px 8px">Prompt logit scale / bias</td><td style="padding:7px 8px">3.2327 / -4.5687</td><td style="padding:7px 8px">3.3451 / -4.5895</td><td style="padding:7px 8px">n/a</td></tr>
+            <tr><td style="padding:7px 8px">Depth bf16 B=1 latency / B=16 img/s (5090)</td><td style="padding:7px 8px">4.26 ms / 822.8</td><td style="padding:7px 8px">4.72 ms / 310.6</td><td style="padding:7px 8px">9.06 ms / 119.4</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- DEPTH ARCHITECTURE -->
+    <section class="section" id="depth-arch">
+      <div class="kicker">Depth adapter</div>
+      <h2 class="title">Depth head &amp; side-stream encoder adapters</h2>
+      <p class="lede">
+        The depth branch predicts <strong>relative inverse depth</strong> (larger = nearer, not meters) using a transferred
+        <strong>Depth Anything V2 Small DPT</strong> decoder fed by four frozen RF-DETR encoder feature maps plus lightweight,
+        zero-initialized depth-only layers. The detector/segmentation path never sees these adapters.
+      </p>
+
+      <div class="grid g3" style="margin-bottom:14px">
+        <div class="card">
+          <h3>EncoderAdapters <span class="tag trainable">side-stream</span></h3>
+          <p class="small muted">Runs parallel depth-only deltas over all 12 frozen DINOv2 blocks (384-d, FFN 1536).</p>
+          <ul class="clean small">
+            <li><strong>LoRA rank:</strong> <code>16</code> on q/k/v/o and MLP projections</li>
+            <li><strong>Residual adapters:</strong> bottleneck rank <code>64</code> before attention &amp; MLP</li>
+            <li><strong>Folding:</strong> merges into linear weights at <code>eval()</code> / ONNX export</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>SceneAttention + CrossStage <span class="tag trainable">global context</span></h3>
+          <p class="small muted">Adds global geometry context on the deepest encoder map before DPT fusion.</p>
+          <ul class="clean small">
+            <li><strong>SceneAttention:</strong> 1 block, 8 heads, 384-d, 2D RoPE</li>
+            <li><strong>CrossStageMixer:</strong> mixes all 4 stages (hidden 32, <strong>29,120</strong> params)</li>
+            <li><strong>GlobalFiLM:</strong> global-token FiLM modulation (hidden 32, <strong>17,568</strong> params)</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>RGB Refiner &amp; Pyramid <span class="tag trainable">sharp edges</span></h3>
+          <p class="small muted">Recovers fine object boundaries lost in low-res patch embeddings.</p>
+          <ul class="clean small">
+            <li><strong>RGBSidePyramid:</strong> 4 finest neck levels (hidden 32, <strong>37,088</strong> params)</li>
+            <li><strong>RGBResidualRefiner:</strong> RGB/Sobel residual (hidden 192, <strong>13,842</strong> params)</li>
+            <li><strong>FeatureAdapter:</strong> per-stage conv adapter (hidden 96)</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="card flat">
+        <h4>Training provenance snapshot (both released depth adapters)</h4>
+        <ul class="clean small">
+          <li><strong>Corpus:</strong> 216,270 RGB images (205,455 train / 10,815 validation holdout), no shipped labels.</li>
+          <li><strong>Teacher:</strong> <code>DA3MONO-LARGE</code> at <code>bf16</code>, <code>da3-upper-bound-504</code>, sky threshold <code>0.3</code>, commit <code>3d835ec1</code>.</li>
+          <li><strong>Recipe:</strong> <code>da-adapt-v3.yaml</code>, 30 epochs, <code>batch_size=8 × accumulation=2</code>, <code>lr=2e-4</code> (<code>lr_preserve=4e-5</code>), <code>ema_decay=0.9995</code>, selected by <code>val_abs_rel_macro</code>.</li>
+          <li><strong>Selected epochs:</strong> <code>seg-nano</code> best epoch <strong>27</strong> (val <code>abs_rel_macro 0.0966</code>); <code>seg-large</code> best epoch <strong>23</strong> (val <code>abs_rel_macro 0.0923</code>).</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- DEPTH LOSS & MATH -->
+    <section class="section" id="depth-math">
+      <div class="kicker">Depth mathematics</div>
+      <h2 class="title">Loss terms, alignment &amp; metrics</h2>
+      <p class="lede">
+        Because DA3 pseudo-labels are <strong>scale- and shift-ambiguous relative inverse depth</strong>, every loss term is
+        designed to be affine-invariant, robust to noisy pixels, and faithful to both global layout and local surface ordering.
+      </p>
+
+      <div class="grid g2">
+        <div class="card math-card">
+          <h3><span class="math-num">1</span> Median / MAD Normalization &amp; Trimmed SSI L1</h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">norm</span> <var>z</var> = (<var>d</var> − median(<var>d</var>)) / max(MAD(<var>d</var>), 10<sup>−2</sup>)</span>
+            <span class="line"><span class="lbl">loss</span> ℒ<sub>SSI</sub> = mean<sub>lowest 80%</sub> |<var>ẑ</var> − <var>z</var>|</span>
+          </div>
+          <p class="why"><strong>Why:</strong> Matches <code>_median_mad</code> / <code>_trimmed_l1</code> in <code>src/omni/depth/training/losses.py</code>. Makes predictions and DA3 targets invariant to unknown scale and offset without a detached OLS fit. Dropping the top 20% residuals (<code>ssi_trim = 0.2</code>) ignores noisy/occluded boundary pixels during training; validation keeps 100% of valid pixels.</p>
+        </div>
+
+        <div class="card math-card">
+          <h3><span class="math-num">2</span> Local-Patch SSI</h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">loss</span> ℒ<sub>local</sub> = mean<sub>valid patches</sub> ℒ<sub>SSI</sub>(<var>d̂</var><sub>p</sub>, <var>d</var><sub>p</sub>)</span>
+          </div>
+          <p class="why"><strong>Why:</strong> Normalizes each patch in a deterministic ~8-tile grid independently (skipping flat patches below <code>0.05 × global MAD</code> or low coverage). Prevents global background scale from washing out fine foreground depth structure. Weight: <code>0.5</code>.</p>
+        </div>
+
+        <div class="card math-card">
+          <h3><span class="math-num">3</span> Multi-Scale Gradient Matching</h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">loss</span> ℒ<sub>grad</sub> = Σ<sub>s=0..3</sub> mean(|∇<sub>x</sub>(<var>ẑ</var><sub>s</sub> − <var>z</var><sub>s</sub>)| + |∇<sub>y</sub>(<var>ẑ</var><sub>s</sub> − <var>z</var><sub>s</sub>)|)</span>
+          </div>
+          <p class="why"><strong>Why:</strong> Computed on a masked 2×2-average pyramid over 4 scales (only where all 4 source pixels are valid). Forces crisp edges and smooth planar slopes. Weight: <code>2.0</code>.</p>
+        </div>
+
+        <div class="card math-card">
+          <h3><span class="math-num">4</span> Sampled Ordinal Ranking Loss</h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">loss</span> ℒ<sub>rank</sub> = mean<sub>(i,j)</sub> softplus((<var>m</var> − sgn(<var>z</var><sub>i</sub>−<var>z</var><sub>j</sub>)(<var>ẑ</var><sub>i</sub>−<var>ẑ</var><sub>j</sub>)) / (<var>τ</var> · <var>σ</var><sub>z</sub>))</span>
+          </div>
+          <p class="why"><strong>Why:</strong> Matches <code>_ranking</code> in <code>losses.py</code>. Directly trains "which pixel is closer?" over <code>4096</code> sampled pairs (35% local radius-4, 50% global quantile-separated, 15% uniform) after dropping near-ties, with margin <code>m = 0.05</code>, temperature <code>τ = 0.3</code>, and detached target std <code>σ<sub>z</sub></code>. Weight: <code>0.5</code>.</p>
+        </div>
+
+        <div class="card math-card">
+          <h3><span class="math-num">5</span> Total Training Objective</h3>
+          <div class="eq green">
+            <span class="line"><span class="lbl">total</span> ℒ = ℒ<sub>SSI</sub> + 0.5·ℒ<sub>local</sub> + 2.0·ℒ<sub>grad</sub> + 0.5·ℒ<sub>rank</sub></span>
+            <span class="line">+ 1.0·ℒ<sub>neg</sub> + 0.1·ℒ<sub>order</sub> + 0.25·ℒ<sub>native</sub></span>
+          </div>
+          <p class="why"><strong>Guards:</strong> <code>ℒ<sub>neg</sub></code> penalizes negative inverse depths; <code>ℒ<sub>order</sub></code> hinges when prediction/target correlation drops below <code>0.1</code> (plus a variance ramp below <code>1e-6</code>); <code>ℒ<sub>native</sub></code> supervises the head's native stride grid when resolutions differ (without ranking or order penalty).</p>
+        </div>
+
+        <div class="card math-card">
+          <h3><span class="math-num">6</span> Evaluation Alignment &amp; Metrics</h3>
+          <div class="eq">
+            <span class="line"><span class="lbl">align</span> <var>d̂</var><sub>aligned</sub> = <var>a</var>·<var>d̂</var> + <var>b</var>  (robust centered OLS, 3 refits)</span>
+            <span class="line"><span class="lbl">AbsRel</span> mean |<var>d̂</var> − <var>d</var>| / <var>d</var> &nbsp;·&nbsp; <span class="lbl">δ1</span> frac(max(<var>d̂</var>/<var>d</var>, <var>d</var>/<var>d̂</var>) &lt; 1.25)</span>
+          </div>
+          <p class="why"><strong>Selection rule:</strong> Checkpoints are selected by training-split <code>val_abs_rel_macro</code> with a <code>0.002</code> guard against aggregate or ordinal regression. Held-out benchmarks (NYUv2, KITTI, DIODE, DA-2K) are never used for selection.</p>
+        </div>
+      </div>
+    </section>
+
   </main>
 </div>
 
@@ -2204,6 +2516,23 @@ button.code-mini, a.code-mini { text-decoration: none; }
     const target = document.getElementById(link.dataset.math);
     if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
   });
+
+
+  /* ---------- nano vs large graph toggle ---------- */
+  const variantTabs = document.getElementById("variant-tabs");
+  if (variantTabs) {
+    variantTabs.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-variant]");
+      if (!btn) return;
+      const mode = btn.dataset.variant;
+      variantTabs.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+      const wrap = document.getElementById("variant-graphs");
+      wrap.classList.toggle("g2", mode === "both");
+      wrap.querySelectorAll("[data-vcard]").forEach((card) => {
+        card.style.display = (mode === "both" || card.dataset.vcard === mode) ? "" : "none";
+      });
+    });
+  }
 
 })();
 </script>

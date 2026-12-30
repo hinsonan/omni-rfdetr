@@ -1,6 +1,6 @@
 # Zero-shot / OV-LVIS ablation record
 
-> Visual walkthrough: [`zsd-explainer.html`](zsd-explainer.html).
+> Interactive model explorer & guide: [`omni-rfdetr-model-explorer-and-guide.html`](omni-rfdetr-model-explorer-and-guide.html).
 
 Concise record of the zero-shot / open-vocabulary detection experiments on
 Omni-RF-DETR. The decoder-adapter, LoRA, and proposal-sidecar code has been
