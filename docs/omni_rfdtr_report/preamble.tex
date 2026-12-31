@@ -16,8 +16,8 @@
 %% caption and (global) spacing overrides
 %%
 \usepackage{caption} %< for "\captionof" commands (teaser)
-% \setlength{\abovecaptionskip}{.5em} % space above caption
-% \setlength{\belowcaptionskip}{1em} % space below caption
+\captionsetup[table]{position=top,aboveskip=0pt,belowskip=6pt}
+\setlength{\stripsep}{12pt plus 2pt minus 2pt}
 
 %%
 %% Inline annotations; for predefined colors, refer to "dvipsnames" in the xcolor package:
@@ -36,7 +36,7 @@
 %% Work harder in optimizing text layout. Typically shrinks text by 1/6 of page, enable
 %% it at the very end of the writing process, when you are just above the page limit.
 %%
-% \usepackage{microtype}
+\usepackage{microtype}
 
 %%
 %% Fine-tune paragraph spacing.
