@@ -1,4 +1,4 @@
-# Omni-RF-DETR: Parameter-Efficient, Non-Destructive Multi-Task Adaptation of Frozen RF-DETR
+# Omni-RF-DETR: Parameter-Efficient Multi-Task Adaptation of Frozen RF-DETR for Zero-Shot Detection and Relative Depth
 
 - **Artifact:** `Omni-RF-DETR` (`seg-nano`, `seg-large`)
 - **Repository:** `https://github.com/hinsonan/omni-rfdetr`

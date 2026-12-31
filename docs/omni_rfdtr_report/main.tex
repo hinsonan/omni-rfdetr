@@ -10,6 +10,7 @@
 
 % Import additional packages in the preamble file, before hyperref
 \input{preamble}
+\usepackage{float}
 
 % It is strongly recommended to use hyperref, especially for the review version.
 % hyperref with option pagebackref eases the reviewers' job.
@@ -25,7 +26,7 @@
 \def\confYear{2027}
 
 %%%%%%%%% TITLE - PLEASE UPDATE
-\title{Omni-RF-DETR: Parameter-Efficient, Non-Destructive Multi-Task Adaptation of Frozen RF-DETR}
+\title{Omni-RF-DETR: Parameter-Efficient Multi-Task Adaptation of Frozen RF-DETR for Zero-Shot Detection and Relative Depth}
 
 %%%%%%%%% AUTHORS - PLEASE UPDATE
 \author{
@@ -55,22 +56,426 @@ Adjunct Instructor, Freed-Hardeman University\\
     \vspace{2pt}
     {\small\ttfamily hinsonan@gmail.com \quad ahinson@fhu.edu\par}
   \end{center}
-  \input{sec/0_abstract}
-  \vspace*{7pt}
+  \vspace{10pt}
 }
 \makeatother
 
 \begin{document}
 \maketitle
+\begin{abstract}
+Multi-task perception (detection, segmentation, open-vocabulary prompting,
+and relative depth) requires large models. Edge-device models such as RF-DETR
+and YOLO typically handle only closed-set tasks, and efficient openly licensed
+multi-task models are scarce. Omni-RF-DETR is a parameter-efficient,
+non-destructive adaptation of one frozen RF-DETR segmentation model. Its adapters add relative inverse depth and zero-shot and
+few-shot detection and segmentation without altering closed-set behavior; tasks
+can be toggled per forward pass. On \texttt{seg-nano}, a
+\texttt{6.82M}-parameter depth adapter comes within 1.8--2.3 points
+of \texttt{334M}-parameter \texttt{DA3MONO-LARGE} in $\delta_1$ threshold
+accuracy on NYUv2, KITTI, and DIODE at $\sim$8.3$\times$ smaller FP32 weights, and a \texttt{1.29M}-parameter
+prompt head reaches 19.20 box AP and 16.77 novel-class AP on OV-LVIS v1. Joint
+detection, segmentation, and depth runs at 141.4 FPS forward-only on an RTX
+5090, with PyTorch and fp32 ONNX exports provided.
+\end{abstract}
+\section{Introduction}
+\label{sec:intro}
+
+\subsection{Motivation}
+\begin{itemize}
+    \item Deploying separate detector, segmenter, OVD, and depth models multiplies VRAM, weights, and latency.
+    \item Fine-tuning a shared backbone risks catastrophic forgetting on fixed-class detection/segmentation.
+\end{itemize}
+
+\subsection{Core Idea}
+\begin{itemize}
+    \item Parameter-efficient, non-destructive multi-task adaptation on one frozen RF-DETR Seg base.
+    \item Fixed-class \texttt{det} / \texttt{seg} outputs remain bit-identical with adapters attached.
+\end{itemize}
+
+\subsection{Contributions}
+\begin{itemize}
+    \item Frozen RF-DETR Seg base with bit-identical \texttt{det} / \texttt{seg} contract.
+    \item \texttt{6.82M}-param depth side-stream + DPT adapter distilled from \texttt{DA3MONO-LARGE}.
+    \item \texttt{1.29M}-param prompt head for zero-shot (text-only) and few-shot (box-exemplar) detection and segmentation.
+    \item Reproducible provenance, validation-only selection, PyTorch + ONNX bundles, and real-time streaming benchmark.
+\end{itemize}
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Real-Time Transformer Detection and Segmentation}
+\begin{itemize}
+    \item RF-DETR family (frozen \texttt{seg-nano} and \texttt{seg-large} backbones).
+\end{itemize}
+
+\subsection{Parameter-Efficient and Non-Destructive Adaptation}
+\begin{itemize}
+    \item LoRA, residual side-stream adapters, and inference-time weight folding.
+\end{itemize}
+
+\subsection{Open-Vocabulary and Prompted Detection}
+\begin{itemize}
+    \item YOLO-Worldv2, YOLOE, and SigLIP2 text/visual prototype banks.
+\end{itemize}
+
+\subsection{Monocular Relative Depth Distillation}
+\begin{itemize}
+    \item Depth Anything V2 DPT decoder and Depth Anything 3 (\texttt{DA3MONO-LARGE}) pseudo-label teacher.
+\end{itemize}
+
+\section{Method}
+\label{sec:method}
+
+\subsection{Frozen Backbone and Non-Destructive Contract}
+\begin{itemize}
+    \item \texttt{seg-nano}: 100 queries, $576\times576$ det/prompt, $312\times312$ depth, $144\times144$ masks.
+    \item \texttt{seg-large}: 200 queries, $504\times504$ all tasks, $126\times126$ masks.
+    \item Zero base parameter updates; fixed-class outputs stay bit-identical.
+\end{itemize}
+
+
+
+\clearpage
 \input{fig/teaser}
-\input{sec/1_intro}
-\input{sec/2_related_work}
-\input{sec/3_method}
-\input{sec/4_experiments}
-\input{sec/5_ablations}
-\input{sec/6_limitations}
-\input{sec/7_release}
-\input{sec/8_conclusion}
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Model parameter counts and artifact sizes for released bundles.}
+\label{tab:arch_params}
+\small
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrr}
+\toprule
+Component & \texttt{seg-nano} & \texttt{seg-large} & Trainable \\
+\midrule
+RF-DETR Seg base (frozen) & 33.58M & 36.21M & No \\
+Depth adapter (DPT + side-stream) & 6.82M & 6.82M & Yes \\
+Prompt head (ZSD / FSOD) & 1.29M & 1.29M & Yes \\
+Queries & 100 & 200 & n/a \\
+Combined ONNX (fp32, opset 17) & 258.2 MB & 263.6 MB & n/a \\
+\bottomrule
+\end{tabular}
+}
+\end{minipage}
+\subsection{Depth Adapter (6.82M Parameters)}
+\begin{itemize}
+    \item \texttt{EncoderAdapters}: 12 frozen DINOv2 blocks (384-d, FFN 1536), LoRA $r{=}16$, residual adapter $r{=}64$, folded at eval/ONNX export.
+    \item \texttt{SceneAttention}: 1 block, 8 heads, 384-d, 2D RoPE.
+    \item \texttt{CrossStageMixer}: 4 stages, hidden 32 (29,120 params).
+    \item \texttt{GlobalFiLM}: hidden 32 (17,568 params).
+    \item \texttt{RGBSidePyramid}: 4 neck levels, hidden 32 (37,088 params).
+    \item \texttt{RGBResidualRefiner}: hidden 192 (13,842 params).
+    \item \texttt{FeatureAdapter}: per-stage conv adapter, hidden 96.
+    \item Decoder: transferred DA-V2 Small DPT head.
+\end{itemize}
+
+
+\subsection{Depth Distillation Objective}
+\begin{itemize}
+    \item Normalization: \texttt{\_median\_mad} with $\max(\mathrm{MAD}(d), 10^{-2})$.
+    \item Trimmed SSI L1 (\texttt{ssi\_trim=0.2}).
+    \item Local-patch SSI ($w{=}0.5$, $\sim$8-tile grid, spread floor $0.05$).
+    \item Multi-scale gradient matching ($w{=}2.0$, 4 scales, L1).
+    \item Sampled ordinal ranking ($w{=}0.5$, 4096 pairs, $m{=}0.05$, $\tau{=}0.3$, denom $\tau\sigma_z$).
+    \item Guards: negative penalty ($w{=}1.0$), order hinge ($w{=}0.1$, corr $<0.1$ + variance ramp $<10^{-6}$), native stride loss ($w{=}0.25$, excludes ranking and order penalty).
+\end{itemize}
+
+\subsection{Prompt Head for Zero-Shot and Few-Shot Detection (1.29M Parameters)}
+\begin{itemize}
+    \item Zero-shot: SigLIP2 (768-d) class-name prototypes with learned per-class template weighting.
+    \item Few-shot / prompted: boxed support crops (\texttt{encode\_support(..., space="siglip2")}).
+    \item Head: 4-level ROI + gated query fusion + cross-attention against prototypes.
+    \item Calibration: \texttt{seg-nano} (\texttt{scale=3.2327}, \texttt{bias=-4.5687}); \texttt{seg-large} (\texttt{scale=3.3451}, \texttt{bias=-4.5895}).
+\end{itemize}
+
+
+\clearpage
+\begin{strip}\centering
+\includegraphics[width=0.86\textwidth]{fig/arch_overview.pdf}
+\captionof{figure}{Side-by-side architecture of \texttt{seg-nano} (left) and \texttt{seg-large} (right). One frozen DINOv2 windowed backbone feeds three sibling branches: the untouched RF-DETR Seg base (bit-identical fixed-class outputs), the \texttt{1.29M} \texttt{PromptHead}, and the \texttt{6.82M} depth side-stream + DPT adapter.}
+\label{fig:arch}
+\end{strip}
+\begin{strip}\centering
+\includegraphics[width=0.86\textwidth]{fig/depth_adapter.pdf}
+\captionof{figure}{Detailed \texttt{6.82M} depth adapter showing parallel \texttt{EncoderAdapters} (LoRA $r{=}16$, residual adapters $r{=}64$, folded at eval/ONNX export), global context modules (\texttt{SceneAttention}, \texttt{CrossStageMixer}, \texttt{GlobalFiLM}), edge-preserving RGB branches (\texttt{RGBSidePyramid}, \texttt{RGBResidualRefiner}), and the transferred DA-V2 Small DPT decoder.}
+\label{fig:depth_arch}
+\end{strip}
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Datasets and Validation-Only Protocol}
+\begin{itemize}
+    \item Depth corpus: \texttt{omni-rfdetr-depth-images} (205,455 train / 10,815 valid RGB; \texttt{DA3MONO-LARGE} teacher, \texttt{da-adapt-v3.yaml}, 30 epochs, selected by \texttt{val\_abs\_rel\_macro}).
+    \item Held-out depth eval (never used for selection): NYUv2, KITTI, DIODE, DA-2K.
+    \item ZSD corpus: \texttt{omni-lvis-v1-ovd-benchmark} (OV-LVIS v1, 97,353 train / 1,987 valid / 19,809 test; 866 base / 337 rare novel; 20 epochs, batch 64).
+    \item Integrity: schema-2 SHA-256 dataset receipts; exact \texttt{support.jsonl}/\texttt{query.jsonl} partition of \texttt{test.jsonl}.
+\end{itemize}
+
+\clearpage
+\begin{strip}\centering
+\includegraphics[width=0.82\textwidth]{fig/prompt_head.pdf}
+\captionof{figure}{Detailed \texttt{1.29M} \texttt{PromptHead} supporting both zero-shot text prompts (class names + learned template weighting) and few-shot boxed support crops (\texttt{encode\_support(..., space="siglip2")}) with 4-level ROI + gated query fusion, cross-attention, and learned logit calibration.}
+\label{fig:prompt_arch}
+\end{strip}
+\begin{strip}\centering
+\captionof{table}{Held-out relative inverse-depth benchmarks (AbsRel / $\delta_1$, threshold accuracy at 1.25; DA-2K pair accuracy). Not metric depth.}
+\label{tab:depth_bench}
+\small
+\begin{tabular}{lrcccc}
+\toprule
+Model & Input & NYUv2 & KITTI & DIODE & DA-2K Pair Acc \\
+\midrule
+\texttt{seg-nano} + depth adapter & 312 & 0.0753 / 93.38\% & 0.1019 / 87.73\% & 0.2429 / 78.75\% & 90.57\% \\
+\texttt{seg-large} + depth adapter & 504 & 0.0718 / 93.80\% & 0.0966 / 88.73\% & 0.2365 / 79.15\% & 92.84\% \\
+\texttt{DA3MONO-LARGE} teacher & 504 & 0.0592 / 95.17\% & 0.0877 / 89.99\% & 0.2244 / 81.05\% & 95.89\% \\
+\bottomrule
+\end{tabular}
+\end{strip}
+\begin{strip}\centering
+\includegraphics[width=0.88\textwidth]{fig/depth_display_scales.jpg}
+\captionof{figure}{Relative inverse-depth display-scale comparison (left to right: linear min-max, percentile 2--98\%, \texttt{log1p}, and 65-bin quantile-equalized \texttt{turbo}). Relative ordering is unchanged.}
+\label{fig:depth_qual}
+\end{strip}
+\clearpage
+\begin{strip}\centering
+\captionof{table}{Depth-path parameter counts, FP32 weight sizes, and measured peak VRAM.}
+\label{tab:size_vram}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Model & Input & Total params & Adapter params & Weights (FP32) & Peak VRAM \\
+\midrule
+\texttt{seg-nano} + depth adapter & 312 & 40.40M & 6.82M & 161.9 MB & \TODO{measure} \\
+\texttt{seg-large} + depth adapter & 504 & 43.03M & 6.82M & 172.5 MB & \TODO{measure} \\
+\texttt{DA3MONO-LARGE} teacher & 504 & 334.17M & standalone & 1,336.7 MB & \TODO{measure} \\
+RF-DETR \texttt{seg-large} + \texttt{DA3MONO-LARGE} & 504 & \TODO{sum} & n/a & \TODO{sum} & \TODO{measure} \\
+\bottomrule
+\end{tabular}
+\end{strip}
+\begin{strip}\centering
+\includegraphics[width=0.98\textwidth]{fig/depth_pareto.pdf}
+\captionof{figure}{Depth efficiency trade-off on RTX 5090 (bf16): NYUv2 $\delta_1$ vs. B=1 latency (left), FP32 depth-path weight size (middle), and B=16 throughput (right).}
+\label{fig:pareto}
+\end{strip}
+\subsection{Relative Depth Benchmarks}
+
+
+\subsection{Model Size, Peak VRAM, and Two-Model Baseline}
+
+\subsection{Throughput, Latency, and Real-Time Video Streaming}
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Depth-path raw tensor-forward latency and throughput (RTX 5090, PyTorch).}
+\label{tab:depth_perf}
+\small
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrccc}
+\toprule
+Model & In & Prec & B=1 (ms) & B=16 (img/s) \\
+\midrule
+\texttt{seg-nano} & 312 & fp32 & 3.65 & 539.0 \\
+\texttt{seg-nano} & 312 & bf16 & 4.26 & 822.8 \\
+\texttt{seg-large} & 504 & fp32 & 6.64 & 197.4 \\
+\texttt{seg-large} & 504 & bf16 & 4.72 & 310.6 \\
+\texttt{DA3MONO-LARGE} & 504 & fp32 & 28.99 & 38.8 \\
+\texttt{DA3MONO-LARGE} & 504 & bf16 & 9.06 & 119.4 \\
+\bottomrule
+\end{tabular}
+}
+\end{minipage}
+
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Prompt-path (\texttt{prompt\_det}) latency and throughput (RTX 5090, PyTorch).}
+\label{tab:prompt_perf}
+\small
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrccc}
+\toprule
+Model & In & Prec & B=1 (ms) & B=16 (img/s) \\
+\midrule
+\texttt{seg-nano} & 576 & fp32 & 9.81 & 191.5 \\
+\texttt{seg-nano} & 576 & bf16 & 6.38 & 486.6 \\
+\texttt{seg-large} & 504 & fp32 & 6.26 & 363.2 \\
+\texttt{seg-large} & 504 & bf16 & 6.92 & 636.8 \\
+\bottomrule
+\end{tabular}
+}
+\end{minipage}
+
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Joint \texttt{det+seg+depth} video streaming (\texttt{seg-nano}, $576\times576$, \texttt{torch.compile bf16}, 537 frames, RTX 5090).}
+\label{tab:video_stream}
+\small
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lr}
+\toprule
+Metric & Value \\
+\midrule
+Forward-only B=1 median (no D2H) & 7.07 ms (141.4 FPS) \\
+Mean inference latency (incl. D2H) & 10.07 ms (99.3 FPS) \\
+Mean end-to-end latency & 18.67 ms (53.6 FPS) \\
+Separate RF-DETR + \texttt{DA3MONO-LARGE} B=1 & \TODO{measure} \\
+\bottomrule
+\end{tabular}
+}
+\end{minipage}
+
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{fig/video_filmstrip.jpg}
+\caption{Real-time joint \texttt{det+seg+depth} streaming filmstrip from \texttt{assets/indoor\_demo\_omni\_nano.mp4} (\texttt{seg-nano}, $576\times576$, \texttt{torch.compile bf16}, frames 60, 180, 320, 460; left: raw RGB, right: composite overlay).}
+\label{fig:video_strip}
+\end{figure}
+
+\subsection{Zero-Shot and Few-Shot Detection}
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{OV-LVIS v1 federated box AP (frozen base, LVIS base classes only).}
+\label{tab:lvis_zsd}
+\small
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrrrr}
+\toprule
+Model & In & Ep & Gen AP & APr & Novel AP \\
+\midrule
+\texttt{seg-nano} & 576 & 20 & 19.20 & 13.98 & 16.77 \\
+\texttt{seg-large} & 504 & 20 & 20.70 & 15.85 & 19.30 \\
+\bottomrule
+\end{tabular}
+}
+\end{minipage}
+
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{External reported context (not locally reproduced on identical evaluator).}
+\label{tab:zsd_external}
+\small
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lllrr}
+\toprule
+Method & Data & Split & AP & APr \\
+\midrule
+Omni \texttt{seg-large} & LVIS base & val & 20.70 & 15.85 \\
+YOLO-Worldv2 S/M/L & O365+GoldG & val & 17.3--26.0 & 11.3--18.6 \\
+YOLOE-v8/11 S/M/L & O365+GoldG+ & minival & 27.5--35.9 & 21.4--33.2 \\
+\bottomrule
+\end{tabular}
+}
+\end{minipage}
+
+\begin{itemize}
+    \item \TODO{Local re-evaluation of YOLO-Worldv2 / YOLOE under identical LVIS evaluator.}
+    \item \TODO{FSOD summary table (\texttt{omni eval detect --mode fsod}).}
+\end{itemize}
+
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\includegraphics[width=0.96\linewidth]{fig/lvis_zsd.pdf}
+\captionof{figure}{OV-LVIS v1 federated box AP for Omni \texttt{seg-nano} (576px) and \texttt{seg-large} (504px) using a frozen base and \texttt{1.29M}-param prompt head trained on LVIS base classes only.}
+\label{fig:zsd_sweeps}
+\end{minipage}
+
+\subsection{Non-Destructive Verification}
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Bit-identical base output and adapter weight-folding verification.}
+\label{tab:nondestructive}
+\small
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcc}
+\toprule
+Check & \texttt{seg-nano} & \texttt{seg-large} \\
+\midrule
+Base \texttt{det}/\texttt{seg} max abs diff & \TODO{verify} & \TODO{verify} \\
+Folded vs. unfolded adapter diff & \TODO{verify} & \TODO{verify} \\
+\bottomrule
+\end{tabular}
+}
+\end{minipage}
+
+\clearpage
+\begin{strip}\centering
+\captionof{table}{Incremental depth adapter ablation on \texttt{seg-large} (504px).}
+\label{tab:depth_ablation}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+Configuration & NYUv2 AbsRel / $\delta_1$ & KITTI AbsRel / $\delta_1$ & DA-2K & Params \\
+\midrule
+DPT decoder only & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
++ Encoder LoRA ($r{=}16$) & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
++ Residual adapters ($r{=}64$) & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
++ RoPE \texttt{SceneAttention} + \texttt{CrossStageMixer} & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
++ \texttt{RGBSidePyramid} + \texttt{RGBResidualRefiner} + \texttt{GlobalFiLM} & 0.0718 / 93.80\% & 0.0966 / 88.73\% & 92.84\% & 6.82M \\
+\bottomrule
+\end{tabular}
+}
+\end{strip}
+\section{Ablation Studies}
+\label{sec:ablations}
+
+\subsection{Depth Adapter Components}
+
+\subsection{Prompt Head and ZSD Ablations}
+\begin{itemize}
+    \item Source: \texttt{docs/zero-shot-ablation.md}.
+    \item Factors: resolution sweep, synonym mapping, federated negatives, mixup weight, logit-scale cap, rejected designs.
+\end{itemize}
+
+\subsection{Multi-Seed Variance}
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Multi-seed stability across released configurations.}
+\label{tab:seeds}
+\small
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llcc}
+\toprule
+Task & Model & Seeds & Mean $\pm$ std \\
+\midrule
+Depth & \texttt{seg-nano} / \texttt{seg-large} & \TODO{3 seeds} & \TODO{} \\
+ZSD & \texttt{seg-nano} / \texttt{seg-large} & \TODO{3 seeds} & \TODO{} \\
+\bottomrule
+\end{tabular}
+}
+\end{minipage}
+
+\section{Limitations and Future Work}
+\label{sec:limitations}
+
+\begin{itemize}
+    \item Relative inverse depth only (not metric depth).
+    \item Raw inverse-depth output magnitude quirk ($\sim$10$^{16}$--10$^{18}$ observed in \texttt{bf16}; relative ordering unaffected) -- \TODO{root-cause and fix before submission}.
+    \item Single-seed headline runs -- \TODO{add multi-seed variance}.
+    \item ZSD AP gap vs. standalone detectors trained on O365 + GoldG + GQA/Flickr.
+    \item Out of scope: metric depth claims, pose/keypoints.
+\end{itemize}
+
+\section{Reproducibility and Release}
+\label{sec:release}
+
+\begin{itemize}
+    \item Code: \url{https://github.com/hinsonan/omni-rfdetr}.
+    \item Depth dataset: \url{hinsonan/omni-rfdetr-depth-images} (45.83 GiB, images only).
+    \item ZSD dataset: \url{hinsonan/omni-lvis-v1-ovd-benchmark} (21.60 GiB, 6 shards).
+    \item Exact recipes and CLI commands: \url{README.md}, \url{docs/training.md}, \url{src/omni/depth/training/configs/da-adapt-v3.yaml}.
+    \item Interactive model explorer: \url{docs/omni-rfdetr-model-explorer-and-guide.html}.
+    \item Merged bundles: \texttt{omni-seg-nano-all}, \texttt{omni-seg-large-all} (PyTorch + fp32 ONNX + SHA-256 provenance).
+    \item \TODO{Upload merged model bundles to Hugging Face (\texttt{omni model upload}).}
+\end{itemize}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+\begin{itemize}
+    \item Parameter-efficient, non-destructive multi-task adaptation adds depth (\texttt{6.82M}) and open-vocabulary/few-shot prompting (\texttt{1.29M}) to a frozen RF-DETR Seg base.
+    \item Strong depth accuracy retention ($\sim$7.7$\times$ smaller FP32 weights, 1.9--2.6$\times$ faster in \texttt{bf16} vs. \texttt{DA3MONO-LARGE}) and real-time joint streaming (141.4 FPS forward-only, 53.6 FPS end-to-end on \texttt{seg-nano}).
+    \item Remaining pre-arXiv items: peak VRAM + two-model baseline, depth ablation, multi-seed variance, non-destructive diff checks, and raw inverse-depth scale check.
+\end{itemize}
+
 {
     \small
     \bibliographystyle{ieeenat_fullname}
@@ -79,6 +484,16 @@ Adjunct Instructor, Freed-Hardeman University\\
 
 % Supplementary / appendix. Uncomment the line below if the appendix should
 % not be part of a particular submission build.
-\input{sec/X_suppl}
+\appendix
+\section{Appendix}
+\label{sec:appendix}
+
+\begin{itemize}
+    \item A. Full provenance JSON schema and SHA-256 bundle layout.
+    \item B. ONNX export signatures (\texttt{omni\_rfdetr.onnx}, opset 17, dynamic batch).
+    \item C. Additional qualitative frames (indoor, outdoor, LVIS ZSD, few-shot).
+    \item D. Negative and rejected ZSD experiments (\texttt{docs/zero-shot-ablation.md}).
+\end{itemize}
+
 
 \end{document}

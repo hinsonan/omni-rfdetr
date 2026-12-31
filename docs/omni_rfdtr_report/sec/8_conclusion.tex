@@ -1,8 +1,0 @@
-\section{Conclusion}
-\label{sec:conclusion}
-
-\begin{itemize}
-    \item Parameter-efficient, non-destructive multi-task adaptation adds depth (\texttt{6.82M}) and open-vocabulary/few-shot prompting (\texttt{1.29M}) to a frozen RF-DETR Seg base.
-    \item Strong depth accuracy retention ($\sim$7.7$\times$ smaller FP32 weights, 1.9--2.6$\times$ faster in \texttt{bf16} vs. \texttt{DA3MONO-LARGE}) and real-time joint streaming (141.4 FPS forward-only, 53.6 FPS end-to-end on \texttt{seg-nano}).
-    \item Remaining pre-arXiv items: peak VRAM + two-model baseline, depth ablation, multi-seed variance, non-destructive diff checks, and raw inverse-depth scale check.
-\end{itemize}

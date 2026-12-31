@@ -234,3 +234,22 @@ evals/
 *.export/
 runs/
 /checkpoints/
+
+# LaTeX build artifacts for the technical report
+docs/omni_rfdtr_report/*.aux
+docs/omni_rfdtr_report/*.bbl
+docs/omni_rfdtr_report/*.blg
+docs/omni_rfdtr_report/*.brf
+docs/omni_rfdtr_report/*.dvi
+docs/omni_rfdtr_report/*.fdb_latexmk
+docs/omni_rfdtr_report/*.fls
+docs/omni_rfdtr_report/*.log
+docs/omni_rfdtr_report/*.out
+docs/omni_rfdtr_report/*.pdf
+docs/omni_rfdtr_report/*.synctex.gz
+docs/omni_rfdtr_report/*.toc
+docs/omni_rfdtr_report/*.lof
+docs/omni_rfdtr_report/*.lot
+docs/omni_rfdtr_report/*.run.xml
+docs/omni_rfdtr_report/*.bcf
+docs/omni_rfdtr_report/*.xdv
