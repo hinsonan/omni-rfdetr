@@ -26,7 +26,7 @@
 \def\confYear{2027}
 
 %%%%%%%%% TITLE - PLEASE UPDATE
-\title{Omni-RF-DETR: Parameter-Efficient Multi-Task Adaptation of Frozen RF-DETR for Zero-Shot Detection and Relative Depth}
+\title{Omni-RF-DETR: Parameter-Efficient Multi-Task Adaptation of Frozen RF-DETR for Zero/Few-Shot Detection and Relative Inverse Depth Estimation}
 
 %%%%%%%%% AUTHORS - PLEASE UPDATE
 \author{
@@ -67,76 +67,125 @@ Multi-task perception (detection, segmentation, open-vocabulary prompting,
 and relative depth) requires large models. Edge-device models such as RF-DETR
 and YOLO typically handle only closed-set tasks, and efficient openly licensed
 multi-task models are scarce. Omni-RF-DETR is a parameter-efficient,
-non-destructive adaptation of one frozen RF-DETR segmentation model. Its adapters add relative inverse depth and zero-shot and
-few-shot detection and segmentation without altering closed-set behavior; tasks
-can be toggled per forward pass. On \texttt{seg-nano}, a
-\texttt{6.82M}-parameter depth adapter comes within 1.8--2.3 points
-of \texttt{334M}-parameter \texttt{DA3MONO-LARGE} in $\delta_1$ threshold
-accuracy on NYUv2, KITTI, and DIODE at $\sim$8.3$\times$ smaller FP32 weights, and a \texttt{1.29M}-parameter
-prompt head reaches 19.20 box AP and 16.77 novel-class AP on OV-LVIS v1. Joint
-detection, segmentation, and depth runs at 141.4 FPS forward-only on an RTX
-5090, with PyTorch and fp32 ONNX exports provided.
+non-destructive adaptation of one frozen RF-DETR segmentation model. Its
+adapters add relative inverse depth and zero-shot and few-shot detection and
+segmentation without altering closed-set behavior; tasks can be toggled per
+forward pass. On \texttt{seg-nano}, a \texttt{6.82M}-parameter depth adapter
+comes within 1.8--2.3 points of \texttt{334M}-parameter \texttt{DA3MONO-LARGE}
+in $\delta_1$ threshold accuracy on NYUv2, KITTI, and DIODE at $\sim$8.3$\times$
+smaller FP32 weights, and a \texttt{1.29M}-parameter prompt head reaches 19.20
+box AP and 16.77 novel-class AP on OV-LVIS v1. Joint detection, segmentation,
+and depth runs at 141.4 FPS forward-only on an RTX 5090, with PyTorch and fp32
+ONNX exports provided. Code can be found at https://github.com/hinsonan/omni-rfdetr
 \end{abstract}
 \section{Introduction}
 \label{sec:intro}
 
 \subsection{Motivation}
-\begin{itemize}
-    \item Deploying separate detector, segmenter, OVD, and depth models multiplies VRAM, weights, and latency.
-    \item Fine-tuning a shared backbone risks catastrophic forgetting on fixed-class detection/segmentation.
-\end{itemize}
+There is a lack of small parameter-efficient models that can perform
+multiple tasks during inference time on edge hardware devices.
+Another issue is that there are not many open permissive licenses for small
+zero-shot (open-vocabulary) detection and segmentation.
+Omni-RF-DETR was created to fill this gap and create a way to keep
+the original model's full capabilities and add non-destructive adapters
+that allow important computer vision tasks (relative inverse depth estimation,
+open-vocabulary detection/segmentation) to be done in one forward pass.
+
+Omni-RF-DETR deploys two adapters to the frozen base model. A
+\texttt{6.82M}-parameter depth adapter is attached to allow for relative inverse
+depth estimation. This capability can be toggled on/off during inference. This
+allows you to run the closed-set frozen capabilities alongside the depth
+adapter.
+
+A \texttt{1.29M}-parameter prompt head is attached for open-vocabulary zero- and
+few-shot detection and segmentation. This can also be toggled on/off during
+inference in combination with closed-set and relative inverse depth estimation.
+
+\texttt{seg-nano} has 42.31M params, $\sim$630 MB VRAM; \texttt{seg-large} has
+43.98M, $\sim$1.13 GB (all tasks, $B=1$, fp32). Both of these models fit on edge
+hardware.
 
 \subsection{Core Idea}
-\begin{itemize}
-    \item Parameter-efficient, non-destructive multi-task adaptation on one frozen RF-DETR Seg base.
-    \item Fixed-class \texttt{det} / \texttt{seg} outputs remain bit-identical with adapters attached.
-\end{itemize}
+The idea was to honor the original model's capabilities and add in low-cost
+parameter-efficient adapters on the frozen RF-DETR Seg base model. The fixed
+detection and segmentation capabilities remain bit-identical with the adapters
+attached.
 
 \subsection{Contributions}
-\begin{itemize}
-    \item Frozen RF-DETR Seg base with bit-identical \texttt{det} / \texttt{seg} contract.
-    \item \texttt{6.82M}-param depth side-stream + DPT adapter distilled from \texttt{DA3MONO-LARGE}.
-    \item \texttt{1.29M}-param prompt head for zero-shot (text-only) and few-shot (box-exemplar) detection and segmentation.
-    \item Reproducible provenance, validation-only selection, PyTorch + ONNX bundles, and real-time streaming benchmark.
-\end{itemize}
+Omni-RF-DETR makes three contributions. The first one is our non-destructive
+adapter that adds relative inverse depth and open-vocabulary prompting for
+zero/few-shot detection and segmentation. This keeps the original base model
+frozen.
 
+Second, we provide training recipes for both branches. The depth training is
+done through distillation of \texttt{DA3MONO-LARGE}. Our model comes within
+1.8--2.3 $\delta_1$ points of the \texttt{334M}-parameter teacher at
+$\sim$8.3$\times$ smaller FP32 weights. Base-class-only LVIS prompt training
+reaches 19.20 box AP and 16.77 novel-class AP on OV-LVIS v1.
+
+Third, we release reproducible Omni-RF-DETR nano and Omni-RF-DETR large bundles
+that contain PyTorch and ONNX models and usage guides for inference on all
+tasks.
+
+\clearpage
+\input{fig/teaser}
 \section{Related Work}
 \label{sec:related}
 
 \subsection{Real-Time Transformer Detection and Segmentation}
-\begin{itemize}
-    \item RF-DETR family (frozen \texttt{seg-nano} and \texttt{seg-large} backbones).
-\end{itemize}
+
+The RF-DETR family provides real-time transformer-based object detection and
+instance segmentation using a DINOv2 vision backbone and a DETR-style query
+decoder. RF-DETR Seg extends this design to produce class predictions, boxes,
+and per-instance masks in a single forward pass. This makes it well positioned
+for latency-sensitive vision tasks. In our model, the pretrained
+\texttt{seg-nano} and \texttt{seg-large} models serve as the frozen closed-set
+backbones. Their original detection and segmentation behavior is preserved, and
+our attached adapters allow for new capabilities to be added.
 
 \subsection{Parameter-Efficient and Non-Destructive Adaptation}
-\begin{itemize}
-    \item LoRA, residual side-stream adapters, and inference-time weight folding.
-\end{itemize}
+
+Parameter-efficient adaptation methods freeze the base model and add a small
+number of trainable parameters. LoRA learns low-rank updates to existing
+layers. Residual side-stream adapters attach parallel branches without modifying
+the original weights. These adapters can be folded into the base weights or
+executed in an exported graph. This avoids a separate training-only path at
+inference that requires extra params at inference time. Omni-RF-DETR uses
+encoder adapters and a compact depth decoder, folding the adapter transforms for
+evaluation and ONNX export while leaving the frozen detection and segmentation
+outputs unchanged.
 
 \subsection{Open-Vocabulary and Prompted Detection}
-\begin{itemize}
-    \item YOLO-Worldv2, YOLOE, and SigLIP2 text/visual prototype banks.
-\end{itemize}
+
+Open-vocabulary detectors extend closed-set detection by replacing fixed class
+classifiers with text or visual class prototypes. YOLO-Worldv2 and YOLOE are
+efficient open-vocabulary detection models that use text and visual prompts.
+SigLIP2 is the image-text alignment embedding model that Omni-RF-DETR uses for
+its prototypes. Omni-RF-DETR attaches a small prompt head to the frozen RF-DETR
+Seg base and supports both text-only zero-shot prompting and box-exemplar
+few-shot prompting for detection and segmentation.
 
 \subsection{Monocular Relative Depth Distillation}
-\begin{itemize}
-    \item Depth Anything V2 DPT decoder and Depth Anything 3 (\texttt{DA3MONO-LARGE}) pseudo-label teacher.
-\end{itemize}
+
+Monocular depth estimation models such as Depth Anything V2 use a pretrained
+vision encoder and a DPT-style decoder to predict dense depth on a single image.
+Depth Anything V3 (\texttt{DA3MONO-LARGE}) provides strong relative depth
+predictions and is used as a teacher to generate pseudo-depth supervision. We
+distill these depth maps into the compact depth adapter on frozen RF-DETR Seg
+features and evaluate the result as relative inverse depth instead of metric
+depth.
 
 \section{Method}
 \label{sec:method}
 
 \subsection{Frozen Backbone and Non-Destructive Contract}
-\begin{itemize}
-    \item \texttt{seg-nano}: 100 queries, $576\times576$ det/prompt, $312\times312$ depth, $144\times144$ masks.
-    \item \texttt{seg-large}: 200 queries, $504\times504$ all tasks, $126\times126$ masks.
-    \item Zero base parameter updates; fixed-class outputs stay bit-identical.
-\end{itemize}
 
+Omni-RF-DETR keeps the pretrained RF-DETR Seg backbone frozen and adds all the new capabilities
+through adapters. Omni-RF-DETR \texttt{seg-nano} uses 100 queries, $576\times576$ detection/prompt input, $312\times312$ depth input, and $144\times144$ masks.
+Omni-RF-DETR \texttt{seg-large} uses 200 queries and $504\times504$ input for all tasks with $126\times126$ masks.
+No base parameters are updated, so fixed-class detection and segmentation outputs remain bit-identical while
+depth and prompt modules can be toggled per forward pass.
 
-
-\clearpage
-\input{fig/teaser}
 \noindent\begin{minipage}{\columnwidth}
 \centering
 \captionof{table}{Model parameter counts and artifact sizes for released bundles.}
@@ -157,17 +206,59 @@ Combined ONNX (fp32, opset 17) & 258.2 MB & 263.6 MB & n/a \\
 }
 \end{minipage}
 \subsection{Depth Adapter (6.82M Parameters)}
-\begin{itemize}
-    \item \texttt{EncoderAdapters}: 12 frozen DINOv2 blocks (384-d, FFN 1536), LoRA $r{=}16$, residual adapter $r{=}64$, folded at eval/ONNX export.
-    \item \texttt{SceneAttention}: 1 block, 8 heads, 384-d, 2D RoPE.
-    \item \texttt{CrossStageMixer}: 4 stages, hidden 32 (29,120 params).
-    \item \texttt{GlobalFiLM}: hidden 32 (17,568 params).
-    \item \texttt{RGBSidePyramid}: 4 neck levels, hidden 32 (37,088 params).
-    \item \texttt{RGBResidualRefiner}: hidden 192 (13,842 params).
-    \item \texttt{FeatureAdapter}: per-stage conv adapter, hidden 96.
-    \item Decoder: transferred DA-V2 Small DPT head.
-\end{itemize}
 
+The \texttt{6.82M}-parameter depth adapter runs in parallel with the frozen
+encoder and predicts relative inverse depth. The overall architecture is shown
+in Figure~\ref{fig:arch}; component-level diagrams and the detailed depth
+side-stream are in Appendix~\ref{app:arch_details}
+(Figures~\ref{fig:depth_components} and~\ref{fig:depth_arch}).
+\begin{itemize}
+    \item {\small\textbf{\texttt{EncoderAdapters}.}} For each of the 12 frozen DINOv2
+    blocks (384-d, FFN 1536), we add rank-16 LoRA deltas $BA$ to q/k/v/o and
+    fc1/fc2, and rank-64 residual bottlenecks $UD$ before attention and the MLP
+    ($x \leftarrow x + UDx = (I+UD)x$). The up-projections $B$ and $U$ are
+    zero-initialized, so an untrained adapter is the identity; all deltas are
+    folded into the frozen weights at evaluation and ONNX export.
+    \item {\small\textbf{\texttt{FeatureAdapter}.}} Each of the four encoder stages is
+    mapped to the DPT input distribution by a depthwise-separable residual conv
+    (hidden 96), with a zero-initialized output projection:
+    \begin{equation}
+      F'_\ell = \mathrm{skip}(F_\ell) + W_{\mathrm{out}}\,\mathrm{GELU}\!\left(
+      \mathrm{DW}\!\left(\mathrm{GELU}(W_{\mathrm{in}}\,\mathrm{GN}(F_\ell))\right)\right).
+    \end{equation}
+    \item {\small\textbf{\texttt{CrossStageMixer}.}} The four stages are projected by a
+    shared $1\times1$ conv to 32 channels, concatenated, and mixed by a
+    $1\times1$ conv with GELU to produce a context map $C$. A zero-initialized
+    $1\times1$ projection $P$ adds the mixed context to the deepest stage,
+    $F'_4 = F_4 + PC$.
+    \item {\small\textbf{\texttt{SceneAttention}.}} One pre-norm transformer block with
+    8 heads (48-d each) and 384-d width runs over the $H\times W$ spatial tokens
+    of $F'_4$. Queries and keys receive 2D RoPE from their row and column
+    positions, adding no learned position parameters; the attention and MLP
+    ($384\rightarrow768\rightarrow384$) output projections are zero-initialized.
+    \item {\small\textbf{\texttt{RGBSidePyramid}.}} A 4-level stride-2 RGB branch
+    (hidden 32) produces level features $L_\ell$ whose zero-initialized
+    $1\times1$ projections $P_\ell:32\rightarrow64$ are added to the DPT neck
+    maps, $M_\ell \leftarrow M_\ell + P_\ell(L_\ell)$.
+    \item {\small\textbf{\texttt{GlobalFiLM}.}} The global token concatenates mean-pooled
+    $F'_4$ (384-d) and cross-stage context $C$ (32-d). An MLP
+    $416\rightarrow32\rightarrow128$ predicts per-channel scale and shift for
+    the 64-channel fused DPT maps:
+    \begin{equation}
+      F \leftarrow (1+\gamma(c))\odot F + \beta(c).
+    \end{equation}
+    The final linear layer is zero-initialized, so $(\gamma,\beta)=(0,0)$
+    initially.
+    \item {\small\textbf{\texttt{RGBResidualRefiner}.}} The refiner concatenates the
+    32-channel pre-output depth feature with normalized RGB (3 channels) and
+    fixed Sobel edges (2 channels), then applies a depthwise-separable residual
+    conv (hidden 192) with a zero-initialized output:
+    $H \leftarrow H + W_{\mathrm{out}}\mathrm{GELU}(W_1\mathrm{DW}([H,R,G]))$.
+    \item {\small\textbf{Decoder.}} A transferred Depth Anything V2 Small DPT head maps
+    the four adapted stages to relative inverse depth; its final Softplus
+    replaces ReLU, its patch size is set to 1 so interpolation controls the
+    resolution, and the teacher ViT is discarded.
+\end{itemize}
 
 \subsection{Depth Distillation Objective}
 \begin{itemize}
@@ -180,6 +271,8 @@ Combined ONNX (fp32, opset 17) & 258.2 MB & 263.6 MB & n/a \\
 \end{itemize}
 
 \subsection{Prompt Head for Zero-Shot and Few-Shot Detection (1.29M Parameters)}
+The detailed prompt-head schematic is in Appendix~\ref{app:arch_details}
+(Figure~\ref{fig:prompt_arch}).
 \begin{itemize}
     \item Zero-shot: SigLIP2 (768-d) class-name prototypes with learned per-class template weighting.
     \item Few-shot / prompted: boxed support crops (\texttt{encode\_support(..., space="siglip2")}).
@@ -194,11 +287,7 @@ Combined ONNX (fp32, opset 17) & 258.2 MB & 263.6 MB & n/a \\
 \captionof{figure}{Side-by-side architecture of \texttt{seg-nano} (left) and \texttt{seg-large} (right). One frozen DINOv2 windowed backbone feeds three sibling branches: the untouched RF-DETR Seg base (bit-identical fixed-class outputs), the \texttt{1.29M} \texttt{PromptHead}, and the \texttt{6.82M} depth side-stream + DPT adapter.}
 \label{fig:arch}
 \end{strip}
-\begin{strip}\centering
-\includegraphics[width=0.86\textwidth]{fig/depth_adapter.pdf}
-\captionof{figure}{Detailed \texttt{6.82M} depth adapter showing parallel \texttt{EncoderAdapters} (LoRA $r{=}16$, residual adapters $r{=}64$, folded at eval/ONNX export), global context modules (\texttt{SceneAttention}, \texttt{CrossStageMixer}, \texttt{GlobalFiLM}), edge-preserving RGB branches (\texttt{RGBSidePyramid}, \texttt{RGBResidualRefiner}), and the transferred DA-V2 Small DPT decoder.}
-\label{fig:depth_arch}
-\end{strip}
+
 \section{Experiments}
 \label{sec:experiments}
 
@@ -210,12 +299,6 @@ Combined ONNX (fp32, opset 17) & 258.2 MB & 263.6 MB & n/a \\
     \item Integrity: schema-2 SHA-256 dataset receipts; exact \texttt{support.jsonl}/\texttt{query.jsonl} partition of \texttt{test.jsonl}.
 \end{itemize}
 
-\clearpage
-\begin{strip}\centering
-\includegraphics[width=0.82\textwidth]{fig/prompt_head.pdf}
-\captionof{figure}{Detailed \texttt{1.29M} \texttt{PromptHead} supporting both zero-shot text prompts (class names + learned template weighting) and few-shot boxed support crops (\texttt{encode\_support(..., space="siglip2")}) with 4-level ROI + gated query fusion, cross-attention, and learned logit calibration.}
-\label{fig:prompt_arch}
-\end{strip}
 \begin{strip}\centering
 \captionof{table}{Held-out relative inverse-depth benchmarks (AbsRel / $\delta_1$, threshold accuracy at 1.25; DA-2K pair accuracy). Not metric depth.}
 \label{tab:depth_bench}
@@ -235,7 +318,6 @@ Model & Input & NYUv2 & KITTI & DIODE & DA-2K Pair Acc \\
 \captionof{figure}{Relative inverse-depth display-scale comparison (left to right: linear min-max, percentile 2--98\%, \texttt{log1p}, and 65-bin quantile-equalized \texttt{turbo}). Relative ordering is unchanged.}
 \label{fig:depth_qual}
 \end{strip}
-\clearpage
 \begin{strip}\centering
 \captionof{table}{Depth-path parameter counts, FP32 weight sizes, and measured peak VRAM.}
 \label{tab:size_vram}
@@ -493,7 +575,29 @@ ZSD & \texttt{seg-nano} / \texttt{seg-large} & \TODO{3 seeds} & \TODO{} \\
     \item B. ONNX export signatures (\texttt{omni\_rfdetr.onnx}, opset 17, dynamic batch).
     \item C. Additional qualitative frames (indoor, outdoor, LVIS ZSD, few-shot).
     \item D. Negative and rejected ZSD experiments (\texttt{docs/zero-shot-ablation.md}).
+    \item E. Component and architecture diagrams (depth adapter, depth side-stream, prompt head).
 \end{itemize}
+
+
+\clearpage
+\subsection{Architecture Details}
+\label{app:arch_details}
+\begin{strip}\centering
+\includegraphics[width=0.94\textwidth]{fig/depth_components.pdf}
+\captionof{figure}{Component-level diagrams for the \texttt{6.82M}-parameter depth adapter: (1) \texttt{EncoderAdapters}, (2) \texttt{FeatureAdapter}, (3) \texttt{CrossStageMixer}, (4) \texttt{SceneAttention}, (5) \texttt{RGBSidePyramid}, (6) \texttt{GlobalFiLM}, (7) \texttt{RGBResidualRefiner}, and (8) the transferred DA-V2 Small DPT decoder. Zero-initialized outputs make the untrained adapter branches the identity; all encoder deltas are folded at evaluation and ONNX export.}
+\label{fig:depth_components}
+\end{strip}
+\clearpage
+\begin{strip}\centering
+\includegraphics[width=0.86\textwidth]{fig/depth_adapter.pdf}
+\captionof{figure}{Detailed \texttt{6.82M} depth adapter showing parallel \texttt{EncoderAdapters} (LoRA $r{=}16$, residual adapters $r{=}64$, folded at eval/ONNX export), global context modules (\texttt{SceneAttention}, \texttt{CrossStageMixer}, \texttt{GlobalFiLM}), edge-preserving RGB branches (\texttt{RGBSidePyramid}, \texttt{RGBResidualRefiner}), and the transferred DA-V2 Small DPT decoder.}
+\label{fig:depth_arch}
+\end{strip}
+\begin{strip}\centering
+\includegraphics[width=0.82\textwidth]{fig/prompt_head.pdf}
+\captionof{figure}{Detailed \texttt{1.29M} \texttt{PromptHead} supporting both zero-shot text prompts (class names + learned template weighting) and few-shot boxed support crops (\texttt{encode\_support(..., space="siglip2")}) with 4-level ROI + gated query fusion, cross-attention, and learned logit calibration.}
+\label{fig:prompt_arch}
+\end{strip}
 
 
 \end{document}
