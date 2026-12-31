@@ -15,6 +15,7 @@ fill it in-loop.
 | `extract_dataset.py` | Consumer side: verify the shard digests and unpack a repository |
 | `benchmark_yolo_lvis.py` | Local YOLO-Worldv2 / YOLOE inference and LVIS federated box AP scoring against a published OV-LVIS dataset |
 | `measure_depth_table.py` | Measure Table 3 depth-path parameter counts, FP32 weights and peak VRAM for the released bundles and DA3MONO-LARGE baseline |
+| `measure_nondestructive_table.py` | Measure Table 9 frozen-base det/seg parity and folded-vs-unfolded depth adapter differences for the released bundles |
 | `common.sh` | Shared data root, budgets and the `omni_run` wrapper |
 
 ## Download
@@ -75,6 +76,20 @@ are available, it adds the `DA3MONO-LARGE` row and the two-model
 python scripts/measure_depth_table.py --skip-teacher
 python scripts/measure_depth_table.py --device cuda --json-out runs/table3.json
 python scripts/measure_depth_table.py --skip-teacher --skip-vram  # counts only, CPU
+```
+
+## Measure non-destructive verification rows
+
+`measure_nondestructive_table.py` loads the released `omni-seg-nano-all` and
+`omni-seg-large-all` bundles together with each bundle's frozen `base.pt`. With
+strict fp32 matmul precision it compares frozen `det`/`seg` tensors from the
+combined model against the unmodified base model (max abs diff), then compares
+depth outputs with folded and unfolded encoder-adapter weights (max abs and
+max relative diff) on deterministic inputs.
+
+```bash
+python scripts/measure_nondestructive_table.py --json-out runs/table9.json
+python scripts/measure_nondestructive_table.py --device cpu --batch-size 1 --num-batches 1
 ```
 
 ## Upload

@@ -64,7 +64,7 @@ Adjunct Instructor, Freed-Hardeman University\\
 \maketitle
 \begin{abstract}
 Multi-task perception (detection, segmentation, open-vocabulary prompting,
-and relative depth) requires large models. Edge-device models such as RF-DETR
+and relative inverse depth estimation) requires large models. Edge-device models such as RF-DETR
 and YOLO typically handle only closed-set tasks, and efficient openly licensed
 multi-task models are scarce. Omni-RF-DETR is a parameter-efficient,
 non-destructive adaptation of one frozen RF-DETR segmentation model. Its
@@ -580,17 +580,10 @@ few-shot detection and segmentation. Unlike standalone open-vocabulary
 detectors, Omni keeps the base frozen and serves closed-set detection,
 segmentation, prompt modes, and depth from one bundle.
 
-\noindent\begin{minipage}{\columnwidth}
-\centering
-\includegraphics[width=0.80\linewidth]{fig/lvis_zsd.pdf}
-\captionof{figure}{OV-LVIS v1 federated box AP for Omni \texttt{seg-nano} (576px) and \texttt{seg-large} (504px) using a frozen base and \texttt{1.29M}-param prompt head trained on LVIS base classes only.}
-\label{fig:zsd_sweeps}
-\end{minipage}
-
 \subsection{Non-Destructive Verification}
 \noindent\begin{minipage}{\columnwidth}
 \centering
-\captionof{table}{Bit-identical base output and adapter weight-folding verification.}
+\captionof{table}{Bit-identical base output and adapter weight-folding verification (fp32, deterministic inputs).}
 \label{tab:nondestructive}
 \small
 \resizebox{\columnwidth}{!}{%
@@ -598,36 +591,17 @@ segmentation, prompt modes, and depth from one bundle.
 \toprule
 Check & Omni-RF-DETR \texttt{nano} & Omni-RF-DETR \texttt{large} \\
 \midrule
-Base \texttt{det}/\texttt{seg} max abs diff & \TODO{verify} & \TODO{verify} \\
-Folded vs. unfolded adapter diff & \TODO{verify} & \TODO{verify} \\
+Base \texttt{det}/\texttt{seg} max abs diff & 0 & 0 \\
+Folded vs. unfolded adapter max rel diff & $3.59 \times 10^{-6}$ & $1.67 \times 10^{-6}$ \\
 \bottomrule
 \end{tabular}
 }
+\par\smallskip
+{\footnotesize Folded adapter weights are used for inference and ONNX export; training keeps adapters unfolded.\par}
 \end{minipage}
 
 \section{Ablation Studies}
 \label{sec:ablations}
-
-\subsection{Depth Adapter Components}
-
-\begin{strip}\centering
-\captionof{table}{Incremental depth adapter ablation on Omni-RF-DETR \texttt{large} (504px).}
-\label{tab:depth_ablation}
-\small
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{lcccc}
-\toprule
-Configuration & NYUv2 AbsRel / $\delta_1$ & KITTI AbsRel / $\delta_1$ & DA-2K & Params \\
-\midrule
-DPT decoder only & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
-+ Encoder LoRA ($r{=}16$) & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
-+ Residual adapters ($r{=}64$) & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
-+ RoPE \texttt{SceneAttention} + \texttt{CrossStageMixer} & \TODO{} & \TODO{} & \TODO{} & \TODO{} \\
-+ \texttt{RGBSidePyramid} + \texttt{RGBResidualRefiner} + \texttt{GlobalFiLM} & 0.0718 / 93.80\% & 0.0966 / 88.73\% & 92.84\% & 6.82M \\
-\bottomrule
-\end{tabular}
-}
-\end{strip}
 
 \subsection{Prompt Head and ZSD Ablations}
 \begin{itemize}
@@ -707,21 +681,22 @@ ZSD & Omni-RF-DETR \texttt{nano} / \texttt{large} & \TODO{3 seeds} & \TODO{} \\
 \end{itemize}
 
 
+\clearpage
 \subsection{Architecture Details}
 \label{app:arch_details}
 \begin{strip}\centering
-\includegraphics[width=0.58\textwidth]{fig/depth_components.pdf}
+\includegraphics[width=0.95\textwidth]{fig/depth_components.pdf}
 \captionof{figure}{Component-level diagrams for the \texttt{6.82M} depth adapter in execution order: \texttt{EncoderAdapters}, \texttt{FeatureAdapter}, \texttt{CrossStageMixer}, \texttt{SceneAttention}, \texttt{RGBSidePyramid}, \texttt{GlobalFiLM}, \texttt{RGBResidualRefiner}, and the DA-V2 Small DPT decoder. Zero-initialized outputs preserve identity; encoder deltas fold at evaluation and ONNX export.}
 \label{fig:depth_components}
 \end{strip}
 \clearpage
 \begin{strip}\centering
-\includegraphics[width=0.78\textwidth]{fig/depth_adapter.pdf}
+\includegraphics[width=\textwidth]{fig/depth_adapter.pdf}
 \captionof{figure}{Detailed \texttt{6.82M} depth adapter showing parallel \texttt{EncoderAdapters} (LoRA $r{=}16$, residual adapters $r{=}64$, folded at eval/ONNX export), global context modules (\texttt{SceneAttention}, \texttt{CrossStageMixer}, \texttt{GlobalFiLM}), edge-preserving RGB branches (\texttt{RGBSidePyramid}, \texttt{RGBResidualRefiner}), and the transferred DA-V2 Small DPT decoder.}
 \label{fig:depth_arch}
 \end{strip}
 \begin{strip}\centering
-\includegraphics[width=0.74\textwidth]{fig/prompt_head.pdf}
+\includegraphics[width=\textwidth]{fig/prompt_head.pdf}
 \captionof{figure}{Detailed \texttt{1.29M} \texttt{PromptHead} supporting both zero-shot text prompts (class names + learned template weighting) and few-shot boxed support crops (\texttt{encode\_support(..., space="siglip2")}) with 4-level ROI + gated query fusion, cross-attention, and learned logit calibration.}
 \label{fig:prompt_arch}
 \end{strip}
