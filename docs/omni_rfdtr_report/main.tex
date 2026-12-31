@@ -74,7 +74,7 @@ multi-task models are scarce. Omni-RF-DETR is a parameter-efficient,
 non-destructive adaptation of one frozen RF-DETR segmentation model. Its
 adapters add relative inverse depth and zero-shot and few-shot detection and
 segmentation without altering closed-set behavior; tasks can be toggled per
-forward pass. On \texttt{seg-nano}, a \texttt{6.82M}-parameter depth adapter
+forward pass. On the frozen \texttt{seg-nano} base, a \texttt{6.82M}-parameter depth adapter
 comes within 1.8--2.3 points of \texttt{334M}-parameter \texttt{DA3MONO-LARGE}
 in $\delta_1$ threshold accuracy on NYUv2, KITTI, and DIODE at $8.15\times$
 smaller FP32 weights, and a \texttt{1.29M}-parameter prompt head reaches 19.20
@@ -95,7 +95,7 @@ the original model's full capabilities and add non-destructive adapters
 that allow important computer vision tasks (relative inverse depth estimation,
 open-vocabulary detection/segmentation) to be done in one forward pass.
 
-Omni-RF-DETR deploys two adapters to the frozen base model. A
+Omni-RF-DETR deploys two adapters to the frozen RF-DETR Seg base model. A
 \texttt{6.82M}-parameter depth adapter is attached to allow for relative inverse
 depth estimation. This capability can be toggled on/off during inference. This
 allows you to run the closed-set frozen capabilities alongside the depth
@@ -105,8 +105,8 @@ A \texttt{1.29M}-parameter prompt head is attached for open-vocabulary zero- and
 few-shot detection and segmentation. This can also be toggled on/off during
 inference in combination with closed-set and relative inverse depth estimation.
 
-\texttt{seg-nano} has 42.31M parameters, $\sim$630 MB VRAM; \texttt{seg-large}
-has 43.98M, $\sim$1.13 GB (all tasks, $B=1$, FP32). Both of these models are
+Omni-RF-DETR \texttt{nano} has 42.31M parameters, $\sim$630 MB VRAM;
+Omni-RF-DETR \texttt{large} has 43.98M, $\sim$1.13 GB (all tasks, $B=1$, FP32). Both of these models are
 suitable for edge-class hardware.
 
 \subsection{Core Idea}
@@ -122,7 +122,7 @@ zero/few-shot detection and segmentation. This keeps the original base model
 frozen.
 
 Second, we provide training recipes for both branches. The depth training is
-done through distillation of \texttt{DA3MONO-LARGE}. Our model comes within
+done through distillation of \texttt{DA3MONO-LARGE}. Omni-RF-DETR \texttt{nano} comes within
 1.8--2.3 $\delta_1$ points of the \texttt{334M}-parameter teacher at
 $8.15\times$ smaller FP32 weights. Base-class-only LVIS prompt training
 reaches 19.20 box AP and 16.77 novel-class AP on OV-LVIS v1.
@@ -142,9 +142,9 @@ The RF-DETR family~\cite{robinson2026rfdetr} provides real-time transformer-base
 instance segmentation using a DINOv2 vision backbone~\cite{oquab2024dinov2} and a DETR-style query
 decoder~\cite{carion2020detr}. RF-DETR Seg extends this design to produce class predictions, boxes,
 and per-instance masks in a single forward pass. This makes it well positioned
-for latency-sensitive vision tasks. In our model, the pretrained
-\texttt{seg-nano} and \texttt{seg-large} models serve as the frozen closed-set
-backbones. Their original detection and segmentation behavior is preserved, and
+for latency-sensitive vision tasks. In Omni-RF-DETR, the pretrained RF-DETR
+Seg \texttt{seg-nano} and \texttt{seg-large} models serve as the frozen
+closed-set backbones. Their original detection and segmentation behavior is preserved, and
 our attached adapters allow for new capabilities to be added.
 
 \subsection{Parameter-Efficient and Non-Destructive Adaptation}
@@ -185,8 +185,8 @@ depth.
 \subsection{Frozen Backbone and Non-Destructive Contract}
 
 Omni-RF-DETR keeps the pretrained RF-DETR Seg backbone (trained on COCO~\cite{lin2014coco}) frozen and adds all the new capabilities
-through adapters. Omni-RF-DETR \texttt{seg-nano} uses 100 queries, $576\times576$ detection/prompt input, $312\times312$ depth input, and $144\times144$ masks.
-Omni-RF-DETR \texttt{seg-large} uses 200 queries and $504\times504$ input for all tasks with $126\times126$ masks.
+through adapters. Omni-RF-DETR \texttt{nano} uses 100 queries, $576\times576$ detection/prompt input, $312\times312$ depth input, and $144\times144$ masks.
+Omni-RF-DETR \texttt{large} uses 200 queries and $504\times504$ input for all tasks with $126\times126$ masks.
 No base parameters are updated, so fixed-class detection and segmentation outputs remain bit-identical, while
 depth and prompt modules can be toggled per forward pass.
 
@@ -199,7 +199,7 @@ depth and prompt modules can be toggled per forward pass.
 \resizebox{\columnwidth}{!}{%
 \begin{tabular}{lrrr}
 \toprule
-Component & \texttt{seg-nano} & \texttt{seg-large} & Trainable \\
+Component & Omni-RF-DETR \texttt{nano} & Omni-RF-DETR \texttt{large} & Trainable \\
 \midrule
 RF-DETR Seg base (frozen) & 34.20M & 35.87M & No \\
 Depth adapter (DPT + side-stream) & 6.82M & 6.82M & Yes \\
@@ -277,7 +277,7 @@ side-stream are in Appendix~\ref{app:arch_details}
 \begin{figure*}[t]
 \centering
 \includegraphics[width=\textwidth]{fig/arch_overview.pdf}
-\caption{Side-by-side architecture of \texttt{seg-nano} (left) and \texttt{seg-large} (right). One frozen DINOv2 windowed backbone feeds three sibling branches: the untouched RF-DETR Seg base (bit-identical fixed-class outputs), the \texttt{1.29M} \texttt{PromptHead}, and the \texttt{6.82M} depth side-stream + DPT adapter.}
+\caption{Side-by-side architecture of Omni-RF-DETR \texttt{nano} (left) and Omni-RF-DETR \texttt{large} (right), built on the frozen RF-DETR Seg \texttt{seg-nano} and \texttt{seg-large} bases. One frozen DINOv2 windowed backbone feeds three sibling branches: the untouched RF-DETR Seg base (bit-identical fixed-class outputs), the \texttt{1.29M} \texttt{PromptHead}, and the \texttt{6.82M} depth side-stream + DPT adapter.}
 \label{fig:arch}
 \end{figure*}
 
@@ -330,9 +330,9 @@ The detailed prompt-head schematic is in Appendix~\ref{app:arch_details}
     \item {\small\textbf{\texttt{Calibration}.}} Cosine scores $s\in[-1,1]$ are
     mapped to per-class probabilities by a fitted sigmoid
     $p=\sigma(e^{\gamma}s+\beta)$: $e^{\gamma}$ sharpens the score scale and
-    $\beta$ shifts the decision threshold. \texttt{seg-nano} uses
+    $\beta$ shifts the decision threshold. Omni-RF-DETR \texttt{nano} uses
     $(\gamma,\beta)=(\texttt{3.2327},\texttt{-4.5687})$;
-    \texttt{seg-large} uses $(\texttt{3.3451},\texttt{-4.5895})$.
+    Omni-RF-DETR \texttt{large} uses $(\texttt{3.3451},\texttt{-4.5895})$.
 \end{itemize}
 
 
@@ -367,8 +367,8 @@ These datasets have been formatted and uploaded to Hugging Face.
 \toprule
 Model & Input & NYUv2 & KITTI & DIODE & DA-2K Pair Acc \\
 \midrule
-\texttt{seg-nano} + depth adapter & 312 & 0.0753 / 93.38\% & 0.1019 / 87.73\% & 0.2429 / 78.75\% & 90.57\% \\
-\texttt{seg-large} + depth adapter & 504 & 0.0718 / 93.80\% & 0.0966 / 88.73\% & 0.2365 / 79.15\% & 92.84\% \\
+Omni-RF-DETR \texttt{nano} & 312 & 0.0753 / 93.38\% & 0.1019 / 87.73\% & 0.2429 / 78.75\% & 90.57\% \\
+Omni-RF-DETR \texttt{large} & 504 & 0.0718 / 93.80\% & 0.0966 / 88.73\% & 0.2365 / 79.15\% & 92.84\% \\
 \texttt{DA3MONO-LARGE} teacher & 504 & 0.0592 / 95.17\% & 0.0877 / 89.99\% & 0.2244 / 81.05\% & 95.89\% \\
 \bottomrule
 \end{tabular}
@@ -382,8 +382,8 @@ Model & Input & NYUv2 & KITTI & DIODE & DA-2K Pair Acc \\
 \toprule
 Model & Input & Total parameters & Adapter parameters & Weights (FP32) & Peak VRAM \\
 \midrule
-\texttt{seg-nano} + depth adapter & 312 & 41.02M & 6.82M & 164.1 MB & 544 MB \\
-\texttt{seg-large} + depth adapter & 504 & 42.69M & 6.82M & 170.8 MB & 1,326 MB \\
+Omni-RF-DETR \texttt{nano} & 312 & 41.02M & 6.82M & 164.1 MB & 544 MB \\
+Omni-RF-DETR \texttt{large} & 504 & 42.69M & 6.82M & 170.8 MB & 1,326 MB \\
 \texttt{DA3MONO-LARGE} teacher & 504 & 334.17M & standalone & 1,336.7 MB & 2,220 MB \\
 RF-DETR \texttt{seg-large} + \texttt{DA3MONO-LARGE} & 504 & 370.05M & n/a & 1,480.2 MB & 2,338 MB \\
 \bottomrule
@@ -398,8 +398,8 @@ RF-DETR \texttt{seg-large} + \texttt{DA3MONO-LARGE} & 504 & 370.05M & n/a & 1,48
 \toprule
 Model & Input & NYUv2 $\delta_1$ & B=1 (ms) & B=16 (img/s) & Weights (FP32) \\
 \midrule
-\texttt{seg-nano} + depth adapter & 312 & 93.38\% & \textbf{4.26} & \textbf{822.8} & \textbf{164.1 MB} \\
-\texttt{seg-large} + depth adapter & 504 & 93.80\% & 4.72 & 310.6 & 170.8 MB \\
+Omni-RF-DETR \texttt{nano} & 312 & 93.38\% & \textbf{4.26} & \textbf{822.8} & \textbf{164.1 MB} \\
+Omni-RF-DETR \texttt{large} & 504 & 93.80\% & 4.72 & 310.6 & 170.8 MB \\
 \texttt{DA3MONO-LARGE} teacher & 504 & \textbf{95.17\%} & 9.06 & 119.4 & 1,336.7 MB \\
 \bottomrule
 \end{tabular}
@@ -410,14 +410,14 @@ Omni-RF-DETR performs very well on the benchmarks and gets very close to the tea
 with a fraction of the parameters.
 
 Table~\ref{tab:depth_bench} reports relative inverse-depth accuracy on the four
-held-out benchmarks. The larger 504px \texttt{seg-large} comes closest to the
-\texttt{DA3MONO-LARGE} teacher: it trails the teacher by 1.26--1.90 $\delta_1$
-points on NYUv2, KITTI, and DIODE and
-by 3.05 points on DA-2K pair accuracy. The 312px
-\texttt{seg-nano} remains within 1.79--2.30 $\delta_1$ points of the teacher on
-NYUv2, KITTI, and DIODE and reaches 90.57\% on DA-2K.
-\texttt{seg-large} improves over \texttt{seg-nano} on every metric, reducing
-the teacher gap across all four benchmarks.
+held-out benchmarks. The larger 504px Omni-RF-DETR \texttt{large} comes closest
+to the \texttt{DA3MONO-LARGE} teacher: it trails the teacher by 1.26--1.90
+$\delta_1$ points on NYUv2, KITTI, and DIODE and by 3.05 points on DA-2K pair
+accuracy. The 312px Omni-RF-DETR \texttt{nano} remains within 1.79--2.30
+$\delta_1$ points of the teacher on NYUv2, KITTI, and DIODE and reaches
+90.57\% on DA-2K. Omni-RF-DETR \texttt{large} improves over Omni-RF-DETR
+\texttt{nano} on every metric, reducing the teacher gap across all four
+benchmarks.
 
 
 
@@ -425,20 +425,22 @@ the teacher gap across all four benchmarks.
 Omni-RF-DETR remains accurate while using a much smaller footprint.
 
 Table~\ref{tab:size_vram} quantifies the footprint. The depth adapter adds only
-6.82M trainable parameters, giving 41.02M total parameters for \texttt{seg-nano}
-and 42.69M for \texttt{seg-large}, with 164.1 MB and 170.8 MB of FP32 weights.
+6.82M trainable parameters, giving 41.02M total parameters for the depth path
+of Omni-RF-DETR \texttt{nano} and 42.69M for Omni-RF-DETR \texttt{large}, with
+164.1 MB and 170.8 MB of FP32 weights.
 These are 8.15$\times$ and 7.83$\times$ smaller than the 1,336.7 MB
 \texttt{DA3MONO-LARGE} teacher, and 9.02$\times$ and 8.67$\times$ smaller than
 the 1,480.2 MB two-model \texttt{RF-DETR seg-large + DA3MONO-LARGE} baseline.
-Peak VRAM is 544 MB for \texttt{seg-nano} and 1,326 MB for \texttt{seg-large},
+Peak VRAM is 544 MB for Omni-RF-DETR \texttt{nano} and 1,326 MB for
+Omni-RF-DETR \texttt{large},
 compared with 2,220 MB for the teacher and 2,338 MB for the two-model baseline,
 a reduction of up to 4.30$\times$.
 
-Table~\ref{tab:depth_efficiency} shows the efficiency trade-off directly. In
-\texttt{bf16}, \texttt{seg-nano} runs a B=1 forward pass in 4.26 ms and reaches
-822.8 img/s at B=16, compared with 9.06 ms and 119.4 img/s for the teacher.
-\texttt{seg-large} runs at 4.72 ms and 310.6 img/s, remaining faster than the
-teacher despite its 504px input.
+Table~\ref{tab:depth_efficiency} shows the efficiency trade-off directly. On
+the depth path in \texttt{bf16}, Omni-RF-DETR \texttt{nano} runs a B=1 forward
+pass in 4.26 ms and reaches 822.8 img/s at B=16, compared with 9.06 ms and
+119.4 img/s for the teacher. Omni-RF-DETR \texttt{large} runs at 4.72 ms and
+310.6 img/s, remaining faster than the teacher despite its 504px input.
 
 
 
@@ -451,14 +453,14 @@ single forward pass and can be toggled per frame.
 
 Table~\ref{tab:perf} reports raw tensor-forward latency and batched
 throughput for the depth and prompt paths on an RTX 5090 (eager PyTorch).
-On the depth path, \texttt{seg-nano} runs at 3.65~ms in FP32 and 4.26~ms in
-bf16 at B=1, while bf16 raises B=16 throughput from 539.0 to
-822.8~img/s. \texttt{seg-large} improves from 6.64 to 4.72~ms at B=1 and
-from 197.4 to 310.6~img/s at B=16. Both are faster than the 504px
+On the depth path, Omni-RF-DETR \texttt{nano} runs at 3.65~ms in FP32 and
+4.26~ms in bf16 at B=1, while bf16 raises B=16 throughput from 539.0 to
+822.8~img/s. Omni-RF-DETR \texttt{large} improves from 6.64 to 4.72~ms at B=1
+and from 197.4 to 310.6~img/s at B=16. Both are faster than the 504px
 \texttt{DA3MONO-LARGE} teacher, which takes 9.06~ms and reaches
 119.4~img/s in bf16. On the prompt path, bf16 raises B=16 throughput to
-486.6 and 636.8~img/s for \texttt{seg-nano} and \texttt{seg-large}, while
-B=1 differences are path-dependent.
+486.6 and 636.8~img/s for Omni-RF-DETR \texttt{nano} and Omni-RF-DETR
+\texttt{large}, while B=1 differences are path-dependent.
 
 \par\addvspace{4pt}
 \noindent\begin{minipage}{\columnwidth}
@@ -489,7 +491,7 @@ Prompt & Omni-RF-DETR \texttt{large} & 504 & bf16 & 6.92 & 636.8 \\
 \par\addvspace{4pt}
 
 Table~\ref{tab:video_stream} reports joint \texttt{det+seg+depth} streaming
-with \texttt{torch.compile bf16} on \texttt{seg-nano}. Forward-only B=1
+with \texttt{torch.compile bf16} on Omni-RF-DETR \texttt{nano}. Forward-only B=1
 median latency is 7.07~ms (141.4~FPS), or 10.07~ms (99.3~FPS) when the
 device-to-host (D2H) copy is included; D2H transfers GPU predictions and
 depth maps back to CPU memory for rendering. End-to-end latency, including
@@ -529,7 +531,7 @@ End-to-end (decode + prep + render) & 18.67 ms & 53.6 FPS \\
 \subsection{Zero-Shot and Few-Shot Detection}
 Open-vocabulary detection at this model size lets one frozen detector cover
 closed-set tasks plus ad-hoc queries supplied as class names or boxed examples.
-Our model performs well on the OV-LVIS v1 benchmark.
+Omni-RF-DETR performs well on the OV-LVIS v1 benchmark.
 
 \par\addvspace{4pt}
 \noindent\begin{minipage}{\columnwidth}
@@ -558,10 +560,10 @@ with the same \texttt{1.29M} prompt head.
 
 Table~\ref{tab:zsd_local} compares against local YOLO-Worldv2 and YOLOE runs
 on the same OV-LVIS test split (19,809 images, 1,203 classes).
-\texttt{nano} beats YOLO-Worldv2-S (19.20 vs.\ 17.38 AP);
-\texttt{large} beats YOLO-Worldv2-S and slightly outperforms YOLOE-v8-S (20.39)
-and YOLOE-11-S (20.22), while trailing larger YOLO-Worldv2 and YOLOE variants
-(23.44--27.29).
+Omni-RF-DETR \texttt{nano} and Omni-RF-DETR \texttt{large} both beat
+YOLO-Worldv2-S (19.20 and 20.70 vs.\ 17.38 AP); \texttt{large} also slightly
+outperforms YOLOE-v8-S (20.39) and YOLOE-11-S (20.22), while both trail larger
+YOLO-Worldv2 and YOLOE variants (23.44--27.29).
 Training budgets differ: Omni trains only the \texttt{1.29M}-parameter
 prompt head on LVIS base classes with the RF-DETR backbone frozen, whereas
 YOLO-Worldv2 trains full detectors end-to-end on Objects365 v1 + GoldG and
@@ -626,14 +628,14 @@ Folded vs. unfolded adapter max rel diff & $3.59 \times 10^{-6}$ & $1.67 \times 
 \label{sec:design}
 
 \subsection{Input Resolution}
-The original \texttt{seg-nano} resolution was too small for ZSD, so we swept
+The original RF-DETR \texttt{seg-nano} resolution was too small for ZSD, so we swept
 input resolution (Table~\ref{tab:zsd_resolution}) for balanced accuracy and
 latency. The large base resolution did not have to be altered.
 
 \par\addvspace{4pt}
 \noindent\begin{minipage}{\columnwidth}
 \centering
-\captionof{table}{Input-resolution sweep for OV-LVIS ZSD (\texttt{seg-nano}, 5 epochs, v15 recipe).}
+\captionof{table}{Input-resolution sweep for OV-LVIS ZSD (Omni-RF-DETR \texttt{nano}, 5 epochs, v15 recipe).}
 \label{tab:zsd_resolution}
 \small
 \resizebox{\columnwidth}{!}{%
@@ -654,8 +656,8 @@ Res & Gen AP & APr & Novel AP & Train time & Peak VRAM \\
 \par\addvspace{4pt}
 
 Accuracy rises sharply to 576px; 648px adds only 0.03 Gen AP at higher
-cost, and 720px regresses. We use 576px for \texttt{seg-nano} and keep 504px
-for \texttt{seg-large}.
+cost, and 720px regresses. We use 576px for Omni-RF-DETR \texttt{nano} and keep
+504px for Omni-RF-DETR \texttt{large}.
 
 \subsection{Prompt-Head Design Comparisons}
 These comparisons used changing recipes, not controlled ablations:
@@ -674,7 +676,7 @@ det/seg. All branches start as the identity.
 
 \section{Limitations}
 \label{sec:limitations}
-Our model, while effective, does have the following limitations:
+Omni-RF-DETR, while effective, does have the following limitations:
 
 \begin{itemize}\setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}
     \item Relative inverse depth only, not metric depth.
@@ -682,7 +684,7 @@ Our model, while effective, does have the following limitations:
     \item Raw depth magnitude varies between FP32 and \texttt{bf16}. Ordering is unaffected.
     \item Pose and keypoints are out of scope.
     \item Open-vocabulary training uses OV-LVIS and would benefit from larger data.
-    \item Open-vocabulary segmentation lacks dedicated training and mask AP evaluation, relies mostly on the frozen base, and has only qualitative few-shot results.
+    \item Open-vocabulary segmentation lacks dedicated training and mask AP evaluation, relies mostly on the frozen RF-DETR Seg base, and has only qualitative few-shot results.
     \item Open-vocabulary segmentation can be disabled for use cases far from the base distribution.
 \end{itemize}
 
@@ -741,12 +743,12 @@ Omni-RF-DETR shows that you do not need multiple large models to get strong mult
 \label{app:qual_examples}
 \begin{strip}\centering
 \includegraphics[width=0.70\textwidth]{fig/zsd_examples.jpg}
-\captionof{figure}{Zero-shot examples (\texttt{seg-large}, 504\,px): novel-class text queries (top) and predicted boxes with masks (bottom).}
+\captionof{figure}{Zero-shot examples (Omni-RF-DETR \texttt{large}, 504\,px): novel-class text queries (top) and predicted boxes with masks (bottom).}
 \label{fig:zsd_examples}
 \end{strip}
 \begin{strip}\centering
 \includegraphics[width=0.70\textwidth]{fig/fewshot_examples.jpg}
-\captionof{figure}{Few-shot examples (\texttt{seg-nano}, 576\,px): boxed support examples (top) and query predictions (bottom).}
+\captionof{figure}{Few-shot examples (Omni-RF-DETR \texttt{nano}, 576\,px): boxed support examples (top) and query predictions (bottom).}
 \label{fig:fewshot_examples}
 \end{strip}
 
