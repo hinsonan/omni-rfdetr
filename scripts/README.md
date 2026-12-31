@@ -14,6 +14,7 @@ fill it in-loop.
 | `qa_batch.py` | Drop duplicates, benchmark leaks and unusable images from a staged batch before it is packed |
 | `extract_dataset.py` | Consumer side: verify the shard digests and unpack a repository |
 | `benchmark_yolo_lvis.py` | Local YOLO-Worldv2 / YOLOE inference and LVIS federated box AP scoring against a published OV-LVIS dataset |
+| `measure_depth_table.py` | Measure Table 3 depth-path parameter counts, FP32 weights and peak VRAM for the released bundles and DA3MONO-LARGE baseline |
 | `common.sh` | Shared data root, budgets and the `omni_run` wrapper |
 
 ## Download
@@ -58,6 +59,22 @@ MobileCLIP text encoders, downloaded on first use).
 ```bash
 python scripts/benchmark_yolo_lvis.py --batch 16 --chunk 64
 python scripts/benchmark_yolo_lvis.py --models yoloe-v8s --limit-samples 64 --overwrite
+```
+
+## Measure depth-table numbers
+
+`measure_depth_table.py` loads the released `omni-seg-nano-all` and
+`omni-seg-large-all` bundles, removes the prompt head so the measurement is
+depth-path only, and counts base + adapter parameters and FP32 weight size. On
+CUDA it also reports peak allocated/reserved VRAM for a B=1 depth forward and
+prints paste-ready LaTeX rows for Table 3. When the pinned teacher dependencies
+are available, it adds the `DA3MONO-LARGE` row and the two-model
+`RF-DETR seg-large + DA3MONO-LARGE` baseline (det+seg + teacher depth).
+
+```bash
+python scripts/measure_depth_table.py --skip-teacher
+python scripts/measure_depth_table.py --device cuda --json-out runs/table3.json
+python scripts/measure_depth_table.py --skip-teacher --skip-vram  # counts only, CPU
 ```
 
 ## Upload
