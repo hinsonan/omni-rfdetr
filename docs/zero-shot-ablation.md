@@ -75,37 +75,46 @@ checkpoints reject base-fingerprint changes.
 
 ## Comparison with YOLO-World and YOLOE
 
-These are context tables, not a single leaderboard. External rows are reported
-by their authors and have not been reproduced locally; the evaluation splits
-and training budgets differ, and Omni rows are single-seed runs.
+These rows are locally reproduced on the same OV-LVIS benchmark test split
+(19,809 images, 1,203 classes) and through the same LVIS federated box AP
+evaluator (`max_dets=300`) using `scripts/benchmark_yolo_lvis.py`. YOLO
+inference uses Ultralytics 8.4.268 at native 640 px with the official
+pretrained weights (`yolov8*-worldv2.pt`, `yoloe-*-seg.pt`), the official
+YOLO-World `lvis_v1_class_texts.json` first caption per class, `conf=0.001`,
+NMS IoU 0.7, `max_det=300`, and validation-style multi-label class-aware NMS
+(`agnostic_nms=False`; `YOLOE.predict` otherwise defaults to agnostic NMS).
+Per-model detections and summaries are in `runs/benchmarks/yolo/`; downloaded
+weights and prompt encoders are in `checkpoints/yolo/`.
 
 ### Same-protocol LVIS v1 val comparison (box AP)
 
-| Method | Backbone / model | Training data | Eval set | AP | APr | APc | APf | Source |
-|---|---|---|---|---:|---:|---:|---:|---|
-| Omni v18 seg-large 504px, 20 ep (ours) | RF-DETR Seg-large, frozen, 504px | LVIS base only | LVIS v1 val | 20.70 | 15.85 | 21.01 | 22.47 | this repo |
-| Omni v17 seg-nano 576px, 20 ep (ours) | RF-DETR Seg-nano, frozen, 576px | LVIS base only | LVIS v1 val | 19.20 | 13.98 | 19.61 | 21.04 | this repo |
-| YOLO-Worldv2-S | YOLOv8-S, 640px | O365 + GoldG | LVIS val 1.0 | 17.3 | 11.3 | 14.9 | 22.7 | YOLO-World repo |
-| YOLO-Worldv2-M | YOLOv8-M, 640px | O365 + GoldG | LVIS val 1.0 | 23.5 | 17.1 | 20.0 | 30.1 | YOLO-World repo |
-| YOLO-Worldv2-L | YOLOv8-L, 640px | O365 + GoldG | LVIS val 1.0 | 26.0 | 18.6 | 23.0 | 32.6 | YOLO-World repo |
+| Method | Backbone / model | Training data | Eval set | AP | AP50 | AP75 | APr | APc | APf |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| Omni v18 seg-large 504px, 20 ep (ours) | RF-DETR Seg-large, frozen, 504px | LVIS base only | LVIS v1 val | 20.70 | 29.61 | 21.27 | 15.85 | 21.01 | 22.47 |
+| Omni v17 seg-nano 576px, 20 ep (ours) | RF-DETR Seg-nano, frozen, 576px | LVIS base only | LVIS v1 val | 19.20 | 27.34 | 19.84 | 13.98 | 19.61 | 21.04 |
+| YOLO-Worldv2-S | YOLOv8-S, 640px | O365 + GoldG | LVIS v1 val | 17.38 | 24.62 | 18.95 | 11.31 | 14.99 | 22.72 |
+| YOLO-Worldv2-M | YOLOv8-M, 640px | O365 + GoldG | LVIS v1 val | 23.44 | 31.36 | 25.36 | 17.08 | 20.03 | 30.05 |
+| YOLO-Worldv2-L | YOLOv8-L, 640px | O365 + GoldG | LVIS v1 val | 26.00 | 34.52 | 28.12 | 18.59 | 22.99 | 32.60 |
+| YOLOE-v8-S | YOLOE-v8-S, 12M, 640px | O365 + GoldG + GQA/Flickr | LVIS v1 val | 20.39 | 28.28 | 22.00 | 16.88 | 18.75 | 23.75 |
+| YOLOE-v8-M | YOLOE-v8-M, 27M, 640px | O365 + GoldG + GQA/Flickr | LVIS v1 val | 24.09 | 32.77 | 25.88 | 18.92 | 22.18 | 28.51 |
+| YOLOE-v8-L | YOLOE-v8-L, 45M, 640px | O365 + GoldG + GQA/Flickr | LVIS v1 val | 27.29 | 36.20 | 29.28 | 24.64 | 24.80 | 31.24 |
+| YOLOE-11-S | YOLOE-11-S, 10M, 640px | O365 + GoldG + GQA/Flickr | LVIS v1 val | 20.22 | 28.15 | 21.60 | 17.29 | 17.95 | 24.03 |
+| YOLOE-11-M | YOLOE-11-M, 21M, 640px | O365 + GoldG + GQA/Flickr | LVIS v1 val | 24.41 | 33.19 | 26.08 | 19.16 | 22.46 | 28.88 |
+| YOLOE-11-L | YOLOE-11-L, 26M, 640px | O365 + GoldG + GQA/Flickr | LVIS v1 val | 26.26 | 35.16 | 28.25 | 21.27 | 24.03 | 30.95 |
 
-On this shared protocol, Omni sits between YOLO-Worldv2-S and YOLO-Worldv2-M;
-it does not claim to beat the larger standalone models.
+On this shared protocol, Omni `seg-large` (20.70 AP) beats YOLO-Worldv2-S
+(17.38) but trails YOLO-Worldv2-M (23.44), and edges YOLOE-v8-S (20.39) and
+YOLOE-11-S (20.22) while trailing the M/L variants (24.09-27.29). It does not
+claim to beat the larger standalone models.
 
-### YOLOE reported context (LVIS minival, not directly comparable)
+### YOLOE reported context (LVIS minival, not used in local comparison)
 
-| Method | Backbone / model | Training data | Eval set | AP | APr | APc | APf | Source |
-|---|---|---|---|---:|---:|---:|---:|---|
-| YOLOE-v8-S | YOLOE-v8-S, 12M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 27.9 | 22.3 | 27.8 | 29.0 | YOLOE repo |
-| YOLOE-v8-M | YOLOE-v8-M, 27M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 32.6 | 26.9 | 31.9 | 34.4 | YOLOE repo |
-| YOLOE-v8-L | YOLOE-v8-L, 45M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 35.9 | 33.2 | 34.8 | 37.3 | YOLOE repo |
-| YOLOE-11-S | YOLOE-11-S, 10M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 27.5 | 21.4 | 26.8 | 29.3 | YOLOE repo |
-| YOLOE-11-M | YOLOE-11-M, 21M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 33.0 | 26.9 | 32.5 | 34.5 | YOLOE repo |
-| YOLOE-11-L | YOLOE-11-L, 26M, 640px | O365 + GoldG + GQA/Flickr | LVIS minival | 35.2 | 29.1 | 35.0 | 36.5 | YOLOE repo |
-
-YOLOE reports higher absolute AP, but on a different split and with end-to-end
-training on much larger external datasets at 640px. Do not mix these rows with
-LVIS v1 val numbers until YOLOE is re-evaluated on the same split and evaluator.
+YOLOE's README reports 27.5-35.9 AP on the 4,809-image LVIS minival split
+(which is labeled Fixed AP); those author-reported numbers are kept here only
+as context. The local full-val rows in the table above supersede them for
+same-protocol comparison. YOLO-World/YOLOE were trained end-to-end on much
+larger external datasets, whereas Omni trains only the prompt head on LVIS base
+classes.
 
 ### What makes Omni different
 
@@ -135,8 +144,6 @@ LVIS v1 val numbers until YOLOE is re-evaluated on the same split and evaluator.
    `seg-nano` and 504px `seg-large`.
 4. Evaluate ZSD mask quality/calibration and run proposal-recall diagnostics
    before revisiting ZSD-only extra queries or dense branches.
-5. Re-evaluate YOLO-Worldv2/YOLOE locally through the exact LVIS evaluator before
-   external claims.
 
 ## Artifacts
 
@@ -152,6 +159,8 @@ Retained on disk:
 - v18 `seg-large` 504px, 20 epochs:
   `runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20`,
   eval `runs/eval/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20-zsd`
+- Local YOLO-Worldv2/YOLOE benchmark summaries, detections and protocol:
+  `runs/benchmarks/yolo/` (weights and text encoders in `checkpoints/yolo/`)
 
 Earlier ablation run directories were deleted; their results are recorded above.
 

@@ -360,20 +360,26 @@ Federated box AP on the held-out OV-LVIS v1 protocol. Training uses base classes
 | `seg-nano` | 576 | 20 | 19.20 | 13.98 | 16.77 |
 | `seg-large` | 504 | 20 | 20.70 | 15.85 | 19.30 |
 
-For context, reported external numbers (author-reported, not locally reproduced; Omni rows are single-seed runs):
+For context, locally reproduced on the same OV-LVIS test split (19,809 images, 1,203 classes) with the same LVIS federated box evaluator (`max_dets=300`) through `scripts/benchmark_yolo_lvis.py`:
 
 | Method | Training data | Eval split | AP | APr |
 |---|---|---|---:|---:|
+| Omni `seg-nano` (ours) | LVIS base only, frozen RF-DETR | LVIS v1 val | 19.20 | 13.98 |
 | Omni `seg-large` (ours) | LVIS base only, frozen RF-DETR | LVIS v1 val | 20.70 | 15.85 |
-| YOLO-Worldv2 S / M / L | O365 + GoldG | LVIS v1 val | 17.3 / 23.5 / 26.0 | 11.3 / 17.1 / 18.6 |
-| YOLOE-v8/11 S / M / L | O365 + GoldG + GQA/Flickr | LVIS minival | 27.5-35.9 | 21.4-33.2 |
+| YOLO-Worldv2 S / M / L | O365 + GoldG | LVIS v1 val | 17.38 / 23.44 / 26.00 | 11.31 / 17.08 / 18.59 |
+| YOLOE-v8 S / M / L | O365 + GoldG + GQA/Flickr | LVIS v1 val | 20.39 / 24.09 / 27.29 | 16.88 / 18.92 / 24.64 |
+| YOLOE-11 S / M / L | O365 + GoldG + GQA/Flickr | LVIS v1 val | 20.22 / 24.41 / 26.26 | 17.29 / 19.16 / 21.27 |
+
+All YOLO rows are local Ultralytics 8.4.268 runs at native 640 px (weights, prompts, NMS settings and per-model artifacts are documented in `docs/zero-shot-ablation.md`).
+
+On these local OV-LVIS numbers, `seg-nano` beats only **YOLO-Worldv2-S** (19.20 vs 17.38 AP) and trails YOLO-Worldv2-M/L and all YOLOE variants; `seg-large` beats **YOLO-Worldv2-S** and edges **YOLOE-v8-S** and **YOLOE-11-S** (20.70 vs 20.39 and 20.22 AP), while trailing YOLO-Worldv2-M/L (23.44/26.00) and YOLOE-v8/11-M/L (24.09–27.29). The comparison is not a like-for-like training budget: Omni trains only a **1.29M-parameter prompt head on LVIS base classes** with the RF-DETR backbone frozen, whereas YOLO-Worldv2 trains the full detector end-to-end on **Objects365 v1 + GoldG** and YOLOE trains end-to-end on **Objects365 v1 + GoldG + GQA/Flickr**.
 
 What sets Omni apart is not raw open-vocabulary AP against larger standalone detectors:
 - **Frozen shared backbone:** Keeps the RF-DETR Seg base frozen and preserves bit-identical fixed-class detection and segmentation.
 - **Tiny adapter:** Adds zero-shot detection and segmentation through a 1.29M-parameter prompt head trained on LVIS base classes only.
 - **One bundle, multiple modes:** The same base and bundle also serve prompted/few-shot detection and segmentation and relative depth.
 
-See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the full tables, protocol, resolution sweep, rejected ideas, and YOLO-World/YOLOE caveats.
+See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the full tables, protocol, resolution sweep, rejected ideas, and local YOLO-World/YOLOE benchmark details.
 
 ### Depth
 

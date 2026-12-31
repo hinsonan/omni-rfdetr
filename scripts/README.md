@@ -13,6 +13,7 @@ fill it in-loop.
 | `stage_batch.py` | Turn completed selection manifests into `images/<source>/...` plus `provenance.jsonl` for an addition |
 | `qa_batch.py` | Drop duplicates, benchmark leaks and unusable images from a staged batch before it is packed |
 | `extract_dataset.py` | Consumer side: verify the shard digests and unpack a repository |
+| `benchmark_yolo_lvis.py` | Local YOLO-Worldv2 / YOLOE inference and LVIS federated box AP scoring against a published OV-LVIS dataset |
 | `common.sh` | Shared data root, budgets and the `omni_run` wrapper |
 
 ## Download
@@ -43,6 +44,21 @@ The prefill labels the directory once, in batched, pooled teacher calls with no 
 the GPU; every epoch is then pure disk reads. Without it, epoch 1 fills the cache inside
 the batch sampler, in series with training. Either way the validation split and its
 digests are written to `<cache>/splits/` and recorded in `run.json`.
+
+## Benchmark YOLO baselines
+
+`benchmark_yolo_lvis.py` downloads the pretrained YOLO-Worldv2 and YOLOE
+weights into `checkpoints/yolo/`, runs Ultralytics inference on the
+`lvis-v1-ovd-benchmark` test split, and scores detections with Omni's LVIS
+federated box evaluator (`max_dets=300`). It uses multi-label class-aware NMS
+at 640 px, `conf=0.001`, NMS IoU 0.7, and the official first-caption LVIS
+prompts. Requires the optional `ultralytics` dependency (and its CLIP /
+MobileCLIP text encoders, downloaded on first use).
+
+```bash
+python scripts/benchmark_yolo_lvis.py --batch 16 --chunk 64
+python scripts/benchmark_yolo_lvis.py --models yoloe-v8s --limit-samples 64 --overwrite
+```
 
 ## Upload
 
