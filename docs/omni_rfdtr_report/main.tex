@@ -57,10 +57,10 @@ and YOLO typically handle only closed-set tasks, and efficient, openly licensed
 multi-task models are scarce. Omni-RF-DETR is a parameter-efficient,
 non-destructive adaptation of one frozen RF-DETR segmentation model. Its
 adapters add relative inverse depth and zero-shot and few-shot detection, plus
-prompted segmentation, without altering closed-set behavior; tasks can be
-toggled per forward pass. Zero-shot detection is measured on OV-LVIS v1;
+prompted segmentation, without altering closed-set behavior. Tasks can be
+toggled per forward pass. Zero-shot detection is measured on OV-LVIS v1, while
 few-shot detection and prompted segmentation are evaluated qualitatively. On the frozen \texttt{seg-nano} base, a \texttt{6.82M}-parameter depth adapter
-comes within 1.8--2.3 points of \texttt{334M}-parameter \texttt{DA3MONO-LARGE}
+comes within 1.8 to 2.3 points of \texttt{334M}-parameter \texttt{DA3MONO-LARGE}
 in $\delta_1$ threshold accuracy on NYUv2, KITTI, and DIODE at $8.15\times$
 smaller FP32 weights, and the \texttt{1.29M}-parameter prompt head on
 \texttt{nano} reaches 19.20 generalized box AP and 16.77 novel-class AP on
@@ -91,7 +91,7 @@ A \texttt{1.29M}-parameter prompt head is attached for open-vocabulary zero- and
 few-shot detection and segmentation. This can also be toggled on/off during
 inference in combination with closed-set and relative inverse depth estimation.
 
-Omni-RF-DETR \texttt{nano} has 42.31M parameters and Omni-RF-DETR \texttt{large} has 43.98M; the depth-path weight sizes and measured peak VRAM are reported in Table~\ref{tab:size_vram}. Both models fit edge-class hardware.
+Omni-RF-DETR \texttt{nano} has 42.31M parameters and Omni-RF-DETR \texttt{large} has 43.98M. The depth-path weight sizes and measured peak VRAM are reported in Table~\ref{tab:size_vram}. Both models fit edge-class hardware.
 
 \subsection{Core Idea}
 The design keeps the original model's capabilities intact and adds low-cost,
@@ -108,7 +108,7 @@ and prompted segmentation are evaluated qualitatively.
 
 Second, we provide training recipes for both branches. The depth training is
 done through distillation of \texttt{DA3MONO-LARGE}. Omni-RF-DETR \texttt{nano} comes within
-1.8--2.3 $\delta_1$ points of the \texttt{334M}-parameter teacher at
+1.8 to 2.3 $\delta_1$ points of the \texttt{334M}-parameter teacher at
 $8.15\times$ smaller FP32 weights. Base-class-only LVIS prompt training
 reaches 19.20 generalized box AP and 16.77 novel-class AP on OV-LVIS v1 for
 \texttt{nano} (20.70 / 19.30 for \texttt{large}).
@@ -171,7 +171,7 @@ depth.
 \subsection{Frozen Backbone and Non-Destructive Contract}
 
 Omni-RF-DETR keeps the pretrained RF-DETR Seg backbone (trained on COCO~\cite{lin2014coco}) frozen and adds all the new capabilities
-through adapters. Omni-RF-DETR \texttt{nano} uses 100 queries and a $312\times312$ input for closed-set detection, segmentation and depth; prompt paths resize in-graph to $576\times576$. Its masks are $78\times78$ for the closed-set path and $144\times144$ on the prompt branch.
+through adapters. Omni-RF-DETR \texttt{nano} uses 100 queries and a $312\times312$ input for closed-set detection, segmentation and depth. Prompt paths resize in-graph to $576\times576$. Its masks are $78\times78$ for the closed-set path and $144\times144$ on the prompt branch.
 Omni-RF-DETR \texttt{large} uses 200 queries and $504\times504$ input for all tasks with $126\times126$ masks.
 No base parameters are updated, so fixed-class detection and segmentation outputs remain bit-identical, while
 depth and prompt modules can be toggled per forward pass.
@@ -196,7 +196,7 @@ Combined ONNX (FP32, opset 17) & 260.2 MB & 270.1 MB & n/a \\
 \end{tabular}
 }
 \par\smallskip
-{\footnotesize Component counts sum to the depth-path totals in Table~\ref{tab:size_vram}; adding the 1.29M prompt head gives the all-task totals of 42.31M and 43.98M in Section~\ref{sec:intro}.\par}
+{\footnotesize Component counts sum to the depth-path totals in Table~\ref{tab:size_vram}. Adding the 1.29M prompt head gives the all-task totals of 42.31M and 43.98M in Section~\ref{sec:intro}.\par}
 \end{minipage}
 \par\addvspace{4pt}
 
@@ -204,12 +204,12 @@ Combined ONNX (FP32, opset 17) & 260.2 MB & 270.1 MB & n/a \\
 
 The \texttt{6.82M}-parameter depth adapter runs in parallel with the frozen
 encoder and predicts relative inverse depth. The overall architecture is shown
-in Figure~\ref{fig:arch}; component-level diagrams and the detailed depth
+in Figure~\ref{fig:arch}. Component-level diagrams and the detailed depth
 side-stream are in Appendix~\ref{app:arch_details}
 (Figures~\ref{fig:depth_components} and~\ref{fig:depth_arch}).
 \begin{itemize}
     \item {\small\textbf{\texttt{EncoderAdapters}.}} Each of the 12 DINOv2
-    blocks stays frozen; we adapt its six linear projections: query $W_q$, key
+    blocks stays frozen, and we adapt its six linear projections: query $W_q$, key
     $W_k$, value $W_v$, attention output $W_o$, and MLP layers
     $W_{\mathrm{fc1}}$ ($384\rightarrow1536$) and $W_{\mathrm{fc2}}$
     ($1536\rightarrow384$). Each gets a rank-16 LoRA delta,
@@ -234,7 +234,7 @@ side-stream are in Appendix~\ref{app:arch_details}
     \item {\small\textbf{\texttt{SceneAttention}.}} One pre-norm transformer block with
     8 heads (48-d each) and 384-d width runs over the $H\times W$ spatial tokens
     of $F'_4$. Queries and keys receive 2D RoPE from their row and column
-    positions, adding no learned position parameters; the attention and MLP
+    positions, adding no learned position parameters. The attention and MLP
     ($384\rightarrow768\rightarrow384$) output projections are zero-initialized.
     \item {\small\textbf{\texttt{RGBSidePyramid}.}} A 4-level stride-2 RGB branch
     (hidden 32) produces level features $L_\ell$ whose zero-initialized
@@ -255,7 +255,7 @@ side-stream are in Appendix~\ref{app:arch_details}
     conv (hidden 192) with a zero-initialized output:
     $H \leftarrow H + W_{\mathrm{out}}\,\mathrm{GELU}(W_1\,\mathrm{DW}([H,R,G]))$.
     \item {\small\textbf{Decoder.}} A transferred Depth Anything V2 Small DPT head maps
-    the four adapted stages to relative inverse depth; its final Softplus
+    the four adapted stages to relative inverse depth. Its final Softplus
     replaces ReLU, its patch size is set to 1 so interpolation controls the
     resolution, and the teacher ViT is discarded.
 \end{itemize}
@@ -279,14 +279,14 @@ maps. The main term is a scale-shift-invariant trimmed L1 loss on
 $|\hat{z}-z|$ (20\% trim, $0.2$).
 
 We add three structure-preserving terms. A local SSI loss computes the same L1
-objective on eight image tiles; each tile has a 0.5 coverage floor and its
+objective on eight image tiles. Each tile has a 0.5 coverage floor and its
 spread is floored at $0.05$, so local depth variation is preserved even when
 the global scale is large. A multi-scale gradient loss matches the gradients
 over four image scales using L1. An ordinal ranking loss draws 4,096 pixel
 pairs (temperature $0.3$, margin $0.05$) and penalizes when the depth ordering
 is off.
 
-These help stabilize training. We also include three stabilizer terms: $\mathcal{L}_{\mathrm{neg}}$ penalizes negative inverse-depth predictions via $\mathrm{ReLU}(-\hat{d})$ averaged over valid pixels; $\mathcal{L}_{\mathrm{order}}$ combines a one-sided correlation hinge $\mathrm{ReLU}(0.1 - r)$ with a variance floor $\mathrm{ReLU}(10^{-6} - \mathrm{Var}(\hat{d}))/10^{-6}$ to prevent inverted or collapsed outputs; and $\mathcal{L}_{\mathrm{native}}$ applies the SSI, local SSI, gradient, and negativity terms (without ranking or $\mathcal{L}_{\mathrm{order}}$) to the head's native-resolution output against downsampled teacher targets. The combined objective function evaluates to:
+These help stabilize training. We also include three stabilizer terms: $\mathcal{L}_{\mathrm{neg}}$ penalizes negative inverse-depth predictions via $\mathrm{ReLU}(-\hat{d})$ averaged over valid pixels. $\mathcal{L}_{\mathrm{order}}$ combines a one-sided correlation hinge $\mathrm{ReLU}(0.1 - r)$ with a variance floor $\mathrm{ReLU}(10^{-6} - \mathrm{Var}(\hat{d}))/10^{-6}$ to prevent inverted or collapsed outputs. $\mathcal{L}_{\mathrm{native}}$ applies the SSI, local SSI, gradient, and negativity terms (without ranking or $\mathcal{L}_{\mathrm{order}}$) to the head's native-resolution output against downsampled teacher targets. The combined objective function evaluates to:
 \begin{equation}
 \begin{aligned}
 \mathcal{L} = {}& \mathcal{L}_{\mathrm{SSI}}
@@ -303,13 +303,13 @@ Training follows the \texttt{da-adapt-v3} recipe. We use AdamW with learning
 rate $2\times10^{-4}$ for new parameters and $4\times10^{-5}$ for preserved
 ones, weight decay 0.01, a 5\% warmup and cosine decay to $10^{-6}$, EMA decay
 0.9995, gradient clipping 1.0, seed 42, and bf16 on an RTX 5090. Training is
-full-frame (no random crop); augmentation is horizontal flip (0.5) and
+full-frame (no random crop). Augmentation is horizontal flip (0.5) and
 photometric jitter (brightness/contrast/saturation 0.2, hue 0.02). The batch
 size is 8 with gradient accumulation 2 (16 images per
 optimizer step). We train for 30 epochs with early stopping patience 5,
 selecting the checkpoint by \texttt{val\_abs\_rel\_macro} on the training
 data's validation split: epoch 27 for \texttt{nano} and epoch 23 for
-\texttt{large} (stopped at 28). The public depth corpus ships images only;
+\texttt{large} (stopped at 28). The public depth corpus ships images only.
 DA3 pseudo-labels are generated locally on first use.
 
 
@@ -322,20 +322,20 @@ The detailed prompt-head schematic is in Appendix~\ref{app:arch_details}
     \item {\small\textbf{\texttt{Class prototypes}.}} Frozen SigLIP2 encodes
     zero-shot class names to 768-d. Nine templates are mixed per class by a
     learned \texttt{TemplateWeighter}, then refined by a residual
-    \texttt{TextAdapter}; few-shot classes use boxed support crops through
+    \texttt{TextAdapter}. Few-shot classes use boxed support crops through
     \texttt{encode\_support(..., space="siglip2")} to build the same prototypes.
     \item {\small\textbf{\texttt{Region fusion}.}} Four frozen encoder ROI levels
     and decoder queries are combined by gated query fusion and projected
     $384\rightarrow512\rightarrow768$.
     \item {\small\textbf{\texttt{Cross-attention}.}} Trainable cross-attention
-    refines each region embedding against the class prototypes; L2 cosine
+    refines each region embedding against the class prototypes. L2 cosine
     similarity in $[-1,1]$ gives the prompt scores.
     \item {\small\textbf{\texttt{Calibration}.}} Cosine scores $s\in[-1,1]$ are
     mapped to per-class probabilities by a learned sigmoid calibration
     $p=\sigma(e^{\gamma}s+\beta)$: $\gamma$ is a learned log-temperature
     (capped at 3.55) and $\beta$ a learned bias (initialized at $-4.6$).
     Omni-RF-DETR \texttt{nano} uses
-    $(\gamma,\beta)=(\texttt{3.2327},\texttt{-4.5687})$;
+    $(\gamma,\beta)=(\texttt{3.2327},\texttt{-4.5687})$, and
     Omni-RF-DETR \texttt{large} uses $(\texttt{3.3451},\texttt{-4.5895})$.
 \end{itemize}
 
@@ -364,7 +364,7 @@ These datasets have been formatted and uploaded to Hugging Face.
     has 205,455 train and 10,815 validation RGB images. Train
     \texttt{da-adapt-v3.yaml} on frozen \texttt{DA3MONO-LARGE} pseudo-labels for
     30 epochs, selecting by \texttt{val\_abs\_rel\_macro} (selected epoch 27 for
-    \texttt{nano}; epoch 23 for \texttt{large}, stopped at 28).
+    \texttt{nano}, epoch 23 for \texttt{large}, stopped at 28).
     \item {\small\textbf{\texttt{Held-out evaluation}.}} NYUv2~\cite{silberman2012nyuv2},
     KITTI~\cite{geiger2013kitti,eigen2014depth}, DIODE~\cite{vasiljevic2019diode}, and
     DA-2K~\cite{yang2024dav2} are held out from training, selection, and tuning.
@@ -374,7 +374,7 @@ These datasets have been formatted and uploaded to Hugging Face.
     19,809 held-out test images, with 866 base and 337 rare novel classes. The
     held-out test split comes from the LVIS v1 validation image set. Train the
     prompt head for up to 20 epochs at batch 64 on base classes only (selected
-    epoch 9 for \texttt{nano}, stopped at 14; epoch 15 for \texttt{large},
+    epoch 9 for \texttt{nano}, stopped at 14, and epoch 15 for \texttt{large},
     stopped at 19) and evaluate box AP.
 \end{itemize}
 
@@ -385,10 +385,10 @@ ground-truth size with no TTA. We fit a positive scale and shift per image in
 float64 by OLS between the inverse-depth prediction and the inverse ground
 truth, with up to three refits that drop pixels beyond 2.5 mean absolute
 deviations from the residual median. The aligned inverse depth is clipped to
-the benchmark's metric range (NYUv2 0.001--10 m, KITTI 0.001--80 m, DIODE
-0.001--150 m, ranges exclusive) before the reciprocal. NYUv2 uses the standard
-crop and inpainted depths; KITTI uses the Eigen-652 split with the Eigen crop
-and the official accumulated-LiDAR camera-z target; DIODE uses its native
+the benchmark's metric range (NYUv2 0.001 to 10 m, KITTI 0.001 to 80 m, DIODE
+0.001 to 150 m, ranges exclusive) before the reciprocal. NYUv2 uses the standard
+crop and inpainted depths. KITTI uses the Eigen-652 split with the Eigen crop
+and the official accumulated-LiDAR camera-z target. DIODE uses its native
 validity mask and no crop. DA-2K is scored without alignment: each annotated
 pair is correct only if the predicted inverse depth strictly orders the closer
 pixel above the farther one (exact ties are incorrect), over 2,068 pairs from
@@ -400,13 +400,13 @@ from different alignment or crop pipelines.
 \textbf{Open-vocabulary evaluation protocol.} The evaluator is federated box
 AP at IoU thresholds 0.5:0.05:0.95 with \texttt{max\_dets=300}, score threshold
 0.001, NMS IoU 0.5, and LVIS's not-exhaustive category ignore list. Gen AP and
-APr use the generalized base+novel class bank (1,203 classes); Novel AP uses
+APr use the generalized base+novel class bank (1,203 classes). Novel AP uses
 the 337 novel classes alone. Training uses LVIS base classes only, and no
 held-out test image or novel class enters training or checkpoint selection.
 Known novel-class boxes in base images (5,257) are dropped from train/valid.
 
 \begin{strip}\centering
-\captionof{table}{Held-out relative inverse-depth benchmarks (AbsRel $\downarrow$ / $\delta_1$ $\uparrow$, threshold accuracy at 1.25; DA-2K pair accuracy $\uparrow$). Not metric depth.}
+\captionof{table}{Held-out relative inverse-depth benchmarks (AbsRel $\downarrow$ / $\delta_1$ $\uparrow$, threshold accuracy at 1.25, DA-2K pair accuracy $\uparrow$). Not metric depth.}
 \label{tab:depth_bench}
 \small
 \begin{tabular}{lrcccc}
@@ -437,7 +437,7 @@ RF-DETR \texttt{seg-large} + \texttt{DA3MONO-LARGE} & 504 & 370.05M & n/a & 1,48
 \end{strip}
 
 \begin{strip}\centering
-\captionof{table}{Depth-path efficiency trade-off on RTX 5090 (bf16 latency/throughput, FP32 weights; $\delta_1 \uparrow$, B=1 ms $\downarrow$, img/s $\uparrow$). Best value in each metric is bold.}
+\captionof{table}{Depth-path efficiency trade-off on RTX 5090 (bf16 latency/throughput, FP32 weights, $\delta_1 \uparrow$, B=1 ms $\downarrow$, img/s $\uparrow$). Best value in each metric is bold.}
 \label{tab:depth_efficiency}
 \small
 \begin{tabular}{lrrrrr}
@@ -457,9 +457,9 @@ parameters.
 
 Table~\ref{tab:depth_bench} reports relative inverse-depth accuracy on the four
 held-out benchmarks. The larger 504px Omni-RF-DETR \texttt{large} comes closest
-to the \texttt{DA3MONO-LARGE} teacher: it trails the teacher by 1.26--1.90
+to the \texttt{DA3MONO-LARGE} teacher: it trails the teacher by 1.26 to 1.90
 $\delta_1$ points on NYUv2, KITTI, and DIODE and by 3.05 points on DA-2K pair
-accuracy. The 312px Omni-RF-DETR \texttt{nano} remains within 1.79--2.30
+accuracy. The 312px Omni-RF-DETR \texttt{nano} remains within 1.79 to 2.30
 $\delta_1$ points of the teacher on NYUv2, KITTI, and DIODE and reaches
 90.57\% on DA-2K. Omni-RF-DETR \texttt{large} improves over Omni-RF-DETR
 \texttt{nano} on every metric, reducing the teacher gap across all four
@@ -482,7 +482,7 @@ Omni-RF-DETR \texttt{large},
 compared with 2,220 MB for the teacher and 2,338 MB for the two-model baseline,
 a reduction of up to 4.30$\times$. Peak VRAM is the maximum reserved CUDA
 memory (\texttt{max\_memory\_reserved}) for one B=1 FP32 depth-path forward
-after a warm-up call on the RTX 5090; it excludes the prompt head.
+after a warm-up call on the RTX 5090. It excludes the prompt head.
 
 Table~\ref{tab:depth_efficiency} shows the efficiency trade-off directly. On
 the depth path in \texttt{bf16}, Omni-RF-DETR \texttt{nano} runs a B=1 forward
@@ -509,7 +509,7 @@ and from 197.4 to 310.6~img/s at B=16. Both are faster than the 504px
 
 All timings use one RTX 5090 machine (32 GB, driver 620.70.06, Intel Core
 Ultra 9 285K, 62 GiB RAM, CUDA 13.2, PyTorch 2.14.1+cu132) with dynamic batch,
-three warmup iterations and 15 timed iterations; table values are means over
+three warmup iterations and 15 timed iterations. Table values are means over
 the timed iterations, with image loading and postprocessing excluded. They are
 single-run measurements on a shared GPU and vary with driver, batch shape and
 system load. The video numbers are medians over the 537-frame clip, with the
@@ -546,7 +546,7 @@ Prompt & Omni-RF-DETR \texttt{large} & 504 & bf16 & 6.92 & 636.8 \\
 Table~\ref{tab:video_stream} reports joint \texttt{det+seg+depth} streaming
 with \texttt{torch.compile bf16} on Omni-RF-DETR \texttt{nano}. Forward-only B=1
 median latency is 7.07~ms (141.4~FPS), or 10.07~ms (99.3~FPS) when the
-device-to-host (D2H) copy is included; D2H transfers GPU predictions and
+device-to-host (D2H) copy is included. D2H transfers GPU predictions and
 depth maps back to CPU memory for rendering. End-to-end latency, including
 video decode, preprocessing, inference, and rendering, is 18.67~ms
 (53.6~FPS), so the full pipeline remains well above real-time 30~FPS on the
@@ -576,7 +576,7 @@ End-to-end (decode + prep + render) & 18.67 ms & 53.6 FPS \\
 \noindent\begin{minipage}{\columnwidth}
 \centering
 \includegraphics[width=0.62\linewidth]{fig/video_filmstrip.jpg}
-\captionof{figure}{Real-time joint \texttt{det+seg+depth} streaming filmstrip from \texttt{assets/indoor\_demo\_omni\_nano.mp4} (Omni-RF-DETR \texttt{nano}, $312\times312$, \texttt{torch.compile bf16}, frames 60, 180, 320, 460; left: raw RGB, right: composite overlay).}
+\captionof{figure}{Real-time joint \texttt{det+seg+depth} streaming filmstrip from \texttt{assets/indoor\_demo\_omni\_nano.mp4} (Omni-RF-DETR \texttt{nano}, $312\times312$, \texttt{torch.compile bf16}, frames 60, 180, 320, 460). Left: raw RGB. Right: composite overlay.}
 \label{fig:video_strip}
 \end{minipage}
 \par\addvspace{4pt}
@@ -589,7 +589,7 @@ Omni-RF-DETR performs well on the OV-LVIS v1 benchmark.
 \par\addvspace{4pt}
 \noindent\begin{minipage}{\columnwidth}
 \centering
-\captionof{table}{OV-LVIS v1 federated box AP (trained on LVIS base classes only; epochs configured (selected)).}
+\captionof{table}{OV-LVIS v1 federated box AP (trained on LVIS base classes only, epochs configured (selected)).}
 \label{tab:lvis_zsd}
 \small
 \resizebox{\columnwidth}{!}{%
@@ -606,7 +606,7 @@ Omni-RF-DETR \texttt{large} & 504 & 20 (15) & 20.70 & 15.85 & 19.30 \\
 \par\addvspace{4pt}
 
 Table~\ref{tab:lvis_zsd} reports OV-LVIS v1 federated box AP. Models train on
-LVIS base classes only; Gen AP and APr use the generalized base+novel bank,
+LVIS base classes only. Gen AP and APr use the generalized base+novel bank,
 while Novel AP is on the 337 novel classes alone. \texttt{large} improves over \texttt{nano} on generalized AP
 (20.70 vs.\ 19.20), APr (15.85 vs.\ 13.98), and Novel AP (19.30 vs.\ 16.77)
 with the same \texttt{1.29M} prompt head.
@@ -615,9 +615,9 @@ Table~\ref{tab:zsd_local} compares against local YOLO-Worldv2 and YOLOE runs
 on the same OV-LVIS test split (19,809 images, 1,203 classes).
 Omni-RF-DETR \texttt{nano} and Omni-RF-DETR \texttt{large} both exceed
 YOLO-Worldv2-S (19.20 and 20.70 vs.\ 17.38 AP). \texttt{large} is close to
-YOLOE-v8-S (20.39) and YOLOE-11-S (20.22); we treat gaps below about 1 AP point
+YOLOE-v8-S (20.39) and YOLOE-11-S (20.22). We treat gaps below about 1 AP point
 as ties because runs are single-seed. Both trail larger YOLO-Worldv2 and YOLOE
-variants (23.44--27.29).
+variants (23.44 to 27.29).
 Training budgets differ: Omni trains only the \texttt{1.29M}-parameter
 prompt head on LVIS base classes with the RF-DETR backbone frozen, whereas
 YOLO-Worldv2 trains full detectors end-to-end on Objects365 v1 + GoldG and
@@ -626,7 +626,7 @@ YOLOE adds GQA/Flickr.
 \par\addvspace{4pt}
 \noindent\begin{minipage}{\columnwidth}
 \centering
-\captionof{table}{Local OV-LVIS v1 comparison using the same federated box evaluator (\texttt{max\_dets=300}); YOLO models use Ultralytics 8.4.268~\cite{ultralytics2026yolo} at 640px. YOLO rows list S / M / L values in that order.}
+\captionof{table}{Local OV-LVIS v1 comparison using the same federated box evaluator (\texttt{max\_dets=300}). YOLO models use Ultralytics 8.4.268~\cite{ultralytics2026yolo} at 640px. YOLO rows list S / M / L values in that order.}
 \label{tab:zsd_local}
 \small
 \resizebox{\columnwidth}{!}{%
@@ -658,7 +658,7 @@ Additional qualitative examples appear in Appendix~\ref{app:qual_examples}
 
 \subsection{Non-Destructive Verification}
 We verified that the base RF-DETR Seg models are unchanged
-(Table~\ref{tab:nondestructive}); all base capabilities are retained. The
+(Table~\ref{tab:nondestructive}), so all base capabilities are retained. The
 check runs on four deterministic FP32 inputs (seed 0, batch size 2, two
 batches) on the RTX 5090 and compares the combined bundle's
 \texttt{det}/\texttt{seg} outputs (\texttt{pred\_boxes}, \texttt{pred\_logits},
@@ -682,7 +682,7 @@ Folded vs. unfolded adapter max rel diff & $3.59 \times 10^{-6}$ & $1.67 \times 
 \end{tabular}
 }
 \par\smallskip
-{\footnotesize Folded adapter weights are used for inference and ONNX export; training keeps adapters unfolded.\par}
+{\footnotesize Folded adapter weights are used for inference and ONNX export. Training keeps adapters unfolded.\par}
 \end{minipage}
 \par\addvspace{4pt}
 
@@ -717,7 +717,7 @@ Res & Gen AP & APr & Novel AP & Train time & Peak VRAM \\
 \end{minipage}
 \par\addvspace{4pt}
 
-Accuracy rises sharply to 576px; 648px adds only 0.03 Gen AP at higher
+Accuracy rises sharply to 576px. 648px adds only 0.03 Gen AP at higher
 cost, and 720px regresses. We use 576px for Omni-RF-DETR \texttt{nano} and keep
 504px for Omni-RF-DETR \texttt{large}.
 
@@ -725,8 +725,8 @@ cost, and 720px regresses. We use 576px for Omni-RF-DETR \texttt{nano} and keep
 These engineering comparisons from the prompt head's development used changing
 recipes, not controlled ablations: no-adapter control 15.26 Gen AP, decoder
 residual adapters 15.54, decoder LoRA 15.25, and LoRA+prompt head 16.18. Prompt
-head alone 16.21 Gen AP / 13.36 APr / 13.27 novel; real-time updates 15.93 Gen
-AP / 14.25 novel; sidecars 4.71--10.41 Gen AP.
+head alone gives 16.21 Gen AP / 13.36 APr / 13.27 novel, real-time updates give
+15.93 Gen AP / 14.25 novel, and sidecars give 4.71 to 10.41 Gen AP.
 
 \subsection{Depth Adapter Evolution}
 The depth path began with the transferred DA-V2 Small DPT decoder on frozen
@@ -745,21 +745,21 @@ Omni-RF-DETR, while effective, does have the following limitations:
     \item Relative inverse depth only, not metric depth.
     \item Metric depth needs a trained and calibrated adapter.
     \item Raw depth magnitude varies between FP32 and \texttt{bf16}. Ordering is unaffected.
-    \item All training runs are single-seed (seed 42) with no error bars; we report one run per model. Timing and VRAM are single-run measurements on one shared RTX 5090. Small OV-LVIS AP gaps (below about 1 point) should be treated as ties.
+    \item All training runs are single-seed (seed 42) with no error bars, and we report one run per model. Timing and VRAM are single-run measurements on one shared RTX 5090. Small OV-LVIS AP gaps (below about 1 point) should be treated as ties.
     \item Pose and keypoints are out of scope.
     \item Open-vocabulary training uses OV-LVIS and would benefit from larger data.
-    \item Few-shot detection and open-vocabulary segmentation have only qualitative results; open-vocabulary segmentation also lacks dedicated training and mask AP evaluation and relies mostly on the frozen RF-DETR Seg base.
+    \item Few-shot detection and open-vocabulary segmentation have only qualitative results. Open-vocabulary segmentation also lacks dedicated training and mask AP evaluation and relies mostly on the frozen RF-DETR Seg base.
     \item Open-vocabulary segmentation can be disabled for use cases far from the base distribution.
 \end{itemize}
 
 \section{Reproducibility and Release}
 \label{sec:release}
-Code, recipes, evaluations, and the explorer are at \url{https://github.com/hinsonan/omni-rfdetr}. Released bundles are \href{https://huggingface.co/hinsonan/omni-rf-detr-nano}{\texttt{hinsonan/omni-rf-detr-nano}} and \href{https://huggingface.co/hinsonan/omni-rf-detr-large}{\texttt{hinsonan/omni-rf-detr-large}}; each contains PyTorch weights, the combined FP32 ONNX graph (opset 17), a model card, SHA-256 hashes in \texttt{model.json}, and runnable examples. Datasets: \href{https://huggingface.co/datasets/hinsonan/omni-rfdetr-depth-images}{hinsonan/omni-rfdetr-depth-images} (45.83 GiB; images only, DA3 pseudo-labels are generated locally) and \href{https://huggingface.co/datasets/hinsonan/omni-lvis-v1-ovd-benchmark}{hinsonan/omni-lvis-v1-ovd-benchmark} (21.60 GiB, 6 shards). Code and bundles are released under Apache-2.0. The frozen base is RF-DETR Seg (Apache-2.0). The depth teacher is DA3 and prompt text encoding uses SigLIP 2 (\texttt{google/siglip2-base-patch16-224}); we do not redistribute their weights, and the released adapters are derived from them. The datasets remain under their original source terms.
+Code, recipes, evaluations, and the explorer are at \url{https://github.com/hinsonan/omni-rfdetr}. Released bundles are \href{https://huggingface.co/hinsonan/omni-rf-detr-nano}{\texttt{hinsonan/omni-rf-detr-nano}} and \href{https://huggingface.co/hinsonan/omni-rf-detr-large}{\texttt{hinsonan/omni-rf-detr-large}}. Each bundle contains PyTorch weights, the combined FP32 ONNX graph (opset 17), a model card, SHA-256 hashes in \texttt{model.json}, and runnable examples. Datasets: \href{https://huggingface.co/datasets/hinsonan/omni-rfdetr-depth-images}{hinsonan/omni-rfdetr-depth-images} (45.83 GiB, images only, with DA3 pseudo-labels generated locally) and \href{https://huggingface.co/datasets/hinsonan/omni-lvis-v1-ovd-benchmark}{hinsonan/omni-lvis-v1-ovd-benchmark} (21.60 GiB, 6 shards). Code and bundles are released under Apache-2.0. The frozen base is RF-DETR Seg (Apache-2.0). The depth teacher is DA3 and prompt text encoding uses SigLIP 2 (\texttt{google/siglip2-base-patch16-224}). We do not redistribute their weights, and the released adapters are derived from them. The datasets remain under their original source terms.
 
 \section{Conclusion}
 \label{sec:conclusion}
 
-Omni-RF-DETR shows that you do not need multiple large models to get strong multi-task perception on edge-class hardware. By attaching only \texttt{6.82M} and \texttt{1.29M} parameters to a frozen RF-DETR Seg base ($\sim$42M--44M total), one model handles closed-set detection and segmentation (bit-identical to the original), relative inverse depth, zero-shot and few-shot detection, and prompted segmentation from one forward pass per task group, with each task toggleable at inference time. Zero-shot detection is measured on OV-LVIS v1; few-shot detection and prompted segmentation are evaluated qualitatively. It stays within 1.8--2.3 $\delta_1$ points of \texttt{334M} \texttt{DA3MONO-LARGE}, reaches 19.20 / 20.70 generalized box AP on OV-LVIS v1, and runs in real time (141.4 FPS forward-only, 53.6 FPS end-to-end). Released under Apache 2.0 with an FP32 ONNX export, it covers a combination of tasks for which, to our knowledge, few small openly licensed models exist.
+Omni-RF-DETR shows that you do not need multiple large models to get strong multi-task perception on edge-class hardware. By attaching only \texttt{6.82M} and \texttt{1.29M} parameters to a frozen RF-DETR Seg base ($\sim$42M to 44M total), one model handles closed-set detection and segmentation (bit-identical to the original), relative inverse depth, zero-shot and few-shot detection, and prompted segmentation from one forward pass per task group, with each task toggleable at inference time. Zero-shot detection is measured on OV-LVIS v1, while few-shot detection and prompted segmentation are evaluated qualitatively. It stays within 1.8 to 2.3 $\delta_1$ points of \texttt{334M} \texttt{DA3MONO-LARGE}, reaches 19.20 / 20.70 generalized box AP on OV-LVIS v1, and runs in real time (141.4 FPS forward-only, 53.6 FPS end-to-end). Released under Apache 2.0 with an FP32 ONNX export, it covers a combination of tasks for which, to our knowledge, few small openly licensed models exist.
 
 {\small
 \bibliographystyle{ieeenat_fullname}
@@ -777,7 +777,7 @@ Omni-RF-DETR shows that you do not need multiple large models to get strong mult
 \label{app:arch_details}
 \begin{strip}\centering
 \includegraphics[width=0.95\textwidth]{fig/depth_components.pdf}
-\captionof{figure}{Component-level diagrams for the \texttt{6.82M} depth adapter in execution order: \texttt{EncoderAdapters}, \texttt{FeatureAdapter}, \texttt{CrossStageMixer}, \texttt{SceneAttention}, \texttt{RGBSidePyramid}, \texttt{GlobalFiLM}, \texttt{RGBResidualRefiner}, and the DA-V2 Small DPT decoder. Zero-initialized outputs preserve identity; encoder deltas fold at evaluation and ONNX export.}
+\captionof{figure}{Component-level diagrams for the \texttt{6.82M} depth adapter in execution order: \texttt{EncoderAdapters}, \texttt{FeatureAdapter}, \texttt{CrossStageMixer}, \texttt{SceneAttention}, \texttt{RGBSidePyramid}, \texttt{GlobalFiLM}, \texttt{RGBResidualRefiner}, and the DA-V2 Small DPT decoder. Zero-initialized outputs preserve identity, and encoder deltas fold at evaluation and ONNX export.}
 \label{fig:depth_components}
 \end{strip}
 \clearpage
@@ -798,7 +798,7 @@ Omni-RF-DETR shows that you do not need multiple large models to get strong mult
 \label{app:depth_visual}
 \begin{strip}\centering
 \includegraphics[width=0.68\textwidth]{fig/depth_display_scales.jpg}
-\captionof{figure}{Relative inverse-depth display-scale comparison (left to right: linear min-max, percentile 2--98\%, \texttt{log1p}, and 65-bin quantile-equalized \texttt{turbo}). Relative ordering is unchanged.}
+\captionof{figure}{Relative inverse-depth display-scale comparison (left to right: linear min-max, percentile 2 to 98\%, \texttt{log1p}, and 65-bin quantile-equalized \texttt{turbo}). Relative ordering is unchanged.}
 \label{fig:depth_qual}
 \end{strip}
 

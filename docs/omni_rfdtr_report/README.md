@@ -52,6 +52,9 @@ Plain-text abstract for the submission form:
 If the submission form asks for an endorsement in a cross-listed category, drop
 that cross-list and submit `cs.CV` only.
 
+The prepared upload archive and metadata sheet are in `arxiv/`:
+`arxiv/omni-rfdetr-arxiv-source.tar.gz` and `arxiv/arxiv-metadata.md`.
+
 **Upload contents** (arXiv compiles the PDF from source):
 
 - `main.tex`, `preamble.tex`, `cvpr.sty`, `main.bib`, `main.bbl`, `ieeenat_fullname.bst`
