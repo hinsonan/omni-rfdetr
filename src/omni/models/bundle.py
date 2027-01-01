@@ -11,6 +11,7 @@ from typing import Any
 
 from omni.core.storage import sha256, utc_now
 from omni.models.card import GITHUB_URL, example_script, render_model_card
+from omni.models.prompts import SIGLIP_DIM, SIGLIP_MODEL
 from omni.models.provenance import collect_provenance, sanitize_public
 
 MODEL_BUNDLE_KIND = "omni-model-bundle"
@@ -18,6 +19,11 @@ MANIFEST_NAME = "model.json"
 PYTORCH_MODELS_DIR = "pytorch_models"
 COMBINED_CHECKPOINT_NAME = "omni_rfdetr.pt"
 COMBINED_ONNX_NAME = "omni_rfdetr.onnx"
+TEXT_ENCODER_MAX_TOKENS = 64
+BANNER_ASSETS = (
+    ("svg", "docs/assets/omni-rfdetr-banner.svg"),
+    ("png", "docs/assets/omni-rfdetr-banner.png"),
+)
 
 
 def build_model_bundle(
@@ -107,6 +113,7 @@ def build_model_bundle(
     links = _links(repo_url, hf_repo)
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
     try:
+        banner = _copy_banner(staging)
         checkpoints = _copy_checkpoints(staging, depth_path, prompt_path, base_path if include_base else None)
         combined_path = staging / PYTORCH_MODELS_DIR / COMBINED_CHECKPOINT_NAME
         save_omni_checkpoint(
@@ -131,6 +138,31 @@ def build_model_bundle(
             dataset_paths=dataset_paths,
         )
         _write_snapshots(staging, snapshot_files)
+        model_section: dict[str, Any] = {
+            "variant": model.variant,
+            "resolution": int(getattr(model, "input_resolution", model.config.resolution)),
+            "prompt_resolution": int(getattr(model, "prompt_resolution", None) or model.config.resolution),
+            "closed_set_resolution": int(getattr(model, "closed_set_resolution", model.config.resolution)),
+            "depth_resolution": int(getattr(model, "depth_resolution", int(model.config.resolution))),
+            "modes": modes,
+            "parameters": _parameter_counts(model),
+            "text_encoder": _text_encoder_spec(),
+            "base_fingerprint": _base_fingerprint(loaded),
+            "base_weights_included": include_base,
+            "prompt_logit_scale": _plain_float(getattr(model, "prompt_logit_scale", None)),
+            "prompt_logit_bias": _plain_float(getattr(model, "prompt_logit_bias", None)),
+            "preprocessing": {
+                "mean": _float_list(getattr(model, "means", [])),
+                "std": _float_list(getattr(model, "stds", [])),
+                "resize": "square",
+                "resample": "bilinear",
+                "color": "RGB",
+                "layout": "NCHW",
+                "dtype": "float32",
+            },
+        }
+        if banner:
+            model_section["banner"] = banner
         manifest: dict[str, Any] = {
             "schema": 1,
             "kind": MODEL_BUNDLE_KIND,
@@ -140,21 +172,7 @@ def build_model_bundle(
             "library_name": "omni-rfdetr",
             "license": license,
             "tags": list(dict.fromkeys(tags)),
-            "model": {
-                "variant": model.variant,
-                "resolution": int(model.config.resolution),
-                "depth_resolution": int(getattr(model, "depth_resolution", int(model.config.resolution))),
-                "modes": modes,
-                "base_fingerprint": _base_fingerprint(loaded),
-                "base_weights_included": include_base,
-                "prompt_logit_scale": _plain_float(getattr(model, "prompt_logit_scale", None)),
-                "prompt_logit_bias": _plain_float(getattr(model, "prompt_logit_bias", None)),
-                "preprocessing": {
-                    "mean": _float_list(getattr(model, "means", [])),
-                    "std": _float_list(getattr(model, "stds", [])),
-                    "resize": "square",
-                },
-            },
+            "model": model_section,
             "checkpoints": checkpoints,
             "onnx": None,
             "provenance": provenance,
@@ -312,6 +330,56 @@ def _base_fingerprint(loaded: Any) -> str:
     from omni.core.runtime import fingerprint
 
     return fingerprint(loaded.model.base)
+
+
+def _parameter_counts(model: Any) -> dict[str, int]:
+    """Return unique loaded parameter counts for the base and attached heads."""
+    base = _parameter_count(getattr(model, "base", None))
+    depth = _parameter_count(getattr(model, "depth_head", None))
+    prompt = _parameter_count(getattr(model, "prompt_head", None))
+    return {
+        "base": base,
+        "depth_head": depth,
+        "prompt_head": prompt,
+        "total": base + depth + prompt,
+        "adapters": depth + prompt,
+    }
+
+
+def _parameter_count(module: Any) -> int:
+    """Count the parameters registered on one optional module."""
+    if module is None:
+        return 0
+    parameters = getattr(module, "parameters", None)
+    if not callable(parameters):
+        return 0
+    return int(sum(int(parameter.numel()) for parameter in parameters()))
+
+
+def _text_encoder_spec() -> dict[str, Any]:
+    """Return the frozen SigLIP 2 text-only encoder specification."""
+    return {
+        "model": SIGLIP_MODEL,
+        "dim": int(SIGLIP_DIM),
+        "max_tokens": TEXT_ENCODER_MAX_TOKENS,
+        "lowercase": True,
+        "used_for": "text_prototypes_only",
+    }
+
+
+def _copy_banner(root: Path) -> dict[str, str]:
+    """Copy available repository banner assets into the bundle ``assets`` folder."""
+    source_root = Path(__file__).resolve().parents[3]
+    copied: dict[str, str] = {}
+    for key, relative in BANNER_ASSETS:
+        source = source_root / relative
+        if not source.is_file():
+            continue
+        target = root / "assets" / source.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        copied[key] = f"assets/{source.name}"
+    return copied
 
 
 def _copy_checkpoints(

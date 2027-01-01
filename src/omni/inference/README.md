@@ -1,7 +1,7 @@
 # Inference export and benchmarking (`omni.inference`)
 
 Serializable inference path groups and a small latency/throughput benchmark
-harness for combined `OmniRFDETR` models.
+harness for combined Omni-RF-DETR (`OmniRFDETR`) models.
 
 ## Layout
 
@@ -26,10 +26,15 @@ Canonical paths and outputs (in deterministic order from `tensor_path_names`):
 | `seg` | `boxes`, `logits`, `masks` (raw mask logits) |
 | `depth` | `depth` (`[B,R,R]` relative inverse depth) |
 | `prompt_det` | `prompt_boxes` (normalized xyxy), `prompt_scores` (calibrated or raw) |
-| `prompt_seg` | `prompt_boxes`, `prompt_scores`, `masks` |
+| `prompt_seg` | `prompt_boxes`, `prompt_scores`, `masks` (or `prompt_masks` when requested with `seg`) |
 | `all` | all five paths in one graph |
 
-`zsd` is an alias for `prompt_det`. A group is one exported graph:
+`zsd` is an alias for `prompt_det`. A group is one exported graph. When a
+variant's native resolution differs from its prompt resolution, the graph input
+uses the native resolution: closed-set `det`/`seg`/`depth` run at native size,
+and prompt paths resize the input to the prompt resolution inside the graph.
+When both `seg` and `prompt_seg` are requested, `masks` is the native closed-set
+mask output and `prompt_masks` is the prompt-branch mask output.
 
 ```bash
 # Separate depth and ZSD graphs
@@ -44,8 +49,9 @@ Canonical paths and outputs (in deterministic order from `tensor_path_names`):
 
 Prompt groups take a second input, `prototypes [C, 768]` (prepared SigLIP 2
 class vectors or normalized raw 384-d visual vectors). `num_classes` fixes the
-prompt vocabulary width at export; batch and resolution shapes are fixed or
-dynamic as selected below.
+placeholder vocabulary width for tracing/static exports; dynamic prompt exports
+keep the class dimension symbolic, so one graph accepts any vocabulary size.
+Batch and spatial resolution shapes are fixed or dynamic as selected below.
 
 ## Export
 
@@ -70,18 +76,21 @@ depth_b2.pt            depth_prompt_det_dynamic.pt
 export_manifest.json
 ```
 
-The manifest records schema/kind, model variant/resolution/calibration, and per
-artifact path group, format, batch mode, input/output names, example shapes,
-device, bytes and SHA-256.
+The manifest records schema/kind, model variant, `resolution`, `prompt_resolution`,
+`depth_resolution`, calibration, and per-artifact path group, format, batch mode,
+input/output names, example shapes, device, bytes and SHA-256.
 
 Export behavior:
 
 - TorchScript uses tracing on the model's current device; the trace is
   device-specific (use the same device for export and runtime).
 - ONNX uses the legacy TorchScript exporter (`opset 17`) on CPU for portability.
-- Only the batch axis is dynamic in dynamic exports; vocabulary width, query
-  count and spatial resolution stay fixed.
-- DINOv2 position encodings are frozen for the export grid and mask depthwise
+- Dynamic exports keep the batch axis (and prompt prototype class axis) dynamic;
+  query count and spatial resolution stay fixed. The exported input resolution is
+  the model's primary/closed-set resolution; prompt paths resize in-graph to
+  their training resolution.
+- DINOv2 position encodings are frozen for each export grid (primary, prompt and
+  depth) and mask depthwise
   custom-autograd blocks use plain `conv2d` during tracing; training/inference
   math is unchanged.
 - Depth encoder adapters (`EncoderAdapters`) fold automatically into depth-only
@@ -164,14 +173,25 @@ built on the same frozen base and resolution (for example `seg-large` 504px
 
 ## Packaged models
 
-`omni model merge` wraps this exporter into one complete model folder with a
-Hugging Face model card, a precombined `pytorch_models/omni_rfdetr.pt` full
-model, individual PyTorch weight files under `pytorch_models/`, provenance
-snapshots and Python/ONNX examples; see
-[models/README.md](../models/README.md). In a model bundle the default combined
-graph is written as `onnx/omni_rfdetr.onnx`. Dynamic ONNX prompt exports keep
-the prototype class dimension symbolic, so one graph supports any vocabulary
-size.
+`omni model merge` wraps this exporter into one complete model folder for
+Omni-RF-DETR with a Hugging Face model card, a precombined
+`pytorch_models/omni_rfdetr.pt` full model, individual PyTorch weight files
+under `pytorch_models/`, the `assets/omni-rfdetr-banner.svg` source and
+`assets/omni-rfdetr-banner.png` rendition, provenance snapshots and Python/ONNX
+examples; see [models/README.md](../models/README.md). The manifest records
+`model.parameters` (`base`, `depth_head`, `prompt_head`, `total`, `adapters`),
+`model.text_encoder` (`google/siglip2-base-patch16-224`, 768-d embeddings,
+64-token maximum, lowercasing, text-only prototypes; no SigLIP 2 image tower),
+and `model.banner` (the bundled SVG/PNG asset paths) so the card and examples
+describe the packaged model without inspecting checkpoints. In a model bundle the default combined graph is written as
+`onnx/omni_rfdetr.onnx`. Dynamic ONNX prompt exports keep the prototype class
+dimension symbolic, so one graph supports any vocabulary size.
+
+`examples/onnx_inference.py` separates offline prototype preparation from ONNX
+Runtime inference: it can build prototypes with the SigLIP 2 text flow and the
+prompt head, save them with `--save-prototypes PATH`, load cached prepared
+`[C, 768]` or raw `[C, 384]` prototypes with `--prototypes PATH`, and run
+graphs with images only when they have no `prototypes` input.
 
 ## Extras
 

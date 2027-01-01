@@ -360,7 +360,7 @@ In the top-level `notebooks/` directory:
 ## Limitations
 
 - `--proto-weight` is reserved and must stay 0.
-- Cosine scores are ranking values, not probabilities. `--threshold` is not comparable to a COCO confidence threshold.
+- Uncalibrated/raw cosine scores are ranking values, not probabilities, and their threshold is not comparable to a COCO confidence threshold. Trained bundles with stored calibration expose sigmoid-calibrated probabilities; raw visual or uncalibrated banks still use cosine values in `[-1, 1]`.
 - The base is frozen: no box regression and no backbone fine-tuning.
 - Novel classes come from the class split. Broad Open Images classes (`wheel`, `tire`, `table`) give noisy per-class AP until curated.
 - Open Images boxes are partial. Positive-only novel metrics penalize unlabeled instances and are not exhaustive COCO AP. Generalized evaluation is rejected for these test sets. Base images may contain unlabeled novel objects.

@@ -75,6 +75,7 @@ def benchmark_paths(
     first_param = next(model.parameters())
     original_device = first_param.device
     original_dtype = first_param.dtype
+    input_resolution = int(getattr(model, "input_resolution", model.config.resolution))
     dtype_name, target_dtype = resolve_dtype(dtype)
     normalized_groups, chosen_runtimes, sizes, target_device, export_root = _benchmark_setup(
         model,
@@ -102,7 +103,7 @@ def benchmark_paths(
                 size: make_inputs(
                     paths,
                     batch_size=size,
-                    resolution=int(model.config.resolution),
+                    resolution=input_resolution,
                     num_classes=num_classes,
                     device=target_device,
                     dtype=wrapper_dtype,
@@ -136,7 +137,7 @@ def benchmark_paths(
                         cpu_inputs = make_inputs(
                             paths,
                             batch_size=size,
-                            resolution=int(model.config.resolution),
+                            resolution=input_resolution,
                             num_classes=num_classes,
                             device="cpu",
                             dtype=target_dtype,
@@ -194,7 +195,8 @@ def benchmark_paths(
         "kind": "omni-inference-benchmark",
         "model": {
             "variant": model.variant,
-            "resolution": int(model.config.resolution),
+            "resolution": input_resolution,
+            "prompt_resolution": int(getattr(model, "prompt_resolution", None) or model.config.resolution),
             "prompt_logit_scale": model.prompt_logit_scale,
             "prompt_logit_bias": model.prompt_logit_bias,
         },

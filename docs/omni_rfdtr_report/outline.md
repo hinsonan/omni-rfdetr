@@ -43,7 +43,7 @@
 
 ### 3.1 Frozen Backbone & Non-Destructive Contract
 
-- Base models: `RF-DETR Seg Nano` (100 queries, `576x576` det/prompt, `312x312` depth), `RF-DETR Seg Large` (200 queries, `504x504` all tasks)
+- Base models: `RF-DETR Seg Nano` (100 queries; `312x312` native input for closed-set det/seg/depth, prompt branch resized internally to `576x576`), `RF-DETR Seg Large` (200 queries, `504x504` all tasks)
 - Guarantee: zero base parameter updates; fixed-class `det` / `seg` tensors stay bit-identical when adapters are attached
 - **Figure 2:** Side-by-side `seg-nano` and `seg-large` architecture graph
   - Source: `docs/omni-rfdetr-model-explorer-and-guide.html` (`#models-graph`)
@@ -54,7 +54,7 @@
 | Depth adapter (DPT + side-stream) | 6.82M | 6.82M | Yes |
 | Prompt head (ZSD / FSOD) | 1.29M | 1.29M | Yes |
 | Queries | 100 | 200 | n/a |
-| Mask resolution | `144x144` | `126x126` | n/a |
+| Mask resolution | `78x78` closed-set (312 input); `144x144` prompt branch (576) | `126x126` | n/a |
 | Combined ONNX (fp32, opset 17) | 258.2 MB | 263.6 MB | n/a |
 
 ### 3.2 Depth Adapter (`6.82M` params)
@@ -162,6 +162,7 @@
 | `seg-nano` | 576 | bf16 | 6.38 | 155.5 | 486.6 |
 | `seg-large` | 504 | fp32 | 6.26 | 157.7 | 363.2 |
 | `seg-large` | 504 | bf16 | 6.92 | 144.1 | 636.8 |
+
 
 #### Joint video streaming (`seg-nano`, `576x576`, `det+seg+depth`, `assets/indoor_demo.mp4`, 537 frames, RTX 5090)
 

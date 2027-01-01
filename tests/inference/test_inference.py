@@ -39,7 +39,7 @@ class _FakeOmni(nn.Module):
         for name in tensor_path_names(paths):
             if name in {"boxes", "logits", "prompt_boxes"}:
                 outputs[name] = batch_scale.expand(-1, 2, 4).clone() * 0.5
-            elif name in {"masks"}:
+            elif name in {"masks", "prompt_masks"}:
                 outputs[name] = images.mean(dim=1, keepdim=True).expand(-1, 2, -1, -1)
             elif name == "depth":
                 outputs[name] = images.mean(dim=1)
@@ -54,6 +54,15 @@ class _FakeOmni(nn.Module):
 def test_normalize_paths_and_groups() -> None:
     assert normalize_paths("zsd") == ("prompt_det",)
     assert normalize_paths(("all",)) == ("det", "seg", "depth", "prompt_det", "prompt_seg")
+    assert tensor_path_names(("prompt_seg",)) == ("masks", "prompt_boxes", "prompt_scores")
+    assert tensor_path_names(("seg", "prompt_seg")) == (
+        "boxes",
+        "logits",
+        "masks",
+        "prompt_boxes",
+        "prompt_scores",
+        "prompt_masks",
+    )
     assert normalize_paths("depth,zsd") == ("depth", "prompt_det")
     assert normalize_groups((("depth",), ("zsd",), ("prompt_det",))) == (("depth",), ("prompt_det",))
     with pytest.raises(ValueError, match="Unknown"):

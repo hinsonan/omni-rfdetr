@@ -1,4 +1,4 @@
-# Omni-RFDETR Model Verification Plan
+# Omni-RF-DETR Model Verification Plan
 
 **Claim:** A frozen RF-DETR Seg backbone supports depth, pose and visual-prompt detection while preserving boxes/masks and reducing compute versus separate specialists.
 

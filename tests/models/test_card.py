@@ -20,12 +20,36 @@ def _model_manifest() -> dict:
         "model": {
             "variant": "seg-large",
             "resolution": 504,
+            "prompt_resolution": 576,
+            "depth_resolution": 504,
             "modes": ["det", "seg", "depth", "prompt_det", "prompt_seg"],
             "base_fingerprint": "abc123",
             "base_weights_included": True,
+            "parameters": {
+                "base": 33_000_000,
+                "depth_head": 2_100_000,
+                "prompt_head": 900_000,
+                "total": 36_000_000,
+                "adapters": 3_000_000,
+            },
+            "text_encoder": {
+                "model": "google/siglip2-base-patch16-224",
+                "dim": 768,
+                "max_tokens": 64,
+                "lowercase": True,
+                "used_for": "text_prototypes_only",
+            },
+            "banner": {
+                "svg": "assets/omni-rfdetr-banner.svg",
+                "png": "assets/omni-rfdetr-banner.png",
+            },
             "prompt_logit_scale": 3.2,
             "prompt_logit_bias": -4.5,
-            "preprocessing": {"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
+            "preprocessing": {
+                "mean": [0.485, 0.456, 0.406],
+                "std": [0.229, 0.224, 0.225],
+                "resize": "square",
+            },
         },
         "checkpoints": {
             "depth": {"path": "pytorch_models/depth_head.pt", "bytes": 12, "sha256": "d" * 64},
@@ -112,15 +136,46 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "library_name: omni-rfdetr" in card
     assert GITHUB_URL in card
     assert "https://huggingface.co/hinsonan/omni-seg-large-all" in card
-    assert "# omni-rfdetr-large" in card
+    assert "pipeline_tag: image-segmentation" in card
+    assert "# Omni-RF-DETR large" in card
+    assert "# omni-rfdetr-large" not in card
     assert "# omni-seg-large-all" not in card
+    assert '<img src="assets/omni-rfdetr-banner.png"' in card
+    assert "One frozen RF-DETR base. Snap-on perception heads." in card
+    assert card.index("assets/omni-rfdetr-banner.png") < card.index("# Omni-RF-DETR large")
+    for tag in (
+        "rf-detr-seg",
+        "relative-depth",
+        "zero-shot-object-detection",
+        "open-vocabulary-detection",
+        "siglip2",
+        "onnxruntime",
+        "pytorch",
+        "open-vocabulary",
+    ):
+        assert f"  - {tag}\n" in card
+    assert card.count("  - onnx\n") == 1
+    assert 'datasets:\n  - "https://huggingface.co/datasets/hinsonan/lvis"' in card
     assert "## Table of contents" in card
+    assert "- [Model parameters](#model-parameters)" in card
     assert "- [Quick start](#quick-start)" in card
+    assert "- [ONNX inference](#onnx-inference)" in card
+    assert "- [Serving and optimization](#serving-and-optimization)" in card
     assert "- [Model tasks](#model-tasks)" in card
     assert "- [Included adapter checkpoints](#included-adapter-checkpoints)" in card
     assert "- [Provenance and limitations](#provenance-and-limitations)" in card
     assert "## Quick start" in card
+    assert card.index("## Model parameters") < card.index("## Quick start")
     assert card.index("## Quick start") < card.index("## Model tasks")
+    assert "| Prompt resolution | 576 × 576 (resized inside the graph when prompt paths are requested) |" in card
+    assert "Prompt paths resize `images` internally to `576 × 576` inside the graph" in card
+    assert "Base parameters | 33.00 M" in card
+    assert "Depth-head parameters | 2.10 M" in card
+    assert "Prompt-head parameters | 0.90 M" in card
+    assert "Total parameters | 36.00 M" in card
+    assert "Adapter parameters | 3,000,000" in card
+    assert "google/siglip2-base-patch16-224" in card
+    assert "text prototypes only; no image tower" in card
     assert "**Detect & segment · Relative depth · Open-vocabulary prompting**" in card
     assert "| `pytorch_models/omni_rfdetr.pt` | `onnx/omni_rfdetr.onnx` |" in card
     assert "## Model tasks" in card
@@ -149,6 +204,40 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "pytorch_models/prompt_head.pt" in card
     assert "--paths depth" in card and "--paths zsd" in card
     assert "prepare_text_support" in card
+    assert "encode_siglip_text" in card
+    assert "`prototypes [C, 768]`" in card
+    assert "not inside it" in card and "no SigLIP 2 image tower" in card
+    assert "### Offline prototype build (cached once)" in card
+    assert "### Runtime ONNX inference" in card
+    assert "np.load('prototypes.npy')" in card
+    assert "omni inference benchmark" in card
+    assert "--base-weights path/to/this/model-folder/pytorch_models/base.pt" in card
+    assert "omni inference export --out-dir exports/bf16" in card
+    assert "--dtype bf16" in card
+    assert "No packaged INT8 quantization pipeline is shipped" in card
+    assert "io_binding()" in card
+
+
+def test_model_card_handles_legacy_manifest_without_specs_or_banner() -> None:
+    manifest = _model_manifest()
+    del manifest["model"]["parameters"]
+    del manifest["model"]["text_encoder"]
+    del manifest["model"]["banner"]
+    manifest["tags"] = []
+    card = render_model_card(manifest)
+    assert "assets/omni-rfdetr-banner" not in card
+    assert "# Omni-RF-DETR large" in card
+    assert "Base parameters | not recorded" in card
+    assert "Total parameters | not recorded" in card
+    assert "google/siglip2-base-patch16-224" in card
+
+
+def test_model_card_python_snippets_parse() -> None:
+    card = render_model_card(_model_manifest())
+    blocks = card.split("```python\n")[1:]
+    assert len(blocks) >= 3
+    for block in blocks:
+        ast.parse(block.split("```", 1)[0])
 
 
 def test_generated_examples_are_valid_python() -> None:
@@ -157,3 +246,9 @@ def test_generated_examples_are_valid_python() -> None:
         source = example_script(manifest, filename)
         ast.parse(source)
         assert "torch" not in source or "from omni" in source
+    onnx_source = example_script(manifest, "onnx_inference.py")
+    assert "--prototypes" in onnx_source
+    assert "--save-prototypes" in onnx_source
+    assert "prepare_text_support" in onnx_source
+    assert "siglip2-base-patch16-224" in onnx_source
+    assert "GraphOptimizationLevel.ORT_ENABLE_ALL" in onnx_source

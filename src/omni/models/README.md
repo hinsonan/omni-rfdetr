@@ -1,10 +1,10 @@
 # Models, bundles and adapters (`omni.models`)
 
-`OmniRFDETR` wraps one frozen RF-DETR Seg checkpoint with optional trainable
-sibling heads. Depth and prompt heads stay in their own small checkpoints;
-`load_omni_model()` validates compatibility against the same frozen base and
-merges them at load time. Model bundles make that merged model portable and
-self-describing.
+Omni-RF-DETR (`OmniRFDETR`) wraps one frozen RF-DETR Seg checkpoint with
+optional trainable sibling heads. Depth and prompt heads stay in their own
+small checkpoints; `load_omni_model()` validates compatibility against the same
+frozen base and merges them at load time. Model bundles make that merged model
+portable and self-describing.
 
 ## Modules
 
@@ -27,8 +27,11 @@ Combined model folder (`omni model merge`):
 
 ```text
 <model-folder>/
-├── README.md                      # model card: uniqueness, use cases, metrics, datasets, all snippets
-├── model.json                     # manifest: links, variant, checkpoints, ONNX I/O, file hashes
+├── README.md                      # model card: banner, uniqueness, use cases, metrics, datasets, all snippets
+├── model.json                     # manifest: links, variant, checkpoints, model specs, ONNX I/O, file hashes
+├── assets/
+│   ├── omni-rfdetr-banner.svg     # project banner source
+│   └── omni-rfdetr-banner.png     # PNG rendition for reliable Hugging Face rendering
 ├── pytorch_models/
 │   ├── omni_rfdetr.pt             # precombined full model: base + all attached heads
 │   ├── depth_head.pt              # adapter checkpoint (when supplied)
@@ -46,15 +49,41 @@ the full combined model (base plus every attached head), and the primary
 combined ONNX graph is always named `onnx/omni_rfdetr.onnx`. The folder also
 carries every individual trained adapter checkpoint, runnable examples, and
 README sections for each included adapter with attach-only and export-only
-snippets. `model.json` records both the detector/prompt `resolution` and the
-depth `depth_resolution`; when they differ, the shared frozen base serves
-detector/prompt tasks at the former and depth at the latter.
+snippets. `model.json` records the primary `resolution` (native closed-set and
+depth input), the optional `prompt_resolution` and `depth_resolution`. When the
+prompt head was trained at a different resolution, closed-set and depth paths
+run at the native resolution while prompt paths resize to `prompt_resolution`
+inside the model/ONNX graph using the same frozen weights and exact per-resolution
+DINOv2 position tables.
 
 All bundles record `https://github.com/hinsonan/omni-rfdetr` and can optionally
 record a Hugging Face link. Pass `--include-base --base-weights <path>` to also
 copy the explicit frozen base checkpoint to `pytorch_models/base.pt` for
 adapter-only loading; the precombined `omni_rfdetr.pt` already embeds those base
 weights, so loading it does not need the separate base file or a download.
+
+`model.json` records model specifications under `model`:
+
+- `parameters`: parameter counts for `base`, `depth_head`, `prompt_head`,
+  `total`, and `adapters` (depth plus prompt adapters).
+- `text_encoder`: the frozen text-side encoder used for prompt prototypes:
+  `model` `google/siglip2-base-patch16-224`, `dim` `768`, `max_tokens` `64`,
+  `lowercase` `true`, and `used_for` `text_prototypes_only`. No SigLIP 2 image
+  tower runs; the text encoder only turns class labels into `[C, 768]` vectors.
+- `preprocessing`: normalization `mean`/`std`, square bilinear resize, RGB
+  channel order, NCHW layout, and `float32` dtype. Input resolutions are
+  recorded as `model.resolution`, `model.prompt_resolution` and
+  `model.depth_resolution`.
+
+The banner paths are stored under `model.banner` and listed in the manifest
+file records, and the banner is rendered at the top of the Hugging Face model
+card.
+
+`examples/onnx_inference.py` keeps the offline prototype build separate from
+runtime inference: `--prototypes PATH` loads cached prepared `[C, 768]` or raw
+`[C, 384]` prototypes, and `--save-prototypes PATH` writes prototypes built
+once through the offline SigLIP 2 text flow and prompt head. Graphs without a
+`prototypes` input run with images only.
 
 When multiple ONNX graphs are requested with `--paths`, static batch sizes or
 non-fp32 dtypes, the primary graph (dynamic batch, fp32, largest path group) is
@@ -133,8 +162,12 @@ temporary extraction of the stored base tensors when constructing the model.
 
 - The default export is one fp32 dynamic-batch graph for `all` paths, written as
   `onnx/omni_rfdetr.onnx` in the model bundle.
-- Prompt inputs are `images [B,3,S,S]` and `prototypes [C,D]`; dynamic exports
-  keep the class dimension symbolic, so one graph accepts any vocabulary size.
+- Prompt inputs are `images [B,3,S,S]` at the primary/closed-set resolution and
+  `prototypes [C,D]`; prompt paths resize images inside the graph to the prompt
+  resolution. Dynamic exports keep the class dimension symbolic, so one graph
+  accepts any vocabulary size. When both `seg` and `prompt_seg` are requested,
+  `masks` is the closed-set native mask output and `prompt_masks` is the prompt
+  mask output.
 - `prototypes` must be prepared text banks (`prepare_text_support`) with width
   768 or raw visual prototypes with width 384. Text encoding and postprocessing
   stay outside the graph.

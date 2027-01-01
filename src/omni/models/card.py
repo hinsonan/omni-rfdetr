@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from html import escape
 from typing import Any
 
 from omni.models.examples import render_onnx_example, render_python_example
@@ -10,9 +11,32 @@ from omni.models.examples import render_onnx_example, render_python_example
 #: Canonical source repository shown on every generated card.
 GITHUB_URL = "https://github.com/hinsonan/omni-rfdetr"
 
+_BANNER_ALT = (
+    "Omni-RF-DETR: a pixel-art icy robot with twin crystal horns, a raised open hand on an icicle-covered arm, "
+    "glowing depth, zero-shot and few-shot task plaques on its chest, and a heavy gauntlet"
+)
+
+_DEFAULT_TAGS = (
+    "omni-rfdetr",
+    "rf-detr",
+    "rf-detr-seg",
+    "object-detection",
+    "instance-segmentation",
+    "depth-estimation",
+    "relative-depth",
+    "zero-shot-object-detection",
+    "open-vocabulary-detection",
+    "siglip2",
+    "onnx",
+    "onnxruntime",
+    "pytorch",
+)
+
 _TOC_HEADINGS = (
+    "Model parameters",
     "Quick start",
     "ONNX inference",
+    "Serving and optimization",
     "Model tasks",
     "What you can use it for",
     "Modes and outputs",
@@ -82,16 +106,21 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
     model = manifest.get("model") or {}
     modes = list(model.get("modes") or [])
     lines: list[str] = [
-        *_frontmatter(manifest, extra_tags=("object-detection", "instance-segmentation", "depth-estimation", "onnx")),
+        *_frontmatter(manifest),
+        *_banner_lines(model),
         f"# {_bundle_title(model)}",
         "",
         *_tagline(model, modes),
         "",
+        *_badge_row(manifest),
+        "",
         *_at_a_glance(manifest),
         "",
-        _top_link_line(manifest),
-        "",
         *_table_of_contents(),
+        "",
+        "## Model parameters",
+        "",
+        *_model_parameters_section(manifest),
         "",
         "## Quick start",
         "",
@@ -109,11 +138,14 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         "",
         *_onnx_usage_lines(manifest),
         "",
-        "```python",
-        _onnx_snippet(manifest),
-        "```",
+        *_onnx_offline_block(manifest),
+        *_onnx_runtime_block(manifest),
+        "The complete runnable script is in [`examples/onnx_inference.py`](examples/onnx_inference.py); "
+        "pass `--prototypes PATH` to load cached prototypes or `--save-prototypes PATH` to write them once.",
         "",
-        "The complete runnable script is in [`examples/onnx_inference.py`](examples/onnx_inference.py).",
+        "## Serving and optimization",
+        "",
+        *_serving_section(manifest),
         "",
         "## Model tasks",
         "",
@@ -194,10 +226,26 @@ def _table_of_contents() -> list[str]:
 
 
 def _bundle_title(model: Mapping[str, Any]) -> str:
-    """Return the bundle heading ``omni-rfdetr-<size>`` from the variant."""
+    """Return the display heading ``Omni-RF-DETR <size>`` from the variant."""
     variant = str(model.get("variant") or "seg-nano")
     size = variant.removeprefix("seg-")
-    return f"omni-rfdetr-{size}"
+    return f"Omni-RF-DETR {size}"
+
+
+def _banner_lines(model: Mapping[str, Any]) -> list[str]:
+    """Render the centered banner image when the manifest records one."""
+    banner = model.get("banner")
+    if not isinstance(banner, Mapping):
+        return []
+    source = banner.get("png") or banner.get("svg")
+    if not source:
+        return []
+    return [
+        '<p align="center">',
+        f'  <img src="{escape(str(source), quote=True)}" alt="{escape(_BANNER_ALT, quote=True)}" width="100%">',
+        "</p>",
+        "",
+    ]
 
 
 def _tagline(model: Mapping[str, Any], modes: list[str]) -> list[str]:
@@ -216,10 +264,77 @@ def _tagline(model: Mapping[str, Any], modes: list[str]) -> list[str]:
     hook = " · ".join(capabilities) or "Object detection & segmentation"
     variant = model.get("variant", "seg-large")
     return [
+        '<p align="center"><strong>One frozen RF-DETR base. Snap-on perception heads.</strong></p>',
+        "",
         f"**{hook}**",
         "",
-        f"One frozen RF-DETR `{variant}` backbone, packaged as one portable model folder.",
+        f"Omni-RF-DETR wraps one frozen RF-DETR `{variant}` backbone and packages the base plus "
+        "attached heads as one portable model folder.",
     ]
+
+
+def _badge_row(manifest: Mapping[str, Any]) -> list[str]:
+    """Render the compact centered badge and link row."""
+    links = manifest.get("links") or {}
+    github = str(links.get("github") or GITHUB_URL)
+    license_name = str(manifest.get("license") or "apache-2.0")
+    badges = [
+        f'<a href="{escape(github, quote=True)}"><img alt="GitHub" '
+        'src="https://img.shields.io/badge/GitHub-omni--rfdetr-181717?logo=github&logoColor=white"></a>',
+    ]
+    huggingface = links.get("huggingface")
+    if huggingface:
+        badges.append(
+            f'<a href="{escape(str(huggingface), quote=True)}"><img alt="Hugging Face model" '
+            'src="https://img.shields.io/badge/Hugging%20Face-Model-FFD21E?logo=huggingface'
+            '&logoColor=FFD21E&labelColor=0B1220"></a>'
+        )
+    badges.extend(
+        [
+            '<a href="https://onnxruntime.ai/"><img alt="ONNX Runtime" '
+            'src="https://img.shields.io/badge/ONNX%20Runtime-005CED?logo=onnx&logoColor=white"></a>',
+            '<a href="https://pytorch.org/"><img alt="PyTorch" '
+            'src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white"></a>',
+            f'<img alt="License: {escape(license_name, quote=True)}" '
+            f'src="https://img.shields.io/badge/License-{_badge_token(license_name)}-blue">',
+        ]
+    )
+    for label, url in _dataset_link_items(manifest):
+        badges.append(
+            f'<a href="{escape(url, quote=True)}"><img alt="Dataset: {escape(label, quote=True)}" '
+            f'src="https://img.shields.io/badge/Dataset-{_badge_token(label)}-1C3957?logo=huggingface'
+            '&logoColor=FFD21E&labelColor=0B1220"></a>'
+        )
+    return ['<p align="center">', *[f"  {badge}" for badge in badges], "</p>"]
+
+
+def _badge_token(value: str) -> str:
+    """Escape one text token for a shields.io static badge path."""
+    return str(value).replace("-", "--").replace("_", "__").replace(" ", "%20")
+
+
+def _dataset_link_items(manifest: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Return unique real dataset URLs recorded in dataset provenance links."""
+    datasets = (manifest.get("provenance") or {}).get("datasets") or []
+    items: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for dataset in datasets:
+        if not isinstance(dataset, Mapping):
+            continue
+        for link in dataset.get("links") or []:
+            if not isinstance(link, Mapping):
+                continue
+            url = link.get("url")
+            kind = link.get("kind")
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                continue
+            if kind not in (None, "", "dataset"):
+                continue
+            if url in seen:
+                continue
+            seen.add(url)
+            items.append((str(link.get("label") or "dataset"), url))
+    return items
 
 
 def _at_a_glance(manifest: Mapping[str, Any]) -> list[str]:
@@ -233,7 +348,10 @@ def _at_a_glance(manifest: Mapping[str, Any]) -> list[str]:
     onnx_cell = f"`{onnx_path}`" if onnx_path else "not included"
     resolution = model.get("resolution", 504)
     depth_resolution = model.get("depth_resolution")
+    prompt_resolution = model.get("prompt_resolution")
     input_label = f"{resolution} × {resolution} RGB"
+    if isinstance(prompt_resolution, int) and prompt_resolution != resolution:
+        input_label += f" (prompt resized in-graph to {prompt_resolution} × {prompt_resolution})"
     if isinstance(depth_resolution, int) and depth_resolution != resolution:
         input_label += f" (depth: {depth_resolution} × {depth_resolution})"
     return [
@@ -244,29 +362,117 @@ def _at_a_glance(manifest: Mapping[str, Any]) -> list[str]:
     ]
 
 
-def _top_link_line(manifest: Mapping[str, Any]) -> str:
-    """Render one concise link line under the summary table."""
-    links = manifest.get("links") or {}
-    github = links.get("github") or GITHUB_URL
-    parts = [f"[Source & training tooling]({github})"]
-    huggingface = links.get("huggingface")
-    if huggingface:
-        parts.append(f"[Hugging Face model]({huggingface})")
-    return " · ".join(parts)
+def _model_parameters_section(manifest: Mapping[str, Any]) -> list[str]:
+    """Render the parameter, input and text-encoder specification table."""
+    model = manifest.get("model") or {}
+    parameters = model.get("parameters")
+    if not isinstance(parameters, Mapping):
+        parameters = {}
+    preprocessing = model.get("preprocessing")
+    if not isinstance(preprocessing, Mapping):
+        preprocessing = {}
+    resolution = model.get("resolution")
+    if not isinstance(resolution, int) or isinstance(resolution, bool):
+        resolution = 504
+    prompt_resolution = model.get("prompt_resolution")
+    if not isinstance(prompt_resolution, int) or isinstance(prompt_resolution, bool):
+        prompt_resolution = resolution
+    depth_resolution = model.get("depth_resolution")
+    if not isinstance(depth_resolution, int) or isinstance(depth_resolution, bool):
+        depth_resolution = resolution
+    mean = preprocessing.get("mean") or [0.485, 0.456, 0.406]
+    std = preprocessing.get("std") or [0.229, 0.224, 0.225]
+    resize = preprocessing.get("resize") or "square"
+    encoder = model.get("text_encoder")
+    if not isinstance(encoder, Mapping):
+        encoder = {}
+    text_model = encoder.get("model") or "google/siglip2-base-patch16-224"
+    dim = encoder.get("dim", 768)
+    max_tokens = encoder.get("max_tokens", 64)
+    lowercase = _fmt_bool(encoder.get("lowercase", True))
+    used_for = encoder.get("used_for") or "text_prototypes_only"
+    variant = model.get("variant") or "seg-large"
+    lines = [
+        "| Property | Value |",
+        "|---|---|",
+        f"| Backbone variant | `{variant}` |",
+        f"| Input resolution | {resolution} × {resolution} RGB |",
+        f"| Prompt resolution | {prompt_resolution} × {prompt_resolution} "
+        f"(resized inside the graph when prompt paths are requested) |",
+        f"| Depth resolution | {depth_resolution} × {depth_resolution} |",
+        f"| Base parameters | {_param_millions(parameters, 'base')} |",
+        f"| Depth-head parameters | {_param_millions(parameters, 'depth_head')} |",
+        f"| Prompt-head parameters | {_param_millions(parameters, 'prompt_head')} |",
+        f"| Total parameters | {_param_millions(parameters, 'total')} |",
+        f"| Adapter parameters | {_adapter_count(parameters)} |",
+        f"| Preprocessing | mean `{_fmt_numbers(mean)}`, std `{_fmt_numbers(std)}`, "
+        f"`{resize}` resize to {resolution} × {resolution} |",
+        f"| SigLIP 2 text encoder | `{text_model}`, dim `{dim}`, max tokens `{max_tokens}`, "
+        f"lowercase `{lowercase}`, usage `{used_for}` (text prototypes only; no image tower) |",
+    ]
+    scale = model.get("prompt_logit_scale")
+    bias = model.get("prompt_logit_bias")
+    if scale is not None or bias is not None:
+        lines.append(
+            f"| Prompt calibration | `logit_scale={_fmt_optional(scale)}`, "
+            f"`logit_bias={_fmt_optional(bias)}` |"
+        )
+    return lines
 
 
-def _frontmatter(manifest: Mapping[str, Any], *, extra_tags: tuple[str, ...]) -> list[str]:
+def _param_millions(parameters: Mapping[str, Any], key: str) -> str:
+    """Format one recorded parameter count in millions or mark it unavailable."""
+    value = parameters.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "not recorded"
+    return f"{float(value) / 1_000_000:.2f} M"
+
+
+def _adapter_count(parameters: Mapping[str, Any]) -> str:
+    """Format the recorded adapter parameter count or mark it unavailable."""
+    value = parameters.get("adapters")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "not recorded"
+    return f"{int(value):,}"
+
+
+def _fmt_numbers(value: Any) -> str:
+    """Render a short list of numbers inside a Markdown table cell."""
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(str(item) for item in value) + "]"
+    return str(value)
+
+
+def _fmt_bool(value: Any) -> str:
+    """Render a boolean flag as lowercase JSON-style text."""
+    if isinstance(value, str):
+        return value.lower()
+    return "true" if value else "false"
+
+
+def _fmt_optional(value: Any) -> str:
+    """Render an optional scalar calibration value or ``not set``."""
+    return "not set" if value is None else str(value)
+
+
+def _frontmatter(manifest: Mapping[str, Any]) -> list[str]:
     """Render Hugging Face YAML frontmatter for one card."""
-    tags = list(dict.fromkeys(("omni-rfdetr", "rf-detr", *extra_tags, *(manifest.get("tags") or []))))
+    raw_tags = manifest.get("tags")
+    extra_tags = [str(tag) for tag in raw_tags] if isinstance(raw_tags, (list, tuple)) else []
+    tags = list(dict.fromkeys((*_DEFAULT_TAGS, *extra_tags)))
     lines = [
         "---",
         "library_name: omni-rfdetr",
         f"license: {manifest.get('license', 'apache-2.0')}",
+        "pipeline_tag: image-segmentation",
         "tags:",
         *[f"  - {tag}" for tag in tags],
-        "---",
-        "",
     ]
+    dataset_urls = [url for _label, url in _dataset_link_items(manifest)]
+    if dataset_urls:
+        lines.append("datasets:")
+        lines.extend(f'  - "{url}"' for url in dataset_urls)
+    lines.extend(["---", ""])
     return lines
 
 
@@ -430,7 +636,7 @@ def _python_snippet(manifest: Mapping[str, Any]) -> str:
                 "from omni.zero_shot.core.text import build_text_bank",
                 "",
                 'labels = ["person", "bicycle", "car"]',
-                "recipe = loaded.prompt['metadata']['recipe']",
+                "recipe = (loaded.prompt or {}).get('metadata', {}).get('recipe', {})",
                 "templates = recipe.get('templates') or [recipe.get('template', 'a photo of a {class}')]",
                 "bank = build_text_bank(labels, templates=templates)",
                 "support = prepare_text_support(bank.support(model), model.prompt_head)",
@@ -460,28 +666,64 @@ def _python_snippet(manifest: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _onnx_has_prototypes(entries: list[Any]) -> bool:
+    """Return whether any ONNX artifact accepts a prototypes input."""
+    return any(
+        isinstance(entry, Mapping) and "prototypes" in (entry.get("input_names") or [])
+        for entry in entries
+    )
+
+
+def _onnx_entry_path(entry: Mapping[str, Any], default: str = "onnx/model.onnx") -> str:
+    """Return one bundle-relative ONNX path with its ``onnx/`` prefix."""
+    value = str(entry.get("file") or default)
+    return value if value.startswith("onnx/") else f"onnx/{value}"
+
+
 def _onnx_usage_lines(manifest: Mapping[str, Any]) -> list[str]:
-    """Describe inputs and outputs of the bundled ONNX artifact(s)."""
+    """Describe the ONNX text-prototype flow, inputs and artifact table."""
     entries = (manifest.get("onnx") or {}).get("entries") or []
     if not entries:
         return ["No ONNX artifact was built into this folder; run `omni inference export` to add one."]
+    model = manifest.get("model") or {}
+    resolution = model.get("resolution", 504)
+    prompt_resolution = model.get("prompt_resolution", resolution)
+    depth_resolution = model.get("depth_resolution")
     lines = [
-        "The folder ships a self-contained fp32 ONNX graph (batch axis dynamic; prompt class count dynamic).",
-        "Inputs are `images` shaped `[B, 3, S, S]` (ImageNet-normalized) and, for prompt paths,",
-        "`prototypes` shaped `[C, 768]` prepared text vectors (or `[C, 384]` raw visual prototypes).",
-        "Prompt outputs are already calibration-applied when the checkpoint stored calibration.",
-        "",
-        "| Artifact | Paths | Batch | Inputs | Outputs |",
-        "|---|---|---|---|---|",
+        "The ONNX graph is runtime-only: the frozen SigLIP 2 text tower is not inside it, and no SigLIP 2 "
+        "image tower runs anywhere in this bundle.",
     ]
+    if _onnx_has_prototypes(entries):
+        lines.extend(
+            [
+                "",
+                "Prompt classes are converted offline through the frozen text tower: labels -> "
+                "`build_text_bank` -> `encode_siglip_text` (768-d) -> `bank.support(model)` -> "
+                "`prepare_text_support(..., model.prompt_head)` -> adapted `[C, 768]` prototypes. Only those "
+                "prototypes enter the graph.",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            f"Combined and prompt graphs take `images [B, 3, {resolution}, {resolution}]` "
+            "(ImageNet-normalized) and `prototypes [C, 768]` prepared text vectors (or `[C, 384]` raw "
+            "visual prototypes). Prompt paths resize `images` internally to "
+            f"`{prompt_resolution} × {prompt_resolution}` inside the graph; detection, segmentation and "
+            "depth run at the primary input resolution. Non-prompt graphs take `images` only.",
+            "Dynamic exports keep the batch axis dynamic, and dynamic prompt exports keep the prototype "
+            "class dimension `C` dynamic so one graph supports any vocabulary size. Prompt scores already "
+            "include calibration when the checkpoint stored `logit_scale`/`logit_bias`.",
+            "",
+            "| Artifact | Paths | Batch | Inputs | Outputs |",
+            "|---|---|---|---|---|",
+        ]
+    )
     for entry in entries:
         lines.append(
             f"| `{entry.get('file')}` | {', '.join(entry.get('paths', []))} | {entry.get('batch_size')} | "
             f"{', '.join(entry.get('input_names', []))} | {', '.join(entry.get('output_names', []))} |"
         )
-    model = manifest.get("model") or {}
-    resolution = model.get("resolution", 504)
-    depth_resolution = model.get("depth_resolution")
     if isinstance(depth_resolution, int) and depth_resolution != resolution:
         lines.extend(
             [
@@ -493,43 +735,234 @@ def _onnx_usage_lines(manifest: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _onnx_offline_block(manifest: Mapping[str, Any]) -> list[str]:
+    """Render the optional offline prototype-build heading and code block."""
+    entries = (manifest.get("onnx") or {}).get("entries") or []
+    if not _onnx_has_prototypes(entries):
+        return []
+    return [
+        "### Offline prototype build (cached once)",
+        "",
+        "Prompt graphs take prepared prototypes rather than class images. Run this once per vocabulary on "
+        "a build machine; it needs the `omni` package plus the frozen SigLIP 2 text tower (`transformers`).",
+        "",
+        "```python",
+        _onnx_prototype_snippet(),
+        "```",
+        "",
+    ]
+
+
+def _onnx_prototype_snippet() -> str:
+    """Render the offline SigLIP 2 text-bank to prototype-cache snippet."""
+    lines = [
+        "# Offline, once per vocabulary: requires `omni` and the SigLIP 2 text tower (`transformers`).",
+        "from pathlib import Path",
+        "",
+        "import numpy as np",
+        "",
+        "from omni import load_model_bundle",
+        "from omni.models.prompts import prepare_text_support",
+        "from omni.zero_shot.core.text import build_text_bank",
+        "",
+        'BUNDLE = Path("path/to/this/model-folder")',
+        'loaded = load_model_bundle(BUNDLE, device="cpu")',
+        "model = loaded.model",
+        "",
+        'labels = ["person", "bicycle", "car"]',
+        'recipe = (loaded.prompt or {}).get("metadata", {}).get("recipe", {})',
+        "templates = recipe.get('templates') or [recipe.get('template', 'a photo of a {class}')]",
+        "# build_text_bank -> encode_siglip_text (frozen SigLIP 2 text tower, 768-d); no image tower",
+        "bank = build_text_bank(labels, templates=templates)",
+        "support = prepare_text_support(bank.support(model), model.prompt_head)",
+        "prototypes = support.embeddings.numpy().astype(np.float32)  # [C, 768] adapted text vectors",
+        'np.save(BUNDLE / "prototypes.npy", prototypes)',
+    ]
+    return "\n".join(lines)
+
+
+def _onnx_runtime_block(manifest: Mapping[str, Any]) -> list[str]:
+    """Render the runtime ONNX Runtime inference heading and code block."""
+    entries = (manifest.get("onnx") or {}).get("entries") or []
+    if not entries:
+        return []
+    lines = ["### Runtime ONNX inference", ""]
+    if _onnx_has_prototypes(entries):
+        lines.extend(
+            [
+                "At request time use only ONNX Runtime with the cached `[C, 768]` prototypes (or `[C, 384]` "
+                "raw visual prototypes); no SigLIP 2 text encoding runs in the serving loop.",
+                "",
+            ]
+        )
+    lines.extend(["```python", _onnx_snippet(manifest), "```", ""])
+    return lines
+
+
 def _onnx_snippet(manifest: Mapping[str, Any]) -> str:
-    """Render the short ONNX Runtime usage snippet for the card."""
+    """Render the runtime ONNX Runtime preprocessing and inference snippet."""
     entries = (manifest.get("onnx") or {}).get("entries") or []
     model = manifest.get("model") or {}
     resolution = model.get("resolution", 504)
-    default_file = entries[0]["file"] if entries else "onnx/model.onnx"
+    preprocessing = model.get("preprocessing") or {}
+    mean = preprocessing.get("mean") or [0.485, 0.456, 0.406]
+    std = preprocessing.get("std") or [0.229, 0.224, 0.225]
+    default_file = _onnx_entry_path(entries[0]) if entries else "onnx/model.onnx"
     lines = [
+        "# Runtime: only ONNX Runtime, NumPy and Pillow; no omni package or SigLIP 2 text tower.",
         "import numpy as np",
         "import onnxruntime as ort",
         "from PIL import Image",
         "",
-        f'file = "onnx/{_basename(default_file)}"',
-        "session = ort.InferenceSession(file, providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])",
-        f"image = Image.open('image.jpg').convert('RGB').resize(({resolution}, {resolution}))",
+        f"RESOLUTION = {resolution}",
+        f"MEAN = np.asarray({mean!r}, dtype=np.float32)",
+        f"STD = np.asarray({std!r}, dtype=np.float32)",
+        "",
+        "options = ort.SessionOptions()",
+        "options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL",
+        "session = ort.InferenceSession(",
+        f"    {default_file!r},",
+        "    sess_options=options,",
+        '    providers=["CUDAExecutionProvider", "CPUExecutionProvider"],',
+        ")",
+        "",
+        "image = Image.open('image.jpg').convert('RGB').resize((RESOLUTION, RESOLUTION), Image.BILINEAR)",
         "x = np.asarray(image, dtype=np.float32) / 255.0",
-        "mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)",
-        "std = np.array([0.229, 0.224, 0.225], dtype=np.float32)",
-        "x = (x - mean) / std",
-        "images = x.transpose(2, 0, 1)[None].astype(np.float32)",
+        "feeds = {'images': np.transpose((x - MEAN) / STD, (2, 0, 1))[None].astype(np.float32)}",
+        "if any(item.name == 'prototypes' for item in session.get_inputs()):",
+        "    feeds['prototypes'] = np.load('prototypes.npy').astype(np.float32)  # [C, 768] cached once",
+        "outputs = session.run(None, feeds)",
+        "for meta, value in zip(session.get_outputs(), outputs):",
+        "    print(f'{meta.name}: shape={value.shape} min={value.min():.4f} max={value.max():.4f}')",
     ]
-    if any("prototypes" in entry.get("input_names", []) for entry in entries):
-        lines.extend(
-            [
-                "# prototypes = prepare_text_support(build_text_bank(labels).support(model),",
-                "#                                     model.prompt_head).embeddings.numpy()",
-                "outputs = session.run(None, {'images': images, 'prototypes': prototypes.astype(np.float32)})",
-            ]
-        )
-    else:
-        lines.append("outputs = session.run(None, {'images': images})")
+    return "\n".join(lines)
+
+
+def _adapter_presence(manifest: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Return whether the bundle enables depth and prompt adapters."""
+    model = manifest.get("model") or {}
+    modes = {str(mode) for mode in (model.get("modes") or [])}
+    checkpoints = manifest.get("checkpoints") or {}
+    has_depth = "depth" in modes or isinstance(checkpoints.get("depth"), Mapping)
+    has_prompt = bool(modes & {"prompt_det", "prompt_seg"}) or isinstance(checkpoints.get("prompt"), Mapping)
+    return has_depth, has_prompt
+
+
+def _checkpoint_placeholder(manifest: Mapping[str, Any], kind: str, filename: str) -> str:
+    """Return a card placeholder path for one bundled adapter checkpoint."""
+    record = (manifest.get("checkpoints") or {}).get(kind)
+    relative = record.get("path") if isinstance(record, Mapping) else None
+    path = relative or f"pytorch_models/{filename}"
+    return f"path/to/this/model-folder/{path}"
+
+
+def _path_groups(manifest: Mapping[str, Any]) -> str:
+    """Return the benchmark path selection for the bundle's adapters."""
+    has_depth, has_prompt = _adapter_presence(manifest)
+    if has_depth and has_prompt:
+        return "--paths depth --paths zsd"
+    if has_depth:
+        return "--paths depth"
+    if has_prompt:
+        return "--paths zsd"
+    return "--paths all"
+
+
+def _precision_paths(manifest: Mapping[str, Any]) -> str:
+    """Return the export path groups for the bundle's adapters."""
+    has_depth, has_prompt = _adapter_presence(manifest)
+    if has_depth and has_prompt:
+        return "depth,zsd"
+    if has_depth:
+        return "depth"
+    if has_prompt:
+        return "zsd"
+    return "all"
+
+
+def _benchmark_command(manifest: Mapping[str, Any]) -> str:
+    """Render the documented inference benchmark CLI for this bundle."""
+    variant = (manifest.get("model") or {}).get("variant") or "seg-large"
+    has_depth, has_prompt = _adapter_presence(manifest)
+    lines = ["omni inference benchmark \\", f"  --variant {variant} \\"]
+    if (manifest.get("model") or {}).get("base_weights_included"):
+        base_path = ((manifest.get("checkpoints") or {}).get("base") or {}).get("path") or "pytorch_models/base.pt"
+        lines.append(f"  --base-weights path/to/this/model-folder/{base_path} \\")
+    if has_depth:
+        path = _checkpoint_placeholder(manifest, "depth", "depth_head.pt")
+        lines.append(f"  --depth-checkpoint {path} \\")
+    if has_prompt:
+        path = _checkpoint_placeholder(manifest, "prompt", "prompt_head.pt")
+        lines.append(f"  --prompt-checkpoint {path} \\")
     lines.extend(
         [
-            "for meta, value in zip(session.get_outputs(), outputs):",
-            "    print(meta.name, value.shape)",
+            f"  {_path_groups(manifest)} \\",
+            "  --runtimes raw compile torchscript onnx \\",
+            "  --batch-sizes 1 8 16 --dynamic-batch \\",
+            "  --num-classes 1203 --warmup 10 --iterations 50 \\",
+            "  --export-dir exports/ --out runs/inference/benchmark.json",
         ]
     )
     return "\n".join(lines)
+
+
+def _precision_export_command(manifest: Mapping[str, Any]) -> str:
+    """Render the reduced-precision ONNX re-export CLI for this bundle."""
+    variant = (manifest.get("model") or {}).get("variant") or "seg-large"
+    has_depth, has_prompt = _adapter_presence(manifest)
+    parts = [
+        "omni inference export --out-dir exports/bf16",
+        f"--paths {_precision_paths(manifest)}",
+        "--formats onnx",
+        "--dynamic-batch",
+        "--dtype bf16",
+        f"--variant {variant}",
+    ]
+    if (manifest.get("model") or {}).get("base_weights_included"):
+        base_path = ((manifest.get("checkpoints") or {}).get("base") or {}).get("path") or "pytorch_models/base.pt"
+        parts.append(f"--base-weights path/to/this/model-folder/{base_path}")
+    if has_depth:
+        parts.append(f"--depth-checkpoint {_checkpoint_placeholder(manifest, 'depth', 'depth_head.pt')}")
+    if has_prompt:
+        parts.append(f"--prompt-checkpoint {_checkpoint_placeholder(manifest, 'prompt', 'prompt_head.pt')}")
+    return " \\\n  ".join(parts)
+
+
+def _serving_section(manifest: Mapping[str, Any]) -> list[str]:
+    """Render serving configuration, benchmark and precision guidance."""
+    return [
+        "- **ONNX Runtime session setup:** create the session once with providers in order "
+        "`CUDAExecutionProvider`, then `CPUExecutionProvider` for fallback; set "
+        "`GraphOptimizationLevel.ORT_ENABLE_ALL` and choose `intra_op_num_threads` for the CPU threads "
+        "available to the process, then reuse the session across requests.",
+        "- **Cache prompt prototypes:** compute the `[C, 768]` prototypes offline and cache them as a "
+        "`.npy` or tensor; do not run the SigLIP 2 text tower or `prepare_text_support` in the serving loop.",
+        "- **Dynamic batching:** the bundled graph batches dynamically. Batch requests client-side, or "
+        "export a fixed-batch graph with `omni inference export --batch-sizes ...` when static latency "
+        "matters.",
+        "- **GPU I/O binding:** with `CUDAExecutionProvider`, use `session.io_binding()` to keep tensors on "
+        "the GPU and avoid host/device copies between calls; the repository's ONNX benchmark runtime does "
+        "this.",
+        "- **Benchmark and parity:** `omni inference benchmark` measures latency/throughput and checks "
+        "numeric parity across raw, compiled, TorchScript and ONNX runtimes. Using this bundle's "
+        "checkpoints (placeholder paths):",
+        "",
+        "```bash",
+        _benchmark_command(manifest),
+        "```",
+        "",
+        "The bundled ONNX graph is fp32. Re-export in reduced precision with `--dtype bf16` or "
+        "`--dtype fp16`, then validate parity with `omni inference benchmark --dtype ...`; prefer `bf16` "
+        "on Ampere+ GPUs because `fp16` can overflow in some depth layers:",
+        "",
+        "```bash",
+        _precision_export_command(manifest),
+        "```",
+        "",
+        "TorchScript and `torch.compile` are supported alternatives through the same benchmark runtimes "
+        "(`--runtimes compile torchscript onnx`). No packaged INT8 quantization pipeline is shipped; "
+        "external quantization must be re-validated against the eager model before use.",
+    ]
 
 
 def _adapter_reference_section(manifest: Mapping[str, Any]) -> list[str]:
@@ -636,7 +1069,7 @@ def _bundle_adapter_attach_snippet(manifest: Mapping[str, Any], kind: str) -> st
                 "from omni.zero_shot.core.text import build_text_bank",
                 "",
                 'labels = ["person", "bicycle", "car"]',
-                "recipe = loaded.prompt['metadata']['recipe']",
+                "recipe = (loaded.prompt or {}).get('metadata', {}).get('recipe', {})",
                 "templates = recipe.get('templates') or [recipe.get('template', 'a photo of a {class}')]",
                 "bank = build_text_bank(labels, templates=templates)",
                 "support = prepare_text_support(bank.support(model), model.prompt_head)",
@@ -932,7 +1365,8 @@ def _limitation_lines(manifest: Mapping[str, Any]) -> list[str]:
     lines = [
         "- Training recipes, commands, split digests and evaluation protocols are snapshotted under "
         "[`provenance/`](provenance/) and hashed in [`model.json`](model.json).",
-        "- The frozen RF-DETR base is shared; depth and prompt adapters do not alter closed-set detector weights.",
+        "- The frozen RF-DETR base is shared; Omni-RF-DETR's depth and prompt adapters do not alter "
+        "closed-set detector weights.",
         "- Pose estimation is not implemented. Prompt scores depend on the supplied class prototype bank and "
         "cannot recover objects the frozen detector never proposes.",
     ]

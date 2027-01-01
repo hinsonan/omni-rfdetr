@@ -125,6 +125,28 @@ def test_build_model_bundle_copies_files_renders_card_and_verifies(
     assert manifest["kind"] == MODEL_BUNDLE_KIND
     assert manifest["model"]["modes"] == ["det", "seg", "depth", "prompt_det", "prompt_seg"]
     assert manifest["model"]["depth_resolution"] == 504
+    assert manifest["model"]["parameters"] == {
+        "base": 6,
+        "depth_head": 0,
+        "prompt_head": 0,
+        "total": 6,
+        "adapters": 0,
+    }
+    assert manifest["model"]["text_encoder"] == {
+        "model": "google/siglip2-base-patch16-224",
+        "dim": 768,
+        "max_tokens": 64,
+        "lowercase": True,
+        "used_for": "text_prototypes_only",
+    }
+    assert manifest["model"]["preprocessing"]["resample"] == "bilinear"
+    assert manifest["model"]["preprocessing"]["layout"] == "NCHW"
+    assert manifest["model"]["banner"] == {
+        "svg": "assets/omni-rfdetr-banner.svg",
+        "png": "assets/omni-rfdetr-banner.png",
+    }
+    assert (out / "assets" / "omni-rfdetr-banner.png").is_file()
+    assert any(record["path"] == "assets/omni-rfdetr-banner.svg" for record in manifest["files"])
     assert manifest["links"]["github"] == "https://github.com/hinsonan/omni-rfdetr"
     assert manifest["links"]["huggingface"] == "https://huggingface.co/hinsonan/omni-seg-large-all"
     assert (out / "pytorch_models" / "depth_head.pt").is_file()

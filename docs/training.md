@@ -170,7 +170,7 @@ omni model merge --out releases/omni-seg-nano-all \
   --prompt-eval "$OMNI_DATA_HOME/runs/eval/my-zsd"
 ```
 
-Note on mixed resolutions: `seg-nano` can serve `576px` det/prompt alongside `312px` depth in the same bundle. `model.json` records both resolutions automatically.
+Note on mixed resolutions: in the nano bundle, closed-set det/seg and depth run at the native `312px` input; prompt paths resize to the `576px` prompt-head resolution inside the model/ONNX graph. `model.json` records `resolution`, `prompt_resolution` and `depth_resolution` automatically.
 
 ### Verify the merged bundle
 

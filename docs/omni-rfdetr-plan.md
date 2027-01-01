@@ -1,4 +1,4 @@
-# Omni-RFDETR (working title): Datasets and Training Guide
+# Omni-RF-DETR (working title): Datasets and Training Guide
 
 Updated 2026-10-18
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,7 +23,7 @@ from omni.inference.wrappers import (
     resolve_dtype,
     wrapper_input_names,
 )
-from omni.models.rfdetr import OmniRFDETR, tensor_path_names
+from omni.models.rfdetr import OmniRFDETR, resize_position_embeddings, tensor_path_names
 
 #: Serialized export formats supported by :func:`export_paths`.
 EXPORT_FORMATS: tuple[str, ...] = ("torchscript", "onnx")
@@ -122,8 +121,10 @@ def export_paths(
     original_device = first_param.device
     original_dtype = first_param.dtype
     model.eval()
+    input_resolution = int(getattr(model, "input_resolution", model.config.resolution))
+    prompt_resolution = int(getattr(model, "prompt_resolution", None) or model.config.resolution)
     depth_resolution = int(getattr(model, "depth_resolution", int(model.config.resolution)))
-    _prepare_backbones(model, int(model.config.resolution), depth_resolution)
+    _prepare_backbones(model, (input_resolution, prompt_resolution, depth_resolution))
     manifest_path = output_dir / "export_manifest.json"
     manifest = _read_manifest(manifest_path, model)
     with _export_safe_segmentation(model):
@@ -145,7 +146,8 @@ def export_paths(
             model.to(device=original_device, dtype=original_dtype)
     manifest["model"] = {
         "variant": model.variant,
-        "resolution": int(model.config.resolution),
+        "resolution": input_resolution,
+        "prompt_resolution": prompt_resolution,
         "depth_resolution": depth_resolution,
         "prompt_logit_scale": model.prompt_logit_scale,
         "prompt_logit_bias": model.prompt_logit_bias,
@@ -191,7 +193,7 @@ def _export_groups(
                 inputs = make_inputs(
                     paths,
                     batch_size=example_batch,
-                    resolution=int(model.config.resolution),
+                    resolution=int(getattr(model, "input_resolution", model.config.resolution)),
                     num_classes=num_classes,
                     device=format_device,
                     dtype=export_dtype,
@@ -226,7 +228,10 @@ def _export_groups(
                     "file": path.relative_to(output_dir).as_posix(),
                     "bytes": path.stat().st_size,
                     "sha256": sha256(path),
-                    "resolution": int(model.config.resolution),
+                    "resolution": int(getattr(model, "input_resolution", model.config.resolution)),
+                    "prompt_resolution": int(
+                        getattr(model, "prompt_resolution", None) or model.config.resolution
+                    ),
                     "input_names": list(input_names),
                     "output_names": list(output_names),
                     "example_batch_size": example_batch,
@@ -257,36 +262,41 @@ def _convert_onnx_mixed_fp16(path: Path) -> None:
     onnx.save(converted, str(path))
 
 
-def _prepare_backbones(model: OmniRFDETR, resolution: int, depth_resolution: int | None = None) -> None:
-    """Freeze DINOv2 position encodings at the export grids to avoid bicubic AA ops."""
-    other = depth_resolution if depth_resolution is not None and depth_resolution != resolution else None
+def _prepare_backbones(model: OmniRFDETR, resolutions: Sequence[int]) -> None:
+    """Install static DINOv2 position tables for every export resolution."""
+    unique = sorted({int(size) for size in resolutions if size})
+    if not unique:
+        return
     for module in model.modules():
-        if not isinstance(module, DinoV2):
-            continue
-        if other is None:
-            module.shape = (resolution, resolution)
-            module.export()
-        else:
-            _freeze_two_grid_backbone(module, resolution, other)
+        if isinstance(module, DinoV2):
+            _install_export_tables(model, module, unique)
 
 
-def _freeze_two_grid_backbone(module: Any, resolution: int, depth_resolution: int) -> None:
-    """Install static position tables for a backbone used at two input sizes."""
+def _install_export_tables(model: Any, module: Any, resolutions: Sequence[int]) -> None:
+    """Patch one backbone to return precomputed position tables at export sizes."""
     embeddings = module.encoder.embeddings
-    source = embeddings.position_embeddings.detach()
     patch_size = int(module.encoder.config.patch_size)
+    source = embeddings.position_embeddings.detach()
     names: dict[int, str] = {}
-    for size in (resolution, depth_resolution):
+    lookup = getattr(model, "position_embedding_for_resolution", None)
+    for size in resolutions:
+        table = None
+        if callable(lookup):
+            try:
+                table = lookup(int(size)).detach()
+            except (ValueError, KeyError):
+                table = None
+        if table is None:
+            table = resize_position_embeddings(source, patch_size, int(size))
         name = f"_export_pos_{size}"
-        table = _resized_position_embeddings(source, patch_size, size)
         embeddings.register_buffer(name, table, persistent=False)
-        names[size] = name
+        names[int(size)] = name
     old = embeddings.interpolate_pos_encoding
 
     def interpolate(
         self_mod: Any, tokens: torch.Tensor, height: int, width: int
     ) -> torch.Tensor:
-        """Return the precomputed table for either export grid, else interpolate."""
+        """Return the precomputed table for an export grid, else interpolate."""
         key = (int(height), int(width))
         for size, name in names.items():
             if key == (size, size):
@@ -296,29 +306,7 @@ def _freeze_two_grid_backbone(module: Any, resolution: int, depth_resolution: in
 
     embeddings.interpolate_pos_encoding = MethodType(interpolate, embeddings)
     module.__dict__["_export"] = True
-    module.shape = (resolution, resolution)
-
-
-def _resized_position_embeddings(
-    position_embeddings: torch.Tensor, patch_size: int, size: int
-) -> torch.Tensor:
-    """Bicubically resize one DINOv2 position table to a square input size."""
-    grid = int(math.isqrt(position_embeddings.shape[1] - 1))
-    target = size // patch_size
-    if grid * grid == position_embeddings.shape[1] - 1 and grid == target:
-        return position_embeddings
-    dim = position_embeddings.shape[-1]
-    class_position = position_embeddings[:, 0]
-    patch_position = position_embeddings[:, 1:].reshape(1, grid, grid, dim).permute(0, 3, 1, 2)
-    resized = functional.interpolate(
-        patch_position.float(),
-        size=(target, target),
-        mode="bicubic",
-        align_corners=False,
-        antialias=True,
-    ).to(position_embeddings.dtype)
-    resized = resized.permute(0, 2, 3, 1).reshape(1, target * target, dim)
-    return torch.cat((class_position.unsqueeze(0), resized), dim=1)
+    module.shape = (resolutions[0], resolutions[0])
 
 
 @contextmanager

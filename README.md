@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/omni-rfdetr-banner.svg" alt="omni-rfdetr: a robot with a frozen RF-DETR detector head and an Omni adapter body and legs for depth, zero-shot, and few-shot" width="100%">
+  <img src="docs/assets/omni-rfdetr-banner.svg" alt="Omni-RF-DETR: a pixel-art icy robot with twin crystal horns, a raised open hand on an icicle-covered arm, glowing depth, zero-shot and few-shot task plaques on its chest, and a heavy gauntlet" width="100%">
 </p>
 
-<h1 align="center">omni-rfdetr</h1>
+<h1 align="center">Omni-RF-DETR</h1>
 
 <p align="center">
   <strong>One frozen RF-DETR base. Snap-on perception heads.</strong><br>
@@ -150,11 +150,11 @@ out = model.predict(
     "query.jpg",
     tasks={"prompt_det", "prompt_seg"},
     support=support,
-    prompt_threshold=0.5,
+    prompt_threshold=0.2,
 )
 ```
 
-Same-label boxes average into one prototype. Default `space="raw"` (384-d) is the training-free visual baseline; pass `space="siglip2"` (768-d) to use the trained adapter and match the ONNX graph's prototype width.
+Same-label boxes average into one prototype. Default `space="raw"` (384-d) is the training-free visual baseline; its `prompt_scores` are cosine values and `prompt_threshold` must be in `[-1, 1]`. Pass `space="siglip2"` (768-d) to use the trained adapter and match the ONNX graph's prototype width; with a trained bundle's prompt calibration, `prompt_scores` are probabilities and `prompt_threshold` is in `[0, 1]`.
 
 ### All modes at once
 
@@ -162,23 +162,27 @@ Same-label boxes average into one prototype. Default `space="raw"` (384-d) is th
 out = model.predict(
     "image.jpg",
     tasks={"det", "seg", "depth", "prompt_det", "prompt_seg"},
-    support=support,  # From zero-shot or few-shot above.
+    support=support,  # Zero-shot text bank or few-shot visual support.
     threshold=0.4,
-    prompt_threshold=0.5,
+    prompt_threshold=0.5,  # [0, 1] probability for calibrated siglip2; [-1, 1] cosine for raw.
 )
 # Returns boxes, scores, labels, masks, depth, and prompt_* in one call.
 ```
 
 ### ONNX quick start
 
-Install the export extra (`python -m pip install -e '.[export]'`). `onnx/omni_rfdetr.onnx` is one dynamic-batch fp32 graph exposing all outputs (`boxes`, `logits`, `masks`, `depth`, `prompt_boxes`, `prompt_scores`) from two inputs: `images [B, 3, R, R]` and `prototypes [C, 768]`.
+Install the export extra (`python -m pip install -e '.[export]'`). `onnx/omni_rfdetr.onnx` is one dynamic-batch fp32 graph exposing all outputs (`boxes`, `logits`, `masks`, `depth`, `prompt_boxes`, `prompt_scores`, `prompt_masks`) from two inputs: `images [B, 3, R, R]` at the bundle's input resolution (`312` for nano, `504` for large) and `prototypes [C, 768]` (or `[C, 384]` raw visual prototypes). Closed-set detection, segmentation and depth run at `R`; prompt paths resize the image inside the graph to their prompt resolution (`576` for nano).
 
 ```python
+import json
+
 import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
 bundle = "runs/model-bundles/omni-seg-nano-all"
+meta = json.load(open(f"{bundle}/model.json"))["model"]
+R = int(meta["resolution"])  # 312 for nano, 504 for large
 sess = ort.InferenceSession(
     f"{bundle}/onnx/omni_rfdetr.onnx",
     providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
@@ -187,7 +191,7 @@ names = [o.name for o in sess.get_outputs()]
 
 mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-img = Image.open("image.jpg").convert("RGB").resize((576, 576), Image.BILINEAR)
+img = Image.open("image.jpg").convert("RGB").resize((R, R), Image.BILINEAR)
 x = ((np.asarray(img, dtype=np.float32) / 255.0 - mean) / std).transpose(2, 0, 1)[None]
 dummy = np.zeros((1, 768), dtype=np.float32)
 ```
@@ -197,14 +201,14 @@ Detection and segmentation (`boxes`, `logits`, `masks`):
 ```python
 out = dict(zip(names, sess.run(None, {"images": x, "prototypes": dummy})))
 boxes, logits, masks = out["boxes"], out["logits"], out["masks"]
-# Shapes: (1, 100, 4), (1, 100, 91), (1, 100, 144, 144)
+# Shapes: (1, 100, 4), (1, 100, 91), (1, 100, 78, 78) for nano at 312
 ```
 
 Depth (`depth`, relative inverse depth):
 
 ```python
 out = dict(zip(names, sess.run(None, {"images": x, "prototypes": dummy})))
-depth = out["depth"]  # (1, 576, 576); larger = nearer
+depth = out["depth"]  # (1, 312, 312) for nano; larger = nearer
 ```
 
 Zero-shot open-vocabulary (class names only):
@@ -219,7 +223,8 @@ bank = build_text_bank(["dinghy", "roller skate", "bus"], templates=DEFAULT_TEMP
 zsd_proto = prepare_text_support(bank.support(model), model.prompt_head).embeddings.numpy().astype(np.float32)
 
 out = dict(zip(names, sess.run(None, {"images": x, "prototypes": zsd_proto})))
-prompt_boxes, prompt_scores, masks = out["prompt_boxes"], out["prompt_scores"], out["masks"]
+prompt_boxes, prompt_scores = out["prompt_boxes"], out["prompt_scores"]
+prompt_masks = out["prompt_masks"]  # prompt branch at 576: (1, 100, 144, 144) for nano
 # Shapes: (1, 100, 4), (1, 100, 3), (1, 100, 144, 144)
 ```
 
@@ -231,7 +236,8 @@ fs_proto = model.encode_support(
 ).embeddings.detach().cpu().numpy().astype(np.float32)
 
 out = dict(zip(names, sess.run(None, {"images": x, "prototypes": fs_proto})))
-prompt_boxes, prompt_scores, masks = out["prompt_boxes"], out["prompt_scores"], out["masks"]
+prompt_boxes, prompt_scores = out["prompt_boxes"], out["prompt_scores"]
+prompt_masks = out["prompt_masks"]
 # Shapes: (1, 100, 4), (1, 100, 1), (1, 100, 144, 144)
 ```
 
@@ -239,10 +245,10 @@ All modes at once:
 
 ```python
 out = dict(zip(names, sess.run(None, {"images": x, "prototypes": zsd_proto})))
-# Keys: boxes, logits, masks, depth, prompt_boxes, prompt_scores
+# Keys: boxes, logits, masks, depth, prompt_boxes, prompt_scores, prompt_masks
 ```
 
-`sess.run` executes the combined graph in one pass; pass `zsd_proto` or `fs_proto` to score your chosen classes and read the outputs you need.
+`sess.run` executes the combined graph in one pass: closed-set masks are `masks`, prompt masks are `prompt_masks`, and prompt paths resize internally. Pass `zsd_proto` or `fs_proto` to score your chosen classes and read the outputs you need.
 
 ### Notebooks
 
@@ -271,6 +277,7 @@ omni-seg-nano-all/
 │   ├── depth_head.pt               # depth adapter
 │   └── prompt_head.pt              # zero-shot / prompted head
 ├── onnx/omni_rfdetr.onnx           # combined fp32 ONNX graph
+├── assets/                         # model-card banner SVG/PNG
 ├── examples/                       # python_inference.py, onnx_inference.py
 └── provenance/                     # recipes, datasets, evaluations
 ```
@@ -423,6 +430,7 @@ Prepared-text-bank `prompt_det` path:
 | `seg-nano` | 576 | bf16 | 6.38 | 155.5 | 486.6 |
 | `seg-large` | 504 | fp32 | 6.26 | 157.7 | 363.2 |
 | `seg-large` | 504 | bf16 | 6.92 | 144.1 | 636.8 |
+
 
 #### Depth
 

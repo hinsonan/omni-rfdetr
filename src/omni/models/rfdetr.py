@@ -1,6 +1,7 @@
 """Frozen RF-DETR Seg with optional depth and visual/text prompt branches."""
 
 import math
+import types
 import warnings
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -22,7 +23,7 @@ from torch.nn import functional as F  # noqa: N812
 from torchvision.ops import batched_nms  # type: ignore[import-untyped]
 from torchvision.transforms import functional as tvf  # type: ignore[import-untyped]
 
-from omni.core.runtime import fingerprint
+from omni.core.runtime import NATIVE_RESOLUTION, fingerprint
 from omni.models.depth_encoder import EncoderAdapters, depth_encoder_features
 from omni.models.depth_head import DA_V2_CHANNELS, DepthHead
 from omni.models.prompts import (
@@ -59,12 +60,14 @@ def tensor_path_names(paths: Sequence[str]) -> tuple[str, ...]:
     names: list[str] = []
     if selected & {"det", "seg"}:
         names.extend(("boxes", "logits"))
-    if selected & {"seg", "prompt_seg"}:
+    if "seg" in selected or ("prompt_seg" in selected and "seg" not in selected):
         names.append("masks")
     if "depth" in selected:
         names.append("depth")
     if selected & {"prompt_det", "prompt_seg"}:
         names.extend(("prompt_boxes", "prompt_scores"))
+    if "seg" in selected and "prompt_seg" in selected:
+        names.append("prompt_masks")
     return tuple(names)
 
 
@@ -170,9 +173,35 @@ class OmniRFDETR(nn.Module):
         self.base = loaded.model.model
         self.postprocess = loaded.model.postprocess
         self.config = loaded.model_config
+        config_resolution = int(self.config.resolution)
+        native_resolution = int(NATIVE_RESOLUTION.get(variant, config_resolution))
+        self.native_resolution = native_resolution
+        self.prompt_resolution = config_resolution if prompts else None
+        self.dual_resolution = bool(prompts and config_resolution != native_resolution)
+        self.closed_set_resolution = native_resolution if self.dual_resolution else config_resolution
+        self.input_resolution = self.closed_set_resolution
         self.depth_resolution = (
-            int(depth_resolution) if depth_resolution is not None else int(self.config.resolution)
+            int(depth_resolution)
+            if depth_resolution is not None
+            else (native_resolution if depth and self.dual_resolution else config_resolution)
         )
+        self._resolution_embeddings = nn.ParameterDict()
+        extra_resolutions = sorted(
+            {
+                resolution
+                for resolution in (self.closed_set_resolution, self.depth_resolution if depth else None)
+                if resolution is not None and resolution != config_resolution
+            }
+        )
+        if extra_resolutions:
+            self._install_resolution_embeddings(
+                variants,
+                variant,
+                options,
+                weights,
+                native_resolution,
+                extra_resolutions,
+            )
         # Retain the checkpoint's input normalization and original output decoder.
         self.means, self.stds = loaded.means, loaded.stds
         self.variant = variant
@@ -234,6 +263,48 @@ class OmniRFDETR(nn.Module):
         # Upstream builds on CPU initially; place our registered modules on the chosen device.
         self.to(loaded.model.device)
         self.eval()
+
+    def _install_resolution_embeddings(
+        self,
+        variants: dict[str, Any],
+        variant: str,
+        options: dict[str, Any],
+        weights: str | Path | None,
+        native_resolution: int,
+        extra_resolutions: Sequence[int],
+    ) -> None:
+        """Install per-resolution DINOv2 position tables without duplicating weights."""
+        embeddings = _dino_embeddings(self.base)
+        patch_size = int(embeddings.patch_size)
+        native_pe = _native_position_embeddings(variants, variant, options, weights, native_resolution, patch_size)
+        for resolution in extra_resolutions:
+            table = resize_position_embeddings(native_pe, patch_size, int(resolution))
+            self._resolution_embeddings[str(int(resolution))] = nn.Parameter(table, requires_grad=False)
+        original = embeddings.interpolate_pos_encoding
+        model = self
+
+        def interpolate_pos_encoding(
+            module: Any, tokens: Tensor, height: int, width: int
+        ) -> Tensor:
+            """Select the exact position table for a configured resolution."""
+            if int(height) == int(width):
+                key = str(int(height))
+                if int(height) == int(model.config.resolution):
+                    return module.position_embeddings
+                if key in model._resolution_embeddings:
+                    return model._resolution_embeddings[key]
+            return original(tokens, height, width)
+
+        embeddings.interpolate_pos_encoding = types.MethodType(interpolate_pos_encoding, embeddings)
+
+    def position_embedding_for_resolution(self, resolution: int) -> Tensor:
+        """Return the DINOv2 position table for one configured square resolution."""
+        key = str(int(resolution))
+        if int(resolution) == int(self.config.resolution):
+            return _dino_embeddings(self.base).position_embeddings
+        if key in self._resolution_embeddings:
+            return self._resolution_embeddings[key]
+        raise ValueError(f"No position table is configured for resolution {resolution}.")
 
     @classmethod
     def from_pretrained(
@@ -368,7 +439,8 @@ class OmniRFDETR(nn.Module):
             regions = regions.clamp(0.0, 1.0)
             if (regions[:, 2:] <= regions[:, :2]).any():
                 raise ValueError("Support boxes must have positive area and lie inside the original image.")
-            encoder_maps = list(backbone.encoder(tensor.unsqueeze(0)))
+            _, prompt_tensor = self._resolution_inputs(tensor.unsqueeze(0))
+            encoder_maps = list(backbone.encoder(prompt_tensor))
             pooled = self.prompt_head.pool_regions(
                 encoder_maps[-1] if space == "raw" else encoder_maps,
                 [regions],
@@ -490,10 +562,8 @@ class OmniRFDETR(nn.Module):
         """
         if self.prompt_head is None:
             raise ValueError("Construct the model with prompts=True to encode queries.")
-        size = self.config.resolution
-        if images.ndim != 4 or images.shape[1:] != (3, size, size):
-            raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
-        out, raw_features = self._frozen_forward(images, {"det"})
+        _, prompt_images = self._resolution_inputs(images)
+        out, raw_features = self._frozen_forward(prompt_images, {"det"})
         center, extent = out["pred_boxes"].chunk(2, dim=-1)
         boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
         pooled = self.prompt_head.pool_regions(raw_features, list(boxes))
@@ -541,16 +611,18 @@ class OmniRFDETR(nn.Module):
             self._validate_support(support)
         elif support is not None:
             raise ValueError("Support was provided without requesting a prompt task.")
-        size = self.config.resolution
+        size = int(self.config.resolution)
+        closed_size = int(getattr(self, "closed_set_resolution", size))
+        expected_size = size if prompting else closed_size
         if images.ndim != 4 or images.shape[1] != 3 or images.shape[2] != images.shape[3]:
-            raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
+            raise ValueError(f"Expected normalized images shaped [B, 3, {expected_size}, {expected_size}].")
         detector_tasks = bool(tasks & {"det", "seg", "prompt_det", "prompt_seg"})
         image_size = int(images.shape[-1])
-        if detector_tasks and image_size != size:
-            raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
-        if "depth" in tasks and image_size not in {size, self.depth_resolution}:
+        if detector_tasks and image_size != expected_size:
+            raise ValueError(f"Expected normalized images shaped [B, 3, {expected_size}, {expected_size}].")
+        if "depth" in tasks and image_size not in {expected_size, int(self.depth_resolution)}:
             raise ValueError(
-                f"Expected normalized images shaped [B, 3, {size}, {size}] or "
+                f"Expected normalized images shaped [B, 3, {expected_size}, {expected_size}] or "
                 f"[B, 3, {self.depth_resolution}, {self.depth_resolution}]."
             )
         out: dict[str, Tensor] = {}
@@ -625,38 +697,84 @@ class OmniRFDETR(nn.Module):
             raise ValueError("Depth is not enabled; construct the model with depth=True.")
         prompt = bool(selected & {"prompt_det", "prompt_seg"})
         if prompt:
-            if self.prompt_head is None or prototypes is None:
-                raise ValueError("Prompt paths require prompts=True and a prototypes tensor.")
-            if prototypes.ndim != 2 or int(prototypes.shape[0]) < 1:
-                raise ValueError("Prototypes must be a nonempty [classes, dim] tensor.")
-            if int(prototypes.shape[-1]) not in {SIGLIP_DIM, self.prompt_head.feature_dim}:
-                raise ValueError(f"Prototypes must have width {SIGLIP_DIM} or {self.prompt_head.feature_dim}.")
-        size = self.config.resolution
-        if images.ndim != 4 or images.shape[1:] != (3, size, size):
-            raise ValueError(f"Expected normalized images shaped [B, 3, {size}, {size}].")
-        detector_paths = selected & {"det", "seg", "prompt_det", "prompt_seg"}
-        out, raw_features = self._frozen_forward(images, detector_paths) if detector_paths else ({}, [])
+            self._validate_prototypes(prototypes)
+        native_images, prompt_images = self._resolution_inputs(images)
+        closed_size = int(self.closed_set_resolution)
+        closed_detector_paths = selected & {"det", "seg"}
+        out_closed, features_closed = (
+            self._frozen_forward(native_images, closed_detector_paths) if closed_detector_paths else ({}, [])
+        )
+        out_prompt: dict[str, Tensor] = {}
+        features_prompt: list[Tensor] = []
+        if prompt:
+            prompt_detector_paths = {"prompt_det"} | ({"prompt_seg"} if "prompt_seg" in selected else set())
+            out_prompt, features_prompt = self._frozen_forward(prompt_images, prompt_detector_paths)
         outputs: dict[str, Tensor] = {}
         if selected & {"det", "seg"}:
-            outputs["boxes"] = out["pred_boxes"]
-            outputs["logits"] = out["pred_logits"]
-        if selected & {"seg", "prompt_seg"}:
-            outputs["masks"] = out["pred_masks"]
+            outputs["boxes"] = out_closed["pred_boxes"]
+            outputs["logits"] = out_closed["pred_logits"]
+        if "seg" in selected:
+            outputs["masks"] = out_closed["pred_masks"]
+        elif "prompt_seg" in selected:
+            outputs["masks"] = out_prompt["pred_masks"]
         if "depth" in selected:
-            depth = self._depth_prediction(images, raw_features, detector_tasks=bool(detector_paths))
-            if self.depth_resolution != size:
+            depth = self._depth_prediction(
+                native_images,
+                features_closed,
+                detector_tasks=bool(closed_detector_paths),
+            )
+            if self.depth_resolution != closed_size:
                 depth = F.interpolate(
-                    depth.unsqueeze(1), size=(size, size), mode="bilinear", align_corners=False
+                    depth.unsqueeze(1), size=(closed_size, closed_size), mode="bilinear", align_corners=False
                 )[:, 0]
             outputs["depth"] = depth
         if prompt:
             assert prototypes is not None
             boxes, scores = self._prompt_tensor_outputs(
-                out, raw_features, prototypes=prototypes, batch=images.shape[0]
+                out_prompt, features_prompt, prototypes=prototypes, batch=images.shape[0]
             )
             outputs["prompt_boxes"] = boxes
             outputs["prompt_scores"] = scores
+            if "prompt_seg" in selected and "seg" in selected:
+                outputs["prompt_masks"] = out_prompt["pred_masks"]
         return tuple(outputs[name] for name in tensor_path_names(tuple(paths)))
+
+    def _validate_prototypes(self, prototypes: Tensor | None) -> None:
+        """Validate a prompt prototype bank before running prompt tensor paths."""
+        if self.prompt_head is None or prototypes is None:
+            raise ValueError("Prompt paths require prompts=True and a prototypes tensor.")
+        if prototypes.ndim != 2 or int(prototypes.shape[0]) < 1:
+            raise ValueError("Prototypes must be a nonempty [classes, dim] tensor.")
+        if int(prototypes.shape[-1]) not in {SIGLIP_DIM, self.prompt_head.feature_dim}:
+            raise ValueError(f"Prototypes must have width {SIGLIP_DIM} or {self.prompt_head.feature_dim}.")
+
+    def _resolution_inputs(self, images: Tensor) -> tuple[Tensor, Tensor]:
+        """Validate graph input size and return native and prompt-resolution inputs."""
+        allowed_sizes = {int(self.closed_set_resolution)}
+        if self.dual_resolution:
+            allowed_sizes.add(int(self.config.resolution))
+        if images.ndim != 4 or images.shape[1] != 3 or images.shape[2] != images.shape[3]:
+            raise ValueError(
+                f"Expected normalized square images shaped [B, 3, S, S] with S in {sorted(allowed_sizes)}."
+            )
+        input_size = int(images.shape[-1])
+        if input_size not in allowed_sizes:
+            raise ValueError(
+                f"Expected normalized square images shaped [B, 3, S, S] with S in {sorted(allowed_sizes)}."
+            )
+        closed_size = int(self.closed_set_resolution)
+        prompt_size = int(self.config.resolution)
+        native_images = (
+            images
+            if input_size == closed_size
+            else F.interpolate(images, size=(closed_size, closed_size), mode="bilinear", align_corners=False)
+        )
+        prompt_images = (
+            images
+            if input_size == prompt_size
+            else F.interpolate(native_images, size=(prompt_size, prompt_size), mode="bilinear", align_corners=False)
+        )
+        return native_images, prompt_images
 
     def _prompt_tensor_outputs(
         self,
@@ -754,7 +872,7 @@ class OmniRFDETR(nn.Module):
                 raw_features: Encoder maps ``[B,D,Hf,Wf]`` in encoder order, shallowest
                     first; all four share one grid, and the first feeds the finest DPT scale.
         """
-        size = self.config.resolution
+        size = int(images.shape[-1])
         if not tasks & {"det", "seg", "prompt_det", "prompt_seg"}:
             # RF-DETR's NestedTensor bundles images with a padding mask (True = padding).
             # Our equally sized square inputs need no padding, so their masks are all False.
@@ -895,36 +1013,59 @@ class OmniRFDETR(nn.Module):
                 f"Use prompt_threshold in {range_message}, prompt_nms_iou in [0,1] and prompt_top_k >= 0."
             )
         tasks = {tasks} if isinstance(tasks, str) else set(tasks)
-        if "depth" in tasks and self.depth_resolution != self.config.resolution:
+        closed_tasks = tasks & {"det", "seg", "depth"}
+        prompt_tasks = tasks & {"prompt_det", "prompt_seg"}
+        if getattr(self, "dual_resolution", False):
+            image, tensor = self._prepare_image(image, resolution=self.closed_set_resolution)
+            device = tensor.device
+            closed_outputs = (
+                self(tensor.unsqueeze(0), tasks=closed_tasks, support=None) if closed_tasks else {}
+            )
+            prompt_outputs: dict[str, Tensor] = {}
+            if prompt_tasks:
+                prompt_tensor = tensor.unsqueeze(0)
+                if int(prompt_tensor.shape[-1]) != int(self.config.resolution):
+                    prompt_tensor = F.interpolate(
+                        prompt_tensor,
+                        size=(int(self.config.resolution), int(self.config.resolution)),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                prompt_outputs = self(prompt_tensor, tasks=prompt_tasks, support=support)
+        elif "depth" in tasks and self.depth_resolution != self.config.resolution:
             image, tensor = self._prepare_image(image)
             _, depth_tensor = self._prepare_image(image, resolution=self.depth_resolution)
             device = tensor.device
             other_tasks = tasks - {"depth"}
-            outputs = self(tensor.unsqueeze(0), tasks=other_tasks, support=support) if other_tasks else {}
+            closed_outputs = self(tensor.unsqueeze(0), tasks=other_tasks, support=support) if other_tasks else {}
             depth_outputs = self(depth_tensor.unsqueeze(0), tasks={"depth"})
-            outputs["pred_depth"] = depth_outputs["pred_depth"]
+            closed_outputs["pred_depth"] = depth_outputs["pred_depth"]
+            prompt_outputs = closed_outputs
         else:
             image, tensor = self._prepare_image(image)
             device = tensor.device
-            outputs = self(tensor.unsqueeze(0), tasks=tasks, support=support)
+            shared_outputs = self(tensor.unsqueeze(0), tasks=tasks, support=support)
+            closed_outputs = shared_outputs
+            prompt_outputs = shared_outputs
+        outputs = closed_outputs
         sizes = torch.tensor([[image.height, image.width]], device=device)
         # Independent selection: prompt-only requests must not return COCO-selected
         # objects, and prompt masks must not accidentally change COCO boxes-only routing.
-        standard = {key: value for key, value in outputs.items() if key != "pred_masks" or "seg" in tasks}
+        standard = {key: value for key, value in closed_outputs.items() if key != "pred_masks" or "seg" in tasks}
         result = self.postprocess(standard, sizes, score_threshold=threshold)[0] if tasks & {"det", "seg"} else {}
         if result:
             keep = result["scores"] > threshold
             result = {key: value[keep].cpu() for key, value in result.items()}
         if "masks" in result:
             result["masks"] = result["masks"].squeeze(1)
-        if "prompt_scores" in outputs:
-            raw_scores = outputs["prompt_scores"][0]
+        if "prompt_scores" in prompt_outputs:
+            raw_scores = prompt_outputs["prompt_scores"][0]
             score_matrix = (
                 calibrate_prompt_scores(raw_scores, self.prompt_logit_scale, self.prompt_logit_bias)
                 if calibrated
                 else raw_scores.float()
             )
-            center, extent = outputs["pred_boxes"][0].split(2, dim=-1)
+            center, extent = prompt_outputs["pred_boxes"][0].split(2, dim=-1)
             boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
             pixel_boxes = boxes * boxes.new_tensor([image.width, image.height] * 2)
             valid = torch.isfinite(pixel_boxes).all(-1) & (pixel_boxes[:, 2:] > pixel_boxes[:, :2]).all(-1)
@@ -959,7 +1100,7 @@ class OmniRFDETR(nn.Module):
             )
             if "prompt_seg" in tasks:
                 # Query indices, not COCO class-ranked indices, bind masks to boxes.
-                masks = outputs["pred_masks"][0, ids].unsqueeze(1)
+                masks = prompt_outputs["pred_masks"][0, ids].unsqueeze(1)
                 result["prompt_masks"] = (
                     F.interpolate(masks, (image.height, image.width), mode="bilinear", align_corners=False)[:, 0] > 0
                     if len(ids)
@@ -975,8 +1116,8 @@ class OmniRFDETR(nn.Module):
         return result
 
     def prepare_image(self, image: Image.Image | str | Path) -> tuple[Image.Image, Tensor]:
-        """Prepare one image exactly as inference does; return the PIL image and normalized tensor."""
-        return self._prepare_image(image)
+        """Prepare one image at the primary input resolution as inference does."""
+        return self._prepare_image(image, resolution=int(getattr(self, "input_resolution", self.config.resolution)))
 
     def _prepare_image(
         self, image: Image.Image | str | Path, *, resolution: int | None = None
@@ -998,6 +1139,65 @@ class OmniRFDETR(nn.Module):
         size = self.config.resolution if resolution is None else int(resolution)
         tensor = tvf.normalize(tvf.resize(tensor, [size, size], antialias=False), self.means, self.stds)
         return image, tensor
+
+
+def _dino_embeddings(base: nn.Module) -> nn.Module:
+    """Return the DINOv2 embedding module that owns position embeddings."""
+    for module in base.modules():
+        if hasattr(module, "position_embeddings") and hasattr(module, "interpolate_pos_encoding"):
+            return module
+    raise ValueError("Base model does not expose DINOv2 position embeddings.")
+
+
+def _native_position_embeddings(
+    variants: dict[str, Any],
+    variant: str,
+    options: dict[str, Any],
+    weights: str | Path | None,
+    native_resolution: int,
+    patch_size: int,
+) -> Tensor:
+    """Load the checkpoint's native-resolution DINOv2 position table."""
+    expected = (native_resolution // patch_size) ** 2 + 1
+    if weights is not None and Path(weights).is_file():
+        with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+            payload = torch.load(Path(weights), map_location="cpu", weights_only=True)
+        state = payload.get("model", payload) if isinstance(payload, dict) else None
+        if isinstance(state, dict):
+            for key, value in state.items():
+                if str(key).endswith("embeddings.position_embeddings") and isinstance(value, Tensor):
+                    if value.ndim == 3 and int(value.shape[1]) == expected:
+                        return value.detach().to(dtype=torch.float32).clone()
+                    if value.ndim == 3:
+                        return resize_position_embeddings(value.detach().float(), patch_size, native_resolution)
+    native_options = {key: value for key, value in options.items() if key != "resolution"}
+    native_options["device"] = "cpu"
+    loaded = variants[variant](**native_options)
+    module = getattr(getattr(loaded, "model", None), "model", None) or loaded
+    for name, parameter in module.named_parameters():
+        if name.endswith("embeddings.position_embeddings"):
+            return parameter.detach().to(dtype=torch.float32).clone()
+    raise ValueError("Could not locate native DINOv2 position embeddings.")
+
+
+def resize_position_embeddings(position_embeddings: Tensor, patch_size: int, size: int) -> Tensor:
+    """Bicubically resize one DINOv2 position table to a square input size."""
+    grid = int(math.isqrt(position_embeddings.shape[1] - 1))
+    target = int(size) // int(patch_size)
+    if grid * grid == position_embeddings.shape[1] - 1 and grid == target:
+        return position_embeddings
+    dim = position_embeddings.shape[-1]
+    class_position = position_embeddings[:, 0]
+    patch_position = position_embeddings[:, 1:].reshape(1, grid, grid, dim).permute(0, 3, 1, 2)
+    resized = F.interpolate(
+        patch_position.float(),
+        size=(target, target),
+        mode="bicubic",
+        align_corners=False,
+        antialias=True,
+    ).to(position_embeddings.dtype)
+    resized = resized.permute(0, 2, 3, 1).reshape(1, target * target, dim)
+    return torch.cat((class_position.unsqueeze(0), resized), dim=1)
 
 
 def _encoder_channels(base: nn.Module) -> int:

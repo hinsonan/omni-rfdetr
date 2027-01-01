@@ -189,6 +189,8 @@ def save_omni_checkpoint(
         "kind": COMBINED_CHECKPOINT_KIND,
         "variant": model.variant,
         "resolution": int(model.config.resolution),
+        "closed_set_resolution": int(getattr(model, "closed_set_resolution", model.config.resolution)),
+        "prompt_resolution": getattr(model, "prompt_resolution", None),
         "depth_resolution": int(getattr(model, "depth_resolution", int(model.config.resolution))),
         "modes": _enabled_modes(model),
         "base_fingerprint": _base_fingerprint(model),
@@ -261,7 +263,15 @@ def load_omni_checkpoint(
             shutil.rmtree(temporary_dir, ignore_errors=True)
     _configure_prompt_head(model, prompt_info)
     try:
-        model.load_state_dict(state_dict, strict=True)
+        result = model.load_state_dict(state_dict, strict=False)
+        missing = set(result.missing_keys)
+        allowed_missing = {
+            key for key in missing if key.startswith("_resolution_embeddings.")
+        }
+        if result.unexpected_keys or missing - allowed_missing:
+            raise RuntimeError(
+                f"missing={sorted(missing - allowed_missing)}, unexpected={sorted(result.unexpected_keys)}"
+            )
     except RuntimeError as error:
         raise ValueError(f"Combined checkpoint does not fit this model: {resolved}") from error
     if payload.get("base_fingerprint") != _base_fingerprint(model):
