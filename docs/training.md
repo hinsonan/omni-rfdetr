@@ -79,7 +79,9 @@ omni eval compare --student "$OMNI_DATA_HOME/runs/eval/my-depth" \
   --teacher "$OMNI_DATA_HOME/runs/eval/da3-teacher"
 ```
 
-Output depth is **relative inverse depth** (larger = nearer), not metric depth.
+Output depth is **relative inverse depth** (larger = nearer), not metric depth. Inference
+normalizes each depth map to `[0, 1]` per image while preserving ordering; apply your own
+post-processing or display normalization (percentile, quantile, log, colormap) as needed.
 
 ---
 

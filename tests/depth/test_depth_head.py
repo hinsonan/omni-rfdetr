@@ -21,6 +21,7 @@ from omni.models.depth_head import (
     RGBSidePyramid,
     SceneAttention,
     apply_rope_2d,
+    canonicalize_depth,
 )
 
 #: ``(variant, resolution, patch)`` for every RF-DETR size, from the upstream configs.
@@ -103,6 +104,36 @@ def test_every_variant_grid_produces_native_depth(variant: str, resolution: int,
     out = head(_features(grid), (resolution, resolution), _rgb(32))
     assert out.shape == (1, resolution, resolution), variant
     assert torch.isfinite(out).all() and (out >= 0).all(), variant
+
+
+def test_inference_normalizes_depth_per_image_and_preserves_order() -> None:
+    """Evaluation normalizes each map to [0, 1]; training keeps the raw decoder output."""
+    head = _head(adapters=True, attention_blocks=1)
+    grids = _features(6)
+    rgb = _rgb(96)
+    with torch.no_grad():
+        raw = head(grids, (96, 96), rgb)
+    head.eval()
+    with torch.no_grad():
+        normalized = head(grids, (96, 96), rgb)
+    assert normalized.shape == raw.shape == (1, 96, 96)
+    assert torch.isfinite(normalized).all()
+    assert (normalized >= 0).all() and (normalized <= 1).all()
+    assert torch.allclose(normalized.amax(dim=(-2, -1)), torch.ones(1), atol=1e-5)
+    expected = raw / raw.amax(dim=(-2, -1), keepdim=True).clamp_min(torch.finfo(raw.dtype).tiny)
+    assert torch.allclose(normalized, expected, atol=1e-5)
+    with torch.autocast("cpu", dtype=torch.float16):
+        fp16 = head(grids, (96, 96), rgb)
+    assert torch.isfinite(fp16).all()
+    assert (fp16 >= 0).all() and (fp16 <= 1).all()
+
+
+def test_canonicalize_depth_handles_zero_map_and_batch() -> None:
+    """Canonicalization bounds each image independently and keeps all-zero maps finite."""
+    depth = torch.tensor([[[0.0, 0.0], [0.0, 0.0]], [[2.0, 4.0], [1.0, 0.0]]])
+    normalized = canonicalize_depth(depth)
+    assert torch.equal(normalized[0], torch.zeros(2, 2))
+    assert torch.equal(normalized[1], depth[1] / 4.0)
 
 
 def test_wider_encoder_is_adapted_and_rejected_when_unadapted() -> None:

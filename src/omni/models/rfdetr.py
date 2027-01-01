@@ -25,7 +25,7 @@ from torchvision.transforms import functional as tvf  # type: ignore[import-unty
 
 from omni.core.runtime import NATIVE_RESOLUTION, fingerprint
 from omni.models.depth_encoder import EncoderAdapters, depth_encoder_features
-from omni.models.depth_head import DA_V2_CHANNELS, DepthHead
+from omni.models.depth_head import DA_V2_CHANNELS, DepthHead, canonicalize_depth
 from omni.models.prompts import (
     SIGLIP_DIM,
     SIGLIP_MODEL,
@@ -588,8 +588,9 @@ class OmniRFDETR(nn.Module):
         """Run normalized BCHW images; return requested detector/depth tensors.
 
         Inputs must use the checkpoint's normalization and native square resolution.
-        Detector outputs are frozen. ``pred_depth`` is trainable relative inverse
-        depth [B,S,S], not meters; a transferred head still requires adaptation.
+        Detector outputs are frozen. ``pred_depth`` is per-image normalized relative
+        inverse depth [B,S,S] in [0,1] during evaluation (raw during training), not
+        meters; a transferred head still requires adaptation.
         Prompt tasks require cached support and expose per-query cosine scores and
         embeddings. Only adapted embeddings have trainable parameters.
         B = batch size, S = native square resolution, Q = object-query count,
@@ -683,8 +684,9 @@ class OmniRFDETR(nn.Module):
         Returns:
             Tensors ordered by :func:`tensor_path_names`: normalized center-size
             ``boxes`` and raw ``logits`` for ``det``/``seg``; raw ``masks`` for
-            ``seg``/``prompt_seg``; relative inverse ``depth``; normalized xyxy
-            ``prompt_boxes`` and calibrated (or raw) ``prompt_scores``.
+            ``seg``/``prompt_seg``; per-image normalized relative inverse ``depth``
+            in ``[0, 1]``; normalized xyxy ``prompt_boxes`` and calibrated (or raw)
+            ``prompt_scores``.
 
         Raises:
             ValueError: If paths, heads, input shape or prototypes are invalid.
@@ -727,7 +729,7 @@ class OmniRFDETR(nn.Module):
                 depth = F.interpolate(
                     depth.unsqueeze(1), size=(closed_size, closed_size), mode="bilinear", align_corners=False
                 )[:, 0]
-            outputs["depth"] = depth
+            outputs["depth"] = canonicalize_depth(depth) if self.training else depth
         if prompt:
             assert prototypes is not None
             boxes, scores = self._prompt_tensor_outputs(
@@ -828,7 +830,8 @@ class OmniRFDETR(nn.Module):
             detector_tasks: Whether the caller also ran detector/prompt tasks.
 
         Returns:
-            Raw relative inverse depth at the depth resolution.
+            Relative inverse depth at the depth resolution, normalized per image to
+            ``[0, 1]`` during evaluation.
         """
         assert self.depth_head is not None
         depth_size = self.depth_resolution
@@ -988,8 +991,9 @@ class OmniRFDETR(nn.Module):
         """Predict one PIL/local image; return CPU tensors in original-image coordinates.
 
         Keys are boxes (N,4 xyxy), scores, labels (checkpoint class IDs), and optional
-        boolean masks (N,H,W), and/or relative inverse ``depth`` (H,W), larger = nearer.
-        Prompt results have separate ``prompt_*`` keys and labels index ``support.labels``.
+        boolean masks (N,H,W), and/or per-image normalized relative inverse ``depth``
+        (H,W) in ``[0, 1]``, larger = nearer. Prompt results have separate ``prompt_*``
+        keys and labels index ``support.labels``.
         When checkpoint calibration is loaded and ``support`` is a SigLIP2 bank,
         ``prompt_scores`` are calibrated probabilities and ``prompt_threshold`` is a
         probability in [0,1]; raw visual supports keep cosine scores and thresholds
@@ -1107,12 +1111,13 @@ class OmniRFDETR(nn.Module):
                     else torch.empty((0, image.height, image.width), device=device, dtype=torch.bool)
                 ).cpu()
         if "pred_depth" in outputs:
-            result["depth"] = F.interpolate(
+            depth = F.interpolate(
                 outputs["pred_depth"].unsqueeze(1),
                 size=(image.height, image.width),
                 mode="bilinear",
                 align_corners=False,
-            )[0, 0].cpu()
+            )[0, 0]
+            result["depth"] = canonicalize_depth(depth.unsqueeze(0))[0].cpu()
         return result
 
     def prepare_image(self, image: Image.Image | str | Path) -> tuple[Image.Image, Tensor]:

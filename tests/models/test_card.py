@@ -68,7 +68,15 @@ def _model_manifest() -> dict:
                     "batch_size": "dynamic",
                     "dtype": "fp32",
                     "input_names": ["images", "prototypes"],
-                    "output_names": ["boxes", "logits", "masks", "depth", "prompt_boxes", "prompt_scores"],
+                    "output_names": [
+                        "boxes",
+                        "logits",
+                        "masks",
+                        "depth",
+                        "prompt_boxes",
+                        "prompt_scores",
+                        "prompt_masks",
+                    ],
                 }
             ],
         },
@@ -159,7 +167,26 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "## Table of contents" in card
     assert "- [Model parameters](#model-parameters)" in card
     assert "- [Quick start](#quick-start)" in card
+    for anchor in (
+        "#detection-mode-det",
+        "#segmentation-mode-seg",
+        "#depth-mode-depth",
+        "#open-vocabulary-detection-mode-prompt_det",
+        "#open-vocabulary-segmentation-mode-prompt_seg",
+        "#all-modes",
+    ):
+        assert f"]({anchor})" in card
     assert "- [ONNX inference](#onnx-inference)" in card
+    for anchor in (
+        "#precompute-text-prototypes-once-per-class-list",
+        "#onnx-detection-mode-det",
+        "#onnx-segmentation-mode-seg",
+        "#onnx-depth-mode-depth",
+        "#onnx-open-vocabulary-detection-mode-prompt_det",
+        "#onnx-open-vocabulary-segmentation-mode-prompt_seg",
+        "#onnx-all-modes",
+    ):
+        assert f"]({anchor})" in card
     assert "- [Serving and optimization](#serving-and-optimization)" in card
     assert "- [Model tasks](#model-tasks)" in card
     assert "- [Included adapter checkpoints](#included-adapter-checkpoints)" in card
@@ -207,15 +234,32 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "encode_siglip_text" in card
     assert "`prototypes [C, 768]`" in card
     assert "not inside it" in card and "no SigLIP 2 image tower" in card
-    assert "### Offline prototype build (cached once)" in card
-    assert "### Runtime ONNX inference" in card
-    assert "np.load('prototypes.npy')" in card
+    assert "### Precompute text prototypes (once per class list)" in card
+    for heading in (
+        "### Detection mode det",
+        "### Segmentation mode seg",
+        "### Depth mode depth",
+        "### Open-vocabulary detection mode prompt_det",
+        "### Open-vocabulary segmentation mode prompt_seg",
+        "### All modes",
+        "### ONNX detection mode det",
+        "### ONNX segmentation mode seg",
+        "### ONNX depth mode depth",
+        "### ONNX open-vocabulary detection mode prompt_det",
+        "### ONNX open-vocabulary segmentation mode prompt_seg",
+        "### ONNX all modes",
+    ):
+        assert heading in card
+    assert "np.load" in card and "prototypes.npy" in card
     assert "omni inference benchmark" in card
     assert "--base-weights path/to/this/model-folder/pytorch_models/base.pt" in card
     assert "omni inference export --out-dir exports/bf16" in card
     assert "--dtype bf16" in card
     assert "No packaged INT8 quantization pipeline is shipped" in card
     assert "io_binding()" in card
+    assert "normalized to `[0, 1]`" in card
+    assert "post-processing or display normalization" in card
+    assert "Per-image normalized relative inverse depth" in card
 
 
 def test_model_card_handles_legacy_manifest_without_specs_or_banner() -> None:
@@ -234,10 +278,25 @@ def test_model_card_handles_legacy_manifest_without_specs_or_banner() -> None:
 
 def test_model_card_python_snippets_parse() -> None:
     card = render_model_card(_model_manifest())
-    blocks = card.split("```python\n")[1:]
-    assert len(blocks) >= 3
-    for block in blocks:
-        ast.parse(block.split("```", 1)[0])
+    blocks = [block.split("```", 1)[0] for block in card.split("```python\n")[1:]]
+    assert len(blocks) >= 13
+    for source in blocks:
+        ast.parse(source)
+    quick = card[card.index("## Quick start") : card.index("## ONNX inference")]
+    onnx = card[card.index("## ONNX inference") : card.index("## Serving and optimization")]
+    quick_blocks = [
+        block.split("```", 1)[0]
+        for block in quick.split("```python\n")[1:]
+        if "snapshot_download" not in block
+    ]
+    assert len(quick_blocks) == 6
+    for source in quick_blocks:
+        assert "load_model_bundle" in source
+        assert "model.predict" in source
+    for source in (block.split("```", 1)[0] for block in onnx.split("```python\n")[1:]):
+        assert "InferenceSession" in source or "build_text_bank" in source
+        assert "session.run(OUTPUTS, feeds)" in source or "np.save" in source
+        assert "..." not in source
 
 
 def test_generated_examples_are_valid_python() -> None:

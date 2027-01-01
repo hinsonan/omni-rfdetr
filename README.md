@@ -40,7 +40,7 @@ Each image shows three inference examples using the `seg-large` bundle with its 
 <p align="center">
   <img src="docs/images/relative-depth.jpg" alt="Three relative inverse depth map pairs" width="65%">
 </p>
-<p align="center"><em>Depth adapter: relative inverse depth at the original image size, brighter and warmer = nearer. Experimental and not metric depth.</em></p>
+<p align="center"><em>Depth adapter: per-image normalized relative inverse depth at the original image size, brighter and warmer = nearer. Experimental and not metric depth.</em></p>
 
 <p align="center">
   <img src="docs/images/zero-shot.jpg" alt="Three zero-shot detection and segmentation examples from LVIS test and COCO" width="65%">
@@ -79,7 +79,7 @@ Each image shows three inference examples using the `seg-large` bundle with its 
 |---|---|---|---|---|
 | Detection | Image | Boxes, scores, class IDs | `det` | Stable |
 | Instance segmentation | Image | Boxes, scores, class IDs, boolean masks | `seg` | Stable |
-| Relative depth | Image | Inverse-depth map at the original image size | `depth` | Experimental |
+| Relative depth | Image | Per-image normalized inverse-depth map in `[0, 1]` at the original image size | `depth` | Experimental |
 | Zero-shot open-vocabulary detection and segmentation | Class names only | Boxes and masks for arbitrary class text | Zero-shot text-bank path | Experimental |
 | Prompted / few-shot detection and segmentation | Boxed support examples, optionally with text | Boxes and masks for the prompted classes | `prompt_det`, `prompt_seg` with support | Experimental |
 
@@ -114,8 +114,12 @@ Use `tasks={"det"}` to skip the mask head. Base weights stay frozen.
 
 ```python
 out = model.predict("image.jpg", tasks={"depth"})
-# Keys: depth (H,W relative inverse depth; larger = nearer, not meters)
+# Keys: depth (H,W per-image relative inverse depth in [0, 1]; larger = nearer, not meters)
 ```
+
+Depth is normalized per image to `[0, 1]`, preserving relative ordering. Apply your own
+post-processing or display normalization (for example percentile clipping, quantile equalization,
+or log scaling) when visualizing.
 
 ### Zero-shot open-vocabulary
 
@@ -166,7 +170,8 @@ out = model.predict(
     threshold=0.4,
     prompt_threshold=0.5,  # [0, 1] probability for calibrated siglip2; [-1, 1] cosine for raw.
 )
-# Returns boxes, scores, labels, masks, depth, and prompt_* in one call.
+# Returns boxes, scores, labels, masks, depth (per-image normalized to [0, 1]), and prompt_* in one call.
+# Apply your own post-processing or display normalization to depth when visualizing.
 ```
 
 ### ONNX quick start
@@ -208,7 +213,8 @@ Depth (`depth`, relative inverse depth):
 
 ```python
 out = dict(zip(names, sess.run(None, {"images": x, "prototypes": dummy})))
-depth = out["depth"]  # (1, 312, 312) for nano; larger = nearer
+depth = out["depth"]  # (1, 312, 312) for nano; per-image normalized to [0, 1], larger = nearer
+# Apply your own post-processing or display normalization (percentile, quantile, log, colormap) as needed.
 ```
 
 Zero-shot open-vocabulary (class names only):
@@ -248,7 +254,7 @@ out = dict(zip(names, sess.run(None, {"images": x, "prototypes": zsd_proto})))
 # Keys: boxes, logits, masks, depth, prompt_boxes, prompt_scores, prompt_masks
 ```
 
-`sess.run` executes the combined graph in one pass: closed-set masks are `masks`, prompt masks are `prompt_masks`, and prompt paths resize internally. Pass `zsd_proto` or `fs_proto` to score your chosen classes and read the outputs you need.
+`sess.run` executes the combined graph in one pass: closed-set masks are `masks`, prompt masks are `prompt_masks`, and prompt paths resize internally. Pass `zsd_proto` or `fs_proto` to score your chosen classes and read the outputs you need. Depth outputs in every backend are per-image relative inverse depth normalized to `[0, 1]`; apply your own post-processing or display normalization (percentile, quantile, log, colormap) when visualizing.
 
 ### Notebooks
 
@@ -390,7 +396,7 @@ See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the full tables
 
 ### Depth
 
-Held-out relative depth benchmarks. Values are AbsRel / δ1, with DA-2K pair accuracy. Depth is relative inverse depth, not metric depth, and checkpoint selection uses training-split validation only.
+Held-out relative depth benchmarks. Values are AbsRel / δ1, with DA-2K pair accuracy. Depth is relative inverse depth (returned per-image normalized to `[0, 1]` at inference), not metric depth, and checkpoint selection uses training-split validation only.
 
 | Model | Input | NYUv2 | KITTI | DIODE | DA-2K Pair Acc |
 |---|---:|---:|---:|---:|---:|

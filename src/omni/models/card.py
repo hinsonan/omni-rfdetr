@@ -60,8 +60,9 @@ _TASK_DESCRIPTIONS = {
     ),
     "depth": (
         "Relative inverse depth",
-        "Predicts a dense depth-order map from the same encoder; larger values are nearer, "
-        "and units are relative rather than metres.",
+        "Predicts a dense depth-order map from the same encoder, normalized per image to "
+        "[0, 1]; larger values are nearer, and units are relative rather than metres. Apply "
+        "your own post-processing or display normalization (percentile, quantile, log, colormap) as needed.",
     ),
     "prompt_det": (
         "Open-vocabulary detection",
@@ -78,7 +79,7 @@ _MODE_DESCRIPTIONS = {
     "seg": ("seg", "Closed-set boxes, logits and instance masks", "Frozen RF-DETR Seg base"),
     "depth": (
         "depth",
-        "Relative inverse depth map [B, S, S], larger = nearer; not metres",
+        "Per-image normalized relative inverse depth map [B, S, S] in [0, 1], larger = nearer; not metres",
         "Attached depth head",
     ),
     "prompt_det": (
@@ -93,6 +94,22 @@ _MODE_DESCRIPTIONS = {
     ),
 }
 
+_MODE_HEADINGS = {
+    "det": "Detection mode det",
+    "seg": "Segmentation mode seg",
+    "depth": "Depth mode depth",
+    "prompt_det": "Open-vocabulary detection mode prompt_det",
+    "prompt_seg": "Open-vocabulary segmentation mode prompt_seg",
+}
+
+_ONNX_MODE_OUTPUTS = {
+    "det": ("boxes", "logits"),
+    "seg": ("boxes", "logits", "masks"),
+    "depth": ("depth",),
+    "prompt_det": ("prompt_boxes", "prompt_scores"),
+    "prompt_seg": ("prompt_boxes", "prompt_scores", "prompt_masks"),
+}
+
 
 def render_model_card(manifest: Mapping[str, Any]) -> str:
     """Render the combined model card from its bundle manifest.
@@ -104,7 +121,9 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         Complete Markdown document for ``README.md``.
     """
     model = manifest.get("model") or {}
-    modes = list(model.get("modes") or [])
+    modes = _manifest_modes(manifest)
+    onnx_entries = (manifest.get("onnx") or {}).get("entries") or []
+    onnx_modes = [mode for mode in modes if _onnx_entry_for_mode(manifest, mode) is not None]
     lines: list[str] = [
         *_frontmatter(manifest),
         *_banner_lines(model),
@@ -116,7 +135,7 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         "",
         *_at_a_glance(manifest),
         "",
-        *_table_of_contents(),
+        *_table_of_contents(modes, onnx_modes, bool(onnx_entries), _onnx_has_prototypes(onnx_entries)),
         "",
         "## Model parameters",
         "",
@@ -126,21 +145,18 @@ def render_model_card(manifest: Mapping[str, Any]) -> str:
         "",
         *_download_lines(manifest),
         "",
-        "### Python",
-        "",
-        "```python",
-        _python_snippet(manifest),
-        "```",
-        "",
-        "The complete runnable script is in [`examples/python_inference.py`](examples/python_inference.py).",
+        *_python_quickstart_sections(manifest),
+        "The complete all-mode runnable script is in "
+        "[`examples/python_inference.py`](examples/python_inference.py).",
         "",
         "## ONNX inference",
         "",
         *_onnx_usage_lines(manifest),
         "",
         *_onnx_offline_block(manifest),
-        *_onnx_runtime_block(manifest),
-        "The complete runnable script is in [`examples/onnx_inference.py`](examples/onnx_inference.py); "
+        *_onnx_mode_blocks(manifest),
+        "The complete all-output runnable script is in "
+        "[`examples/onnx_inference.py`](examples/onnx_inference.py); "
         "pass `--prototypes PATH` to load cached prototypes or `--save-prototypes PATH` to write them once.",
         "",
         "## Serving and optimization",
@@ -216,12 +232,54 @@ def example_script(manifest: Mapping[str, Any], filename: str) -> str:
     raise ValueError(f"Unknown example script: {filename}")
 
 
-def _table_of_contents() -> list[str]:
-    """Render the linked section list placed before the quick start."""
+def _manifest_modes(manifest: Mapping[str, Any]) -> list[str]:
+    """Return the enabled inference modes recorded in the manifest."""
+    raw = (manifest.get("model") or {}).get("modes")
+    if isinstance(raw, (list, tuple)):
+        modes = [str(mode) for mode in raw if str(mode) in _TASK_DESCRIPTIONS]
+        if modes:
+            return modes
+    return ["det", "seg"]
+
+
+def _mode_heading(mode: str) -> str:
+    """Return the plain Markdown heading for one Quick start mode section."""
+    return _MODE_HEADINGS.get(mode, f"Mode {mode}")
+
+
+def _onnx_mode_heading(mode: str) -> str:
+    """Return the unique heading for one ONNX mode subsection."""
+    heading = _mode_heading(mode)
+    return f"ONNX {heading[0].lower()}{heading[1:]}"
+
+
+def _github_anchor(heading: str) -> str:
+    """Convert a heading to the slug used by GitHub Markdown anchors."""
+    slug = "".join(char for char in heading.lower() if char.isalnum() or char in " -_")
+    return slug.replace(" ", "-")
+
+
+def _table_of_contents(
+    modes: list[str], onnx_modes: list[str], has_onnx: bool, has_prototypes: bool
+) -> list[str]:
+    """Render the linked section list with mode subsections."""
     lines = ["## Table of contents", ""]
     for heading in _TOC_HEADINGS:
-        anchor = heading.lower().replace(" ", "-")
-        lines.append(f"- [{heading}](#{anchor})")
+        lines.append(f"- [{heading}](#{_github_anchor(heading)})")
+        if heading == "Quick start":
+            for mode in modes:
+                title = _mode_heading(mode)
+                lines.append(f"  - [{title}](#{_github_anchor(title)})")
+            lines.append("  - [All modes](#all-modes)")
+        if heading == "ONNX inference" and has_onnx:
+            if has_prototypes:
+                title = "Precompute text prototypes (once per class list)"
+                lines.append(f"  - [{title}](#{_github_anchor(title)})")
+            for mode in onnx_modes:
+                title = _onnx_mode_heading(mode)
+                lines.append(f"  - [{title}](#{_github_anchor(title)})")
+            title = "ONNX all modes"
+            lines.append(f"  - [{title}](#{_github_anchor(title)})")
     return lines
 
 
@@ -520,7 +578,9 @@ def _use_case_lines(modes: list[str]) -> list[str]:
     if "depth" in modes:
         lines.append(
             "- **Relative depth (`depth`):** rank near versus far, reason about occlusion and layout, or add "
-            "depth cues to detections. Output is relative inverse depth, not metric distance."
+            "depth cues to detections. Output is per-image relative inverse depth normalized to [0, 1], not "
+            "metric distance; add your own post-processing or display normalization (for example percentile, "
+            "quantile or log scaling) when visualizing."
         )
     if "prompt_det" in modes:
         lines.append(
@@ -612,57 +672,132 @@ def _huggingface_repo(manifest: Mapping[str, Any]) -> str:
     return "/".join(parts[-2:]) if len(parts) >= 2 else "<owner>/<name>"
 
 
-def _python_snippet(manifest: Mapping[str, Any]) -> str:
-    """Render the short combined Python usage snippet shown in the card."""
-    modes = (manifest.get("model") or {}).get("modes") or ["det", "seg"]
-    tasks = ", ".join(repr(mode) for mode in modes)
-    prompt = "prompt_det" in modes or "prompt_seg" in modes
-    combined = ((manifest.get("checkpoints") or {}).get("combined") or {}).get("path")
-    combined = combined or "pytorch_models/omni_rfdetr.pt"
-    lines = [
-        "from omni import load_model_bundle",
-        "",
-        'loaded = load_model_bundle("path/to/this/model-folder", device="cuda")',
-        "# Or load only the precombined checkpoint:",
-        "# from omni import load_omni_checkpoint",
-        f"# loaded = load_omni_checkpoint(\"path/to/this/model-folder/{combined}\", device=\"cuda\")",
-        "model = loaded.model",
-        "",
-    ]
-    if prompt:
+def _python_quickstart_sections(manifest: Mapping[str, Any]) -> list[str]:
+    """Render one complete Python quickstart example per mode and all modes."""
+    modes = _manifest_modes(manifest)
+    lines: list[str] = []
+    for mode in modes:
+        title = _mode_heading(mode)
+        description = _TASK_DESCRIPTIONS.get(mode, ("", f"Mode {mode}.", ""))[1]
         lines.extend(
             [
-                "from omni.models.prompts import prepare_text_support",
-                "from omni.zero_shot.core.text import build_text_bank",
+                f"### {title}",
                 "",
-                'labels = ["person", "bicycle", "car"]',
-                "recipe = (loaded.prompt or {}).get('metadata', {}).get('recipe', {})",
-                "templates = recipe.get('templates') or [recipe.get('template', 'a photo of a {class}')]",
-                "bank = build_text_bank(labels, templates=templates)",
-                "support = prepare_text_support(bank.support(model), model.prompt_head)",
+                description,
+                "",
+                "```python",
+                _python_mode_snippet(manifest, mode),
+                "```",
                 "",
             ]
         )
     lines.extend(
         [
+            "### All modes",
+            "",
+            "Runs every enabled mode in one `predict` call with one loaded model.",
+            "",
+            "```python",
+            _python_mode_snippet(manifest, "all"),
+            "```",
+            "",
+        ]
+    )
+    return lines
+
+
+def _python_mode_snippet(manifest: Mapping[str, Any], mode: str) -> str:
+    """Render a complete standalone Python inference example for one mode or all."""
+    modes = _manifest_modes(manifest)
+    selected = modes if mode == "all" else [mode]
+    tasks = "{" + ", ".join(repr(item) for item in selected) + "}"
+    prompt = any(item.startswith("prompt_") for item in selected)
+    lines = ["import torch", "", "from omni import load_model_bundle"]
+    if prompt:
+        lines.extend(
+            [
+                "from omni.models.prompts import prepare_text_support",
+                "from omni.zero_shot.core.text import build_text_bank",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            'BUNDLE = "path/to/this/model-folder"',
+            'IMAGE = "image.jpg"',
+            'DEVICE = "cuda" if torch.cuda.is_available() else "cpu"',
+            "",
+            "loaded = load_model_bundle(BUNDLE, device=DEVICE)",
+            "model = loaded.model",
+        ]
+    )
+    if prompt:
+        lines.extend(
+            [
+                "",
+                'LABELS = ["person", "bicycle", "car"]',
+                'recipe = (loaded.prompt or {}).get("metadata", {}).get("recipe", {})',
+                'templates = recipe.get("templates") or [recipe.get("template", "a photo of a {class}")]',
+                "bank = build_text_bank(LABELS, templates=templates)",
+                "support = prepare_text_support(bank.support(model), model.prompt_head)",
+            ]
+        )
+    lines.extend(
+        [
+            "",
             "prediction = model.predict(",
-            '    "image.jpg",',
-            f"    tasks={{{tasks}}},",
+            "    IMAGE,",
+            f"    tasks={tasks},",
         ]
     )
     if prompt:
         lines.append("    support=support,")
+    lines.append("    threshold=0.4,")
+    if prompt or mode == "all":
+        lines.append("    prompt_threshold=0.35,")
+    lines.append(")")
+    if mode == "all":
+        lines.extend(
+            [
+                "# depth is per-image relative inverse depth in [0, 1], larger = nearer;",
+                "# add your own post-processing or display normalization (percentile, quantile, log, colormap).",
+                "for key, value in prediction.items():",
+                "    print(key, tuple(value.shape))",
+            ]
+        )
+    elif mode == "depth":
+        lines.extend(
+            [
+                'depth = prediction["depth"]',
+                "# Per-image relative inverse depth in [0, 1], larger = nearer; not metres.",
+                "# Add your own post-processing or display normalization (percentile, quantile, log, colormap).",
+                'print("depth", tuple(depth.shape), round(float(depth.min()), 3), '
+                "round(float(depth.max()), 3))",
+            ]
+        )
+    elif mode in {"det", "seg"}:
+        lines.extend(
+            [
+                "for label, score, box in zip(",
+                '    prediction["labels"], prediction["scores"], prediction["boxes"]',
+                "):",
+                "    print(int(label), round(float(score), 3), [round(float(value), 1) for value in box])",
+            ]
+        )
+        if mode == "seg":
+            lines.append('print("masks", tuple(prediction["masks"].shape))')
     else:
-        lines.append("    support=None,")
-    lines.extend(
-        [
-            "    threshold=0.4,",
-            "    prompt_threshold=0.35,",
-            ")",
-            "for key, value in prediction.items():",
-            "    print(key, tuple(value.shape))",
-        ]
-    )
+        lines.extend(
+            [
+                "for label, score, box in zip(",
+                '    prediction["prompt_labels"], prediction["prompt_scores"], prediction["prompt_boxes"]',
+                "):",
+                "    print(LABELS[int(label)], round(float(score), 3), "
+                "[round(float(value), 1) for value in box])",
+            ]
+        )
+        if mode == "prompt_seg":
+            lines.append('print("prompt_masks", tuple(prediction["prompt_masks"].shape))')
     return "\n".join(lines)
 
 
@@ -714,6 +849,9 @@ def _onnx_usage_lines(manifest: Mapping[str, Any]) -> list[str]:
             "Dynamic exports keep the batch axis dynamic, and dynamic prompt exports keep the prototype "
             "class dimension `C` dynamic so one graph supports any vocabulary size. Prompt scores already "
             "include calibration when the checkpoint stored `logit_scale`/`logit_bias`.",
+            "The `depth` output is per-image relative inverse depth normalized to `[0, 1]` (larger = nearer, "
+            "not metres); apply your own post-processing or display normalization (percentile, quantile, log, "
+            "colormap) as needed.",
             "",
             "| Artifact | Paths | Batch | Inputs | Outputs |",
             "|---|---|---|---|---|",
@@ -735,16 +873,178 @@ def _onnx_usage_lines(manifest: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _onnx_entry_for_mode(manifest: Mapping[str, Any], mode: str) -> Mapping[str, Any] | None:
+    """Return the first ONNX artifact that produces the requested mode outputs."""
+    entries = (manifest.get("onnx") or {}).get("entries") or []
+    if not isinstance(entries, list) or not entries:
+        return None
+    mappings = [entry for entry in entries if isinstance(entry, Mapping)]
+    if not mappings:
+        return None
+    if mode == "all":
+        required = set(_manifest_modes(manifest))
+        for entry in mappings:
+            paths = set(entry.get("paths") or [])
+            if "all" in paths or required <= paths:
+                return entry
+        return mappings[0]
+    for entry in mappings:
+        paths = set(entry.get("paths") or [])
+        if "all" in paths or mode in paths:
+            return entry
+    return None
+
+
+def _onnx_mode_output_names(manifest: Mapping[str, Any], mode: str, entry: Mapping[str, Any]) -> list[str]:
+    """Return the ONNX output names to request for one inference mode."""
+    available = [str(name) for name in entry.get("output_names") or []]
+    if mode == "all":
+        return available
+    desired = list(_ONNX_MODE_OUTPUTS.get(mode, ()))
+    if mode == "prompt_seg" and "prompt_masks" not in available and "masks" in available:
+        desired = ["prompt_boxes", "prompt_scores", "masks"]
+    if not available:
+        return desired
+    return [name for name in desired if name in available]
+
+
+def _onnx_mode_blocks(manifest: Mapping[str, Any]) -> list[str]:
+    """Render one complete ONNX Runtime example per mode and for all modes."""
+    entries = (manifest.get("onnx") or {}).get("entries") or []
+    if not entries:
+        return []
+    lines: list[str] = []
+    for mode in _manifest_modes(manifest):
+        entry = _onnx_entry_for_mode(manifest, mode)
+        if entry is None:
+            continue
+        title = _onnx_mode_heading(mode)
+        path = _onnx_entry_path(entry)
+        intro = f"Complete runnable ONNX Runtime example for mode `{mode}` using `{path}`."
+        if mode == "depth":
+            intro += (
+                " The depth output is per-image relative inverse depth normalized to `[0, 1]` "
+                "(larger = nearer); add your own post-processing or display normalization "
+                "(percentile, quantile, log, colormap) as needed."
+            )
+        if "prototypes" in (entry.get("input_names") or []):
+            intro += (
+                " This graph also requires a `prototypes` input, so run the precompute step above once "
+                "to create `prototypes.npy` before this script."
+            )
+        lines.extend(
+            [
+                f"### {title}",
+                "",
+                intro,
+                "",
+                "```python",
+                _onnx_mode_snippet(manifest, mode),
+                "```",
+                "",
+            ]
+        )
+    if _onnx_entry_for_mode(manifest, "all") is not None:
+        lines.extend(
+            [
+                "### ONNX all modes",
+                "",
+                "Complete runnable ONNX Runtime example that requests every output of the combined graph. "
+                "The `depth` output is per-image relative inverse depth normalized to `[0, 1]`; add your own "
+                "post-processing or display normalization as needed.",
+                "",
+                "```python",
+                _onnx_mode_snippet(manifest, "all"),
+                "```",
+                "",
+            ]
+        )
+    return lines
+
+
+def _onnx_mode_snippet(manifest: Mapping[str, Any], mode: str) -> str:
+    """Render a complete standalone ONNX Runtime script for one mode or all."""
+    entry = _onnx_entry_for_mode(manifest, mode)
+    if entry is None:
+        return "# No ONNX artifact provides this mode."
+    model = manifest.get("model") or {}
+    resolution = int(model.get("resolution") or 504)
+    preprocessing = model.get("preprocessing") or {}
+    mean = [float(value) for value in (preprocessing.get("mean") or [0.485, 0.456, 0.406])]
+    std = [float(value) for value in (preprocessing.get("std") or [0.229, 0.224, 0.225])]
+    path = _onnx_entry_path(entry)
+    outputs = _onnx_mode_output_names(manifest, mode, entry)
+    needs_prototypes = "prototypes" in (entry.get("input_names") or [])
+    lines = [
+        "import numpy as np",
+        "import onnxruntime as ort",
+        "from PIL import Image",
+        "",
+        'BUNDLE = "path/to/this/model-folder"',
+        f'ONNX_PATH = f"{{BUNDLE}}/{path}"',
+        'IMAGE = "image.jpg"',
+        f"RESOLUTION = {resolution}",
+        f"MEAN = np.asarray({mean!r}, dtype=np.float32)",
+        f"STD = np.asarray({std!r}, dtype=np.float32)",
+        f"OUTPUTS = {outputs!r}",
+    ]
+    if mode in {"depth", "all"}:
+        lines.extend(
+            [
+                "# depth is per-image relative inverse depth in [0, 1], larger = nearer;",
+                "# add your own post-processing or display normalization (percentile, quantile, log, colormap).",
+            ]
+        )
+    if needs_prototypes:
+        lines.append('PROTOTYPES = "prototypes.npy"')
+    lines.extend(
+        [
+            "",
+            "options = ort.SessionOptions()",
+            "options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL",
+            "session = ort.InferenceSession(",
+            "    ONNX_PATH,",
+            "    sess_options=options,",
+            '    providers=["CUDAExecutionProvider", "CPUExecutionProvider"],',
+            ")",
+            "",
+            'image = Image.open(IMAGE).convert("RGB").resize((RESOLUTION, RESOLUTION), Image.BILINEAR)',
+            "x = np.asarray(image, dtype=np.float32) / 255.0",
+            'feeds = {"images": np.transpose((x - MEAN) / STD, (2, 0, 1))[None].astype(np.float32)}',
+        ]
+    )
+    if needs_prototypes:
+        lines.extend(
+            [
+                'if any(item.name == "prototypes" for item in session.get_inputs()):',
+                '    feeds["prototypes"] = np.load(PROTOTYPES).astype(np.float32)',
+            ]
+        )
+    lines.extend(
+        [
+            "outputs = session.run(OUTPUTS, feeds)",
+            "for name, value in zip(OUTPUTS, outputs):",
+            '    summary = f"{name}: shape={value.shape} dtype={value.dtype}"',
+            "    if np.issubdtype(value.dtype, np.floating):",
+            '        summary += f" min={float(value.min()):.4f} max={float(value.max()):.4f}"',
+            "    print(summary)",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def _onnx_offline_block(manifest: Mapping[str, Any]) -> list[str]:
     """Render the optional offline prototype-build heading and code block."""
     entries = (manifest.get("onnx") or {}).get("entries") or []
     if not _onnx_has_prototypes(entries):
         return []
     return [
-        "### Offline prototype build (cached once)",
+        "### Precompute text prototypes (once per class list)",
         "",
-        "Prompt graphs take prepared prototypes rather than class images. Run this once per vocabulary on "
-        "a build machine; it needs the `omni` package plus the frozen SigLIP 2 text tower (`transformers`).",
+        "The ONNX prompt graph does not include the SigLIP 2 text encoder. Before prompt inference, turn "
+        "your class names into an `[C, 768]` prototype array with the PyTorch bundle and the frozen SigLIP 2 "
+        "text tower. Do this once for each class list, save the array, and reuse it for every request; it "
+        "requires the `omni` package and `transformers`.",
         "",
         "```python",
         _onnx_prototype_snippet(),
@@ -756,7 +1056,7 @@ def _onnx_offline_block(manifest: Mapping[str, Any]) -> list[str]:
 def _onnx_prototype_snippet() -> str:
     """Render the offline SigLIP 2 text-bank to prototype-cache snippet."""
     lines = [
-        "# Offline, once per vocabulary: requires `omni` and the SigLIP 2 text tower (`transformers`).",
+        "# Run once for each class list: requires `omni` and the SigLIP 2 text tower (`transformers`).",
         "from pathlib import Path",
         "",
         "import numpy as np",
@@ -777,63 +1077,6 @@ def _onnx_prototype_snippet() -> str:
         "support = prepare_text_support(bank.support(model), model.prompt_head)",
         "prototypes = support.embeddings.numpy().astype(np.float32)  # [C, 768] adapted text vectors",
         'np.save(BUNDLE / "prototypes.npy", prototypes)',
-    ]
-    return "\n".join(lines)
-
-
-def _onnx_runtime_block(manifest: Mapping[str, Any]) -> list[str]:
-    """Render the runtime ONNX Runtime inference heading and code block."""
-    entries = (manifest.get("onnx") or {}).get("entries") or []
-    if not entries:
-        return []
-    lines = ["### Runtime ONNX inference", ""]
-    if _onnx_has_prototypes(entries):
-        lines.extend(
-            [
-                "At request time use only ONNX Runtime with the cached `[C, 768]` prototypes (or `[C, 384]` "
-                "raw visual prototypes); no SigLIP 2 text encoding runs in the serving loop.",
-                "",
-            ]
-        )
-    lines.extend(["```python", _onnx_snippet(manifest), "```", ""])
-    return lines
-
-
-def _onnx_snippet(manifest: Mapping[str, Any]) -> str:
-    """Render the runtime ONNX Runtime preprocessing and inference snippet."""
-    entries = (manifest.get("onnx") or {}).get("entries") or []
-    model = manifest.get("model") or {}
-    resolution = model.get("resolution", 504)
-    preprocessing = model.get("preprocessing") or {}
-    mean = preprocessing.get("mean") or [0.485, 0.456, 0.406]
-    std = preprocessing.get("std") or [0.229, 0.224, 0.225]
-    default_file = _onnx_entry_path(entries[0]) if entries else "onnx/model.onnx"
-    lines = [
-        "# Runtime: only ONNX Runtime, NumPy and Pillow; no omni package or SigLIP 2 text tower.",
-        "import numpy as np",
-        "import onnxruntime as ort",
-        "from PIL import Image",
-        "",
-        f"RESOLUTION = {resolution}",
-        f"MEAN = np.asarray({mean!r}, dtype=np.float32)",
-        f"STD = np.asarray({std!r}, dtype=np.float32)",
-        "",
-        "options = ort.SessionOptions()",
-        "options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL",
-        "session = ort.InferenceSession(",
-        f"    {default_file!r},",
-        "    sess_options=options,",
-        '    providers=["CUDAExecutionProvider", "CPUExecutionProvider"],',
-        ")",
-        "",
-        "image = Image.open('image.jpg').convert('RGB').resize((RESOLUTION, RESOLUTION), Image.BILINEAR)",
-        "x = np.asarray(image, dtype=np.float32) / 255.0",
-        "feeds = {'images': np.transpose((x - MEAN) / STD, (2, 0, 1))[None].astype(np.float32)}",
-        "if any(item.name == 'prototypes' for item in session.get_inputs()):",
-        "    feeds['prototypes'] = np.load('prototypes.npy').astype(np.float32)  # [C, 768] cached once",
-        "outputs = session.run(None, feeds)",
-        "for meta, value in zip(session.get_outputs(), outputs):",
-        "    print(f'{meta.name}: shape={value.shape} min={value.min():.4f} max={value.max():.4f}')",
     ]
     return "\n".join(lines)
 
@@ -1140,8 +1383,9 @@ def _bundle_adapter_onnx_note(kind: str) -> str:
             "the combined graph already in `onnx/`."
         )
     return (
-        "The exported depth graph needs only `images [B, 3, S, S]` and returns relative inverse depth "
-        "`[B, S, S]`; the combined graph in `onnx/` already contains this path too."
+        "The exported depth graph needs only `images [B, 3, S, S]` and returns per-image relative inverse "
+        "depth `[B, S, S]` normalized to `[0, 1]`; the combined graph in `onnx/` already contains this path too. "
+        "Apply your own post-processing or display normalization as needed."
     )
 
 
@@ -1372,7 +1616,9 @@ def _limitation_lines(manifest: Mapping[str, Any]) -> list[str]:
     ]
     if "depth" in modes:
         lines.append(
-            "- Depth output is relative inverse depth with no per-image metric scale; do not read it as metres."
+            "- Depth output is per-image relative inverse depth normalized to `[0, 1]` (larger = nearer), "
+            "not metric distance; apply your own post-processing or display normalization (percentile, "
+            "quantile, log, colormap) as needed."
         )
     if any(mode.startswith("prompt_") for mode in modes):
         lines.append(

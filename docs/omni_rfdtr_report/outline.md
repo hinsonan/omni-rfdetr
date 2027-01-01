@@ -235,7 +235,7 @@
 ## 7. Limitations & Future Work
 
 - Relative inverse depth only (not metric depth)
-- Raw inverse-depth output magnitude quirk (`~1e16-1e18` observed on `bf16` indoor/outdoor frames; relative ordering unaffected) -> `[TODO]` root-cause & fix before submission
+- Raw inverse-depth output magnitude quirk (`~1e16-1e18` observed on `bf16` indoor/outdoor frames; relative ordering unaffected) -> resolved at inference by per-image max normalization to `[0, 1]` (ordering preserved; no retraining).
 - Single-seed headline runs -> `[TODO]` add variance table
 - ZSD AP gap vs. large standalone detectors trained on O365 + GoldG + GQA/Flickr
 - Scope exclusions: no metric depth claims, no pose/keypoints

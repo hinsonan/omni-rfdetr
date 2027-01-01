@@ -215,6 +215,11 @@ valid = sample["targets"]["depth"]["valid_mask"]         # bool [H,W]
 `OmniDataset` reads any subset of boxes, masks, pose and depth. `DepthDataset` is the
 depth-only view used by the trainer.
 
+At inference, depth maps are normalized per image to `[0, 1]` (larger = nearer), preserving
+relative ordering despite the scale-invariant training loss. The returned map is not metric;
+add your own post-processing or display normalization (percentile, quantile, log, colormap)
+when visualizing.
+
 ## Invariants
 
 - Held-out NYUv2, KITTI, DA-2K and DIODE images never train or select a checkpoint.

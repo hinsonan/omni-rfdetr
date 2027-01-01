@@ -225,3 +225,9 @@ def test_depth_forward_and_predict_use_normalized_rgb(monkeypatch) -> None:  # n
     result = model.predict(image, tasks=("depth",))
     assert result["depth"].shape == (24, 40)
     assert torch.isfinite(result["depth"]).all()
+    assert (result["depth"] >= 0).all() and (result["depth"] <= 1).all()
+    model.eval()
+    with torch.no_grad():
+        evaluated = model(first, tasks=("depth",))["pred_depth"]
+    assert torch.isfinite(evaluated).all()
+    assert (evaluated >= 0).all() and (evaluated <= 1).all()

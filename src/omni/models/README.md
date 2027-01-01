@@ -140,6 +140,14 @@ variant, resolution, depth-head architecture, prompt calibration and training
 metadata; it is weights-only safe and falls back to the bundled `base.pt` or
 temporary extraction of the stored base tensors when constructing the model.
 
+Inference depth outputs are per-image relative inverse depth normalized to
+`[0, 1]` (larger = nearer, not metres). The training loss is scale-invariant, so
+the head's raw scale is unconstrained; normalization preserves ordering and
+keeps the PyTorch, TorchScript and ONNX outputs bounded. Apply your own
+post-processing or display normalization (percentile, quantile, log, colormap)
+as needed. During fp16 autocast the depth branch runs in fp32 to prevent
+overflow.
+
 ## Dataset and training traceability
 
 - The README includes every adapter's checkpoint hash, attach snippet,

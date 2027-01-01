@@ -24,10 +24,15 @@ Canonical paths and outputs (in deterministic order from `tensor_path_names`):
 |---|---|
 | `det` | `boxes` (normalized center-size), `logits` |
 | `seg` | `boxes`, `logits`, `masks` (raw mask logits) |
-| `depth` | `depth` (`[B,R,R]` relative inverse depth) |
+| `depth` | `depth` (`[B,R,R]` per-image normalized relative inverse depth in `[0, 1]`) |
 | `prompt_det` | `prompt_boxes` (normalized xyxy), `prompt_scores` (calibrated or raw) |
 | `prompt_seg` | `prompt_boxes`, `prompt_scores`, `masks` (or `prompt_masks` when requested with `seg`) |
 | `all` | all five paths in one graph |
+
+Depth outputs are per-image relative inverse depth normalized to `[0, 1]`
+(larger = nearer), not metres; apply your own post-processing or display
+normalization (percentile, quantile, log, colormap) as needed. Under fp16
+autocast the depth branch runs in fp32 to avoid overflow.
 
 `zsd` is an alias for `prompt_det`. A group is one exported graph. When a
 variant's native resolution differs from its prompt resolution, the graph input

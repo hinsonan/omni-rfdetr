@@ -47,6 +47,7 @@ __all__ = [
     "RGBSidePyramid",
     "SceneAttention",
     "apply_rope_2d",
+    "canonicalize_depth",
 ]
 
 #: Stage width the transferred Depth Anything V2 Small decoder requires.
@@ -628,7 +629,7 @@ class DepthHead(nn.Module):
         return maps, context
 
     def forward(self, features: Sequence[Tensor], output_size: tuple[int, int], rgb: Tensor) -> Tensor:
-        """Return nonnegative relative inverse depth [B,H,W], larger = nearer.
+        """Return per-image normalized relative inverse depth [B,H,W], larger = nearer.
 
         Args:
             features: Four encoder maps, shallowest first.
@@ -636,7 +637,8 @@ class DepthHead(nn.Module):
             rgb: Model-normalized RGB tensor ``[B,3,S,S]``.
 
         Returns:
-            The decoder's nonnegative inverse-depth map at ``output_size``.
+            During evaluation, the inverse-depth map at ``output_size`` normalized per
+            image to ``[0, 1]``; during training, the raw nonnegative decoder output.
 
         Raises:
             ValueError: If ``rgb`` is not a matching three-channel batch tensor.
@@ -645,6 +647,51 @@ class DepthHead(nn.Module):
             raise ValueError("Depth head expects a normalized [B,3,H,W] RGB tensor.")
         if features and rgb.shape[0] != features[0].shape[0]:
             raise ValueError("Depth head RGB batch size must match the encoder feature batch.")
+        if not self.training:
+            return self._inference_forward(features, output_size, rgb)
+        return self._forward_raw(features, output_size, rgb)
+
+    def _inference_forward(
+        self, features: Sequence[Tensor], output_size: tuple[int, int], rgb: Tensor
+    ) -> Tensor:
+        """Return per-image normalized relative inverse depth for inference.
+
+        The training loss is scale-invariant, so checkpoints can accumulate a
+        large unconstrained output scale. Divide each map by its maximum at
+        inference so outputs are finite, nonnegative and in [0, 1] while
+        preserving ordering. Under fp16 autocast the depth branch runs in fp32
+        because intermediate activations exceed the fp16 range.
+
+        Args:
+            features: Four encoder maps, shallowest first.
+            output_size: Requested output height and width.
+            rgb: Model-normalized RGB tensor ``[B,3,S,S]``.
+
+        Returns:
+            Per-image normalized relative inverse depth ``[B,H,W]`` in ``[0, 1]``.
+        """
+        params = tuple(self.parameters())
+        param_dtype = params[0].dtype if params else rgb.dtype
+        device_type = rgb.device.type
+        fp16_autocast = (
+            torch.is_autocast_enabled(device_type)
+            and torch.get_autocast_dtype(device_type) == torch.float16
+        )
+        if fp16_autocast and param_dtype == torch.float32:
+            with torch.autocast(device_type=device_type, enabled=False):
+                raw = self._forward_raw(
+                    [feature.float() for feature in features],
+                    output_size,
+                    rgb.float(),
+                )
+        else:
+            raw = self._forward_raw(features, output_size, rgb)
+        return canonicalize_depth(raw)
+
+    def _forward_raw(
+        self, features: Sequence[Tensor], output_size: tuple[int, int], rgb: Tensor
+    ) -> Tensor:
+        """Run the decoder and return its raw nonnegative inverse-depth map."""
         maps, context = self.project(features)
         # RF-DETR already returns normalized BCHW maps without CLS tokens. Skip only
         # HF's token-to-map reshape; keep all pretrained projection/reassembly layers.
@@ -685,6 +732,19 @@ class DepthHead(nn.Module):
         hidden = cast(Tensor, head.conv3(hidden))
         depth = cast(Tensor, cast(Tensor, head.activation2(hidden)) * head.max_depth)
         return depth.squeeze(dim=1)
+
+
+def canonicalize_depth(depth: Tensor) -> Tensor:
+    """Scale each depth map by its maximum so outputs lie in ``[0, 1]``.
+
+    Args:
+        depth: Nonnegative inverse-depth map shaped ``[B, H, W]``.
+
+    Returns:
+        Depth divided by its per-image maximum, preserving ordering and zeros.
+    """
+    scale = depth.amax(dim=(-2, -1), keepdim=True)
+    return depth / scale.clamp_min(torch.finfo(depth.dtype).tiny)
 
 
 def apply_rope_2d(tokens: Tensor, height: int, width: int) -> Tensor:

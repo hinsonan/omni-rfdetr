@@ -5,7 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-PYTHON_DATA_HEADER = '''"""Run this bundle's Python inference path on a local image."""
+PYTHON_DATA_HEADER = '''"""Run this bundle's Python inference path on a local image.
+
+Depth output is per-image relative inverse depth normalized to [0, 1]
+(larger = nearer, not metres). Apply your own post-processing or display
+normalization (percentile, quantile, log, colormap) as needed.
+"""
 
 from __future__ import annotations
 
@@ -110,7 +115,7 @@ def render_onnx_example(manifest: Mapping[str, Any]) -> str:
 Preprocessing matches the bundle exactly: RGB, PIL bilinear square resize to
 @RESOLUTION@x@RESOLUTION@, ImageNet mean/std normalization, and NCHW float32.
 
-Offline/build-time work (not part of serving):
+One-time setup (not part of serving):
   A prompt graph takes prepared text prototypes shaped [C, 768]. They come from
   the frozen SigLIP 2 text tower (google/siglip2-base-patch16-224, text-side
   only; no SigLIP 2 image tower runs), with lowercased labels, max_length 64,
@@ -120,8 +125,9 @@ Offline/build-time work (not part of serving):
       support = prepare_text_support(bank.support(model), model.prompt_head)
       prototypes = support.embeddings.numpy().astype(np.float32)
 
-  This needs the omni package and the bundle's PyTorch weights, but only runs
-  once per vocabulary. Cache the result with --save-prototypes and reuse it.
+  This needs the omni package and the bundle's PyTorch weights. Run it once
+  for each class list, save the result with --save-prototypes, and reuse the
+  saved .npy file for every serving request.
 
 Runtime/serving work:
   The ONNX graph contains the detector/base and attached heads, not the SigLIP 2
@@ -133,8 +139,13 @@ Runtime/serving work:
   prototypes (as above) or [C, 384] raw visual prototypes. Prompt score
   calibration, when stored in the checkpoint, is already inside the graph.
 
+Depth output:
+  The `depth` output is per-image relative inverse depth normalized to [0, 1]
+  (larger = nearer, not metres). Add your own post-processing or display
+  normalization (percentile, quantile, log scaling, colormap) as needed.
+
 Usage:
-  # Build and cache prepared prototypes offline.
+  # Precompute and save prototypes for this class list (run once per class list).
   python onnx_inference.py --image image.jpg --labels person car --save-prototypes prototypes.npy
   # Serve with cached prototypes (no omni import, no SigLIP 2 text tower).
   python onnx_inference.py --onnx onnx/omni_rfdetr.onnx --image image.jpg --prototypes prototypes.npy
