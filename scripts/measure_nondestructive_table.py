@@ -31,8 +31,8 @@ if str(ROOT / "src") not in sys.path:
 
 import torch  # noqa: E402
 
-DEFAULT_NANO_BUNDLE = ROOT / "runs/model-bundles/omni-seg-nano-all"
-DEFAULT_LARGE_BUNDLE = ROOT / "runs/model-bundles/omni-seg-large-all"
+DEFAULT_NANO_BUNDLE = ROOT / "runs/model-bundles/omni-rf-detr-nano"
+DEFAULT_LARGE_BUNDLE = ROOT / "runs/model-bundles/omni-rf-detr-large"
 DET_SEG_KEYS = ("pred_boxes", "pred_logits", "pred_masks", "queries")
 
 

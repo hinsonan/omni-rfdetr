@@ -1,14 +1,30 @@
-# GPU development and training environment.
+# GPU development and training environment (CUDA 13.2 PyTorch wheels).
+#
+# Requirements: an NVIDIA GPU supported by CUDA 13.x (Turing sm_75, e.g. T4, through
+# Blackwell) and an R580-or-newer driver (R595 for the full cu132 feature set). No
+# system CUDA toolkit is needed; the wheels bundle their own CUDA runtime. Python 3.11
+# is pinned here; package metadata supports Python >=3.10.
 #
 #   conda env create -f environment.yml
 #   conda activate omni-rfdetr
 #   omni doctor
 #   pip freeze > requirements.lock.txt      # full transitive pin for a run
 #
+# Installs the core dependencies plus extras: [train,eval,depth,export,dev].
+# Optional extras and pinned sources not installed here; add from the repo root:
+#   DA3 depth teacher (omni data label-depth, prepare depth --auto-label, train depth --images):
+#       python -m pip install -e '.[pseudo]'
+#       python -m pip install --no-deps 'git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4'
+#   NYUv2 data/evaluation readers (h5py, scipy):
+#       python -m pip install -e '.[data]'
+#   Read-only Gradio dataset browser (`omni data view`):
+#       python -m pip install -e '.[viewer]'
+#   OpenVINO export or diagnostics plots (matplotlib/pandas):
+#       python -m pip install -e '.[openvino]'   # or '.[viz]'
+#
 # PyTorch comes from pip, not conda: the conda `pytorch` channel lags the PyPI wheels by
 # several releases, and torch 2.14 / CUDA 13.2 is current. Conda still owns the interpreter
-# and the system libraries; the `nvidia-*-cu13` wheels that torch depends on ship their own
-# CUDA runtime, so no system CUDA toolkit is needed to run, only a driver.
+# and the system libraries.
 name: omni-rfdetr
 channels:
   - conda-forge
@@ -25,9 +41,7 @@ dependencies:
   - pycocotools>=2.0.7
   - pip:
       # CUDA 13.2 wheels. The `+cu132` local version pins the build on this index, so the
-      # resolver cannot silently fall back to a different CUDA build from PyPI. CUDA 13.x
-      # covers Turing (sm_75, i.e. the T4) through Blackwell, so this env serves the T4 and
-      # newer cards. CUDA 13.x needs an R580-or-newer driver (R595 for the cu132 feature set).
+      # resolver cannot silently fall back to a different CUDA build from PyPI.
       - --extra-index-url=https://download.pytorch.org/whl/cu132
       - torch==2.14.1+cu132
       - torchvision==0.29.1+cu132

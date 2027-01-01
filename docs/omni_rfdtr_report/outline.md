@@ -247,8 +247,8 @@
 - Exact training commands & configs: `README.md` (**Reproduce the released models**), `docs/training.md`, `src/omni/depth/training/configs/da-adapt-v3.yaml`
 - Dataset schemas & verification: `docs/datasets.md`
 - Interactive architecture/math guide: `docs/omni-rfdetr-model-explorer-and-guide.html`
-- Release bundles: `runs/model-bundles/omni-seg-nano-all`, `runs/model-bundles/omni-seg-large-all`
-- `[TODO]` Hugging Face model repo upload (`omni model upload`)
+- Release bundles: `runs/model-bundles/omni-rf-detr-nano`, `runs/model-bundles/omni-rf-detr-large`
+- `[TODO]` Hugging Face model repo upload (`omni model upload` -> `hinsonan/omni-rf-detr-nano`, `hinsonan/omni-rf-detr-large`)
 
 ---
 

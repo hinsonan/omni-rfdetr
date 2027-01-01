@@ -63,6 +63,7 @@ Build a detection dataset first (see [detection data README](../data/detection/R
 - `train/` and `valid/` are base-only and disjoint, each with an index.
 - `test/` (optional) holds novel images. Few-shot datasets also publish `support.jsonl` and `query.jsonl`.
 - Assets are relative symlinks by default. Use `--storage copy` for a portable dataset.
+- Training/evaluation need the `train`/`eval` extras (including `scipy`). The first text-bank build downloads the frozen SigLIP 2 text encoder `google/siglip2-base-patch16-224` from Hugging Face, so it needs network access or a pre-populated cache (`HF_HOME` relocates the cache; set `HF_HUB_OFFLINE=1` after the first download).
 
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
@@ -116,7 +117,7 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--resolution` | Optional custom square input resolution; multiple of 12 for `seg-nano`, 24 for other variants (default: variant native resolution) |
 | `--epochs`, `--batch-size`, `--accumulation` | Run length and effective batch |
 | `--lr`, `--weight-decay`, `--warmup-fraction`, `--min-lr`, `--ema-decay` | Optimizer and schedule |
-| `--template` | Replace the default template set with one prompt containing `{class}` |
+| `--template` | Text template containing `{class}`; replaces the default 9-template ensemble (`templates` in `zsd-adapt.yaml`) with that single template |
 | `--use-synonyms` | Add each class's synonyms as extra prompts |
 | `--match-iou`, `--ignore-iou` | Hungarian assignment band |
 | `--focal-alpha`, `--focal-gamma` | Sigmoid focal loss |
@@ -159,6 +160,7 @@ omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-10shot \
 |---|---|
 | `--mode {zsd,fsod,standard}` | Partition and class bank to score |
 | `--resolution` | Square input resolution for evaluation; must match the checkpoint's recorded resolution (defaults to the variant native resolution) |
+| `--template` | Override the checkpoint's template(s) with one text template containing `{class}` |
 | `--generalized` | Base ∪ novel bank for `zsd`; requires a test split that retains base annotations |
 | `--alpha` | Text weight in `alpha·text + (1-alpha)·visual` |
 | `--shots` | Few-shot counts reported as one curve |

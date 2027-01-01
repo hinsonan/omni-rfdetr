@@ -216,14 +216,20 @@ def read_bundle_manifest(path: str | Path) -> dict[str, Any]:
         Parsed manifest mapping.
 
     Raises:
-        FileNotFoundError: If no bundle manifest exists.
+        FileNotFoundError: If no bundle manifest exists, with download and local-build hints.
         ValueError: If the manifest is malformed or has an unknown kind.
     """
     source = Path(path).expanduser().resolve()
     if source.is_dir():
         source = source / MANIFEST_NAME
     if not source.is_file():
-        raise FileNotFoundError(f"Bundle manifest not found: {path}")
+        raise FileNotFoundError(
+            f"Bundle manifest not found: {path}\n"
+            "Download a released model bundle first:\n"
+            "  hf download hinsonan/omni-rf-detr-nano --local-dir omni-rf-detr-nano\n"
+            "  hf download hinsonan/omni-rf-detr-large --local-dir omni-rf-detr-large\n"
+            "Or build a local bundle with `omni model merge`."
+        )
     try:
         payload = json.loads(source.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
@@ -254,6 +260,7 @@ def load_model_bundle(
         A ``LoadedModel`` with the merged model and head metadata.
 
     Raises:
+        FileNotFoundError: If the bundle folder or manifest does not exist.
         ValueError: If the folder is not a valid combined model bundle or hashes fail.
     """
     from omni.models.loader import load_omni_model

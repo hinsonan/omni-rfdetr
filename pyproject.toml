@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "omni-rfdetr"
 dynamic = ["version"]
-description = "Dense depth, segmentation, keypoints and visual-prompt few-shot detection on frozen RF-DETR checkpoints"
+description = "Frozen RF-DETR detection and segmentation with relative-depth, zero-shot and few-shot prompt heads"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -16,7 +16,8 @@ keywords = [
     "object-detection",
     "depth-estimation",
     "instance-segmentation",
-    "keypoints",
+    "zero-shot",
+    "open-vocabulary",
     "few-shot",
     "RF-DETR",
 ]
@@ -57,13 +58,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# NYUv2's official MATLAB/HDF5 package and split metadata. KITTI needs only core numpy/Pillow.
+# Dataset preparation and evaluation readers: NYUv2's official MATLAB/HDF5 files need h5py
+# (scipy is also used by shared loaders and matching). KITTI needs only core numpy/Pillow.
 data = [
     "h5py>=3.10",
     "scipy>=1.11",
 ]
-# Minimal DA3 inference core; install the pinned upstream source separately with --no-deps
-# to avoid its application/export dependencies replacing torch or downgrading numpy.
+# Minimal Depth Anything 3 (DA3) teacher inference dependencies for pseudo-labeling and
+# `omni train depth --images`. Install the pinned upstream DA3 source separately with
+# --no-deps (see environment.yml and docs/training.md) so its application/export
+# dependencies cannot replace torch or downgrade numpy.
 pseudo = [
     "omegaconf>=2.3",
     "einops>=0.8",
@@ -88,8 +92,10 @@ eval = [
     "pandas>=2.1",
     "torchmetrics>=1.4",
 ]
-# Pseudo-label generation with Depth Anything V2 Small. transformers is already a core
-# rfdetr dependency; it is repeated here so the teacher pin is explicit.
+# Transformers model code for the SigLIP 2 text encoder (zero-shot/few-shot prompt
+# banks) and the Depth Anything V2 Small decoder skeleton used by the depth head.
+# transformers is already an rfdetr dependency; it is repeated here to pin the range
+# explicitly. The DA3 teacher needs the `pseudo` extra plus its pinned source.
 depth = [
     "transformers>=5.1,<6.0",
 ]
@@ -117,10 +123,6 @@ dev = [
     "build>=1.2",
     "twine>=5.1",
 ]
-docs = [
-    "mkdocs-material>=9.5",
-    "mkdocstrings[python]>=0.25",
-]
 
 [project.scripts]
 omni = "omni:main"
@@ -129,7 +131,6 @@ omni = "omni:main"
 Homepage = "https://github.com/hinsonan/omni-rfdetr"
 Repository = "https://github.com/hinsonan/omni-rfdetr"
 Issues = "https://github.com/hinsonan/omni-rfdetr/issues"
-Changelog = "https://github.com/hinsonan/omni-rfdetr/blob/main/CHANGELOG.md"
 Documentation = "https://github.com/hinsonan/omni-rfdetr/blob/main/README.md"
 
 [tool.hatch.version]
@@ -145,7 +146,6 @@ include = [
     "/notebooks",
     "/README.md",
     "/LICENSE",
-    "/CHANGELOG.md",
     "/pyproject.toml",
     "/environment.yml",
     "/environment-cpu.yml",

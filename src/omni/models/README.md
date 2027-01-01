@@ -93,19 +93,20 @@ path/batch/dtype names.
 ## Commands
 
 ```bash
-omni model merge --out releases/omni-seg-large-all \
+omni model merge --out releases/omni-rf-detr-large \
   --depth-checkpoint checkpoints/v4-large-enc/best_model.pt \
   --prompt-checkpoint runs/detection/.../best_model.pt \
   --base-weights ~/.roboflow/models/rf-detr-seg-large.pt --include-base \
   --prompt-eval runs/eval/... \
+  --hf-repo hinsonan/omni-rf-detr-large \
   --dataset-link depth=https://huggingface.co/datasets/<owner>/<repo> \
   --dataset-link lvis=https://huggingface.co/datasets/<owner>/<repo>
 
 # Build the card/manifest plan without writing or touching the network:
-omni model upload releases/omni-seg-large-all --repo-id <owner>/<name> --dry-run
+omni model upload releases/omni-rf-detr-large --repo-id hinsonan/omni-rf-detr-large --dry-run
 
 # Actual upload (creates a model repo and uploads the folder as its root):
-omni model upload releases/omni-seg-large-all --repo-id <owner>/<name>
+omni model upload releases/omni-rf-detr-large --repo-id hinsonan/omni-rf-detr-large
 ```
 
 `omni model upload` uses `huggingface_hub.HfApi` and the normal `HF_TOKEN`
@@ -118,17 +119,17 @@ real Hugging Face URL before uploading.
 from omni import build_model_bundle, load_model_bundle, load_omni_checkpoint
 
 manifest = build_model_bundle(
-    "releases/omni-seg-large-all",
+    "releases/omni-rf-detr-large",
     depth_checkpoint="checkpoints/v4-large-enc/best_model.pt",
     prompt_checkpoint="runs/detection/.../best_model.pt",
     prompt_evals=["runs/eval/lvis-v1-ovd-seg-large-prompt-head-e20-zsd"],
 )
-loaded = load_model_bundle("releases/omni-seg-large-all", device="cuda")
+loaded = load_model_bundle("releases/omni-rf-detr-large", device="cuda")
 model = loaded.model
 
 # Or load the precombined full-model file directly:
 loaded = load_omni_checkpoint(
-    "releases/omni-seg-large-all/pytorch_models/omni_rfdetr.pt",
+    "releases/omni-rf-detr-large/pytorch_models/omni_rfdetr.pt",
     device="cuda",
 )
 ```

@@ -1,6 +1,7 @@
 """Small region encoder and cached prompts; no second deployed image encoder."""
 
 import math
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, cast
@@ -497,6 +498,13 @@ def prepare_text_support(support: PromptSupport, prompt_head: Any) -> PromptSupp
         return support
     prepare = getattr(prompt_head, "prepare_text", None)
     if not callable(prepare):
+        reason = "no prompt head was provided" if prompt_head is None else "the prompt head cannot prepare text"
+        warnings.warn(
+            f"prepare_text_support() returned the SigLIP text bank unchanged because {reason}. "
+            "Prompt scores remain raw cosine similarities in [-1, 1] instead of calibrated or "
+            "prepared scores; load a prompt-enabled model bundle before preparing support.",
+            stacklevel=2,
+        )
         return support
     prepared = prepare(support.embeddings, support.template_embeddings)
     return replace(

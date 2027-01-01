@@ -131,7 +131,7 @@ Download and listing commands never import torch or load weights. Only the label
 
 ### Dataset viewer
 
-`omni data view --name <dataset>` serves a read-only browser on `127.0.0.1:7860`. Without `--root` it searches `$OMNI_DATA_HOME`, `~/.cache/omni-rfdetr/data`, `./omni-depth-pilot` and `./omni-depth-full` in that order. Use `--port` to change the port and `--kind depth|detection` if the name exists under both. It needs the viewer extra: `pip install -e ".[viewer]"`.
+`omni data view --name <dataset>` serves a read-only browser on `127.0.0.1:7860`. Without `--root` it searches, in order, `$OMNI_DATA_HOME`, the default `~/.cache/omni-rfdetr/data`, `./data` (resolved from the current directory), `./omni-depth-pilot` and `./omni-depth-full`, skipping duplicate roots. The default data root is `~/.cache/omni-rfdetr/data` when `OMNI_DATA_HOME` is unset; pass `--root` to select a data root explicitly. Use `--port` to change the port and `--kind depth|detection` if the name exists under both. It needs the viewer extra: `pip install -e ".[viewer]"`.
 
 - Depth: RGB, colorized relative inverse depth at the image size, and a validity overlay (red = no label), with label geometry and valid fraction.
 - Detection: the image with ground-truth boxes, a class filter (novel classes are flagged), and a box table.

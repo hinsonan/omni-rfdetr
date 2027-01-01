@@ -10,6 +10,7 @@ import argparse
 from collections.abc import Callable
 from types import ModuleType
 
+from omni import doctor as doctor_cli
 from omni.data import cli as data_cli
 from omni.depth.eval import cli as eval_cli
 from omni.depth.training import cli as train_cli
@@ -18,6 +19,7 @@ from omni.models import cli as model_cli
 
 COMMANDS: dict[str, ModuleType] = {
     "data": data_cli,
+    "doctor": doctor_cli,
     "eval": eval_cli,
     "inference": inference_cli,
     "model": model_cli,

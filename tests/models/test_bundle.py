@@ -119,7 +119,7 @@ def test_build_model_bundle_copies_files_renders_card_and_verifies(
         depth_checkpoint=depth,
         prompt_checkpoint=prompt,
         onnx=False,
-        hf_repo="hinsonan/omni-seg-large-all",
+        hf_repo="hinsonan/omni-rf-detr-large",
         dataset_links={"depth": "https://huggingface.co/datasets/hinsonan/depth"},
     )
     assert manifest["kind"] == MODEL_BUNDLE_KIND
@@ -148,7 +148,7 @@ def test_build_model_bundle_copies_files_renders_card_and_verifies(
     assert (out / "assets" / "omni-rfdetr-banner.png").is_file()
     assert any(record["path"] == "assets/omni-rfdetr-banner.svg" for record in manifest["files"])
     assert manifest["links"]["github"] == "https://github.com/hinsonan/omni-rfdetr"
-    assert manifest["links"]["huggingface"] == "https://huggingface.co/hinsonan/omni-seg-large-all"
+    assert manifest["links"]["huggingface"] == "https://huggingface.co/hinsonan/omni-rf-detr-large"
     assert (out / "pytorch_models" / "depth_head.pt").is_file()
     assert (out / "pytorch_models" / "prompt_head.pt").is_file()
     assert (out / "pytorch_models" / "omni_rfdetr.pt").is_file()
@@ -161,7 +161,7 @@ def test_build_model_bundle_copies_files_renders_card_and_verifies(
     assert not (out / "onnx").exists()
     card = (out / "README.md").read_text()
     assert "Model tasks" in card
-    assert "https://huggingface.co/hinsonan/omni-seg-large-all" in card
+    assert "https://huggingface.co/hinsonan/omni-rf-detr-large" in card
     assert "https://github.com/hinsonan/omni-rfdetr" in card
     assert "https://huggingface.co/datasets/hinsonan/depth" in card
     loaded = read_bundle_manifest(out)

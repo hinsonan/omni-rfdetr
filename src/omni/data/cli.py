@@ -26,6 +26,8 @@ from omni.data.depth.prepare import device_list
 
 #: Images fetched when ``--max-images``/``--full`` are omitted for one dataset.
 DEFAULT_MAX_IMAGES = 100
+#: Default Omni data root when ``OMNI_DATA_HOME`` is unset.
+DEFAULT_DATA_HOME = "~/.cache/omni-rfdetr/data"
 
 
 def add_parser(subparsers: Any) -> None:
@@ -33,7 +35,7 @@ def add_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser("data", help="Inspect, fetch, label and prepare datasets")
     commands = parser.add_subparsers(dest="data_command", required=True)
     commands.add_parser("list", help="List supported datasets")
-    default_root = os.environ.get("OMNI_DATA_HOME", "~/.cache/omni-rfdetr/data")
+    default_root = os.environ.get("OMNI_DATA_HOME", DEFAULT_DATA_HOME)
     for command in ("status", "verify"):
         sub = commands.add_parser(command, help=f"{command.title()} recorded subsets")
         sub.add_argument("--root", type=Path, default=Path(default_root))
@@ -1209,7 +1211,14 @@ def _add_view_parser(commands: Any, default_root: str) -> None:
         default_root: Data root used when ``--root`` is omitted.
     """
     view = commands.add_parser("view", help="Browse a published depth or detection dataset in a local web viewer")
-    view.add_argument("--root", type=Path, help="Data root; by default the first root that holds --name is used")
+    view.add_argument(
+        "--root",
+        type=Path,
+        help=(
+            "Data root; without --root, searches $OMNI_DATA_HOME (default "
+            "~/.cache/omni-rfdetr/data), ./data, ./omni-depth-pilot and ./omni-depth-full"
+        ),
+    )
     view.add_argument("--name", required=True, help="Published dataset name under datasets/")
     view.add_argument("--kind", choices=("depth", "detection"), help="Inferred from the dataset folder if omitted")
     view.add_argument("--port", type=int, default=7860, help="Local port (default: 7860)")
@@ -1227,13 +1236,55 @@ def find_view_root(name: str) -> Path:
     Raises:
         ValueError: If no candidate root holds the dataset.
     """
-    candidates = [Path(os.environ["OMNI_DATA_HOME"])] if os.environ.get("OMNI_DATA_HOME") else []
-    candidates += [Path("~/.cache/omni-rfdetr/data").expanduser(), Path("omni-depth-pilot"), Path("omni-depth-full")]
+    candidates = _view_root_candidates()
     for root in candidates:
         if any((root / "datasets" / kind / name).is_dir() for kind in ("depth", "detection")):
-            return root.resolve()
+            return root
     searched = ", ".join(str(root) for root in candidates)
-    raise ValueError(f"Dataset {name!r} not found under {searched}; pass --root.")
+    nearby = _nearby_view_root(name)
+    hint = f"; try `omni data view --name {name} --root {nearby}`" if nearby is not None else ""
+    raise ValueError(f"Dataset {name!r} not found under {searched}{hint}; pass --root <path> or set OMNI_DATA_HOME.")
+
+
+def _view_root_candidates() -> list[Path]:
+    """Return candidate viewer data roots in search order, deduplicated.
+
+    Returns:
+        Resolved candidate roots starting with ``$OMNI_DATA_HOME`` or the cache default.
+    """
+    default_root = os.environ.get("OMNI_DATA_HOME", DEFAULT_DATA_HOME)
+    raw = [
+        Path(default_root),
+        Path(DEFAULT_DATA_HOME),
+        Path("data"),
+        Path("omni-depth-pilot"),
+        Path("omni-depth-full"),
+    ]
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for path in raw:
+        resolved = path.expanduser().resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            candidates.append(resolved)
+    return candidates
+
+
+def _nearby_view_root(name: str) -> Path | None:
+    """Return the nearest ``data/`` root under cwd or an ancestor holding ``name``.
+
+    Args:
+        name: Published dataset name.
+
+    Returns:
+        The nearby data root, or ``None`` when no ancestor ``data/`` holds the dataset.
+    """
+    cwd = Path.cwd().resolve()
+    for directory in (cwd, *cwd.parents):
+        candidate = directory / "data"
+        if any((candidate / "datasets" / kind / name).is_dir() for kind in ("depth", "detection")):
+            return candidate
+    return None
 
 
 def _add_prepare_parser(commands: Any, default_root: str) -> None:

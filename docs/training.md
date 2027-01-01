@@ -10,6 +10,8 @@ For full flag references and internals, see [src/omni/depth/training/README.md](
 - Checkpoint selection always uses the training data's **validation split** (`valid` or the `--images` holdout), never held-out benchmarks (`nyuv2`, `kitti`, `da2k`, `diode`, or LVIS test).
 - Use a new `--output` directory for every fresh run.
 - `--resume` only continues an interrupted run on the **same** dataset, variant, and recipe. There is no `--init-checkpoint` flag to continue training from a different released adapter on new data.
+- Data root: commands below use `$OMNI_DATA_HOME`. When it is unset, Omni defaults to `~/.cache/omni-rfdetr/data` (`omni data status` shows the resolved paths). Export it first if you want a different location, for example `export OMNI_DATA_HOME="$PWD/data"`.
+- Environment: `environment.yml` already installs the core dependencies plus `[train,eval,depth,export,dev]`; `environment-cpu.yml` installs `[eval,export,dev]`. Each section below lists the extra packages or pinned sources its commands need beyond those.
 
 ## Starting recipes
 
@@ -31,6 +33,24 @@ Pass `--precision bf16` on Ampere+ GPUs (or leave `--precision auto`).
 ---
 
 ## 1. Train the depth adapter
+
+### Dependencies
+
+The `environment.yml` GPU environment already includes `train`, `depth`, `eval`, `export`, and `dev`. The DA3 teacher used by `omni data cache fill`, `omni data label-depth`, `omni data prepare depth --auto-label`, and `omni train depth --images` additionally needs the `pseudo` extra and the pinned DA3 source; NYUv2 data preparation and evaluation need the `data` extra. From the repository root:
+
+```bash
+# GPU environment.yml: only the extras it does not preinstall.
+python -m pip install -e '.[pseudo,data]'
+# CPU environment-cpu.yml: add the training/depth extras as well.
+# python -m pip install -e '.[train,depth,pseudo,data,export]'
+
+# Pinned DA3 source; --no-deps keeps its application/export dependencies from
+# replacing torch or downgrading numpy.
+python -m pip install --no-deps \
+  'git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4'
+```
+
+Training from a published collection without teacher auto-labeling needs only the `train`/`eval` extras (and `depth` for the transformers pin).
 
 ### From your own image folder (no labels needed)
 
@@ -89,6 +109,8 @@ post-processing or display normalization (percentile, quantile, log, colormap) a
 
 The same checkpoint powers both **zero-shot** (class names only) and **few-shot** (boxed support examples).
 
+`omni train detect` and `omni eval detect` need the `train`/`eval` extras (both include `scipy`; the conda environments also provide it). On the first run that builds a text bank, Omni downloads the frozen SigLIP 2 text encoder `google/siglip2-base-patch16-224` from Hugging Face, so that first run needs network access. Later runs reuse the Hugging Face cache; set `HF_HOME` to relocate it or `HF_HUB_OFFLINE=1` after the first download. `transformers` comes from the `depth` extra or the `rfdetr` dependency.
+
 ```bash
 # Preflight check (validates indexes and hashes)
 omni train detect --root "$OMNI_DATA_HOME" --dataset my-zsd \
@@ -105,7 +127,7 @@ Useful zero-shot flags:
 - `--resolution`: custom square input size (multiple of 12 for `seg-nano`, 24 for other variants).
 - `--use-synonyms`: adds synonym prompts from `classes.json`.
 - `--patience`: early stopping on base validation `mAP50` (default `3`).
-- `--template`: replace the 9 default templates with one `{class}` template.
+- `--template`: text template containing `{class}` (default primary template `a photo of a {class}`). Supplying it replaces the default 9-template ensemble listed under `templates` in `zsd-adapt.yaml` with that single template. `omni eval detect --template` likewise overrides the checkpoint's template(s) with one single template.
 
 ### Evaluate zero-shot or few-shot
 
@@ -163,13 +185,14 @@ Healthy signs:
 You can package **both** adapters together, or just **one** adapter (depth-only or prompt-only). Both heads must come from the same RF-DETR Seg variant and frozen base.
 
 ```bash
-omni model merge --out releases/omni-seg-nano-all \
+omni model merge --out releases/omni-rf-detr-nano \
   --variant seg-nano \
   --depth-checkpoint "$OMNI_DATA_HOME/runs/depth/my-depth/checkpoints/best_model/best_model.pt" \
   --prompt-checkpoint "$OMNI_DATA_HOME/runs/detection/my-zsd/checkpoints/best_model/best_model.pt" \
   --base-weights ~/.roboflow/models/rf-detr-seg-nano.pt --include-base \
   --depth-eval "$OMNI_DATA_HOME/runs/eval/my-depth" \
-  --prompt-eval "$OMNI_DATA_HOME/runs/eval/my-zsd"
+  --prompt-eval "$OMNI_DATA_HOME/runs/eval/my-zsd" \
+  --hf-repo hinsonan/omni-rf-detr-nano
 ```
 
 Note on mixed resolutions: in the nano bundle, closed-set det/seg and depth run at the native `312px` input; prompt paths resize to the `576px` prompt-head resolution inside the model/ONNX graph. `model.json` records `resolution`, `prompt_resolution` and `depth_resolution` automatically.
@@ -179,9 +202,9 @@ Note on mixed resolutions: in the nano bundle, closed-set det/seg and depth run 
 ```python
 from omni import load_model_bundle
 
-model = load_model_bundle("releases/omni-seg-nano-all", device="cuda").model
+model = load_model_bundle("releases/omni-rf-detr-nano", device="cuda").model
 out = model.predict("image.jpg", tasks={"det", "seg", "depth"})
 print(sorted(out.keys()))
 ```
 
-`load_model_bundle` verifies every SHA-256 hash in `model.json` before loading `pytorch_models/omni_rfdetr.pt`. When ready to publish to Hugging Face, run `omni model upload releases/omni-seg-nano-all --repo-id <owner>/<name> --dry-run` first.
+`load_model_bundle` verifies every SHA-256 hash in `model.json` before loading `pytorch_models/omni_rfdetr.pt`. When ready to publish to Hugging Face, run `omni model upload releases/omni-rf-detr-nano --repo-id hinsonan/omni-rf-detr-nano --dry-run` first.

@@ -1,23 +1,16 @@
 """Frozen RF-DETR Seg with optional depth and visual/text prompt branches."""
 
+import logging
 import math
 import types
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import torch
 from PIL import Image
-from rfdetr import (
-    RFDETRSeg2XLarge,
-    RFDETRSegLarge,
-    RFDETRSegMedium,
-    RFDETRSegNano,
-    RFDETRSegSmall,
-    RFDETRSegXLarge,
-)
-from rfdetr.utilities.tensors import NestedTensor
 from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
 from torchvision.ops import batched_nms  # type: ignore[import-untyped]
@@ -36,8 +29,39 @@ from omni.models.prompts import (
     prepare_text_support,
 )
 
+# RF-DETR scripts torch losses at import time on Python < 3.14, emitting a
+# deprecation warning that has nothing to do with this package's inference path.
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", message=r".*torch\.jit\.script.*", category=FutureWarning)
+    warnings.filterwarnings("ignore", message=r"The platform model downloads requires.*", category=ImportWarning)
+    from rfdetr import (
+        RFDETRSeg2XLarge,
+        RFDETRSegLarge,
+        RFDETRSegMedium,
+        RFDETRSegNano,
+        RFDETRSegSmall,
+        RFDETRSegXLarge,
+    )
+    from rfdetr.assets.coco_classes import COCO_CLASS_NAMES, COCO_CLASSES
+    from rfdetr.utilities.tensors import NestedTensor
+
 #: Canonical tensor inference paths in deterministic order.
 TENSOR_PATHS: tuple[str, ...] = ("det", "seg", "depth", "prompt_det", "prompt_seg")
+_PROMPT_HEAD_HINT = (
+    "Prompt tasks are unavailable because this model has no prompt head. "
+    "Load a prompt-enabled model bundle (for example hinsonan/omni-rf-detr-nano) "
+    "or attach a trained prompt head."
+)
+_PROMPT_SUPPORT_HINT = (
+    "Prompt tasks require cached class support. Pass "
+    "support=prepare_text_support(bank.support(model), model.prompt_head) after "
+    "bank = build_text_bank(names) for text prompts, or "
+    "support=model.encode_support(images, boxes, labels) for visual few-shot examples."
+)
+_FROZEN_LOAD_WARNING_MESSAGES = (
+    "Using a different number of positional encodings than DINOv2",
+    "Using patch size",
+)
 
 
 def tensor_path_names(paths: Sequence[str]) -> tuple[str, ...]:
@@ -165,12 +189,13 @@ class OmniRFDETR(nn.Module):
         # unless explicitly allowlisted; keep the rest of the checkpoint under
         # weights-only loading rather than opting into unrestricted pickle
         # deserialization.
-        with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+        with _quiet_frozen_load(), torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
             loaded = variants[variant](**options)
         # Upstream has two wrappers: RFDETR.model is a context; context.model is the
         # actual nn.Module. Register that module once so .to() and state_dict() work.
         assert loaded.model.model is not None
         self.base = loaded.model.model
+        self.class_names = _base_class_names(loaded)
         self.postprocess = loaded.model.postprocess
         self.config = loaded.model_config
         config_resolution = int(self.config.resolution)
@@ -274,7 +299,7 @@ class OmniRFDETR(nn.Module):
         extra_resolutions: Sequence[int],
     ) -> None:
         """Install per-resolution DINOv2 position tables without duplicating weights."""
-        embeddings = _dino_embeddings(self.base)
+        embeddings: Any = _dino_embeddings(self.base)
         patch_size = int(embeddings.patch_size)
         native_pe = _native_position_embeddings(variants, variant, options, weights, native_resolution, patch_size)
         for resolution in extra_resolutions:
@@ -290,10 +315,10 @@ class OmniRFDETR(nn.Module):
             if int(height) == int(width):
                 key = str(int(height))
                 if int(height) == int(model.config.resolution):
-                    return module.position_embeddings
+                    return cast(Tensor, module.position_embeddings)
                 if key in model._resolution_embeddings:
-                    return model._resolution_embeddings[key]
-            return original(tokens, height, width)
+                    return cast(Tensor, model._resolution_embeddings[key])
+            return cast(Tensor, original(tokens, height, width))
 
         embeddings.interpolate_pos_encoding = types.MethodType(interpolate_pos_encoding, embeddings)
 
@@ -301,9 +326,9 @@ class OmniRFDETR(nn.Module):
         """Return the DINOv2 position table for one configured square resolution."""
         key = str(int(resolution))
         if int(resolution) == int(self.config.resolution):
-            return _dino_embeddings(self.base).position_embeddings
+            return cast(Tensor, _dino_embeddings(self.base).position_embeddings)
         if key in self._resolution_embeddings:
-            return self._resolution_embeddings[key]
+            return cast(Tensor, self._resolution_embeddings[key])
         raise ValueError(f"No position table is configured for resolution {resolution}.")
 
     @classmethod
@@ -365,6 +390,13 @@ class OmniRFDETR(nn.Module):
         """Return the base/variant/resolution fingerprint required by PromptSupport."""
         return self._feature_key
 
+    @property
+    def classes(self) -> dict[int, str]:
+        """Return the detector label-ID to class-name mapping for det/seg outputs."""
+        config = getattr(self, "config", None)
+        num_classes = int(getattr(config, "num_classes", 0)) or None
+        return _class_mapping(getattr(self, "class_names", ()), num_classes)
+
     def set_prompt_calibration(self, logit_scale: float, logit_bias: float = 0.0) -> None:
         """Store the learned prompt calibration applied by ``predict``.
 
@@ -415,7 +447,9 @@ class OmniRFDETR(nn.Module):
             CPU prototypes whose labels follow first-appearance order.
         """
         if self.prompt_head is None:
-            raise ValueError("Construct the model with prompts=True to encode supports.")
+            raise ValueError(
+                "This model has no prompt head. Load a prompt-enabled model bundle to encode supports."
+            )
         if space not in {"raw", "siglip2"}:
             raise ValueError("Support space must be 'raw' or 'siglip2'.")
         if aggregate not in {"per_box", "per_image"}:
@@ -484,7 +518,9 @@ class OmniRFDETR(nn.Module):
         zero-shot detection. This release does not supply a trained prompt adapter.
         """
         if self.prompt_head is None:
-            raise ValueError("Construct the model with prompts=True to encode text.")
+            raise ValueError(
+                "This model has no prompt head. Load a prompt-enabled model bundle to encode text."
+            )
         if not allow_untrained:
             raise ValueError("Text alignment is untrained in this release; use allow_untrained=True for a wiring demo.")
         if isinstance(labels, str) or not labels or any(not isinstance(s, str) or not s.strip() for s in labels):
@@ -561,7 +597,9 @@ class OmniRFDETR(nn.Module):
             ValueError: If prompts are disabled or the image batch has the wrong shape.
         """
         if self.prompt_head is None:
-            raise ValueError("Construct the model with prompts=True to encode queries.")
+            raise ValueError(
+                "This model has no prompt head. Load a prompt-enabled model bundle to encode queries."
+            )
         _, prompt_images = self._resolution_inputs(images)
         out, raw_features = self._frozen_forward(prompt_images, {"det"})
         center, extent = out["pred_boxes"].chunk(2, dim=-1)
@@ -598,17 +636,12 @@ class OmniRFDETR(nn.Module):
         """
         # Accept either "det" or a collection such as {"det", "seg"}. Do not silently
         # return untrained predictions for capabilities that have not been implemented.
-        tasks = {tasks} if isinstance(tasks, str) else set(tasks)
-        if not tasks or not tasks <= {"det", "seg", "depth", "prompt_det", "prompt_seg"}:
-            raise ValueError(
-                "Available tasks: 'det', 'seg', 'depth', 'prompt_det', 'prompt_seg'. Pose is not implemented."
-            )
+        tasks = _requested_tasks(tasks)
         if "depth" in tasks and self.depth_head is None:
             raise ValueError("Depth is not enabled; construct the model with depth=True.")
-        prompting = bool(tasks & {"prompt_det", "prompt_seg"})
+        prompting = bool(self._validate_prompt_request(tasks, support))
         if prompting:
-            if self.prompt_head is None or support is None:
-                raise ValueError("Prompt tasks require prompts=True and encoded support.")
+            assert self.prompt_head is not None and support is not None
             self._validate_support(support)
         elif support is not None:
             raise ValueError("Support was provided without requesting a prompt task.")
@@ -741,10 +774,25 @@ class OmniRFDETR(nn.Module):
                 outputs["prompt_masks"] = out_prompt["pred_masks"]
         return tuple(outputs[name] for name in tensor_path_names(tuple(paths)))
 
+    def _validate_prompt_request(self, tasks: set[str], support: PromptSupport | None) -> set[str]:
+        """Return requested prompt tasks after validating head and support availability."""
+        prompt_tasks = tasks & {"prompt_det", "prompt_seg"}
+        if prompt_tasks and hasattr(self, "prompt_head") and self.prompt_head is None:
+            raise ValueError(_PROMPT_HEAD_HINT)
+        if prompt_tasks and support is None:
+            raise ValueError(_PROMPT_SUPPORT_HINT)
+        return prompt_tasks
+
     def _validate_prototypes(self, prototypes: Tensor | None) -> None:
         """Validate a prompt prototype bank before running prompt tensor paths."""
-        if self.prompt_head is None or prototypes is None:
-            raise ValueError("Prompt paths require prompts=True and a prototypes tensor.")
+        if self.prompt_head is None:
+            raise ValueError(_PROMPT_HEAD_HINT)
+        if prototypes is None:
+            raise ValueError(
+                "Prompt paths require prepared prototypes. Build them with "
+                "support=prepare_text_support(bank.support(model), model.prompt_head) or "
+                "support=model.encode_support(images, boxes, labels)."
+            )
         if prototypes.ndim != 2 or int(prototypes.shape[0]) < 1:
             raise ValueError("Prototypes must be a nonempty [classes, dim] tensor.")
         if int(prototypes.shape[-1]) not in {SIGLIP_DIM, self.prompt_head.feature_dim}:
@@ -999,6 +1047,8 @@ class OmniRFDETR(nn.Module):
         probability in [0,1]; raw visual supports keep cosine scores and thresholds
         in [-1,1]. Download remote images explicitly before calling this method.
         """
+        tasks = _requested_tasks(tasks)
+        prompt_tasks = self._validate_prompt_request(tasks, support)
         if not 0 <= threshold <= 1:
             raise ValueError("threshold must be between 0 and 1.")
         calibrated = (
@@ -1016,9 +1066,7 @@ class OmniRFDETR(nn.Module):
             raise ValueError(
                 f"Use prompt_threshold in {range_message}, prompt_nms_iou in [0,1] and prompt_top_k >= 0."
             )
-        tasks = {tasks} if isinstance(tasks, str) else set(tasks)
         closed_tasks = tasks & {"det", "seg", "depth"}
-        prompt_tasks = tasks & {"prompt_det", "prompt_seg"}
         if getattr(self, "dual_resolution", False):
             image, tensor = self._prepare_image(image, resolution=self.closed_set_resolution)
             device = tensor.device
@@ -1069,7 +1117,7 @@ class OmniRFDETR(nn.Module):
                 if calibrated
                 else raw_scores.float()
             )
-            center, extent = prompt_outputs["pred_boxes"][0].split(2, dim=-1)
+            center, extent = prompt_outputs["pred_boxes"][0].chunk(2, dim=-1)
             boxes = torch.cat((center - extent / 2, center + extent / 2), dim=-1).clamp(0, 1)
             pixel_boxes = boxes * boxes.new_tensor([image.width, image.height] * 2)
             valid = torch.isfinite(pixel_boxes).all(-1) & (pixel_boxes[:, 2:] > pixel_boxes[:, :2]).all(-1)
@@ -1120,6 +1168,50 @@ class OmniRFDETR(nn.Module):
             result["depth"] = canonicalize_depth(depth.unsqueeze(0))[0].cpu()
         return result
 
+    @torch.inference_mode()
+    def predict_batch(
+        self,
+        images: Sequence[Image.Image | str | Path],
+        *,
+        tasks: Iterable[str] = ("det", "seg"),
+        threshold: float = 0.5,
+        support: PromptSupport | None = None,
+        prompt_threshold: float = 0.5,
+        prompt_top_k: int = 100,
+        prompt_nms_iou: float = 0.5,
+    ) -> list[dict[str, Any]]:
+        """Predict a sequence of images, returning one ``predict`` result per image.
+
+        Accepts the same options as :meth:`predict` and applies them identically to
+        each image. Results are ordered like ``images`` and are not pooled across
+        images.
+
+        Args:
+            images: PIL images or local image paths.
+            tasks: Canonical task names accepted by :meth:`predict`.
+            threshold: Detector score threshold in ``[0, 1]``.
+            support: Optional cached prompt support for prompt tasks.
+            prompt_threshold: Prompt score threshold for the chosen score space.
+            prompt_top_k: Maximum prompt detections per image.
+            prompt_nms_iou: Prompt NMS IoU threshold in ``[0, 1]``.
+
+        Returns:
+            A list with one prediction dictionary per input image.
+        """
+        task_tuple = (tasks,) if isinstance(tasks, str) else tuple(tasks)
+        return [
+            self.predict(
+                image,
+                tasks=task_tuple,
+                threshold=threshold,
+                support=support,
+                prompt_threshold=prompt_threshold,
+                prompt_top_k=prompt_top_k,
+                prompt_nms_iou=prompt_nms_iou,
+            )
+            for image in images
+        ]
+
     def prepare_image(self, image: Image.Image | str | Path) -> tuple[Image.Image, Tensor]:
         """Prepare one image at the primary input resolution as inference does."""
         return self._prepare_image(image, resolution=int(getattr(self, "input_resolution", self.config.resolution)))
@@ -1144,6 +1236,69 @@ class OmniRFDETR(nn.Module):
         size = self.config.resolution if resolution is None else int(resolution)
         tensor = tvf.normalize(tvf.resize(tensor, [size, size], antialias=False), self.means, self.stds)
         return image, tensor
+
+
+class _FrozenLoadLogFilter(logging.Filter):
+    """Drop expected frozen-backbone construction warnings from RF-DETR."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Return whether the record is unrelated to frozen-backbone loading."""
+        message = record.getMessage()
+        return not any(message.startswith(prefix) for prefix in _FROZEN_LOAD_WARNING_MESSAGES)
+
+
+@contextmanager
+def _quiet_frozen_load() -> Iterator[None]:
+    """Silence upstream jit deprecation and expected frozen-backbone load warnings."""
+    logger = logging.getLogger("rf-detr")
+    suppress = _FrozenLoadLogFilter()
+    logger.addFilter(suppress)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r".*torch\.jit\.script.*", category=FutureWarning)
+            warnings.filterwarnings(
+                "ignore", message=r"The platform model downloads requires.*", category=ImportWarning
+            )
+            warnings.filterwarnings("ignore", message=r"Using a different number of positional encodings.*")
+            warnings.filterwarnings("ignore", message=r"Using patch size \d+ instead of 14.*")
+            yield
+    finally:
+        logger.removeFilter(suppress)
+
+
+def _requested_tasks(tasks: Iterable[str]) -> set[str]:
+    """Normalize requested task names and reject unknown or empty sets."""
+    requested = {tasks} if isinstance(tasks, str) else set(tasks)
+    valid = ", ".join(TENSOR_PATHS)
+    if not requested:
+        raise ValueError(f"At least one task is required. Valid tasks: {valid}.")
+    unknown = requested - set(TENSOR_PATHS)
+    if unknown:
+        names = ", ".join(sorted(str(name) for name in unknown))
+        raise ValueError(f"Unknown task(s): {names}. Valid tasks: {valid}.")
+    return requested
+
+
+def _base_class_names(loaded: Any) -> tuple[str, ...]:
+    """Read the detector class vocabulary from the loaded RF-DETR wrapper."""
+    candidates: list[Any] = [getattr(loaded, "class_names", None)]
+    context = getattr(loaded, "model", None)
+    candidates.append(getattr(context, "class_names", None))
+    base = getattr(context, "model", None)
+    candidates.append(getattr(base, "class_names", None))
+    for names in candidates:
+        if isinstance(names, (list, tuple)) and all(isinstance(name, str) for name in names):
+            return tuple(names)
+    return ()
+
+
+def _class_mapping(names: Sequence[str], num_classes: int | None = None) -> dict[int, str]:
+    """Map detector label IDs to class names for COCO or custom vocabularies."""
+    if not names:
+        return {}
+    if tuple(names) == tuple(COCO_CLASS_NAMES) and (num_classes is None or num_classes > len(names)):
+        return {int(coco_id): name for coco_id, name in zip(sorted(COCO_CLASSES), names, strict=True)}
+    return dict(enumerate(names))
 
 
 def _dino_embeddings(base: nn.Module) -> nn.Module:
@@ -1177,11 +1332,12 @@ def _native_position_embeddings(
                         return resize_position_embeddings(value.detach().float(), patch_size, native_resolution)
     native_options = {key: value for key, value in options.items() if key != "resolution"}
     native_options["device"] = "cpu"
-    loaded = variants[variant](**native_options)
+    with _quiet_frozen_load():
+        loaded = variants[variant](**native_options)
     module = getattr(getattr(loaded, "model", None), "model", None) or loaded
     for name, parameter in module.named_parameters():
         if name.endswith("embeddings.position_embeddings"):
-            return parameter.detach().to(dtype=torch.float32).clone()
+            return cast(Tensor, parameter.detach().to(dtype=torch.float32).clone())
     raise ValueError("Could not locate native DINOv2 position embeddings.")
 
 

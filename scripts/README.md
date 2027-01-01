@@ -64,8 +64,8 @@ python scripts/benchmark_yolo_lvis.py --models yoloe-v8s --limit-samples 64 --ov
 
 ## Measure depth-table numbers
 
-`measure_depth_table.py` loads the released `omni-seg-nano-all` and
-`omni-seg-large-all` bundles, removes the prompt head so the measurement is
+`measure_depth_table.py` loads the released `omni-rf-detr-nano` and
+`omni-rf-detr-large` bundles, removes the prompt head so the measurement is
 depth-path only, and counts base + adapter parameters and FP32 weight size. On
 CUDA it also reports peak allocated/reserved VRAM for a B=1 depth forward and
 prints paste-ready LaTeX rows for Table 3. When the pinned teacher dependencies
@@ -80,8 +80,8 @@ python scripts/measure_depth_table.py --skip-teacher --skip-vram  # counts only,
 
 ## Measure non-destructive verification rows
 
-`measure_nondestructive_table.py` loads the released `omni-seg-nano-all` and
-`omni-seg-large-all` bundles together with each bundle's frozen `base.pt`. With
+`measure_nondestructive_table.py` loads the released `omni-rf-detr-nano` and
+`omni-rf-detr-large` bundles together with each bundle's frozen `base.pt`. With
 strict fp32 matmul precision it compares frozen `det`/`seg` tensors from the
 combined model against the unmodified base model (max abs diff), then compares
 depth outputs with folded and unfolded encoder-adapter weights (max abs and

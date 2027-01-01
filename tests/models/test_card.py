@@ -12,9 +12,9 @@ def _model_manifest() -> dict:
     return {
         "schema": 1,
         "kind": "omni-model-bundle",
-        "name": "omni-seg-large-all",
+        "name": "omni-rf-detr-large",
         "created_utc": "2026-01-01T00:00:00Z",
-        "links": {"github": GITHUB_URL, "huggingface": "https://huggingface.co/hinsonan/omni-seg-large-all"},
+        "links": {"github": GITHUB_URL, "huggingface": "https://huggingface.co/hinsonan/omni-rf-detr-large"},
         "license": "apache-2.0",
         "tags": ["open-vocabulary"],
         "model": {
@@ -143,11 +143,11 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     card = render_model_card(_model_manifest())
     assert "library_name: omni-rfdetr" in card
     assert GITHUB_URL in card
-    assert "https://huggingface.co/hinsonan/omni-seg-large-all" in card
+    assert "https://huggingface.co/hinsonan/omni-rf-detr-large" in card
     assert "pipeline_tag: image-segmentation" in card
     assert "# Omni-RF-DETR large" in card
     assert "# omni-rfdetr-large" not in card
-    assert "# omni-seg-large-all" not in card
+    assert "# omni-rf-detr-large" not in card
     assert '<img src="assets/omni-rfdetr-banner.png"' in card
     assert "One frozen RF-DETR base. Snap-on perception heads." in card
     assert card.index("assets/omni-rfdetr-banner.png") < card.index("# Omni-RF-DETR large")
@@ -221,7 +221,7 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     assert "omni train depth --images images" in card
     assert "load_model_bundle" in card
     assert "onnxruntime" in card
-    assert "hf download hinsonan/omni-seg-large-all" in card
+    assert "hf download hinsonan/omni-rf-detr-large" in card
     assert str(GITHUB_URL) in card
     assert "## Included adapter checkpoints" in card
     assert "### Depth adapter" in card

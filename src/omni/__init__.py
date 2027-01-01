@@ -8,14 +8,19 @@ from typing import Any
 
 __version__ = "0.1.0.dev0"
 _LAZY_EXPORTS = {
+    "DEFAULT_TEMPLATES": "omni.zero_shot.core.text",
     "LoadedModel": "omni.models.loader",
     "OmniRFDETR": "omni.models.rfdetr",
     "PromptSupport": "omni.models.prompts",
     "OmniDataset": "omni.depth.training.dataset",
+    "build_text_bank": "omni.zero_shot.core.text",
+    "format_predictions": "omni.models",
+    "label_names": "omni.models",
     "load_omni_model": "omni.models.loader",
     "load_omni_checkpoint": "omni.models.loader",
     "build_model_bundle": "omni.models.bundle",
     "load_model_bundle": "omni.models.bundle",
+    "prepare_text_support": "omni.models.prompts",
 }
 
 

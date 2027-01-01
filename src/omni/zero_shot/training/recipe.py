@@ -200,7 +200,7 @@ class ZeroShotRecipe:
         values.update(payload)
         if "template" in payload and "templates" not in payload:
             # A payload that only names one template must not silently keep the
-            # seven defaults: build_text_bank renders ``templates``.
+            # nine defaults: build_text_bank renders ``templates``.
             values["templates"] = (str(values["template"]),)
         raw_templates = values.get("templates")
         if isinstance(raw_templates, (list, tuple)):
