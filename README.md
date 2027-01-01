@@ -395,7 +395,7 @@ Held-out relative depth benchmarks. Values are AbsRel / δ1, with DA-2K pair acc
 
 What sets Omni apart for depth is efficiency on a shared backbone:
 - **No second large model:** Attaches a 6.82M-parameter depth adapter to the same frozen RF-DETR Seg base already serving detection, segmentation, and zero-shot/few-shot prompting, instead of running a separate 334.17M-parameter depth model alongside your detector.
-- **Lower VRAM footprint:** Shrinks the depth-path weights to 161.9 MB (`seg-nano`) or 172.5 MB (`seg-large`) in FP32 compared to 1,336.7 MB for `DA3MONO-LARGE` (~7.7x to 8.3x smaller), with one shared backbone across all tasks.
+- **Lower VRAM footprint:** Shrinks the depth-path weights to 164.1 MB (`seg-nano`) or 170.8 MB (`seg-large`) in FP32 compared to 1,336.7 MB for `DA3MONO-LARGE` (~8.15x and ~7.83x smaller), with one shared backbone across all tasks.
 - **Faster inference:** At the same 504px resolution on an RTX 5090, `seg-large` is ~1.9x faster at B=1 and ~2.6x higher throughput at B=16 in bf16 (~4.4x and ~5.1x in fp32).
 - **Strong accuracy retention:** Stays within 1.3 to 1.9 δ1 points of the teacher on NYUv2, KITTI, and DIODE (93.80% / 88.73% / 79.15%) and reaches 92.84% pair accuracy on DA-2K.
 
@@ -405,8 +405,8 @@ Depth-path weights in FP32. Omni totals include the frozen RF-DETR base; the ada
 
 | Model | Input | Total params | Depth adapter params | Weights (FP32) |
 |---|---:|---:|---:|---:|
-| `seg-nano` + depth adapter | 312 | 40.40M | 6.82M | 161.9 MB |
-| `seg-large` + depth adapter | 504 | 43.03M | 6.82M | 172.5 MB |
+| `seg-nano` + depth adapter | 312 | 41.02M | 6.82M | 164.1 MB |
+| `seg-large` + depth adapter | 504 | 42.69M | 6.82M | 170.8 MB |
 | `DA3MONO-LARGE` teacher | 504 | 334.17M | standalone | 1,336.7 MB |
 
 ### Throughput and latency
