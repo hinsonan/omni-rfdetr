@@ -71,15 +71,12 @@ ONNX exports provided. Code and released model bundles are at \url{https://githu
 \label{sec:intro}
 
 \subsection{Motivation}
-There is a lack of small, parameter-efficient models that can perform
-multiple tasks during inference time on edge hardware devices.
-Another issue is that there are not many open, permissive licenses for small
-zero-shot (open-vocabulary) detection and segmentation.
-Omni-RF-DETR was created to fill this gap and create a way to keep
-the original model's full capabilities and add non-destructive adapters
-that allow important computer vision tasks (relative inverse depth estimation,
-open-vocabulary detection/segmentation) to be done in one forward pass per task
-group.
+Small, parameter-efficient models that perform multiple tasks at inference
+time on edge hardware are scarce, and few with open, permissive licenses
+support zero-shot (open-vocabulary) detection and segmentation.
+Omni-RF-DETR fills this gap by keeping the original model's full capabilities
+and adding non-destructive adapters for relative inverse depth estimation and
+open-vocabulary detection/segmentation in one forward pass per task group.
 
 Omni-RF-DETR deploys two adapters to the frozen RF-DETR Seg base model. A
 \texttt{6.82M}-parameter depth adapter is attached to allow for relative inverse
@@ -99,25 +96,25 @@ detection and segmentation outputs remain bit-identical with the adapters
 attached.
 
 \subsection{Contributions}
-Omni-RF-DETR makes three contributions. The first one is our non-destructive
+Omni-RF-DETR makes three contributions. The first is a non-destructive
 adapter that adds relative inverse depth and open-vocabulary prompting for
-zero/few-shot detection and segmentation. This keeps the original base model
+zero/few-shot detection and segmentation while keeping the original base model
 frozen. Zero-shot detection is measured on OV-LVIS v1, while few-shot detection
 and prompted segmentation are evaluated qualitatively.
 
-Second, we provide training recipes for both branches. The depth training is
-done through distillation of \texttt{DA3MONO-LARGE}. Omni-RF-DETR \texttt{nano} comes within
+Second, we provide training recipes for both branches. Depth training
+distills \texttt{DA3MONO-LARGE}. Omni-RF-DETR \texttt{nano} comes within
 1.8 to 2.3 $\delta_1$ points of the \texttt{334M}-parameter teacher at
 $8.15\times$ smaller FP32 weights. Base-class-only LVIS prompt training
 reaches 19.20 generalized box AP and 16.77 novel-class AP on OV-LVIS v1 for
 \texttt{nano} (20.70 / 19.30 for \texttt{large}).
 
-Third, we verify that the adapters compose on one frozen backbone: closed-set
-detection and segmentation outputs remain bit-identical when the adapters are
-attached, and the joint detection, segmentation, and depth path runs at
-141.4 FPS forward-only on an RTX 5090.
+Third, the adapters compose on one frozen backbone: detection and
+segmentation outputs remain bit-identical, and the joint detection,
+segmentation, and depth path runs at 141.4 FPS forward-only on an RTX 5090.
 
-\input{fig/teaser}
+\clearpage
+{\setlength{\stripsep}{0pt}\input{fig/teaser}}
 \section{Related Work}
 \label{sec:related}
 
