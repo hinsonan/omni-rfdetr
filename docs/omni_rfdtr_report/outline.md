@@ -220,7 +220,7 @@
 
 ### 6.2 Prompt Head & ZSD Ablation
 
-- Source: `docs/zero-shot-ablation.md`
+- Source: repo run history and evaluation summaries under `runs/`
 - Key factors: resolution sweep, synonym mapping, federated negatives, mixup weight, logit-scale cap, rejected designs
 
 ### 6.3 Multi-Seed Variance `[TODO]`
@@ -257,4 +257,4 @@
 - A. Full provenance JSON fields & SHA-256 bundle layout
 - B. ONNX export signatures (`omni_rfdetr.onnx`, opset 17, dynamic batch)
 - C. Additional qualitative frames (indoor, outdoor, LVIS ZSD, few-shot)
-- D. Negative/rejected ZSD experiments (from `docs/zero-shot-ablation.md`)
+- D. Negative/rejected ZSD experiments (historical notes; no longer included in the repository)

@@ -139,7 +139,7 @@ out = model.predict(
 # Keys: prompt_boxes, prompt_scores, prompt_labels, prompt_query_ids, prompt_masks
 ```
 
-Zero-shot uses class names only; no support images or boxes required. Scores are calibrated probabilities when loaded from a trained bundle. See the [zero-shot guide](src/omni/zero_shot/README.md) and [ablation record](docs/zero-shot-ablation.md).
+Zero-shot uses class names only; no support images or boxes required. Scores are calibrated probabilities when loaded from a trained bundle. See the [zero-shot guide](src/omni/zero_shot/README.md).
 
 ### Few-shot / prompted
 
@@ -383,7 +383,7 @@ For context, locally reproduced on the same OV-LVIS test split (19,809 images, 1
 | YOLOE-v8 S / M / L | O365 + GoldG + GQA/Flickr | LVIS v1 val | 20.39 / 24.09 / 27.29 | 16.88 / 18.92 / 24.64 |
 | YOLOE-11 S / M / L | O365 + GoldG + GQA/Flickr | LVIS v1 val | 20.22 / 24.41 / 26.26 | 17.29 / 19.16 / 21.27 |
 
-All YOLO rows are local Ultralytics 8.4.268 runs at native 640 px (weights, prompts, NMS settings and per-model artifacts are documented in `docs/zero-shot-ablation.md`).
+All YOLO rows are local Ultralytics 8.4.268 runs at native 640 px (weights, prompts, NMS settings and per-model artifacts are produced by `scripts/benchmark_yolo_lvis.py`).
 
 On these local OV-LVIS numbers, `seg-nano` beats only **YOLO-Worldv2-S** (19.20 vs 17.38 AP) and trails YOLO-Worldv2-M/L and all YOLOE variants; `seg-large` beats **YOLO-Worldv2-S** and edges **YOLOE-v8-S** and **YOLOE-11-S** (20.70 vs 20.39 and 20.22 AP), while trailing YOLO-Worldv2-M/L (23.44/26.00) and YOLOE-v8/11-M/L (24.09–27.29). The comparison is not a like-for-like training budget: Omni trains only a **1.29M-parameter prompt head on LVIS base classes** with the RF-DETR backbone frozen, whereas YOLO-Worldv2 trains the full detector end-to-end on **Objects365 v1 + GoldG** and YOLOE trains end-to-end on **Objects365 v1 + GoldG + GQA/Flickr**.
 
@@ -392,7 +392,7 @@ What sets Omni apart is not raw open-vocabulary AP against larger standalone det
 - **Tiny adapter:** Adds zero-shot detection and segmentation through a 1.29M-parameter prompt head trained on LVIS base classes only.
 - **One bundle, multiple modes:** The same base and bundle also serve prompted/few-shot detection and segmentation and relative depth.
 
-See [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) for the full tables, protocol, resolution sweep, rejected ideas, and local YOLO-World/YOLOE benchmark details.
+The local OV-LVIS benchmark script and its run artifacts record the protocol, resolution, and per-model settings.
 
 ### Depth
 
@@ -594,7 +594,6 @@ omni model merge --out runs/model-bundles/omni-seg-large-all \
 | Model bundles, packaging, upload | [src/omni/models/README.md](src/omni/models/README.md) |
 | ONNX/TorchScript export and benchmarks | [src/omni/inference/README.md](src/omni/inference/README.md) |
 | Scripts, shard packing, environment variables | [scripts/README.md](scripts/README.md) |
-| Zero-shot ablation record | [docs/zero-shot-ablation.md](docs/zero-shot-ablation.md) |
 
 ## Credits and license
 

@@ -130,7 +130,7 @@ Homepage = "https://github.com/hinsonan/omni-rfdetr"
 Repository = "https://github.com/hinsonan/omni-rfdetr"
 Issues = "https://github.com/hinsonan/omni-rfdetr/issues"
 Changelog = "https://github.com/hinsonan/omni-rfdetr/blob/main/CHANGELOG.md"
-Documentation = "https://github.com/hinsonan/omni-rfdetr/blob/main/docs/model-architecture-plan.md"
+Documentation = "https://github.com/hinsonan/omni-rfdetr/blob/main/README.md"
 
 [tool.hatch.version]
 path = "src/omni/__init__.py"

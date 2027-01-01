@@ -334,19 +334,16 @@ aliases for federated `AP50` and `AP`. The separate `benchmarks.novel` block sco
 the rare-only vocabulary. Sample-limited runs and runs with image failures are
 partial evaluations.
 
-## Zero-shot ablation record
+## Zero-shot implementation history
 
-See [Zero-shot / OV-LVIS ablation record](../../../docs/zero-shot-ablation.md) for
-the historical negative results and external comparison tables. Removed
-experimental code (decoder adapters/LoRA and proposal sidecars) is documented
-there but is no longer part of the runtime or CLI.
+Earlier experimental decoder adapters/LoRA and proposal sidecars were removed and
+are no longer part of the runtime or CLI.
 
 The current implementation uses the prompt-head path: query-gated region/query
 fusion, query-to-text cross-attention, multi-level encoder fusion, a residual text
 adapter, learned per-template weighting, and the 9-template text bank (1.29M
-trainable parameters). See the top-level [README](../../../README.md#metrics) and
-[ablation record](../../../docs/zero-shot-ablation.md) for current `seg-nano`
-and `seg-large` metrics.
+trainable parameters). See the top-level [README](../../../README.md#metrics) for
+current `seg-nano` and `seg-large` metrics.
 
 ## Notebooks
 
