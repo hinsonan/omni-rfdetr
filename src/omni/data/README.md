@@ -99,7 +99,14 @@ omni data prepare lvis --name lvis-v1-ovd \
   --train-selection lvis/v1-train-full --val-fraction 0.02 --seed 42 \
   --eval-selection lvis/v1-val-full --generalized --storage symlink
 
-# Few-shot detection (K support images per novel class).
+# Few-shot detection (K support images per novel class; reuses coco/train-train-3500-seed42 above).
+cat <<'EOF' > novel-classes.txt
+wheel
+tire
+helmet
+EOF
+omni data fetch openimages --split train --role train --max-images 2000 --seed 42 \
+  --name train-novel-2000-seed42 --require-classes novel-classes.txt --accept-terms
 omni data prepare detection --protocol fsod --name oi-coco-5shot --shots 5 --seed 42 \
   --base-selection coco/train-train-3500-seed42 \
   --novel-selection openimages/train-novel-2000-seed42 --min-instances 20

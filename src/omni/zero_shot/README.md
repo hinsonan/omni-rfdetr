@@ -68,13 +68,29 @@ Build a detection dataset first (see [detection data README](../data/detection/R
 ```bash
 export OMNI_DATA_HOME="$PWD/omni-depth-pilot"
 
+# Zero-shot detection (official OV-LVIS v1: 866 base / 337 rare novel).
+omni data fetch lvis --root "$OMNI_DATA_HOME" --split train --role train --full \
+  --name v1-train-full --accept-terms
+omni data fetch lvis --root "$OMNI_DATA_HOME" --split val --role eval --full \
+  --name v1-val-full --accept-terms
 omni data prepare lvis --root "$OMNI_DATA_HOME" --name lvis-v1-ovd \
   --train-selection lvis/v1-train-full --val-fraction 0.02 --seed 42 \
   --eval-selection lvis/v1-val-full --generalized
 
+# Few-shot detection (10-shot build; 1, 2, 5 and 10 shots are nested subsets).
+cat <<'EOF' > novel-classes.txt
+wheel
+tire
+helmet
+EOF
+omni data fetch coco --root "$OMNI_DATA_HOME" --split train --role train \
+  --max-images 3500 --seed 42 --accept-terms
+omni data fetch openimages --root "$OMNI_DATA_HOME" --split train --role train \
+  --max-images 2000 --seed 42 --name train-novel-2000-seed42 \
+  --require-classes novel-classes.txt --accept-terms
 omni data prepare detection --root "$OMNI_DATA_HOME" --protocol fsod --name oi-coco-10shot --shots 10 \
-  --base-selection  coco/train-3500-seed42 \
-  --novel-selection openimages/train-5000-seed42 \
+  --base-selection  coco/train-train-3500-seed42 \
+  --novel-selection openimages/train-novel-2000-seed42 \
   --min-instances 20
 ```
 
@@ -103,7 +119,7 @@ datasets/detection/<name>/
 ## Train
 
 ```bash
-omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
+omni train detect --root "$OMNI_DATA_HOME" --dataset lvis-v1-ovd \
   --output "$OMNI_DATA_HOME/runs/detection/zsd" \
   --variant seg-nano --epochs 10 --batch-size 8 --precision auto
 ```
@@ -131,8 +147,8 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 | `--dry-run` | Validate indexes and image receipts; writes nothing |
 
 ```bash
-omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd --dry-run
-omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
+omni train detect --root "$OMNI_DATA_HOME" --dataset lvis-v1-ovd --dry-run
+omni train detect --root "$OMNI_DATA_HOME" --dataset lvis-v1-ovd \
   --output "$OMNI_DATA_HOME/runs/detection/smoke" --epochs 1 --limit-batches 20
 ```
 
@@ -140,12 +156,12 @@ omni train detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
 
 ```bash
 # Zero-shot: novel text bank only.
-omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
+omni eval detect --root "$OMNI_DATA_HOME" --dataset lvis-v1-ovd \
   --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/checkpoints/best_model/best_model.pt" \
   --mode zsd --output "$OMNI_DATA_HOME/runs/eval/zsd"
 
 # Base sanity check on the validation split.
-omni eval detect --root "$OMNI_DATA_HOME" --dataset oi-coco-zsd \
+omni eval detect --root "$OMNI_DATA_HOME" --dataset lvis-v1-ovd \
   --checkpoint "$OMNI_DATA_HOME/runs/detection/zsd/checkpoints/best_model/best_model.pt" \
   --mode standard --output "$OMNI_DATA_HOME/runs/eval/standard"
 

@@ -500,7 +500,7 @@ class OmniRFDETR(nn.Module):
         else:
             features = torch.cat(vectors)
             prototypes = torch.stack([features[[name == label for name in names]].mean(0) for label in classes])
-        if space == "siglip2":
+        if space == "siglip2" and getattr(self, "prompt_logit_scale", None) is None:
             warnings.warn("The region adapter is randomly initialized unless you loaded trained weights.", stacklevel=2)
         return PromptSupport(
             classes,

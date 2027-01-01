@@ -198,7 +198,8 @@ tire
 helmet
 EOF
 
-# 2. Fetch novel-class images and publish a nested 5-shot split.
+# 2. Fetch base COCO and novel-class Open Images selections, then publish a nested 5-shot split.
+omni data fetch coco --split train --role train --max-images 3500 --seed 42 --accept-terms
 omni data fetch openimages --split train --role train --max-images 2000 --seed 42 \
   --name train-novel-2000-seed42 --require-classes novel-classes.txt --accept-terms
 
