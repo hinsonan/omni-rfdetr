@@ -38,7 +38,7 @@ manual sequence above.
 **Metadata**
 
 - Title: Omni-RF-DETR: Parameter-Efficient Multi-Task Adaptation of Frozen RF-DETR for Zero/Few-Shot Detection and Relative Inverse Depth Estimation
-- Authors: Andrew Hinson (Independent Researcher; Adjunct Instructor, Freed-Hardeman University)
+- Authors: Andrew Hinson (Independent Researcher and Engineer)
 - Primary: `cs.CV`
 - Cross-lists: `cs.LG`, `cs.AI`
 - Comments: `12 pages, 9 figures, 10 tables. Technical report. Code: https://github.com/hinsonan/omni-rfdetr`
@@ -52,8 +52,9 @@ Plain-text abstract for the submission form:
 If the submission form asks for an endorsement in a cross-listed category, drop
 that cross-list and submit `cs.CV` only.
 
-The prepared upload archive and metadata sheet are in `arxiv/`:
-`arxiv/omni-rfdetr-arxiv-source.tar.gz` and `arxiv/arxiv-metadata.md`.
+The prepared upload archive and metadata sheet are in `arxiv/` (local only,
+ignored by git): `arxiv/omni-rfdetr-arxiv-source.tar.gz` and
+`arxiv/arxiv-metadata.md`.
 
 **Upload contents** (arXiv compiles the PDF from source):
 
