@@ -282,9 +282,8 @@ def _print_report(records: list[dict[str, Any]], args: argparse.Namespace, devic
             latex_label = r"\texttt{DA3MONO-LARGE} teacher"
             adapter = r"standalone"
         else:
-            # e.g. "Omni-RF-DETR nano + depth adapter"
-            name = label.split(" + ")[0]
-            latex_label = r"Omni-RF-DETR \texttt{" + name.removeprefix("Omni-RF-DETR ") + r"} + depth adapter"
+            # e.g. "seg-nano + depth adapter"
+            latex_label = r"\texttt{" + label.split(" + ")[0] + r"} + depth adapter"
             adapter = _fmt_params(record["adapter_params"])
         print(
             f"{latex_label} & {record['input']} & {_fmt_params(record['total_params'])} & {adapter} "
@@ -303,7 +302,7 @@ def main() -> int:
 
     records: list[dict[str, Any]] = []
     nano_record, _ = _omni_row(
-        "Omni-RF-DETR nano + depth adapter",
+        "seg-nano + depth adapter",
         args.nano_bundle,
         device,
         args.precision,
@@ -314,7 +313,7 @@ def main() -> int:
     records.append(nano_record)
 
     large_record, large_model = _omni_row(
-        "Omni-RF-DETR large + depth adapter",
+        "seg-large + depth adapter",
         args.large_bundle,
         device,
         args.precision,

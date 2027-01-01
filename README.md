@@ -389,14 +389,14 @@ Held-out relative depth benchmarks. Values are AbsRel / δ1, with DA-2K pair acc
 
 | Model | Input | NYUv2 | KITTI | DIODE | DA-2K Pair Acc |
 |---|---:|---:|---:|---:|---:|
-| Omni-RF-DETR nano + depth adapter | 312 | 0.0753 / 93.38% | 0.1019 / 87.73% | 0.2429 / 78.75% | 90.57% |
-| Omni-RF-DETR large + depth adapter | 504 | 0.0718 / 93.80% | 0.0966 / 88.73% | 0.2365 / 79.15% | 92.84% |
+| `seg-nano` + depth adapter | 312 | 0.0753 / 93.38% | 0.1019 / 87.73% | 0.2429 / 78.75% | 90.57% |
+| `seg-large` + depth adapter | 504 | 0.0718 / 93.80% | 0.0966 / 88.73% | 0.2365 / 79.15% | 92.84% |
 | `DA3MONO-LARGE` teacher | 504 | 0.0592 / 95.17% | 0.0877 / 89.99% | 0.2244 / 81.05% | 95.89% |
 
 What sets Omni apart for depth is efficiency on a shared backbone:
 - **No second large model:** Attaches a 6.82M-parameter depth adapter to the same frozen RF-DETR Seg base already serving detection, segmentation, and zero-shot/few-shot prompting, instead of running a separate 334.17M-parameter depth model alongside your detector.
-- **Lower VRAM footprint:** Shrinks the depth-path weights to 164.1 MB (Omni-RF-DETR nano) or 170.8 MB (Omni-RF-DETR large) in FP32 compared to 1,336.7 MB for `DA3MONO-LARGE` (~8.15x and ~7.83x smaller), with one shared backbone across all tasks.
-- **Faster inference:** At the same 504px resolution on an RTX 5090, Omni-RF-DETR large is ~1.9x faster at B=1 and ~2.6x higher throughput at B=16 in bf16 (~4.4x and ~5.1x in fp32).
+- **Lower VRAM footprint:** Shrinks the depth-path weights to 164.1 MB (`seg-nano`) or 170.8 MB (`seg-large`) in FP32 compared to 1,336.7 MB for `DA3MONO-LARGE` (~8.15x and ~7.83x smaller), with one shared backbone across all tasks.
+- **Faster inference:** At the same 504px resolution on an RTX 5090, `seg-large` is ~1.9x faster at B=1 and ~2.6x higher throughput at B=16 in bf16 (~4.4x and ~5.1x in fp32).
 - **Strong accuracy retention:** Stays within 1.3 to 1.9 δ1 points of the teacher on NYUv2, KITTI, and DIODE (93.80% / 88.73% / 79.15%) and reaches 92.84% pair accuracy on DA-2K.
 
 ### Model size
@@ -405,8 +405,8 @@ Depth-path weights in FP32. Omni totals include the frozen RF-DETR base; the ada
 
 | Model | Input | Total params | Depth adapter params | Weights (FP32) |
 |---|---:|---:|---:|---:|
-| Omni-RF-DETR nano + depth adapter | 312 | 41.02M | 6.82M | 164.1 MB |
-| Omni-RF-DETR large + depth adapter | 504 | 42.69M | 6.82M | 170.8 MB |
+| `seg-nano` + depth adapter | 312 | 41.02M | 6.82M | 164.1 MB |
+| `seg-large` + depth adapter | 504 | 42.69M | 6.82M | 170.8 MB |
 | `DA3MONO-LARGE` teacher | 504 | 334.17M | standalone | 1,336.7 MB |
 
 ### Throughput and latency
@@ -430,10 +430,10 @@ Prepared-text-bank `prompt_det` path:
 
 | Model | Input | Precision | Latency B=1 (ms) | Throughput B=1 (img/s) | Throughput B=16 (img/s) |
 |---|---:|---|---:|---:|---:|
-| Omni-RF-DETR nano | 312 | fp32 | 3.65 | 271.1 | 539.0 |
-| Omni-RF-DETR nano | 312 | bf16 | 4.26 | 230.7 | 822.8 |
-| Omni-RF-DETR large | 504 | fp32 | 6.64 | 151.0 | 197.4 |
-| Omni-RF-DETR large | 504 | bf16 | 4.72 | 209.4 | 310.6 |
+| `seg-nano` | 312 | fp32 | 3.65 | 271.1 | 539.0 |
+| `seg-nano` | 312 | bf16 | 4.26 | 230.7 | 822.8 |
+| `seg-large` | 504 | fp32 | 6.64 | 151.0 | 197.4 |
+| `seg-large` | 504 | bf16 | 4.72 | 209.4 | 310.6 |
 | `DA3MONO-LARGE` | 504 | fp32 | 28.99 | 34.5 | 38.8 |
 | `DA3MONO-LARGE` | 504 | bf16 | 9.06 | 110.4 | 119.4 |
 
