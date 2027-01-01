@@ -17,12 +17,12 @@ For full flag references and internals, see [src/omni/depth/training/README.md](
 
 Pick a starting point by dataset size and GPU:
 
-| Task | Dataset size | Variant | Epochs | Batch x Accum | LR | Notes |
+| Task | Dataset size | Model | Epochs | Batch x Accum | LR | Notes |
 |---|---|---|---:|---:|---:|---|
-| Depth | 500 to 5k images | `seg-nano` (312px) | 10 to 20 | 4 x 4 | `2e-4` | Good on 16 GB GPUs |
-| Depth | 50k+ images | `seg-nano` or `seg-large` | 20 to 30 | 4 x 4 | `2e-4` | Warm cache first with `omni data cache fill` |
-| Zero-shot | 5k to 20k images | `seg-nano` (576px) | 10 | 8 x 1 | `1e-3` | Uses `zsd-adapt.yaml` defaults |
-| Zero-shot | OV-LVIS full (97k) | `seg-large` (504px) | 20 | 8 x 1 | `1e-3` | Matches the released `seg-large` recipe |
+| Depth | 500 to 5k images | Omni-RF-DETR nano (312px) | 10 to 20 | 4 x 4 | `2e-4` | Good on 16 GB GPUs |
+| Depth | 50k+ images | Omni-RF-DETR nano or Omni-RF-DETR large | 20 to 30 | 4 x 4 | `2e-4` | Warm cache first with `omni data cache fill` |
+| Zero-shot | 5k to 20k images | Omni-RF-DETR nano (576px) | 10 | 8 x 1 | `1e-3` | Uses `zsd-adapt.yaml` defaults |
+| Zero-shot | OV-LVIS full (97k) | Omni-RF-DETR large (504px) | 20 | 8 x 1 | `1e-3` | Matches the released Omni-RF-DETR large recipe |
 
 Default configs live in:
 - Depth: `src/omni/depth/training/configs/da-adapt.yaml`

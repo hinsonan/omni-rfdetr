@@ -416,11 +416,11 @@ button.code-mini, a.code-mini { text-decoration: none; }
       <div class="grid g4" style="margin-bottom:16px">
         <div class="card">
           <div class="metric" style="color:var(--green)">20.70</div>
-          <div class="metric-label">seg-large · 504px · LVIS Gen AP</div>
+          <div class="metric-label">Omni-RF-DETR large · 504px · LVIS Gen AP</div>
         </div>
         <div class="card">
           <div class="metric" style="color:var(--cyan)">15.85</div>
-          <div class="metric-label">seg-large · generalized APr (rare classes)</div>
+          <div class="metric-label">Omni-RF-DETR large · generalized APr (rare classes)</div>
         </div>
         <div class="card">
           <div class="metric" style="color:var(--purple)">1.29M</div>
@@ -462,9 +462,9 @@ button.code-mini, a.code-mini { text-decoration: none; }
             <li><strong>v13:</strong> current prompt-head core — query-gated region/query fusion + zero-init query→text cross-attention + 9 templates. 912,609 params.</li>
             <li><strong>v15:</strong> three zero-init upgrades — multi-level encoder fusion, cached text adapter, template weighting. 1,286,626 params. At 312px it did not beat v13 generalized AP, but improved novel-only AP.</li>
             <li><strong>v16:</strong> same v15 recipe at <strong>648px</strong>; <strong>19.09 Gen AP / 15.45 APr</strong>, nominal max by +0.03 but more expensive.</li>
-            <li><strong>v17 576px (5-epoch):</strong> completed seg-nano resolution sweep found <strong>576px</strong> is the cost/accuracy knee — <strong>19.06 Gen AP / 15.37 APr / 17.13 novel AP</strong>, ~20% lower training/VRAM than 648px. 720px plateaued/regressed.</li>
-            <li><strong>v18 seg-large 504px:</strong> same recipe on the frozen Seg-large base at native 504px; the 5-epoch run reached <strong>19.48 Gen AP / 13.13 APr / 17.90 novel AP</strong>.</li>
-            <li><strong>20-epoch follow-up (current best):</strong> retraining at 20 epochs lifted the <strong>seg-large 504px</strong> checkpoint to <strong>20.70 Gen AP / 15.85 APr / 19.30 novel AP</strong> (base-val mAP50 40.42 at epoch 16). Seg-nano 576px reached 19.20 Gen AP / 13.98 APr / 16.77 novel AP; longer training helped seg-large broadly.</li>
+            <li><strong>v17 576px (5-epoch):</strong> completed Omni-RF-DETR nano resolution sweep found <strong>576px</strong> is the cost/accuracy knee — <strong>19.06 Gen AP / 15.37 APr / 17.13 novel AP</strong>, ~20% lower training/VRAM than 648px. 720px plateaued/regressed.</li>
+            <li><strong>v18 Omni-RF-DETR large 504px:</strong> same recipe on the frozen RF-DETR Seg-large base at native 504px; the 5-epoch run reached <strong>19.48 Gen AP / 13.13 APr / 17.90 novel AP</strong>.</li>
+            <li><strong>20-epoch follow-up (current best):</strong> retraining at 20 epochs lifted the <strong>Omni-RF-DETR large 504px</strong> checkpoint to <strong>20.70 Gen AP / 15.85 APr / 19.30 novel AP</strong> (base-val mAP50 40.42 at epoch 16). Omni-RF-DETR nano 576px reached 19.20 Gen AP / 13.98 APr / 16.77 novel AP; longer training helped Omni-RF-DETR large broadly.</li>
           </ul>
           <div class="callout" style="margin-top:13px">
             Negative results are part of the design: decoder adapters, LoRA and proposal sidecars were all
@@ -1026,7 +1026,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
           <div class="eq">
             <span class="line"><span class="lbl">calibrate</span><var>z</var><sub>q,c</sub> = exp(<var>τ</var>) <var>S</var><sub>q,c</sub> + <var>β</var>, &nbsp; <var>p</var><sub>q,c</sub> = σ(<var>z</var><sub>q,c</sub>) = 1 / (1 + exp(−<var>z</var><sub>q,c</sub>))</span>
           </div>
-          <p class="why"><strong>What the equation says.</strong> Multiply each cosine score by a learned temperature <code>exp(τ)</code>, add a learned bias <var>β</var>, and pass the result (the logit <var>z</var><sub>q,c</sub>) through sigmoid to get a probability <var>p</var><sub>q,c</sub> ∈ (0, 1). v17 576px learned <code>logit_scale τ = 3.34509254</code> (so <code>exp(τ) ≈ 28.36</code>) and <code>logit_bias β = −4.58951</code> for the 20-epoch <code>seg-large</code> 504px checkpoint. <code>calibrate_prompt_scores</code> is the single shared implementation used by <code>decode_query_scores</code> and <code>OmniRFDETR.predict</code>; raw visual supports remain cosine scores.</p>
+          <p class="why"><strong>What the equation says.</strong> Multiply each cosine score by a learned temperature <code>exp(τ)</code>, add a learned bias <var>β</var>, and pass the result (the logit <var>z</var><sub>q,c</sub>) through sigmoid to get a probability <var>p</var><sub>q,c</sub> ∈ (0, 1). v17 576px learned <code>logit_scale τ = 3.34509254</code> (so <code>exp(τ) ≈ 28.36</code>) and <code>logit_bias β = −4.58951</code> for the 20-epoch Omni-RF-DETR large 504px checkpoint. <code>calibrate_prompt_scores</code> is the single shared implementation used by <code>decode_query_scores</code> and <code>OmniRFDETR.predict</code>; raw visual supports remain cosine scores.</p>
           <p class="why"><strong>Why it helps.</strong></p>
           <ul class="why-list">
             <li><strong>Temperature sharpens ranking:</strong> exp(<var>τ</var>) stretches cosine differences (e.g. 0.2 vs 0.3) so the sigmoid can separate them cleanly.</li>
@@ -1118,7 +1118,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
 
         <div class="card">
           <div class="btn-row" style="justify-content:space-between;margin-bottom:8px">
-            <h3 style="margin:0">Template weights · v18 20-epoch seg-large 504px checkpoint <button class="btn code-mini code-link" data-code="prompts_template_weighter">view code</button></h3>
+            <h3 style="margin:0">Template weights · v18 20-epoch Omni-RF-DETR large 504px checkpoint <button class="btn code-mini code-link" data-code="prompts_template_weighter">view code</button></h3>
             <div class="btn-row">
               <button class="btn active" id="tmpl-learned">Learned v18 20-ep</button>
               <button class="btn" id="tmpl-uniform">Plain average</button>
@@ -1136,7 +1136,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
         </div>
         <div class="card flat">
           <h3>Why templates help</h3>
-          <p class="small muted">A single phrase like “a photo of a {class}” is a brittle prompt. Multiple phrasings average out wording noise. the retained v18 20-epoch seg-large model learned to emphasize certain templates strongly instead of weighting all 9 equally.</p>
+          <p class="small muted">A single phrase like “a photo of a {class}” is a brittle prompt. Multiple phrasings average out wording noise. the retained v18 20-epoch Omni-RF-DETR large model learned to emphasize certain templates strongly instead of weighting all 9 equally.</p>
         </div>
         <div class="card flat">
           <h3>Why synonyms help</h3>
@@ -1221,7 +1221,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
             <tr><td>Regularizers</td><td>federated negatives 64, max logit scale 3.55, mixup weight 0.5, synonyms</td><td>Tier-1 OVD recipe</td></tr>
             <tr><td>Selection</td><td>base validation mAP50 only</td><td>Never select on held-out LVIS novelty benchmarks</td></tr>
             <tr><td>Scale / bias init</td><td>log temp init log(1/0.07), bias −4.6</td><td>Learn stable sigmoid calibration</td></tr>
-            <tr><td>20-epoch follow-up</td><td>same recipe, --epochs 20, early-stopping patience 5</td><td>Best seg-large epoch 16 (base-val mAP50 40.42)</td></tr>
+            <tr><td>20-epoch follow-up</td><td>same recipe, --epochs 20, early-stopping patience 5</td><td>Best Omni-RF-DETR large epoch 16 (base-val mAP50 40.42)</td></tr>
           </tbody>
         </table>
         <div class="callout warn" style="margin-top:12px"><strong>Selection hygiene:</strong> checkpoints are selected only by mAP50 on a validation split carved from the training data (<code>valid.jsonl</code>), never by novel-class AP or held-out LVIS/KITTI/NYUv2/DA-2K/DIODE metrics.</div>
@@ -1236,8 +1236,8 @@ button.code-mini, a.code-mini { text-decoration: none; }
 
       <div class="grid g2">
         <div class="card">
-          <h3>Calibration explorer · v18 20-epoch seg-large 504px defaults <button class="btn code-mini code-link" data-code="prompts_calibrate">view calibration code</button></h3>
-          <p class="small muted">A raw score is cosine similarity in [−1,1]. Calibration uses <code>sigmoid(exp(scale) · cosine + bias)</code>. v18 20-epoch seg-large 504px learned raw <code>logit_scale = 3.345</code> (temperature ≈ 28.36) and <code>bias = −4.590</code>. LVIS eval thresholds calibrated probabilities at 0.001 and keeps at most 300 detections after NMS.</p>
+          <h3>Calibration explorer · v18 20-epoch Omni-RF-DETR large 504px defaults <button class="btn code-mini code-link" data-code="prompts_calibrate">view calibration code</button></h3>
+          <p class="small muted">A raw score is cosine similarity in [−1,1]. Calibration uses <code>sigmoid(exp(scale) · cosine + bias)</code>. v18 20-epoch Omni-RF-DETR large 504px learned raw <code>logit_scale = 3.345</code> (temperature ≈ 28.36) and <code>bias = −4.590</code>. LVIS eval thresholds calibrated probabilities at 0.001 and keeps at most 300 detections after NMS.</p>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px">
             <div class="control">
               <label><span>cosine</span><output id="cal-cos-out">0.35</output></label>
@@ -1284,7 +1284,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
       <div class="card" style="margin-top:14px">
         <div class="btn-row" style="justify-content:space-between;align-items:center">
           <div>
-            <h3 style="margin:0">What the metrics mean · v18 20-epoch seg-large @ 504px <button class="btn code-mini code-link" data-code="eval_score">view score_banks code</button></h3>
+            <h3 style="margin:0">What the metrics mean · v18 20-epoch Omni-RF-DETR large @ 504px <button class="btn code-mini code-link" data-code="eval_score">view score_banks code</button></h3>
             <div class="small muted">LVIS federated box AP on full LVIS v1 val, max_dets=300</div>
           </div>
           <div class="metric-tabs">
@@ -1351,7 +1351,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
             <li><strong>Larger decoder residuals didn't help:</strong> rank 64 slightly helped; 128–1024 did not.</li>
             <li><strong>LoRA's extra 399k params didn't pay off:</strong> v12 did not beat v13 generalized AP/APr.</li>
             <li><strong>Sidecars failed because candidate quality and background supervision were wrong:</strong> more boxes created more false-positive surfaces.</li>
-            <li><strong>Resolution was the biggest lever:</strong> 312→576/648 lifted v15 from 15.93 to ~19.1 Gen AP; later seg-large 504px + 20 epochs reached 20.70.</li>
+            <li><strong>Resolution was the biggest lever:</strong> 312→576/648 lifted v15 from 15.93 to ~19.1 Gen AP; later Omni-RF-DETR large 504px + 20 epochs reached 20.70.</li>
           </ul>
         </div>
       </div>
@@ -1361,7 +1361,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
     <section class="section" id="resolution">
       <div class="kicker">Compute vs accuracy</div>
       <h2 class="title">Resolution explorer</h2>
-      <p class="lede">Resolution is the highest-leverage non-longer-training change measured so far. It also scales the frozen encoder's tokens, latency, and activation memory. The same-recipe seg-nano 5-epoch sweep from 312 to 720px is complete: <strong>576px is the cost/accuracy knee</strong>, 648px is the nominal max by +0.03 Gen AP, and 720px is past the plateau. The later 20-epoch seg-large 504px run reached 20.70 Gen AP / 15.85 APr outside this seg-nano sweep.</p>
+      <p class="lede">Resolution is the highest-leverage non-longer-training change measured so far. It also scales the frozen encoder's tokens, latency, and activation memory. The same-recipe Omni-RF-DETR nano 5-epoch sweep from 312 to 720px is complete: <strong>576px is the cost/accuracy knee</strong>, 648px is the nominal max by +0.03 Gen AP, and 720px is past the plateau. The later 20-epoch Omni-RF-DETR large 504px run reached 20.70 Gen AP / 15.85 APr outside this Omni-RF-DETR nano sweep.</p>
 
       <div class="grid g2">
         <div class="card">
@@ -1402,7 +1402,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
           <div class="divider"></div>
           <h4>Why cost grows</h4>
           <p class="small muted">Patch 12 turns an R×R image into (R/12)² tokens: 676 at 312, 2,304 at 576, 2,916 at 648, 3,600 at 720. Encoder attention is superlinear in tokens; decoder queries, prompt head, cosine scoring, and cached text are mostly constant. Inference weights are small (~140 MB FP32 base + ~5 MB head); activations dominate variable VRAM.</p>
-          <p class="small muted">*648px wall time includes the earlier interrupted attempt resumed from epoch 1; per-epoch time is ~640 s. 20-epoch seg-nano 576px and seg-large 504px ran concurrently at ~14.3 min/epoch with the same peak training VRAM; seg-large 504px reached 20.70 Gen AP / 15.85 APr with base-val mAP50 40.42 at epoch 16.</p>
+          <p class="small muted">*648px wall time includes the earlier interrupted attempt resumed from epoch 1; per-epoch time is ~640 s. 20-epoch Omni-RF-DETR nano 576px and Omni-RF-DETR large 504px ran concurrently at ~14.3 min/epoch with the same peak training VRAM; Omni-RF-DETR large 504px reached 20.70 Gen AP / 15.85 APr with base-val mAP50 40.42 at epoch 16.</p>
           <div class="callout warn" style="margin-top:10px"><strong>Clean full-model inference latency/VRAM is still pending</strong> (the training sweep is complete). Earlier base-only FP32 batch-8 smoke at 648px was ~9.7 ms/image; do not treat that as the final full-model number.</div>
           <div class="callout good" style="margin-top:10px"><strong>Knee: 576px.</strong> It nearly ties 648px on Gen AP (19.06 vs 19.09) with ~19% less training time, ~20% less peak VRAM, higher novel-only AP (17.13 vs 16.73) and higher base-val mAP50 (38.01 vs 37.80). 720px regressed to 18.94 Gen AP / 14.60 APr at ~65 min and 8.94 GB — not worth it.</div>
         </div>
@@ -1461,9 +1461,9 @@ button.code-mini, a.code-mini { text-decoration: none; }
           <h3>Result files &amp; docs</h3>
           <ul class="clean">
             <li><a href="../src/omni/zero_shot/README.md">src/omni/zero_shot/README.md</a> — CLI and method reference.</li>
-            <li><code>runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20</code> — primary 20-epoch seg-large 504px checkpoint (20.70 Gen AP).</li>
+            <li><code>runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20</code> — primary 20-epoch Omni-RF-DETR large 504px checkpoint (20.70 Gen AP).</li>
             <li><code>runs/eval/lvis-v1-ovd-v18-seg-large-res504-prompt-head-e20-zsd/summary.json</code> — primary metrics and provenance.</li>
-            <li><code>runs/detection/lvis-v1-ovd-v17-res576-prompt-head-e20</code> — 20-epoch seg-nano 576px alternative (19.20 Gen AP).</li>
+            <li><code>runs/detection/lvis-v1-ovd-v17-res576-prompt-head-e20</code> — 20-epoch Omni-RF-DETR nano 576px alternative (19.20 Gen AP).</li>
             <li><code>runs/detection/lvis-v1-ovd-v18-seg-large-res504-prompt-head</code> and <code>runs/detection/lvis-v1-ovd-v17-res576-prompt-head</code> — retained 5-epoch checkpoints for schedule comparison.</li>
             <li><code>runs/eval/lvis-v1-ovd-v17-res576-prompt-head-e20-zsd/summary.json</code>, <code>runs/eval/lvis-v1-ovd-v17-res576-prompt-head-zsd/summary.json</code> and <code>runs/eval/lvis-v1-ovd-v18-seg-large-res504-prompt-head-zsd/summary.json</code> — additional eval summaries.</li>
             <li><code>notebooks/zero-shot-inference.ipynb</code> and <code>notebooks/zero-shot-comparison.ipynb</code> — open-vocabulary inference and side-by-side comparison.</li>
@@ -1481,7 +1481,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
     <!-- NANO & LARGE ARCHITECTURE GRAPHS -->
     <section class="section" id="models-graph">
       <div class="kicker">Architecture comparison</div>
-      <h2 class="title">seg-nano &amp; seg-large model graphs</h2>
+      <h2 class="title">Omni-RF-DETR nano &amp; large model graphs</h2>
       <p class="lede">
         Both released bundles wrap a frozen <strong>RF-DETR Seg</strong> backbone and attach two independent sibling heads:
         a <strong>6.82M-param depth adapter</strong> (encoder side-stream + DA-V2 Small DPT decoder) and a
@@ -1491,14 +1491,14 @@ button.code-mini, a.code-mini { text-decoration: none; }
 
       <div class="btn-row" style="margin-bottom:14px" id="variant-tabs">
         <button class="btn active" data-variant="both">Side by side</button>
-        <button class="btn" data-variant="nano">seg-nano (576 / 312px)</button>
-        <button class="btn" data-variant="large">seg-large (504 / 504px)</button>
+        <button class="btn" data-variant="nano">Omni-RF-DETR nano (576 / 312px)</button>
+        <button class="btn" data-variant="large">Omni-RF-DETR large (504 / 504px)</button>
       </div>
 
       <div class="grid g2" id="variant-graphs">
         <!-- NANO GRAPH -->
         <div class="card" data-vcard="nano">
-          <h3><span>seg-nano</span> <span class="tag frozen">100 queries</span> <span class="tag trainable">576px det/prompt · 312px depth</span></h3>
+          <h3><span>Omni-RF-DETR nano</span> <span class="tag frozen">100 queries</span> <span class="tag trainable">576px det/prompt · 312px depth</span></h3>
           <svg viewBox="0 0 560 400" width="100%" style="display:block;margin-top:8px">
             <defs>
               <marker id="ar-n" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -1571,7 +1571,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
 
         <!-- LARGE GRAPH -->
         <div class="card" data-vcard="large">
-          <h3><span>seg-large</span> <span class="tag frozen">200 queries</span> <span class="tag trainable">504px det/prompt &amp; depth</span></h3>
+          <h3><span>Omni-RF-DETR large</span> <span class="tag frozen">200 queries</span> <span class="tag trainable">504px det/prompt &amp; depth</span></h3>
           <svg viewBox="0 0 560 400" width="100%" style="display:block;margin-top:8px">
             <defs>
               <marker id="ar-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -1649,8 +1649,8 @@ button.code-mini, a.code-mini { text-decoration: none; }
           <thead>
             <tr style="border-bottom:1px solid var(--line);color:var(--muted);text-align:left">
               <th style="padding:8px">Metric / spec</th>
-              <th style="padding:8px">seg-nano</th>
-              <th style="padding:8px">seg-large</th>
+              <th style="padding:8px">Omni-RF-DETR nano</th>
+              <th style="padding:8px">Omni-RF-DETR large</th>
               <th style="padding:8px">DA3MONO-LARGE teacher</th>
             </tr>
           </thead>
@@ -1716,7 +1716,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
           <li><strong>Corpus:</strong> 216,270 RGB images (205,455 train / 10,815 validation holdout), no shipped labels.</li>
           <li><strong>Teacher:</strong> <code>DA3MONO-LARGE</code> at <code>bf16</code>, <code>da3-upper-bound-504</code>, sky threshold <code>0.3</code>, commit <code>3d835ec1</code>.</li>
           <li><strong>Recipe:</strong> <code>da-adapt-v3.yaml</code>, 30 epochs, <code>batch_size=8 × accumulation=2</code>, <code>lr=2e-4</code> (<code>lr_preserve=4e-5</code>), <code>ema_decay=0.9995</code>, selected by <code>val_abs_rel_macro</code>.</li>
-          <li><strong>Selected epochs:</strong> <code>seg-nano</code> best epoch <strong>27</strong> (val <code>abs_rel_macro 0.0966</code>); <code>seg-large</code> best epoch <strong>23</strong> (val <code>abs_rel_macro 0.0923</code>).</li>
+          <li><strong>Selected epochs:</strong> Omni-RF-DETR nano best epoch <strong>27</strong> (val <code>abs_rel_macro 0.0966</code>); Omni-RF-DETR large best epoch <strong>23</strong> (val <code>abs_rel_macro 0.0923</code>).</li>
         </ul>
       </div>
     </section>
@@ -1813,7 +1813,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
       tag: "frozen", label: "Frozen",
       title: "01 · Prepare image",
       desc: "Convert RGB to a square R×R tensor (312 native or custom like 504/576/648) and normalize with RF-DETR means/stds. No letterboxing.",
-      facts: [["Tensor shape", "[B, 3, R, R]"], ["Native R", "312 (seg-nano) / 504 (seg-large)"], ["Retained R", "576 (v17) / 504 (v18)"]],
+      facts: [["Tensor shape", "[B, 3, R, R]"], ["Native R", "312 (Omni-RF-DETR nano) / 504 (Omni-RF-DETR large)"], ["Retained R", "576 (v17) / 504 (v18)"]],
       pointer: "src/omni/models/rfdetr.py · src/omni/zero_shot/core/dataset.py"
     },
     {
@@ -2028,7 +2028,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
       ? `<strong style="color:var(--text)">${row.t}</strong>
          <p class="small muted" style="margin-top:6px">Plain average mode: every template gets weight <span class="mono">${uniform.toFixed(3)}</span>. This is the pre-v15 behavior.</p>`
       : `<strong style="color:var(--text)">${row.t}</strong>
-         <p class="small muted" style="margin-top:6px">v18 20-epoch seg-large 504px mean weight across 866 base classes: <span class="mono" style="color:var(--cyan)">${row.mean.toFixed(4)}</span> (± ${row.std.toFixed(4)}; range ${row.min.toFixed(3)}–${row.max.toFixed(3)}).</p>
+         <p class="small muted" style="margin-top:6px">v18 20-epoch Omni-RF-DETR large 504px mean weight across 866 base classes: <span class="mono" style="color:var(--cyan)">${row.mean.toFixed(4)}</span> (± ${row.std.toFixed(4)}; range ${row.min.toFixed(3)}–${row.max.toFixed(3)}).</p>
          <p class="small muted">That is <strong style="color:var(--green)">${factor.toFixed(2)}×</strong> a uniform 1/9 weight. Per-class weights are computed from that class's template embeddings, so they vary by class.</p>`;
     tmplBars.parentElement.appendChild(box);
   }
@@ -2175,7 +2175,7 @@ button.code-mini, a.code-mini { text-decoration: none; }
   const evalData = {
     generalized: {
       cards: [["AP", "20.70", "mean over IoU 0.50:0.95"], ["APr", "15.85", "rare categories"], ["APc", "21.01", "common categories"], ["APf", "22.47", "frequent categories"]],
-      explain: "<strong>Generalized (base ∪ novel):</strong> all 866 base + 337 novel classes are available at once. APr is the rare-category slice of LVIS; it is not exactly the same as the 337-class novel-only score. These are the 20-epoch seg-large 504px checkpoint's numbers; 20-epoch seg-nano 576px reached 19.20 AP / 13.98 APr."
+      explain: "<strong>Generalized (base ∪ novel):</strong> all 866 base + 337 novel classes are available at once. APr is the rare-category slice of LVIS; it is not exactly the same as the 337-class novel-only score. These are the 20-epoch Omni-RF-DETR large 504px checkpoint's numbers; 20-epoch Omni-RF-DETR nano 576px reached 19.20 AP / 13.98 APr."
     },
     novel: {
       cards: [["AP", "19.30", "337 novel classes only"], ["AP50", "25.24", "IoU 0.50"], ["AP75", "20.05", "IoU 0.75"], ["APr", "19.30", "all classes are rare/novel"]],
@@ -2199,15 +2199,15 @@ button.code-mini, a.code-mini { text-decoration: none; }
   /* ---------- history chart ---------- */
   const runs = [
     { id: "v18-504-e20", name: "v18 · 504px 20-ep (best)", ap: 20.70, apr: 15.85, novel: 19.30, params: "1,286,626", epoch: 16, group: "keep", best: true,
-      desc: "Current best retained checkpoint: 20-epoch retrain of v18 seg-large at native 504px. Best base-val mAP50 40.42 at epoch 16; leads every reported metric.", changed: "Same Tier-1 recipe with --epochs 20 on the frozen Seg-large base at 504px; fresh output directory." },
+      desc: "Current best retained checkpoint: 20-epoch retrain of v18 Omni-RF-DETR large at native 504px. Best base-val mAP50 40.42 at epoch 16; leads every reported metric.", changed: "Same Tier-1 recipe with --epochs 20 on the frozen Seg-large base at 504px; fresh output directory." },
     { id: "v18-504-5e", name: "v18 · 504px 5-ep", ap: 19.48, apr: 13.13, novel: 17.90, params: "1,286,626", epoch: 5, group: "keep",
-      desc: "5-epoch seg-large baseline at native 504px. Strong frequent-class APf 23.29 but lower rare-class APr than seg-nano; retained for schedule comparison.", changed: "Same v15 recipe on frozen RF-DETR Seg-large base at 504px; seed 42." },
+      desc: "5-epoch Omni-RF-DETR large baseline at native 504px. Strong frequent-class APf 23.29 but lower rare-class APr than Omni-RF-DETR nano; retained for schedule comparison.", changed: "Same v15 recipe on frozen RF-DETR Seg-large base at 504px; seed 42." },
     { id: "v17-576-e20", name: "v17 · 576px 20-ep", ap: 19.20, apr: 13.98, novel: 16.77, params: "1,286,626", epoch: 10, group: "keep",
-      desc: "20-epoch seg-nano retrain at 576px. Early-stopped after epoch 15 (patience 5); only +0.14 Gen AP over 5 epochs despite higher base-val.", changed: "Same v15 recipe with --epochs 20 at 576px; seed 42." },
+      desc: "20-epoch Omni-RF-DETR nano retrain at 576px. Early-stopped after epoch 15 (patience 5); only +0.14 Gen AP over 5 epochs despite higher base-val.", changed: "Same v15 recipe with --epochs 20 at 576px; seed 42." },
     { id: "v16", name: "v16 · 648px", ap: 19.09, apr: 15.45, novel: 16.73, params: "1,286,626", epoch: 4, group: "keep",
       desc: "Real-time prompt-head recipe (v15) at 648px input resolution. Nominal max by +0.03 Gen AP but more expensive; historical, model not retained.", changed: "Changed input resolution 312→648px; same v15 recipe, seed 42, 5 epochs." },
     { id: "v17-576", name: "v17 · 576px 5-ep", ap: 19.06, apr: 15.37, novel: 17.13, params: "1,286,626", epoch: 5, group: "keep",
-      desc: "5-epoch seg-nano cost/accuracy knee from the resolution sweep. -0.03 Gen AP vs 648px, higher novel AP and base-val, ~20% less training time/VRAM.", changed: "Resolution sweep point 576px; same v15 recipe, seed 42, 5 epochs." },
+      desc: "5-epoch Omni-RF-DETR nano cost/accuracy knee from the resolution sweep. -0.03 Gen AP vs 648px, higher novel AP and base-val, ~20% less training time/VRAM.", changed: "Resolution sweep point 576px; same v15 recipe, seed 42, 5 epochs." },
     { id: "v2-16", name: "v2 · 16 epochs", ap: 16.33, apr: 13.05, novel: 15.56, params: "691,073", epoch: 15, group: "keep",
       desc: "Old prompt head + 7-template bank, longer schedule. Highest native-312px absolute result.", changed: "Longer training only; no v13/v15 prompt-head upgrades." },
     { id: "v13", name: "v13 · prompt head", ap: 16.21, apr: 13.36, novel: 13.27, params: "912,609", epoch: 5, group: "keep",

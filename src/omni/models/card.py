@@ -321,12 +321,13 @@ def _tagline(model: Mapping[str, Any], modes: list[str]) -> list[str]:
         capabilities.append("Open-vocabulary prompting")
     hook = " · ".join(capabilities) or "Object detection & segmentation"
     variant = model.get("variant", "seg-large")
+    title = _bundle_title(model)
     return [
         '<p align="center"><strong>One frozen RF-DETR base. Snap-on perception heads.</strong></p>',
         "",
         f"**{hook}**",
         "",
-        f"Omni-RF-DETR wraps one frozen RF-DETR `{variant}` backbone and packages the base plus "
+        f"{title} wraps one frozen RF-DETR `{variant}` backbone and packages the base plus "
         "attached heads as one portable model folder.",
     ]
 
@@ -413,7 +414,7 @@ def _at_a_glance(manifest: Mapping[str, Any]) -> list[str]:
     if isinstance(depth_resolution, int) and depth_resolution != resolution:
         input_label += f" (depth: {depth_resolution} × {depth_resolution})"
     return [
-        "| Full PyTorch model | Combined ONNX | Backbone | Input |",
+        "| Full PyTorch model | Combined ONNX | RF-DETR base | Input |",
         "|---|---|---|---|",
         f"| `{combined}` | {onnx_cell} | `{model.get('variant', 'seg-large')}` | "
         f"{input_label} |",
@@ -453,7 +454,7 @@ def _model_parameters_section(manifest: Mapping[str, Any]) -> list[str]:
     lines = [
         "| Property | Value |",
         "|---|---|",
-        f"| Backbone variant | `{variant}` |",
+        f"| RF-DETR base variant | `{variant}` |",
         f"| Input resolution | {resolution} × {resolution} RGB |",
         f"| Prompt resolution | {prompt_resolution} × {prompt_resolution} "
         f"(resized inside the graph when prompt paths are requested) |",

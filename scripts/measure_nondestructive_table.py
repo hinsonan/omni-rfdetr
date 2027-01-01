@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Measure the non-destructive verification rows for Table 9.
 
-Loads the released ``seg-nano`` and ``seg-large`` bundles together with each
+Loads the released Omni-RF-DETR nano and Omni-RF-DETR large bundles together with each
 bundle's frozen ``base.pt``, then reports on deterministic fp32 inputs:
 
 * Frozen-base ``det``/``seg`` outputs from the combined bundle versus the

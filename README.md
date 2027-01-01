@@ -59,8 +59,8 @@ One self-contained model folder can carry the base plus every adapter, a combine
   - [0. Set one data root and resolve the base weights](#0-set-one-data-root-and-resolve-the-base-weights)
   - [1. Create the conda environment](#1-create-the-conda-environment)
   - [2. Download and prepare the data](#2-download-and-prepare-the-data)
-  - [3. Train `seg-nano`](#3-train-seg-nano)
-  - [4. Train `seg-large`](#4-train-seg-large)
+  - [3. Train Omni-RF-DETR nano](#3-train-omni-rf-detr-nano)
+  - [4. Train Omni-RF-DETR large](#4-train-omni-rf-detr-large)
   - [5. Evaluate and merge into bundles](#5-evaluate-and-merge-into-bundles)
 - [Troubleshooting and FAQ](#troubleshooting-and-faq)
 - [Documentation map](#documentation-map)
@@ -68,7 +68,7 @@ One self-contained model folder can carry the base plus every adapter, a combine
 
 ## Inference examples
 
-Three examples per image with the `seg-large` bundle; top row is input, bottom row is output.
+Three examples per image with the Omni-RF-DETR large bundle; top row is input, bottom row is output.
 
 <p align="center"><img src="docs/images/detection-segmentation.jpg" alt="Three frozen RF-DETR detection and instance segmentation examples from LVIS test and COCO" width="65%"></p>
 <p align="center"><img src="docs/images/relative-depth.jpg" alt="Three relative inverse depth map pairs" width="65%"></p>
@@ -131,7 +131,7 @@ python -m pip install --no-deps \
 
 ## Download the released models
 
-| Release | Hugging Face repo | Backbone | Input / prompt resolution |
+| Release | Hugging Face repo | RF-DETR base | Input / prompt resolution |
 |---|---|---|---|
 | `omni-rf-detr-nano` | [`hinsonan/omni-rf-detr-nano`](https://huggingface.co/hinsonan/omni-rf-detr-nano) | `seg-nano` | 312×312 input; prompt paths run at 576×576 in-graph |
 | `omni-rf-detr-large` | [`hinsonan/omni-rf-detr-large`](https://huggingface.co/hinsonan/omni-rf-detr-large) | `seg-large` | 504×504 input and prompt resolution |
@@ -359,22 +359,22 @@ Federated box AP on the held-out OV-LVIS v1 protocol. Training uses base classes
 
 | Model | Input | Epochs | Gen AP | APr | Novel AP |
 |---|---:|---:|---:|---:|---:|
-| `seg-nano` | 576 | 20 | 19.20 | 13.98 | 16.77 |
-| `seg-large` | 504 | 20 | 20.70 | 15.85 | 19.30 |
+| Omni-RF-DETR nano | 576 | 20 | 19.20 | 13.98 | 16.77 |
+| Omni-RF-DETR large | 504 | 20 | 20.70 | 15.85 | 19.30 |
 
 For context, locally reproduced on the same OV-LVIS test split (19,809 images, 1,203 classes) with the same LVIS federated box evaluator (`max_dets=300`) through `scripts/benchmark_yolo_lvis.py`:
 
 | Method | Training data | Eval split | AP | APr |
 |---|---|---|---:|---:|
-| Omni `seg-nano` (ours) | LVIS base only, frozen RF-DETR | LVIS v1 val | 19.20 | 13.98 |
-| Omni `seg-large` (ours) | LVIS base only, frozen RF-DETR | LVIS v1 val | 20.70 | 15.85 |
+| Omni-RF-DETR nano (ours) | LVIS base only, frozen RF-DETR | LVIS v1 val | 19.20 | 13.98 |
+| Omni-RF-DETR large (ours) | LVIS base only, frozen RF-DETR | LVIS v1 val | 20.70 | 15.85 |
 | YOLO-Worldv2 S / M / L | O365 + GoldG | LVIS v1 val | 17.38 / 23.44 / 26.00 | 11.31 / 17.08 / 18.59 |
 | YOLOE-v8 S / M / L | O365 + GoldG + GQA/Flickr | LVIS v1 val | 20.39 / 24.09 / 27.29 | 16.88 / 18.92 / 24.64 |
 | YOLOE-11 S / M / L | O365 + GoldG + GQA/Flickr | LVIS v1 val | 20.22 / 24.41 / 26.26 | 17.29 / 19.16 / 21.27 |
 
 All YOLO rows are local Ultralytics 8.4.268 runs at native 640 px (weights, prompts, NMS settings and per-model artifacts are produced by `scripts/benchmark_yolo_lvis.py`).
 
-On these local OV-LVIS numbers, `seg-nano` beats only **YOLO-Worldv2-S** (19.20 vs 17.38 AP) and trails YOLO-Worldv2-M/L and all YOLOE variants; `seg-large` beats **YOLO-Worldv2-S** and edges **YOLOE-v8-S** and **YOLOE-11-S** (20.70 vs 20.39 and 20.22 AP), while trailing YOLO-Worldv2-M/L (23.44/26.00) and YOLOE-v8/11-M/L (24.09–27.29). The comparison is not a like-for-like training budget: Omni trains only a **1.29M-parameter prompt head on LVIS base classes** with the RF-DETR backbone frozen, whereas YOLO-Worldv2 trains the full detector end-to-end on **Objects365 v1 + GoldG** and YOLOE trains end-to-end on **Objects365 v1 + GoldG + GQA/Flickr**.
+On these local OV-LVIS numbers, Omni-RF-DETR nano beats only **YOLO-Worldv2-S** (19.20 vs 17.38 AP) and trails YOLO-Worldv2-M/L and all YOLOE variants; Omni-RF-DETR large beats **YOLO-Worldv2-S** and edges **YOLOE-v8-S** and **YOLOE-11-S** (20.70 vs 20.39 and 20.22 AP), while trailing YOLO-Worldv2-M/L (23.44/26.00) and YOLOE-v8/11-M/L (24.09–27.29). The comparison is not a like-for-like training budget: Omni trains only a **1.29M-parameter prompt head on LVIS base classes** with the RF-DETR backbone frozen, whereas YOLO-Worldv2 trains the full detector end-to-end on **Objects365 v1 + GoldG** and YOLOE trains end-to-end on **Objects365 v1 + GoldG + GQA/Flickr**.
 
 What sets Omni apart is not raw open-vocabulary AP against larger standalone detectors:
 - **Frozen shared backbone:** Keeps the RF-DETR Seg base frozen and preserves bit-identical fixed-class detection and segmentation.
@@ -389,14 +389,14 @@ Held-out relative depth benchmarks. Values are AbsRel / δ1, with DA-2K pair acc
 
 | Model | Input | NYUv2 | KITTI | DIODE | DA-2K Pair Acc |
 |---|---:|---:|---:|---:|---:|
-| `seg-nano` + depth adapter | 312 | 0.0753 / 93.38% | 0.1019 / 87.73% | 0.2429 / 78.75% | 90.57% |
-| `seg-large` + depth adapter | 504 | 0.0718 / 93.80% | 0.0966 / 88.73% | 0.2365 / 79.15% | 92.84% |
+| Omni-RF-DETR nano + depth adapter | 312 | 0.0753 / 93.38% | 0.1019 / 87.73% | 0.2429 / 78.75% | 90.57% |
+| Omni-RF-DETR large + depth adapter | 504 | 0.0718 / 93.80% | 0.0966 / 88.73% | 0.2365 / 79.15% | 92.84% |
 | `DA3MONO-LARGE` teacher | 504 | 0.0592 / 95.17% | 0.0877 / 89.99% | 0.2244 / 81.05% | 95.89% |
 
 What sets Omni apart for depth is efficiency on a shared backbone:
 - **No second large model:** Attaches a 6.82M-parameter depth adapter to the same frozen RF-DETR Seg base already serving detection, segmentation, and zero-shot/few-shot prompting, instead of running a separate 334.17M-parameter depth model alongside your detector.
-- **Lower VRAM footprint:** Shrinks the depth-path weights to 164.1 MB (`seg-nano`) or 170.8 MB (`seg-large`) in FP32 compared to 1,336.7 MB for `DA3MONO-LARGE` (~8.15x and ~7.83x smaller), with one shared backbone across all tasks.
-- **Faster inference:** At the same 504px resolution on an RTX 5090, `seg-large` is ~1.9x faster at B=1 and ~2.6x higher throughput at B=16 in bf16 (~4.4x and ~5.1x in fp32).
+- **Lower VRAM footprint:** Shrinks the depth-path weights to 164.1 MB (Omni-RF-DETR nano) or 170.8 MB (Omni-RF-DETR large) in FP32 compared to 1,336.7 MB for `DA3MONO-LARGE` (~8.15x and ~7.83x smaller), with one shared backbone across all tasks.
+- **Faster inference:** At the same 504px resolution on an RTX 5090, Omni-RF-DETR large is ~1.9x faster at B=1 and ~2.6x higher throughput at B=16 in bf16 (~4.4x and ~5.1x in fp32).
 - **Strong accuracy retention:** Stays within 1.3 to 1.9 δ1 points of the teacher on NYUv2, KITTI, and DIODE (93.80% / 88.73% / 79.15%) and reaches 92.84% pair accuracy on DA-2K.
 
 ### Model size
@@ -405,8 +405,8 @@ Depth-path weights in FP32. Omni totals include the frozen RF-DETR base; the ada
 
 | Model | Input | Total params | Depth adapter params | Weights (FP32) |
 |---|---:|---:|---:|---:|
-| `seg-nano` + depth adapter | 312 | 41.02M | 6.82M | 164.1 MB |
-| `seg-large` + depth adapter | 504 | 42.69M | 6.82M | 170.8 MB |
+| Omni-RF-DETR nano + depth adapter | 312 | 41.02M | 6.82M | 164.1 MB |
+| Omni-RF-DETR large + depth adapter | 504 | 42.69M | 6.82M | 170.8 MB |
 | `DA3MONO-LARGE` teacher | 504 | 334.17M | standalone | 1,336.7 MB |
 
 ### Throughput and latency
@@ -421,19 +421,19 @@ Prepared-text-bank `prompt_det` path:
 
 | Model | Input | Precision | Latency B=1 (ms) | Throughput B=1 (img/s) | Throughput B=16 (img/s) |
 |---|---:|---|---:|---:|---:|
-| `seg-nano` | 576 | fp32 | 9.81 | 100.8 | 191.5 |
-| `seg-nano` | 576 | bf16 | 6.38 | 155.5 | 486.6 |
-| `seg-large` | 504 | fp32 | 6.26 | 157.7 | 363.2 |
-| `seg-large` | 504 | bf16 | 6.92 | 144.1 | 636.8 |
+| Omni-RF-DETR nano | 576 | fp32 | 9.81 | 100.8 | 191.5 |
+| Omni-RF-DETR nano | 576 | bf16 | 6.38 | 155.5 | 486.6 |
+| Omni-RF-DETR large | 504 | fp32 | 6.26 | 157.7 | 363.2 |
+| Omni-RF-DETR large | 504 | bf16 | 6.92 | 144.1 | 636.8 |
 
 #### Depth
 
 | Model | Input | Precision | Latency B=1 (ms) | Throughput B=1 (img/s) | Throughput B=16 (img/s) |
 |---|---:|---|---:|---:|---:|
-| `seg-nano` | 312 | fp32 | 3.65 | 271.1 | 539.0 |
-| `seg-nano` | 312 | bf16 | 4.26 | 230.7 | 822.8 |
-| `seg-large` | 504 | fp32 | 6.64 | 151.0 | 197.4 |
-| `seg-large` | 504 | bf16 | 4.72 | 209.4 | 310.6 |
+| Omni-RF-DETR nano | 312 | fp32 | 3.65 | 271.1 | 539.0 |
+| Omni-RF-DETR nano | 312 | bf16 | 4.26 | 230.7 | 822.8 |
+| Omni-RF-DETR large | 504 | fp32 | 6.64 | 151.0 | 197.4 |
+| Omni-RF-DETR large | 504 | bf16 | 4.72 | 209.4 | 310.6 |
 | `DA3MONO-LARGE` | 504 | fp32 | 28.99 | 34.5 | 38.8 |
 | `DA3MONO-LARGE` | 504 | bf16 | 9.06 | 110.4 | 119.4 |
 
@@ -482,8 +482,8 @@ The commands below match the training and evaluation flags recorded in the relea
 | Workload | Minimum GPU | Recommended GPU | System RAM | Free disk |
 |---|---|---|---|---|
 | Inference (PyTorch or ONNX) | CPU or 4 GB GPU | 8+ GB GPU | 8 GB | 2 GB |
-| Depth training (`seg-nano`, 312px) | 16 GB VRAM (bf16) | 24+ GB VRAM | 32 GB | 150+ GB |
-| Depth training (`seg-large`, 504px) | 24 GB VRAM (bf16 + checkpointing) | 32+ GB VRAM (e.g. RTX 5090) | 32 GB | 150+ GB |
+| Depth training (Omni-RF-DETR nano, 312px) | 16 GB VRAM (bf16) | 24+ GB VRAM | 32 GB | 150+ GB |
+| Depth training (Omni-RF-DETR large, 504px) | 24 GB VRAM (bf16 + checkpointing) | 32+ GB VRAM (e.g. RTX 5090) | 32 GB | 150+ GB |
 | Zero-shot training (`batch-size 64`) | 24 GB VRAM (lower batch if smaller) | 32+ GB VRAM (e.g. RTX 5090) | 32 GB | 60+ GB |
 
 Lower `--batch-size` and raise `--accumulation` proportionally if you hit VRAM limits (for example `--batch-size 4 --accumulation 4` for depth or `--batch-size 16 --accumulation 4` for zero-shot).
@@ -562,7 +562,7 @@ omni data fetch kitti --root "$OMNI_DATA_HOME" --split eigen_benchmark --role ev
 omni data status --root "$OMNI_DATA_HOME"
 ```
 
-### 3. Train `seg-nano`
+### 3. Train Omni-RF-DETR nano
 
 ```bash
 # Depth adapter (312px; released checkpoint selected epoch 27 of 30).
@@ -591,7 +591,7 @@ python -m omni train detect \
   --federated-negatives 64 --max-logit-scale 3.55 --mixup-weight 0.5
 ```
 
-### 4. Train `seg-large`
+### 4. Train Omni-RF-DETR large
 
 ```bash
 # Depth adapter (504px; released checkpoint selected epoch 23, stopped at 28)
@@ -623,7 +623,7 @@ python -m omni train detect \
 The held-out benchmarks live under `$OMNI_DATA_HOME/selections/*/heldout-full/`, so `omni eval depth --root "$OMNI_DATA_HOME"` discovers them automatically. Metrics stay strict; `--min-coverage 0.98` lets evaluation exit 0 when a small fraction of images fail (as recorded for the released runs).
 
 ```bash
-# seg-nano
+# Omni-RF-DETR nano
 omni eval depth --root "$OMNI_DATA_HOME" \
   --checkpoint "$OMNI_DATA_HOME/runs/depth/nano-enc/checkpoints/best_model/best_model.pt" \
   --variant seg-nano --benchmarks nyuv2 kitti diode da2k \
@@ -643,7 +643,7 @@ omni model merge --out "$OMNI_DATA_HOME/runs/model-bundles/omni-rf-detr-nano" \
   --prompt-eval "$OMNI_DATA_HOME/runs/eval/nano-zsd" \
   --hf-repo hinsonan/omni-rf-detr-nano
 
-# seg-large
+# Omni-RF-DETR large
 omni eval depth --root "$OMNI_DATA_HOME" \
   --checkpoint "$OMNI_DATA_HOME/runs/depth/large-enc/checkpoints/best_model/best_model.pt" \
   --variant seg-large --benchmarks nyuv2 kitti diode da2k \
@@ -684,7 +684,7 @@ First stop: run `omni doctor` (with `--bundle PATH` to verify a model bundle's m
 - **DA3 teacher missing:** Depth auto-labeling (`omni data label-depth`, `prepare depth --auto-label`, `omni data cache fill`, cold-cache `omni train depth --images`) needs `python -m pip install -e '.[pseudo]'` plus the pinned DA3 git install with `--no-deps` from [Which extras do I need?](#which-extras-do-i-need).
 - **SigLIP 2 download fails / offline use:** First `build_text_bank` downloads `google/siglip2-base-patch16-224` (text tower only). Relocate with `HF_HOME`, configure `HTTPS_PROXY`/`HF_TOKEN` if needed, then set `HF_HUB_OFFLINE=1` after caching. For ONNX serving, precompute `.npy` prototypes once so the serving loop needs neither `transformers` nor SigLIP 2.
 - **Disk space runs out:** The depth corpus is 45.83 GiB compressed and ~100+ GiB while extracted alongside shards; delete the shard folder after `extract_dataset.py` verifies it. Check free space with `omni doctor`; raise `omni data fetch` budgets with `--max-transfer-gb`, `--max-storage-gb`, and `--reserve-gb`.
-- **CUDA out of memory:** Lower `--batch-size` and raise `--accumulation` proportionally (e.g. depth `4 × 4`, zero-shot `16 × 4`). Use `--depth-encoder-checkpointing` for `seg-large` depth, or `--teacher-device cuda:1` / pre-fill the DA3 cache.
+- **CUDA out of memory:** Lower `--batch-size` and raise `--accumulation` proportionally (e.g. depth `4 × 4`, zero-shot `16 × 4`). Use `--depth-encoder-checkpointing` for Omni-RF-DETR large depth, or `--teacher-device cuda:1` / pre-fill the DA3 cache.
 - **Hash verification failure:** Re-download with `hf download hinsonan/omni-rf-detr-nano --local-dir omni-rf-detr-nano --force-download` and verify with `omni doctor --bundle omni-rf-detr-nano`. For dataset shards use `python <pack>/extract_dataset.py --verify-only`; for data roots use `omni data verify --root "$OMNI_DATA_HOME"`.
 - **`$OMNI_DATA_HOME` unset:** Defaults to `~/.cache/omni-rfdetr/data`. `omni data view` searches `$OMNI_DATA_HOME`, the default root, `./data`, `./omni-depth-pilot`, and `./omni-depth-full` in that order.
 - **Driver / CUDA mismatch:** `environment.yml` pins `torch==2.14.1+cu132` (Turing `sm_75`+ and R580+ driver, R595 for full cu132). Use `nvidia-smi` and `omni doctor` to verify, or switch to `environment-cpu.yml`.

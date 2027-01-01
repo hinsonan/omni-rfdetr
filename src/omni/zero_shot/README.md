@@ -361,7 +361,7 @@ The current implementation uses the prompt-head path: query-gated region/query
 fusion, query-to-text cross-attention, multi-level encoder fusion, a residual text
 adapter, learned per-template weighting, and the 9-template text bank (1.29M
 trainable parameters). See the top-level [README](../../../README.md#metrics) for
-current `seg-nano` and `seg-large` metrics.
+current Omni-RF-DETR nano and Omni-RF-DETR large metrics.
 
 ## Notebooks
 

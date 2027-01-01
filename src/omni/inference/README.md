@@ -173,8 +173,8 @@ report = benchmark_paths(
 
 A combined model can contain any attached heads; requesting a path whose head is
 missing raises `ValueError`. A merged depth + ZSD model requires checkpoints
-built on the same frozen base and resolution (for example `seg-large` 504px
-`v4-large-enc` plus the 504px ZSD checkpoint).
+built on the same frozen base and resolution (for example Omni-RF-DETR large and its 504px
+`v4-large-enc` depth checkpoint plus the 504px ZSD checkpoint).
 
 ## Packaged models
 

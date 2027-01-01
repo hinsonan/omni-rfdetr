@@ -74,12 +74,12 @@ root, the split digests and a digest of every image's `(path, size, mtime)`.
 
 `--variant` sets the student grid from the same cache:
 
-The released variants are `seg-nano` and `seg-large`:
+The released models are Omni-RF-DETR nano and Omni-RF-DETR large:
 
-| Variant | Input | Cache at 504 is… |
-|---|---|---|
-| `seg-nano` | 312 | downsampled |
-| `seg-large` | 504 | 1:1 on the max side |
+| Model | Base variant | Input | Cache at 504 is… |
+|---|---|---|---|
+| Omni-RF-DETR nano | `seg-nano` | 312 | downsampled |
+| Omni-RF-DETR large | `seg-large` | 504 | 1:1 on the max side |
 
 A warm cache serves both sizes, so a variant comparison costs no new labels. Larger variants
 need more VRAM; `--teacher-device cuda:1` keeps an in-loop teacher off the student's card.
