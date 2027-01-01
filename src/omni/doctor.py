@@ -43,7 +43,7 @@ OPTIONAL_EXTRAS: dict[str, tuple[tuple[str, str], ...]] = {
         ("addict", "addict"),
         ("cv2", "opencv-python-headless"),
     ),
-    "viewer": (("gradio", "gradio"),),
+    "viewer": (("gradio", "gradio"), ("matplotlib", "matplotlib")),
     "train": (
         ("pycocotools", "pycocotools"),
         ("scipy", "scipy"),

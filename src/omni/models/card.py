@@ -615,13 +615,16 @@ def _download_lines(manifest: Mapping[str, Any]) -> list[str]:
     """Render install and Hugging Face download instructions."""
     huggingface = (manifest.get("links") or {}).get("huggingface")
     lines = [
+        "Install from a source checkout (see the repository README for CUDA/driver requirements):",
         "```bash",
         f"git clone {GITHUB_URL}.git",
-        f'python -m pip install -e "{GITHUB_URL.replace("https://", "git+https://")}"',
+        "cd omni-rfdetr",
+        "conda env create -f environment.yml       # GPU: CUDA 13.2 PyTorch wheels",
+        "conda activate omni-rfdetr",
+        "# CPU-only alternative: conda env create -f environment-cpu.yml && conda activate omni-rfdetr-cpu",
         "```",
         "",
-        "Install the `export` extra from a source checkout for ONNX Runtime examples:",
-        "`python -m pip install -e '.[export]'`.",
+        "For ONNX Runtime examples, `environment.yml` and `environment-cpu.yml` already include `[export]`.",
     ]
     if huggingface:
         lines.extend(
@@ -716,8 +719,7 @@ def _python_mode_snippet(manifest: Mapping[str, Any], mode: str) -> str:
     if prompt:
         lines.extend(
             [
-                "from omni.models.prompts import prepare_text_support",
-                "from omni.zero_shot.core.text import build_text_bank",
+                "from omni import build_text_bank, prepare_text_support",
             ]
         )
     lines.extend(
@@ -1062,8 +1064,7 @@ def _onnx_prototype_snippet() -> str:
         "import numpy as np",
         "",
         "from omni import load_model_bundle",
-        "from omni.models.prompts import prepare_text_support",
-        "from omni.zero_shot.core.text import build_text_bank",
+        "from omni import build_text_bank, prepare_text_support",
         "",
         'BUNDLE = Path("path/to/this/model-folder")',
         'loaded = load_model_bundle(BUNDLE, device="cpu")',
@@ -1308,8 +1309,7 @@ def _bundle_adapter_attach_snippet(manifest: Mapping[str, Any], kind: str) -> st
         lines.extend(
             [
                 "",
-                "from omni.models.prompts import prepare_text_support",
-                "from omni.zero_shot.core.text import build_text_bank",
+                "from omni import build_text_bank, prepare_text_support",
                 "",
                 'labels = ["person", "bicycle", "car"]',
                 "recipe = (loaded.prompt or {}).get('metadata', {}).get('recipe', {})",

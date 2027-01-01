@@ -25,7 +25,7 @@ DRY_RUN=1 bash scripts/download_depth_full.sh    # offline estimate
 bash scripts/download_depth_full.sh
 ```
 
-Environment: `OMNI_DATA_HOME` (default `./omni-depth-full`), `MAX_TRANSFER_GB`,
+Environment: `OMNI_DATA_HOME` (scripts only: defaults to `./omni-depth-full`; the `omni` CLI defaults to `~/.cache/omni-rfdetr/data`), `MAX_TRANSFER_GB`,
 `MAX_STORAGE_GB`, `RESERVE_GB`, `DRY_RUN`.
 
 The held-out benchmarks are fetched first and excluded from the COCO corpus, so a

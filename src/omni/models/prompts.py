@@ -526,13 +526,19 @@ def encode_siglip_text(labels: tuple[str, ...]) -> Tensor:
     the returned float32 vectors are L2-normalized on CPU.
     """
     from transformers import AutoConfig, AutoTokenizer, SiglipTextModel
+    from transformers.utils import logging as hf_logging
 
-    tokenizer = AutoTokenizer.from_pretrained(SIGLIP_MODEL)
-    # This fixed-resolution SigLIP 2 checkpoint uses the `siglip` architecture.
-    # AutoModel does not register its standalone text config; load that tower
-    # explicitly. Unused vision/logit keys in the combined checkpoint are expected.
-    config = AutoConfig.from_pretrained(SIGLIP_MODEL)
-    encoder: Any = SiglipTextModel.from_pretrained(SIGLIP_MODEL, config=config.text_config)
+    previous_verbosity = hf_logging.get_verbosity()
+    hf_logging.set_verbosity_error()  # type: ignore[no-untyped-call]
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(SIGLIP_MODEL)
+        # This fixed-resolution SigLIP 2 checkpoint uses the `siglip` architecture.
+        # AutoModel does not register its standalone text config; load that tower
+        # explicitly. Unused vision/logit keys in the combined checkpoint are expected.
+        config = AutoConfig.from_pretrained(SIGLIP_MODEL)
+        encoder: Any = SiglipTextModel.from_pretrained(SIGLIP_MODEL, config=config.text_config)
+    finally:
+        hf_logging.set_verbosity(previous_verbosity)
     encoder.eval().requires_grad_(False)
     # SigLIP 2 uses a case-sensitive Gemma tokenizer pretrained on lowercased text.
     normalized_labels = [label.lower() for label in labels]

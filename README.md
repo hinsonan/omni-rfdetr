@@ -90,6 +90,8 @@ Zero-shot and prompted/few-shot share the prompt-head runtime, but they are diff
 
 ## Install
 
+Install from a source checkout (depth, zero-shot, and few-shot heads are experimental research code; PyPI packages are not published yet):
+
 ```bash
 conda env create -f environment.yml       # GPU: CUDA 13.2 PyTorch wheels
 conda activate omni-rfdetr
@@ -340,7 +342,7 @@ prompt_masks = out["prompt_masks"]   # raw mask logits; apply sigmoid/threshold 
 ### Glossary
 
 - **task**: the `tasks={...}` names accepted by `model.predict` and path groups: `det`, `seg`, `depth`, `prompt_det`, `prompt_seg`. Pose/keypoints are not implemented.
-- **mode**: `model.modes` in `model.json` lists the enabled tasks; `omni eval detect --mode {zsd,fsod,standard}` selects the evaluation partition and class bank. `zsd` is also an alias for the `prompt_det` path group.
+- **mode**: `model.json["model"]["modes"]` lists the enabled tasks (`OmniRFDETR` does not expose a `.modes` attribute); `omni eval detect --mode {zsd,fsod,standard}` selects the evaluation partition and class bank. `zsd` is also an alias for the `prompt_det` path group.
 - **path group**: the set of tasks exported into one graph by `omni inference export --paths` (`det`, `seg`, `depth`, `prompt_det`/`zsd`, `prompt_seg`, `all`, or a comma combination like `depth,zsd`).
 - **support**: cached CPU class prototypes (`PromptSupport`) built either from a text bank or from boxed visual examples. `prepare_text_support` folds and adapts a SigLIP2 text bank; `predict` prepares an unprepared bank when a prompt head exists, and warns with raw cosine scores otherwise. Prepare once outside the loop (and before ONNX export) to cache it.
 - **`--collection` vs `--dataset`**: depth commands use `--collection` (a depth dataset name, directory, or `dataset.json`; `omni train depth` also accepts `--dataset` as an alias). Detection commands use `--dataset` for an `omni-detection-dataset`. Both accept a bare name with `--root`, a directory, or a manifest path.
@@ -696,7 +698,7 @@ First stop: run `omni doctor` (with `--bundle PATH` to verify a model bundle's m
 |---|---|
 | Preparing & verifying datasets (depth, ZSD, FSOD) | [docs/datasets.md](docs/datasets.md) |
 | Training, fine-tuning, evaluation & merging | [docs/training.md](docs/training.md) |
-| Walkthrough notebooks | [notebooks/](notebooks/) |
+| Walkthrough notebooks (add `python -m pip install -e '.[viz]' jupyterlab ipykernel`; `video-realtime.ipynb` also needs `.[pseudo]` for `cv2`) | [notebooks/](notebooks/) |
 | Data pipeline, formats, fetch, verify; detection data prep and audits | [src/omni/data/README.md](src/omni/data/README.md), [src/omni/data/detection/README.md](src/omni/data/detection/README.md) |
 | Depth inference/CLI, training/eval, full runbook | [src/omni/depth/README.md](src/omni/depth/README.md), [src/omni/depth/training/README.md](src/omni/depth/training/README.md), [src/omni/depth/training/FULL_RUN.md](src/omni/depth/training/FULL_RUN.md) |
 | Zero-shot and few-shot detection | [src/omni/zero_shot/README.md](src/omni/zero_shot/README.md) |

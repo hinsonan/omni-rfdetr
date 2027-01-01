@@ -17,9 +17,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from omni import load_model_bundle
-from omni.models.prompts import prepare_text_support
-from omni.zero_shot.core.text import build_text_bank
+from omni import build_text_bank, load_model_bundle, prepare_text_support
 '''
 
 
@@ -184,8 +182,7 @@ def prepare_prototypes(bundle: Path, labels: list[str]) -> np.ndarray:
     `model.prompt_head` into the [C, 768] prepared prototypes the ONNX graph takes.
     """
     from omni import load_model_bundle
-    from omni.models.prompts import prepare_text_support
-    from omni.zero_shot.core.text import build_text_bank
+    from omni import build_text_bank, prepare_text_support
 
     loaded = load_model_bundle(bundle, device="cpu")
     recipe = (loaded.prompt or {}).get("metadata", {}).get("recipe", {})

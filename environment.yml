@@ -19,6 +19,8 @@
 #       python -m pip install -e '.[data]'
 #   Read-only Gradio dataset browser (`omni data view`):
 #       python -m pip install -e '.[viewer]'
+#   Walkthrough notebooks (matplotlib, Jupyter; `video-realtime.ipynb` also needs `.[pseudo]` for cv2):
+#       python -m pip install -e '.[viz]' jupyterlab ipykernel
 #   OpenVINO export or diagnostics plots (matplotlib/pandas):
 #       python -m pip install -e '.[openvino]'   # or '.[viz]'
 #
