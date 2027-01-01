@@ -163,7 +163,7 @@ def test_model_card_has_links_metrics_datasets_and_usage() -> None:
     ):
         assert f"  - {tag}\n" in card
     assert card.count("  - onnx\n") == 1
-    assert 'datasets:\n  - "https://huggingface.co/datasets/hinsonan/lvis"' in card
+    assert 'datasets:\n  - "hinsonan/lvis"' in card
     assert "## Table of contents" in card
     assert "- [Model parameters](#model-parameters)" in card
     assert "- [Quick start](#quick-start)" in card

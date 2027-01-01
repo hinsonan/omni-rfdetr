@@ -527,10 +527,18 @@ def _frontmatter(manifest: Mapping[str, Any]) -> list[str]:
         "tags:",
         *[f"  - {tag}" for tag in tags],
     ]
-    dataset_urls = [url for _label, url in _dataset_link_items(manifest)]
-    if dataset_urls:
+    dataset_ids = []
+    marker = "huggingface.co/datasets/"
+    for _label, url in _dataset_link_items(manifest):
+        if marker not in url:
+            continue
+        path = url.split(marker, 1)[1].strip("/")
+        parts = path.split("/")
+        if len(parts) >= 2:
+            dataset_ids.append("/".join(parts[:2]))
+    if dataset_ids:
         lines.append("datasets:")
-        lines.extend(f'  - "{url}"' for url in dataset_urls)
+        lines.extend(f'  - "{dataset_id}"' for dataset_id in dataset_ids)
     lines.extend(["---", ""])
     return lines
 
