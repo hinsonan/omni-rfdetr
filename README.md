@@ -71,9 +71,16 @@ One self-contained model folder can carry the base plus every adapter, a combine
 
 Three examples per image with the Omni-RF-DETR large bundle; top row is input, bottom row is output.
 
+<p align="center"><strong>Detection and instance segmentation</strong></p>
 <p align="center"><img src="docs/images/detection-segmentation.jpg" alt="Three frozen RF-DETR detection and instance segmentation examples from LVIS test and COCO" width="65%"></p>
+
+<p align="center"><strong>Relative inverse depth</strong></p>
 <p align="center"><img src="docs/images/relative-depth.jpg" alt="Three relative inverse depth map pairs" width="65%"></p>
+
+<p align="center"><strong>Zero-shot open-vocabulary detection and segmentation</strong></p>
 <p align="center"><img src="docs/images/zero-shot.jpg" alt="Three zero-shot detection and segmentation examples from LVIS test and COCO" width="65%"></p>
+
+<p align="center"><strong>Few-shot prompted detection and segmentation</strong></p>
 <p align="center"><img src="docs/images/few-shot.jpg" alt="Three few-shot detection and segmentation examples from LVIS test and COCO" width="65%"></p>
 <p align="center"><em>Frozen base det/seg unchanged · depth adapter per-image relative inverse depth in <code>[0, 1]</code> (brighter/warmer = nearer, not metric) · zero-shot class names (<code>dinghy</code>, <code>roller_skate</code>, <code>bus</code>) · few-shot one boxed example per class (<code>train</code>, <code>cat</code>, <code>pizza</code>).</em></p>
 
