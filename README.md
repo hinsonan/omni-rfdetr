@@ -45,6 +45,7 @@ One self-contained model folder can carry the base plus every adapter, a combine
   - [All modes at once](#all-modes-at-once)
   - [ONNX quick start](#onnx-quick-start)
     - [Output shapes and resolutions](#output-shapes-and-resolutions)
+- [Notebooks](#notebooks)
 - [How do I load and prompt?](#how-do-i-load-and-prompt)
   - [Glossary](#glossary)
 - [Metrics](#metrics)
@@ -78,13 +79,13 @@ Three examples per image with the Omni-RF-DETR large bundle; top row is input, b
 
 ## Capabilities
 
-| Capability | You provide | You get | Task / API | Status |
-|---|---|---|---|---|
-| Detection | Image | Boxes, scores, class IDs | `det` | Stable |
-| Instance segmentation | Image | Boxes, scores, class IDs, boolean masks | `seg` | Stable |
-| Relative depth | Image | Per-image normalized inverse-depth map in `[0, 1]` at the original image size | `depth` | Experimental |
-| Zero-shot open-vocabulary detection and segmentation | Class names only | Boxes and masks for arbitrary class text | Zero-shot text-bank path | Experimental |
-| Prompted / few-shot detection and segmentation | Boxed support examples, optionally with text | Boxes and masks for the prompted classes | `prompt_det`, `prompt_seg` with support | Experimental |
+| Capability | You provide | You get | Task / API |
+|---|---|---|---|
+| Detection | Image | Boxes, scores, class IDs | `det` |
+| Instance segmentation | Image | Boxes, scores, class IDs, boolean masks | `seg` |
+| Relative depth | Image | Per-image normalized inverse-depth map in `[0, 1]` at the original image size | `depth` |
+| Zero-shot open-vocabulary detection and segmentation | Class names only | Boxes and masks for arbitrary class text | Zero-shot text-bank path |
+| Prompted / few-shot detection and segmentation | Boxed support examples, optionally with text | Boxes and masks for the prompted classes | `prompt_det`, `prompt_seg` with support |
 
 Zero-shot and prompted/few-shot share the prompt-head runtime, but they are different workflows: **zero-shot uses class names only; few-shot uses example boxes.** Both run through the `prompt_det` / `prompt_seg` model tasks; zero-shot supplies a prepared class-name text bank and requires no support examples.
 
@@ -99,6 +100,15 @@ conda activate omni-rfdetr
 ```
 
 `environment.yml` installs the core dependencies plus `[train,eval,depth,export,dev]` and already editable-installs the package (no extra `pip install -e .` needed); `environment-cpu.yml` installs `[eval,export,dev]` with CPU wheels.
+
+To install every optional extra, including notebook support and the pinned DA3 teacher source:
+
+```bash
+python -m pip install -e '.[data,pseudo,train,eval,depth,export,openvino,viz,viewer,dev]' \
+  jupyterlab ipykernel
+python -m pip install --no-deps \
+  'git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4'
+```
 
 **GPU/driver prerequisite:** `environment.yml` pins `torch==2.14.1+cu132` / `torchvision==0.29.1+cu132` and needs an NVIDIA GPU supported by CUDA 13.x (Turing `sm_75`, e.g. T4, through Blackwell) with an R580-or-newer driver (R595 for the full cu132 feature set). No system CUDA toolkit is needed; the wheels bundle their runtime. `environment-cpu.yml` needs no GPU or driver.
 
@@ -323,6 +333,22 @@ prompt_masks = out["prompt_masks"]   # raw mask logits; apply sigmoid/threshold 
 | `prompt_masks` | `[B, 100, 144, 144]` | `[B, 200, 126, 126]` |
 
 `C` is the class count (dynamic class axis). Closed-set `masks` are native-grid mask logits at `R/4` (`78x78` nano at 312, `126x126` large at 504); prompt paths resize in-graph to the prompt resolution, giving `prompt_masks` at `144x144` (nano at 576) or `126x126` (large at 504). Depth outputs are per-image relative inverse depth in `[0, 1]`. Prompt scores already include the bundle's calibration when stored.
+
+## Notebooks
+
+Install the notebook extras with `python -m pip install -e '.[viz]' jupyterlab ipykernel` (`video-realtime.ipynb` also needs `.[pseudo]` for `cv2`). Run them from the repository root so they can find downloaded bundles.
+
+| Notebook | What it does |
+|---|---|
+| [inference.ipynb](notebooks/inference.ipynb) | Unified PyTorch inference across `det`, `seg`, `depth`, `prompt_det`, `prompt_seg`, and combined modes on one image. |
+| [inference-onnx.ipynb](notebooks/inference-onnx.ipynb) | ONNX Runtime version of the unified inference walkthrough using the bundled `onnx/omni_rfdetr.onnx` graph. |
+| [detection-segmentation-depth.ipynb](notebooks/detection-segmentation-depth.ipynb) | Joint `("det", "seg", "depth")` gallery on sample images. |
+| [depth-inference.ipynb](notebooks/depth-inference.ipynb) | Depth-only inference and relative inverse-depth visualization alongside the input image. |
+| [zero-shot-inference.ipynb](notebooks/zero-shot-inference.ipynb) | Zero-shot open-vocabulary detection and segmentation with class-name text banks. |
+| [zero-shot-comparison.ipynb](notebooks/zero-shot-comparison.ipynb) | Side-by-side comparison of the frozen COCO closed-set head and the trained prompt head from the same bundle. |
+| [few-shot-inference.ipynb](notebooks/few-shot-inference.ipynb) | Few-shot detection with boxed visual support examples and optional SigLIP 2 text prompts. |
+| [inference-benchmark.ipynb](notebooks/inference-benchmark.ipynb) | Export and benchmark nano and large bundles on depth and prompt paths across batch sizes. |
+| [video-realtime.ipynb](notebooks/video-realtime.ipynb) | Real-time video streaming with `torch.compile bf16`, FPS measurement, and side-by-side output rendering. |
 
 ## How do I load and prompt?
 
